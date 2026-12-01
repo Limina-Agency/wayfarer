@@ -62,6 +62,10 @@ const OWN_METRIC_BELOW_FACTOR: f64 = 0.9;
 pub(crate) struct CostColumn<'c> {
     pub cost: &'c [f32],
     pub duration: &'c [f32],
+    /// Edges this column cannot use although `cost` and `duration` give
+    /// them values, one bit per edge (a stored column read with some edges
+    /// masked, see [`DerivedValues::Masked`]).
+    pub blocked: Option<&'c [u64]>,
     /// Per-request durations replacing the column's (conditional tags
     /// evaluated at the request's time; costs go through the searches' cost
     /// overrides).
@@ -90,7 +94,16 @@ pub(crate) enum PotentialBase {
 impl<'c> CostColumn<'c> {
     #[inline]
     pub(crate) fn cost(&self, edge: u32) -> f32 {
+        if self.is_blocked(edge) {
+            return f32::INFINITY;
+        }
         self.cost[edge as usize]
+    }
+
+    #[inline]
+    fn is_blocked(&self, edge: u32) -> bool {
+        self.blocked
+            .is_some_and(|blocked| blocked[edge as usize / 64] & (1 << (edge % 64)) != 0)
     }
 
     #[inline]
@@ -99,6 +112,9 @@ impl<'c> CostColumn<'c> {
             && let Some(duration) = overrides.get(&edge)
         {
             return *duration;
+        }
+        if self.is_blocked(edge) {
+            return f32::INFINITY;
         }
         self.duration[edge as usize]
     }
@@ -113,8 +129,7 @@ impl<'c> CostColumn<'c> {
 }
 
 pub(crate) struct DerivedColumn {
-    cost: Vec<f32>,
-    duration: Vec<f32>,
+    values: DerivedValues,
     heuristic_cost_per_m: f64,
     junction: Option<JunctionDelay>,
     /// Time spent deriving the column (diagnostics).
@@ -123,6 +138,27 @@ pub(crate) struct DerivedColumn {
     marks: Option<ColumnMarks>,
     /// See [`CostColumn::potential`].
     pub(crate) potential: Option<(PotentialBase, f64)>,
+}
+
+/// A derived column's costs and durations.
+enum DerivedValues {
+    /// One of each per edge (8 bytes per edge).
+    Owned { cost: Vec<f32>, duration: Vec<f32> },
+    /// Stored column `column`, with the edges whose bits are set in
+    /// `blocked` unusable (1 bit per edge): the strict destination-only
+    /// column of a stored column's options.
+    Masked { column: usize, blocked: Vec<u64> },
+}
+
+impl DerivedColumn {
+    /// The costs and durations of a column derived edge by edge (not
+    /// masked).
+    pub(crate) fn owned_values(&self) -> (&[f32], &[f32]) {
+        match &self.values {
+            DerivedValues::Owned { cost, duration } => (cost, duration),
+            DerivedValues::Masked { .. } => panic!("a masked column holds no values"),
+        }
+    }
 }
 
 /// The piece kinds valid for a derived column: those of the stored column
@@ -150,15 +186,14 @@ enum ColumnMarks {
 impl ColumnMarks {
     /// The marks valid for `cost`, a column derived beside stored column
     /// `column`; `None` when the package has no piece kinds.
-    fn new(view: &SearchGraph<'_>, cost: &[f32], column: usize) -> Option<Self> {
+    fn new(view: &SearchGraph<'_>, cost: CostColumn<'_>, column: usize) -> Option<Self> {
         let kinds = view.piece_kinds.column(column)?;
         let edge_count = view.edge_count;
         let stored = &view.edge_cost[column * edge_count..(column + 1) * edge_count];
-        let opened = cost
+        let opened = stored
             .par_iter()
-            .zip(stored)
             .enumerate()
-            .filter(|(_, (cost, stored))| cost.is_finite() && !stored.is_finite())
+            .filter(|(edge, stored)| cost.cost(*edge as u32).is_finite() && !stored.is_finite())
             .map(|(edge, _)| edge as u32)
             .collect::<Vec<_>>();
         if opened.is_empty() {
@@ -192,11 +227,11 @@ impl ColumnMarks {
             tree[word] &= !bit;
             let node = node as usize;
             let out = (view.first_out[node]..view.first_out[node + 1])
-                .filter(|edge| cost[*edge as usize].is_finite())
+                .filter(|edge| cost.cost(*edge).is_finite())
                 .map(|edge| view.edge_target[edge as usize]);
             let into = view
                 .in_edges(node)
-                .filter(|(edge, _)| cost[*edge as usize].is_finite())
+                .filter(|(edge, _)| cost.cost(*edge).is_finite())
                 .map(|(_, source)| source);
             queue.extend(out.chain(into));
         }
@@ -237,24 +272,49 @@ impl ColumnHandle {
                 heuristic_cost_per_m,
                 junction,
             } => {
-                let range = column * view.edge_count..(column + 1) * view.edge_count;
-                CostColumn {
-                    cost: &view.edge_cost[range.clone()],
-                    duration: &view.edge_duration[range],
-                    duration_overrides: None,
-                    heuristic_cost_per_m: *heuristic_cost_per_m,
-                    junction: *junction,
-                    potential: Some((PotentialBase::Stored(*column), 1.0)),
-                }
+                let mut column_view = stored_column(view, *column);
+                column_view.heuristic_cost_per_m = *heuristic_cost_per_m;
+                column_view.junction = *junction;
+                column_view
             }
-            Self::Derived(derived) => CostColumn {
-                cost: &derived.cost,
-                duration: &derived.duration,
-                duration_overrides: None,
-                heuristic_cost_per_m: derived.heuristic_cost_per_m,
-                junction: derived.junction,
-                potential: derived.potential,
-            },
+            Self::Derived(derived) => derived.column(view),
+        }
+    }
+}
+
+/// Stored column `column` as the searches read it, bounded by its own
+/// potentials (its heuristic factor and junction model are the caller's).
+fn stored_column<'a>(view: &SearchGraph<'a>, column: usize) -> CostColumn<'a> {
+    let range = column * view.edge_count..(column + 1) * view.edge_count;
+    CostColumn {
+        cost: &view.edge_cost[range.clone()],
+        duration: &view.edge_duration[range],
+        blocked: None,
+        duration_overrides: None,
+        heuristic_cost_per_m: 0.0,
+        junction: None,
+        potential: Some((PotentialBase::Stored(column), 1.0)),
+    }
+}
+
+impl DerivedColumn {
+    /// The column as the searches read it.
+    fn column<'a>(&'a self, view: &SearchGraph<'a>) -> CostColumn<'a> {
+        let (cost, duration, blocked) = match &self.values {
+            DerivedValues::Owned { cost, duration } => (cost.as_slice(), duration.as_slice(), None),
+            DerivedValues::Masked { column, blocked } => {
+                let stored = stored_column(view, *column);
+                (stored.cost, stored.duration, Some(blocked.as_slice()))
+            }
+        };
+        CostColumn {
+            cost,
+            duration,
+            blocked,
+            duration_overrides: None,
+            heuristic_cost_per_m: self.heuristic_cost_per_m,
+            junction: self.junction,
+            potential: self.potential,
         }
     }
 }
@@ -490,15 +550,21 @@ impl RoutingPackage {
                         .filter(|(a, b)| a.to_bits() != b.to_bits())
                         .count()
                 };
-                differs(&view.edge_cost[range.clone()], &derived.cost)
-                    + differs(&view.edge_duration[range], &derived.duration)
+                let (cost, duration) = derived.owned_values();
+                differs(&view.edge_cost[range.clone()], cost)
+                    + differs(&view.edge_duration[range], duration)
             });
         Some(DerivedColumnProbe {
             build_ms: derived.build_ms,
             potential_factor: derived.potential.map(|(_, factor)| factor),
             own_metric: matches!(derived.potential, Some((PotentialBase::Metric(_), _))),
             heuristic_cost_per_m: derived.heuristic_cost_per_m,
-            usable_edge_count: derived.cost.iter().filter(|cost| cost.is_finite()).count(),
+            usable_edge_count: derived
+                .owned_values()
+                .0
+                .iter()
+                .filter(|cost| cost.is_finite())
+                .count(),
             stored_mismatch_count: stored,
         })
     }
@@ -642,64 +708,92 @@ pub(super) fn derive_column_from(
     let bit = view.profile_bit(key.profile);
     let mask = key.profile.mobility_mode_mask();
     let edge_count = view.edge_count;
-    let mut cost = vec![f32::INFINITY; edge_count];
-    let mut duration = vec![f32::INFINITY; edge_count];
     const CHUNK: usize = 1 << 14;
-    debug_assert!(masked.is_none() || (!key.allow_destination_only && key.sar.is_none()));
-    let stored = masked.map(|column| {
-        let range = column * edge_count..(column + 1) * edge_count;
-        (&view.edge_cost[range.clone()], &view.edge_duration[range])
-    });
-    cost.par_chunks_mut(CHUNK)
-        .zip(duration.par_chunks_mut(CHUNK))
-        .enumerate()
-        .for_each(|(chunk, (costs, durations))| {
-            let first = chunk * CHUNK;
-            for (offset, (cost, duration)) in costs.iter_mut().zip(durations).enumerate() {
-                let edge = first + offset;
-                if let Some((stored_cost, stored_duration)) = stored {
-                    let tuple = view.cost_tuple(view.edge_shared_info[edge] as usize);
-                    if !EdgeCostFlags(view.si_cost_flags[tuple])
-                        .has(EdgeCostFlags::DESTINATION_ONLY)
-                    {
-                        *cost = stored_cost[edge];
-                        *duration = stored_duration[edge];
+    debug_assert!(
+        masked.is_none()
+            || (!key.allow_destination_only
+                && key.sar.is_none()
+                && key.costing.conditional_restriction_eval_at_ms.is_none())
+    );
+    let values = match masked {
+        // The stored column, with its destination-only edges blocked: one
+        // bit per edge instead of a copy of its costs and durations.
+        Some(column) => {
+            let mut blocked = vec![0u64; edge_count.div_ceil(64)];
+            blocked
+                .par_chunks_mut(CHUNK / 64)
+                .enumerate()
+                .for_each(|(chunk, words)| {
+                    let first = chunk * CHUNK;
+                    for (offset, word) in words.iter_mut().enumerate() {
+                        let start = first + offset * 64;
+                        for edge in start..(start + 64).min(edge_count) {
+                            let tuple = view.cost_tuple(view.edge_shared_info[edge] as usize);
+                            if EdgeCostFlags(view.si_cost_flags[tuple])
+                                .has(EdgeCostFlags::DESTINATION_ONLY)
+                            {
+                                *word |= 1 << (edge - start);
+                            }
+                        }
                     }
-                    continue;
-                }
-                let inputs = view.cost_inputs(edge as u32, bit, mask);
-                if let EdgeCostDecision::Allowed(costed) = policy.edge_cost_inputs(&inputs) {
-                    *cost = costed.cost as f32;
-                    *duration = costed.duration_s as f32;
+                });
+            DerivedValues::Masked { column, blocked }
+        }
+        None => {
+            let mut cost = vec![f32::INFINITY; edge_count];
+            let mut duration = vec![f32::INFINITY; edge_count];
+            cost.par_chunks_mut(CHUNK)
+                .zip(duration.par_chunks_mut(CHUNK))
+                .enumerate()
+                .for_each(|(chunk, (costs, durations))| {
+                    let first = chunk * CHUNK;
+                    for (offset, (cost, duration)) in costs.iter_mut().zip(durations).enumerate() {
+                        let inputs = view.cost_inputs((first + offset) as u32, bit, mask);
+                        if let EdgeCostDecision::Allowed(costed) = policy.edge_cost_inputs(&inputs)
+                        {
+                            *cost = costed.cost as f32;
+                            *duration = costed.duration_s as f32;
+                        }
+                    }
+                });
+            if key.costing.conditional_restriction_eval_at_ms.is_some() {
+                for edge in view.conditional_edges {
+                    let (edge_cost, edge_duration) =
+                        match view.edge_cost_decision(&policy, *edge, bit, mask) {
+                            EdgeCostDecision::Allowed(costed) => {
+                                (costed.cost as f32, costed.duration_s as f32)
+                            }
+                            _ => (f32::INFINITY, f32::INFINITY),
+                        };
+                    cost[*edge as usize] = edge_cost;
+                    duration[*edge as usize] = edge_duration;
                 }
             }
-        });
-    if key.costing.conditional_restriction_eval_at_ms.is_some() {
-        for edge in view.conditional_edges {
-            let (edge_cost, edge_duration) = match view
-                .edge_cost_decision(&policy, *edge, bit, mask)
-            {
-                EdgeCostDecision::Allowed(costed) => (costed.cost as f32, costed.duration_s as f32),
-                _ => (f32::INFINITY, f32::INFINITY),
-            };
-            cost[*edge as usize] = edge_cost;
-            duration[*edge as usize] = edge_duration;
+            DerivedValues::Owned { cost, duration }
         }
-    }
+    };
+    let mut derived = DerivedColumn {
+        values,
+        heuristic_cost_per_m: 0.0,
+        junction: JunctionDelay::for_profile(key.profile),
+        build_ms: 0.0,
+        marks: None,
+        potential: None,
+    };
+    let column = derived.column(view);
 
     let stored =
         bound_column.map(|column| &view.edge_cost[column * edge_count..(column + 1) * edge_count]);
-    let stats = cost
-        .par_chunks(CHUNK)
-        .enumerate()
-        .map(|(chunk, costs)| {
+    let stats = (0..edge_count.div_ceil(CHUNK))
+        .into_par_iter()
+        .map(|chunk| {
             let mut stats = ColumnStats::IDENTITY;
-            for (offset, cost) in costs.iter().enumerate() {
+            for edge in chunk * CHUNK..((chunk + 1) * CHUNK).min(edge_count) {
+                let cost = column.cost(edge as u32);
                 if !cost.is_finite() {
                     continue;
                 }
-                let edge = chunk * CHUNK + offset;
-                let cost = f64::from(*cost);
+                let cost = f64::from(cost);
                 if let Some(stored) = stored {
                     let stored = f64::from(stored[edge]);
                     if !stored.is_finite() {
@@ -748,32 +842,30 @@ pub(super) fn derive_column_from(
         stored if view.cch.is_some() => {
             let metric = key.metric();
             let costs = metric_costs(view, metric);
-            own_metric_factor(&cost, &costs)
+            own_metric_factor(column, &costs)
                 .map(|factor| (PotentialBase::Metric(metric), factor))
                 .filter(|(_, own)| stored.is_none_or(|(_, factor)| *own > factor))
                 .or(stored)
         }
         stored => stored,
     };
-    DerivedColumn {
-        potential,
-        duration,
-        heuristic_cost_per_m,
-        junction: JunctionDelay::for_profile(key.profile),
-        marks: bound_column.and_then(|column| ColumnMarks::new(view, &cost, column)),
-        build_ms: started.elapsed().as_secs_f64() * 1e3,
-        cost,
-    }
+    let marks = bound_column.and_then(|bound| ColumnMarks::new(view, column, bound));
+    derived.potential = potential;
+    derived.heuristic_cost_per_m = heuristic_cost_per_m;
+    derived.marks = marks;
+    derived.build_ms = started.elapsed().as_secs_f64() * 1e3;
+    derived
 }
 
 /// The factor scaling a metric's costs (`metric`) below a column's
 /// (`cost`): the least ratio over the edges the column can use, with a
 /// margin; `None` when the column can use an edge the metric cannot.
-fn own_metric_factor(cost: &[f32], metric: &[f32]) -> Option<f64> {
-    let (ratio, subset) = cost
+fn own_metric_factor(column: CostColumn<'_>, metric: &[f32]) -> Option<f64> {
+    let (ratio, subset) = metric
         .par_iter()
-        .zip(metric)
-        .map(|(cost, base)| {
+        .enumerate()
+        .map(|(edge, base)| {
+            let cost = &column.cost(edge as u32);
             if !cost.is_finite() {
                 (f64::INFINITY, true)
             } else if !base.is_finite() {
