@@ -83,11 +83,13 @@ pub struct CompileRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profiles: Option<Vec<MobilityProfile>>,
     /// The CCH potentials the package stores, read in place by the engine
-    /// instead of built on the first route: `none`, `default` (the topology
-    /// and the metric `wheeled` routes on) or `all` (the topology and every
-    /// column's metric). On Poland the default adds about a third to the
-    /// package and removes about 1.3 GB of heap from the first drive.
-    /// Default: `default`.
+    /// instead of built on a profile's first route: a set of `"topology"`,
+    /// `"all"` (every stored profile's metric) and profiles (`"wheeled"`,
+    /// `"on_foot"`, …: the metric of the column the profile routes on, which
+    /// it must have). `[]` stores none. Each metric adds about 8 bytes an
+    /// arc (365 MiB on Poland) and saves its profile's first route about
+    /// 0.9 GB of heap; the topology adds 263 MiB on Poland. Default:
+    /// `["wheeled"]`, or the topology alone when `wheeled` is not stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_potentials: Option<StoredPotentials>,
     /// The package format: format 3 unless set. Format 2 is for engines
@@ -175,7 +177,7 @@ impl CompileRequest {
             options.profiles = profiles;
         }
         options.package_format = self.package_format;
-        options.stored_potentials = self.stored_potentials.unwrap_or_default();
+        options.stored_potentials = self.stored_potentials.clone();
         options
     }
 

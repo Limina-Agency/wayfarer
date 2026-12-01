@@ -1696,7 +1696,7 @@ fn monaco_without_potentials() -> &'static [u8] {
         let output = dir.path().join("monaco-bare.mrt");
         let request = CompileRequest::new(&pbf, &output)
             .country("MC")
-            .stored_potentials(StoredPotentials::None);
+            .stored_potentials(StoredPotentials::none());
         compile(&request, &CancelToken::new(), |_| {}).unwrap();
         std::fs::read(&output).unwrap()
     })

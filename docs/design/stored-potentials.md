@@ -13,8 +13,11 @@ Where the build differs from this design:
   exist) and that the arcs cover every edge.
 - A stored topology builds no customization arrays until a customization
   needs them.
-- `--stored-potentials none|default|all` (no per-profile list yet, and no
-  `--no-stored-potentials`: `none` says it); `CompileRequest.storedPotentials`.
+- `--stored-potentials` takes a set: `none`, or any of `topology`, `all`
+  and profile names, comma-separated (`wheeled,on_foot`); the topology comes
+  with any item. `CompileRequest.storedPotentials` is the same set as a JSON
+  list (`[]` for none). Default: `wheeled`. A named profile must have a
+  cost column.
 
 The rest of this document is the design as reviewed.
 

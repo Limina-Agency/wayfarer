@@ -89,7 +89,9 @@ pub struct PackageBuildOptions {
     /// `docs/design/format-3.md`), or format 2 for engines older than 0.6.
     pub package_format: PackageFormat,
     /// The CCH potentials the package stores (format 3 with `cch_order`).
-    pub stored_potentials: StoredPotentials,
+    /// `None`: the default, the topology and `wheeled`'s metric, or the
+    /// topology alone when `wheeled` has no column.
+    pub stored_potentials: Option<StoredPotentials>,
 }
 
 impl Default for PackageBuildOptions {
@@ -98,28 +100,98 @@ impl Default for PackageBuildOptions {
             profiles: vec![MobilityProfile::Wheeled, MobilityProfile::OnFoot],
             cch_order: true,
             package_format: PackageFormat::V3,
-            stored_potentials: StoredPotentials::default(),
+            stored_potentials: None,
         }
     }
 }
 
-/// The CCH potentials a package stores (`docs/design/stored-potentials.md`):
-/// the topology and the metrics of some cost columns, which the engine then
-/// reads in place instead of building them on the first route. They are
-/// derived data, outside the dataset hash: a package routes the same with or
-/// without them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The CCH potentials a package stores (`docs/design/stored-potentials.md`),
+/// a set: the topology, with the metrics of the cost columns its items name.
+/// The engine reads them in place instead of building them on a profile's
+/// first route; a profile whose metric is not stored customizes it then,
+/// from the stored topology. They are derived data, outside the dataset
+/// hash: a package routes the same with or without them. Empty: none, and
+/// the engine builds the topology too. Default: `[wheeled]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct StoredPotentials(pub Vec<StoredPotential>);
+
+impl Default for StoredPotentials {
+    fn default() -> Self {
+        Self(vec![StoredPotential::Profile(MobilityProfile::Wheeled)])
+    }
+}
+
+impl StoredPotentials {
+    /// None stored.
+    pub fn none() -> Self {
+        Self(Vec::new())
+    }
+
+    /// The topology and every column's metric.
+    pub fn all() -> Self {
+        Self(vec![StoredPotential::Set(StoredPotentialSet::All)])
+    }
+
+    /// The topology and the metrics of the columns `profiles` route on.
+    pub fn profiles(profiles: impl IntoIterator<Item = MobilityProfile>) -> Self {
+        Self(profiles.into_iter().map(StoredPotential::Profile).collect())
+    }
+
+    /// The columns whose metrics are stored, as a bitmask; `None` for no
+    /// stored potentials. A named profile must have a column.
+    fn columns(
+        &self,
+        profile_columns: &[u8; PROFILE_SLOTS],
+        column_count: usize,
+    ) -> Result<Option<u32>, RoutingPackageError> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let mut columns = 0u32;
+        for item in &self.0 {
+            match item {
+                StoredPotential::Set(StoredPotentialSet::Topology) => {}
+                StoredPotential::Set(StoredPotentialSet::All) => {
+                    columns |= (1u32 << column_count) - 1;
+                }
+                StoredPotential::Profile(profile) => {
+                    let column = profile_columns[profile_slot(*profile)];
+                    if column == NO_COLUMN {
+                        let name = serde_json::to_value(profile).unwrap_or_default();
+                        return Err(RoutingPackageError::Unsupported(format!(
+                            "stored potentials for {} need its cost column \
+                             (add it to the stored profiles)",
+                            name.as_str().unwrap_or("the profile")
+                        )));
+                    }
+                    columns |= 1u32 << column;
+                }
+            }
+        }
+        Ok(Some(columns))
+    }
+}
+
+/// An item of [`StoredPotentials`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+pub enum StoredPotential {
+    /// `"topology"`: the topology alone; `"all"`: every column's metric.
+    Set(StoredPotentialSet),
+    /// A profile (`"wheeled"`, `"on_foot"`, …): the metric of the column it
+    /// routes on (`default` is `wheeled`'s).
+    Profile(MobilityProfile),
+}
+
+/// See [`StoredPotential::Set`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub enum StoredPotentials {
-    /// None: the engine builds the topology and each column's metric on
-    /// first use.
-    None,
-    /// The topology and the metric of the column `wheeled` and `default`
-    /// route on.
-    #[default]
-    Default,
-    /// The topology and every cost column's metric.
+pub enum StoredPotentialSet {
+    Topology,
     All,
 }
 
@@ -1476,18 +1548,13 @@ fn build_package_from(
     // Stored potentials, from the adjacency, the lone in-edges and the costs.
     if nodes_by_rank {
         let potentials_started = Instant::now();
-        let columns = match options.stored_potentials {
-            StoredPotentials::None => None,
-            // The topology alone when Wheeled has no column.
-            StoredPotentials::Default => {
-                let column = profile_columns[profile_slot(MobilityProfile::Wheeled)];
-                Some(if column == NO_COLUMN {
-                    0
-                } else {
-                    1u32 << column
-                })
+        let wheeled = profile_columns[profile_slot(MobilityProfile::Wheeled)] != NO_COLUMN;
+        let columns = match &options.stored_potentials {
+            Some(stored) => stored.columns(&profile_columns, column_count)?,
+            None if wheeled => {
+                StoredPotentials::default().columns(&profile_columns, column_count)?
             }
-            StoredPotentials::All => Some((1u32 << column_count) - 1),
+            None => Some(0),
         };
         if let Some(columns) = columns {
             let graph = CchGraph {
@@ -2015,6 +2082,47 @@ impl Write for ProgressFile<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stored_potentials_are_a_set_of_columns() {
+        use MobilityProfile::{Default, OnFoot, Tracked, Wheeled};
+        let mut slots = [NO_COLUMN; PROFILE_SLOTS];
+        for (profile, column) in [(Default, 0), (Wheeled, 0), (OnFoot, 1)] {
+            slots[profile_slot(profile)] = column;
+        }
+        let columns = |stored: StoredPotentials| stored.columns(&slots, 2);
+        assert_eq!(columns(StoredPotentials::default()).unwrap(), Some(0b01));
+        assert_eq!(columns(StoredPotentials::none()).unwrap(), None);
+        assert_eq!(columns(StoredPotentials::all()).unwrap(), Some(0b11));
+        assert_eq!(
+            columns(StoredPotentials::profiles([OnFoot])).unwrap(),
+            Some(0b10)
+        );
+        assert_eq!(
+            columns(StoredPotentials::profiles([Default, OnFoot])).unwrap(),
+            Some(0b11)
+        );
+        let topology = StoredPotentials(vec![StoredPotential::Set(StoredPotentialSet::Topology)]);
+        assert_eq!(columns(topology).unwrap(), Some(0));
+        assert!(columns(StoredPotentials::profiles([Tracked])).is_err());
+        // JSON: a list of items, `[]` for none.
+        let parsed: StoredPotentials =
+            serde_json::from_str(r#"["topology", "all", "on_foot", "default"]"#).unwrap();
+        assert_eq!(
+            parsed.0,
+            [
+                StoredPotential::Set(StoredPotentialSet::Topology),
+                StoredPotential::Set(StoredPotentialSet::All),
+                StoredPotential::Profile(OnFoot),
+                StoredPotential::Profile(Default),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_string(&StoredPotentials::default()).unwrap(),
+            r#"["wheeled"]"#
+        );
+        assert!(serde_json::from_str::<StoredPotentials>(r#"["bogus"]"#).is_err());
+    }
+
     use wayfarer_package::{DirectionalAccess, RoadType};
     use wayfarer_road_graph::{RoadGraph, RoadGraphBuilder, RoutableWay};
 
