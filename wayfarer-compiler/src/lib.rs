@@ -39,7 +39,7 @@ use osm_pbf_ingest::{
     SharedIngestProgress, TagLookup as PbfTagLookup, WayBatch, locate_nodes,
     run_pass2_with_options,
 };
-pub use package_build::{PackageBuildOptions, PackageBuildReport};
+pub use package_build::{PackageBuildOptions, PackageBuildReport, StoredPotentials};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};

@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use wayfarer::{
     GeoPoint, MobilityProfile, RouteMatrixRequest, RouteRequest, RoutingEngine, RoutingPackage,
 };
-use wayfarer_compiler::{CancelToken, CompileRequest, compile};
+use wayfarer_compiler::{CancelToken, CompileRequest, StoredPotentials, compile};
 use wayfarer_package::cch_order::{CELL_TREE_ENTRY_BYTES, CellTreeEntry, NO_PARENT};
 use wayfarer_package::format::{
     HEADER_V3_LAYOUT_FLAGS, LAYOUT_NODES_BY_RANK, LEG_ATTRS_REVISION, NO_SLOT_COLUMN,
@@ -410,8 +410,9 @@ fn format_3_drops_stored_ids_and_reserved_sections_and_states_its_params() {
     let (v2, v3) = (open(v2).unwrap(), open(v3).unwrap());
     assert_eq!((v2.format_version(), v3.format_version()), (2, 3));
     assert_eq!(v2.counts(), v3.counts());
-    // Smaller but for the request grid: a lattice block is 16 KiB of starts,
-    // more than Monaco's whole dense grid.
+    // Smaller but for the request grid (a lattice block is 16 KiB of starts,
+    // more than Monaco's whole dense grid) and the stored potentials, which
+    // format 2 has no room for.
     let grid_bytes = |file: &PackageFile| {
         file.section_sizes()
             .into_iter()
@@ -421,6 +422,9 @@ fn format_3_drops_stored_ids_and_reserved_sections_and_states_its_params() {
                     "GridCellStart",
                     "GridBlocks",
                     "GridBlockCellStart",
+                    "CchFirstUp",
+                    "CchUpHead",
+                    "CchMetric",
                 ]
                 .contains(name)
             })
@@ -1681,4 +1685,261 @@ fn the_lattice_grid_is_checked() {
         let error = open_error(&set_spacing(Some(bad)));
         assert!(error.contains("spacing"), "{bad}: {error}");
     }
+}
+
+/// Monaco in format 3 without stored potentials, once.
+fn monaco_without_potentials() -> &'static [u8] {
+    static PACKAGE: OnceLock<Vec<u8>> = OnceLock::new();
+    PACKAGE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+        let output = dir.path().join("monaco-bare.mrt");
+        let request = CompileRequest::new(&pbf, &output)
+            .country("MC")
+            .stored_potentials(StoredPotentials::None);
+        compile(&request, &CancelToken::new(), |_| {}).unwrap();
+        std::fs::read(&output).unwrap()
+    })
+}
+
+const STORED_POTENTIALS: [Section; 3] =
+    [Section::CchFirstUp, Section::CchUpHead, Section::CchMetric];
+
+#[test]
+fn format_3_stores_the_wheeled_potentials_outside_the_identity() {
+    let (_, v3) = monaco();
+    let bare = monaco_without_potentials();
+    let (stored, built) = (open(v3).unwrap(), open(bare).unwrap());
+    // Derived data: the same identity, other bytes.
+    assert_eq!(stored.dataset_hash(), built.dataset_hash());
+    assert_ne!(stored.content_hash(), built.content_hash());
+    for section in STORED_POTENTIALS {
+        assert!(stored.has_section(section), "{section:?}");
+        assert!(!built.has_section(section), "{section:?}");
+    }
+    // Neither required nor in the identity; the metric names the column
+    // wheeled routes on (column 0).
+    let raw = format_3();
+    for section in STORED_POTENTIALS {
+        let entry = &raw.sections[raw.position(section.id()).unwrap()];
+        assert_eq!(entry.flags, 0, "{section:?}");
+        assert_eq!(entry.element_bytes as usize, section.element_bytes());
+    }
+    let metric = &raw.sections[raw.position(Section::CchMetric.id()).unwrap()];
+    assert_eq!(metric.param, 1);
+    // Every other section is the same bytes, and the stored ones come last.
+    let bare_raw = RawPackage::parse(bare).unwrap();
+    assert_eq!(bare_raw.sections.len() + 3, raw.sections.len());
+    for (a, b) in bare_raw.sections.iter().zip(&raw.sections) {
+        assert_eq!((a.id, a.param, &a.bytes), (b.id, b.param, &b.bytes));
+    }
+    // Two weights per arc, and `verify` finds them the ones the graph gives.
+    let arcs = stored.view().cch_up_head.len();
+    assert_eq!(stored.view().cch_metric.len(), 2 * arcs);
+    assert!(stored.view().stored_cch_metric(0).is_some());
+    assert!(stored.view().stored_cch_metric(1).is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("routing.mrt");
+    std::fs::write(&path, v3).unwrap();
+    PackageFile::verify(&path).unwrap();
+}
+
+#[test]
+fn stored_potentials_route_as_built_ones_do() {
+    let (_, v3) = monaco();
+    let bare = monaco_without_potentials();
+    let packages = [v3, bare].map(|bytes| Arc::new(RoutingPackage::from_bytes(bytes).unwrap()));
+    let engines = packages.clone().map(RoutingEngine::from_package);
+    let points = points();
+    let as_json = |result: &dyn erased::Json| {
+        let mut value = result.json();
+        zero_timings(&mut value);
+        value
+    };
+    // Wheeled reads the stored metric; on foot customizes its column, and
+    // tracked an own metric, on the stored topology.
+    for profile in [
+        MobilityProfile::Default,
+        MobilityProfile::Wheeled,
+        MobilityProfile::OnFoot,
+        MobilityProfile::Tracked,
+    ] {
+        for from in &points {
+            for to in &points {
+                let [a, b] = [0, 1].map(|at| {
+                    match engines[at].route(RouteRequest::new(*from, *to, profile)) {
+                        Ok(route) => as_json(&route),
+                        Err(failure) => {
+                            let mut value = as_json(&*failure.diagnostics);
+                            value["error"] = format!("{:?}", failure.error).into();
+                            value
+                        }
+                    }
+                });
+                assert_same(&a, &b, &format!("{profile:?} {from:?} -> {to:?}"));
+            }
+        }
+    }
+    for profile in ["wheeled", "on_foot"] {
+        let [a, b] = [0, 1].map(|at| {
+            let request: RouteMatrixRequest = serde_json::from_value(serde_json::json!({
+                "sources": points.iter().map(|p| serde_json::json!({"lat": p.lat, "lng": p.lng})).collect::<Vec<_>>(),
+                "targets": points.iter().map(|p| serde_json::json!({"lat": p.lat, "lng": p.lng})).collect::<Vec<_>>(),
+                "profile": profile,
+            }))
+            .unwrap();
+            as_json(&engines[at].matrix(request))
+        });
+        assert_same(&a, &b, &format!("the {profile} matrix"));
+    }
+    // The stored topology and metric hold no heap.
+    let [stored, built] = packages.map(|package| package.prepare_potentials().unwrap());
+    assert_eq!(
+        (stored.node_count, stored.arc_count, stored.column_count),
+        (built.node_count, built.arc_count, built.column_count)
+    );
+    assert!(
+        stored.heap_bytes < built.heap_bytes,
+        "{} >= {}",
+        stored.heap_bytes,
+        built.heap_bytes
+    );
+}
+
+/// Format 3 with the stored section `id`'s bytes changed by `edit`.
+fn with_stored(id: u32, edit: impl FnOnce(&mut Vec<u8>)) -> RawPackage {
+    let mut raw = format_3();
+    let at = raw.position(id).unwrap();
+    edit(&mut raw.sections[at].bytes);
+    raw
+}
+
+fn set_f32(bytes: &mut [u8], index: usize, value: f32) {
+    bytes[4 * index..4 * index + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[test]
+fn stored_potentials_are_checked() {
+    let metric = Section::CchMetric.id();
+    let first_up = Section::CchFirstUp.id();
+    let up_head = Section::CchUpHead.id();
+    // Weights are not negative or NaN (infinity is an unusable arc).
+    for weight in [-1.0, f32::NAN] {
+        let raw = with_stored(metric, |bytes| set_f32(bytes, 3, weight));
+        assert!(
+            open_error(&raw).contains("stored CCH metric"),
+            "{}",
+            open_error(&raw)
+        );
+    }
+    let weights = open(&monaco().1).unwrap().view().cch_metric.to_vec();
+    let finite = weights
+        .iter()
+        .position(|weight| weight.is_finite())
+        .unwrap();
+    let raw = with_stored(metric, |bytes| set_f32(bytes, finite, f32::INFINITY));
+    let bytes = raw.encode();
+    open(&bytes).unwrap();
+    // A weight that is not the customized one passes open, not verify.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("changed.mrt");
+    std::fs::write(&path, &bytes).unwrap();
+    let Err(error) = PackageFile::verify(&path) else {
+        panic!("verify passed");
+    };
+    let error = error.to_string();
+    assert!(error.contains("not the one"), "{error}");
+    // Two weights per arc and column, of columns the package has.
+    let raw = with_stored(metric, |bytes| bytes.truncate(bytes.len() - 4));
+    assert!(
+        open_error(&raw).contains("stored CCH metric"),
+        "{}",
+        open_error(&raw)
+    );
+    let mut raw = format_3();
+    let at = raw.position(metric).unwrap();
+    raw.sections[at].param = 1 << 5;
+    assert!(
+        open_error(&raw).contains("stored CCH metric"),
+        "{}",
+        open_error(&raw)
+    );
+    // A metric needs its topology; the topology goes without a metric.
+    let mut raw = format_3();
+    raw.sections
+        .retain(|section| section.id != first_up && section.id != up_head);
+    assert!(
+        open_error(&raw).contains("stored CCH"),
+        "{}",
+        open_error(&raw)
+    );
+    let mut raw = format_3();
+    raw.sections.retain(|section| section.id != metric);
+    let engine =
+        RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(&raw.encode()).unwrap()));
+    let points = points();
+    engine
+        .route(RouteRequest::new(
+            points[0],
+            points[1],
+            MobilityProfile::Wheeled,
+        ))
+        .unwrap();
+    // Topology: one entry per node and one more; heads strictly ascend,
+    // above their node; a node's heads but its parent are its parent's.
+    let raw = with_stored(first_up, |bytes| bytes.truncate(bytes.len() - 8));
+    assert!(
+        open_error(&raw).contains("stored CCH topology"),
+        "{}",
+        open_error(&raw)
+    );
+    let package = open(&monaco().1).unwrap();
+    let view = package.view();
+    let node = (0..view.node_count)
+        .find(|x| view.cch_first_up[x + 1] - view.cch_first_up[*x] >= 2)
+        .unwrap();
+    let start = view.cch_first_up[node] as usize;
+    let heads = [view.cch_up_head[start], view.cch_up_head[start + 1]];
+    let set_u32 = |bytes: &mut Vec<u8>, index: usize, value: u32| {
+        bytes[4 * index..4 * index + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    for (index, value) in [
+        (start, node as u32),
+        (start, heads[1]),
+        (start + 1, heads[0]),
+        (start + 1, view.node_count as u32),
+    ] {
+        let raw = with_stored(up_head, |bytes| set_u32(bytes, index, value));
+        assert!(
+            open_error(&raw).contains("stored CCH topology"),
+            "{index} {value}: {}",
+            open_error(&raw)
+        );
+    }
+    // A head its parent lacks: the node's last head, raised past every
+    // head of the parent.
+    let parent = heads[0] as usize;
+    let last = view.cch_first_up[node + 1] as usize - 1;
+    let parent_heads = &view.cch_up_head
+        [view.cch_first_up[parent] as usize..view.cch_first_up[parent + 1] as usize];
+    let missing = (view.cch_up_head[last] + 1..view.node_count as u32)
+        .find(|head| parent_heads.binary_search(head).is_err());
+    if let Some(missing) = missing {
+        let raw = with_stored(up_head, |bytes| set_u32(bytes, last, missing));
+        assert!(
+            open_error(&raw).contains("stored CCH topology"),
+            "{}",
+            open_error(&raw)
+        );
+    }
+    // Without the rank layout there is no stored topology.
+    let mut raw = format_3();
+    raw.sections
+        .retain(|section| section.id != Section::CchCellTree.id());
+    raw.header[HEADER_V3_LAYOUT_FLAGS] &= !(LAYOUT_NODES_BY_RANK as u8);
+    assert!(
+        open_error(&raw).contains("stored CCH topology"),
+        "{}",
+        open_error(&raw)
+    );
 }

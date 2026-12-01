@@ -66,19 +66,119 @@ impl CchGraph<'_> {
     }
 }
 
+/// An array of a topology or a metric: built, or stored in a package and
+/// read where the package is mapped.
+pub enum CchArray<T: 'static> {
+    Built(Vec<T>),
+    Stored(&'static [T]),
+}
+
+impl<T> CchArray<T> {
+    /// An array read from `slice`, a stored section.
+    ///
+    /// # Safety
+    /// `slice` must stay valid and unchanged for as long as the array (or
+    /// anything holding it) lives: the package it was read from is kept open
+    /// and its mapping in place.
+    pub unsafe fn stored(slice: &[T]) -> Self {
+        // SAFETY: the caller keeps the memory alive (see above).
+        Self::Stored(unsafe { std::slice::from_raw_parts(slice.as_ptr(), slice.len()) })
+    }
+
+    /// Bytes of heap the array holds (none when stored).
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Built(values) => values.len() * size_of::<T>(),
+            Self::Stored(_) => 0,
+        }
+    }
+
+    pub fn is_stored(&self) -> bool {
+        matches!(self, Self::Stored(_))
+    }
+
+    /// The values as a vector (copied when stored).
+    pub fn into_vec(self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        match self {
+            Self::Built(values) => values,
+            Self::Stored(values) => values.to_vec(),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for CchArray<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Built(values) => values,
+            Self::Stored(values) => values,
+        }
+    }
+}
+
+/// The node order: node → rank and back.
+pub enum CchOrder {
+    /// Node ids are ranks (format 3, [`crate::format::PackageLayout::nodes_by_rank`]).
+    Identity(usize),
+    Permutation {
+        /// Node → rank.
+        rank: Vec<u32>,
+        /// Rank → node.
+        node: Vec<u32>,
+    },
+}
+
+impl CchOrder {
+    /// The rank of `node`.
+    #[inline]
+    pub fn rank(&self, node: u32) -> u32 {
+        match self {
+            Self::Identity(_) => node,
+            Self::Permutation { rank, .. } => rank[node as usize],
+        }
+    }
+
+    /// The node of rank `rank`.
+    #[inline]
+    pub fn node(&self, rank: u32) -> u32 {
+        match self {
+            Self::Identity(_) => rank,
+            Self::Permutation { node, .. } => node[rank as usize],
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Identity(n) => *n,
+            Self::Permutation { rank, .. } => rank.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Identity(_) => 0,
+            Self::Permutation { rank, node } => 4 * (rank.len() + node.len()),
+        }
+    }
+}
+
 /// The topology: the order, the upward arcs and the elimination tree.
 pub struct CchArcs {
-    /// Node → rank.
-    pub rank: Vec<u32>,
-    /// Rank → node.
-    pub node: Vec<u32>,
+    pub order: CchOrder,
     /// By rank: upward arcs `first_up[x]..first_up[x + 1]`, heads by rank in
-    /// ascending order.
-    pub first_up: Vec<u32>,
-    pub up_head: Vec<u32>,
-    /// By rank: elimination-tree parent (the lowest upward neighbour), or
-    /// [`NO_NODE`].
-    pub parent: Vec<u32>,
+    /// strictly ascending order, each above `x`. The first head is `x`'s
+    /// elimination-tree parent ([`Self::parent`]).
+    pub first_up: CchArray<u64>,
+    pub up_head: CchArray<u32>,
 }
 
 impl CchArcs {
@@ -96,41 +196,174 @@ impl CchArcs {
     /// threads. On one or two threads the tasks cost more than they save, so
     /// the elimination runs in rank order on one thread instead; the arrays
     /// are the same.
-    pub fn build(g: &CchGraph<'_>, ranks: &[u32]) -> Option<Self> {
-        if ranks.len() != g.node_count() {
+    /// `None` for `ranks`: node ids are ranks.
+    pub fn build(g: &CchGraph<'_>, ranks: Option<&[u32]>) -> Option<Self> {
+        let n = g.node_count();
+        let identity;
+        let ranks = match ranks {
+            Some(ranks) => ranks,
+            None => {
+                identity = (0..n as u32).collect::<Vec<_>>();
+                &identity
+            }
+        };
+        if ranks.len() != n {
             return None;
         }
         let (rank, node) = rank_and_node(ranks)?;
-        let (first_up, up_head, parent) = if rayon::current_num_threads() < PARALLEL_THREADS {
-            eliminate_in_rank_order(g, &rank)?
+        let (first_up, up_head) = if rayon::current_num_threads() < PARALLEL_THREADS {
+            let (first_up, up_head, _) = eliminate_in_rank_order(g, &rank)?;
+            (first_up, up_head)
         } else {
             let adjacency = RankAdjacency::build(g, &rank, &node)?;
             let lists = eliminate(&adjacency)?;
             drop(adjacency);
-            let (first_up, up_head) = lists.assemble()?;
-            (first_up, up_head, lists.parent)
+            lists.assemble()?
+        };
+        let order = if rank.iter().enumerate().all(|(v, r)| v as u32 == *r) {
+            CchOrder::Identity(n)
+        } else {
+            CchOrder::Permutation { rank, node }
         };
         Some(Self {
-            rank,
-            node,
-            first_up,
-            up_head,
-            parent,
+            order,
+            first_up: CchArray::Built(first_up.into_iter().map(u64::from).collect()),
+            up_head: CchArray::Built(up_head),
         })
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.order.len()
     }
 
     pub fn arc_count(&self) -> usize {
         self.up_head.len()
     }
 
+    /// Rank `x`'s upward arcs.
+    #[inline]
+    pub fn up(&self, x: usize) -> std::ops::Range<usize> {
+        self.first_up[x] as usize..self.first_up[x + 1] as usize
+    }
+
+    /// Rank `x`'s elimination-tree parent (its lowest upward neighbour), or
+    /// [`NO_NODE`] for a root.
+    #[inline]
+    pub fn parent(&self, x: usize) -> u32 {
+        let arcs = self.up(x);
+        if arcs.is_empty() {
+            NO_NODE
+        } else {
+            self.up_head[arcs.start]
+        }
+    }
+
     /// The arrays in memory, in bytes.
     pub fn heap_bytes(&self) -> usize {
-        4 * (self.rank.len()
-            + self.node.len()
-            + self.first_up.len()
-            + self.up_head.len()
-            + self.parent.len())
+        self.order.heap_bytes() + self.first_up.heap_bytes() + self.up_head.heap_bytes()
     }
+}
+
+impl CchArcs {
+    /// The topology a package stores (`Section::CchFirstUp`,
+    /// `Section::CchUpHead`), read in place; node ids are ranks.
+    ///
+    /// # Safety
+    /// As [`CchArray::stored`], for both slices. They must also pass
+    /// [`check_stored_arcs`] (the package checks them at open): the searches
+    /// and the customization index by them unchecked.
+    pub unsafe fn stored(first_up: &[u64], up_head: &[u32]) -> Self {
+        // SAFETY: the caller's.
+        unsafe {
+            Self {
+                order: CchOrder::Identity(first_up.len().saturating_sub(1)),
+                first_up: CchArray::stored(first_up),
+                up_head: CchArray::stored(up_head),
+            }
+        }
+    }
+}
+
+/// Nodes per parallel task of the stored-topology checks.
+const CHECK_NODES: usize = 1 << 14;
+
+/// Whether `first_up` and `up_head` are a CCH topology, as
+/// [`CchArcs::build`] makes them with node ids as ranks: `first_up` starts at
+/// 0, never decreases and ends at `up_head`'s length, below 2^31 arcs; each
+/// node's heads strictly ascend, above the node and below the node count;
+/// and each node's heads but the first (its parent) are heads of its
+/// parent. The last property makes every upward neighbour an ancestor and
+/// every lower triangle's third arc exist, which the potentials and the
+/// customization rely on. One parallel pass over the arrays.
+pub fn check_stored_arcs(first_up: &[u64], up_head: &[u32]) -> bool {
+    let Some(n) = first_up.len().checked_sub(1) else {
+        return false;
+    };
+    if first_up[0] != 0
+        || first_up[n] != up_head.len() as u64
+        || up_head.len() >= UP_BIT as usize
+        || n >= NO_NODE as usize
+    {
+        return false;
+    }
+    let ascending = first_up
+        .par_windows(2)
+        .with_min_len(CHECK_NODES)
+        .all(|pair| pair[0] <= pair[1]);
+    ascending
+        && (0..n.div_ceil(CHECK_NODES)).into_par_iter().all(|chunk| {
+            let start = chunk * CHECK_NODES;
+            check_arcs_range(first_up, up_head, start..(start + CHECK_NODES).min(n))
+        })
+}
+
+/// [`check_stored_arcs`]'s per-node checks over `nodes`; `first_up` must
+/// already be checked to ascend from 0 to `up_head`'s length.
+pub fn check_arcs_range(first_up: &[u64], up_head: &[u32], nodes: std::ops::Range<usize>) -> bool {
+    let n = first_up.len() - 1;
+    let up = |x: usize| &up_head[first_up[x] as usize..first_up[x + 1] as usize];
+    nodes.into_iter().all(|x| {
+        let heads = up(x);
+        let Some((&parent, rest)) = heads.split_first() else {
+            return true;
+        };
+        if parent as usize <= x || heads[heads.len() - 1] as usize >= n {
+            return false;
+        }
+        if heads.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return false;
+        }
+        let inherited = up(parent as usize);
+        rest.iter()
+            .all(|head| inherited.binary_search(head).is_ok())
+    })
+}
+
+/// Whether every edge of `g` but a loop has an arc between its ends in the
+/// topology `first_up`, `up_head` (node ids as ranks, checked by
+/// [`check_stored_arcs`]): the customization starts each arc from the
+/// edges it stands for.
+pub fn arcs_cover_edges(g: &CchGraph<'_>, first_up: &[u64], up_head: &[u32]) -> bool {
+    let n = g.node_count();
+    if first_up.len() != n + 1 {
+        return false;
+    }
+    (0..n.div_ceil(CHECK_NODES)).into_par_iter().all(|chunk| {
+        let start = chunk * CHECK_NODES;
+        (start..(start + CHECK_NODES).min(n)).all(|u| {
+            let edges = g.first_out[u] as usize..g.first_out[u + 1] as usize;
+            g.edge_target[edges].iter().all(|v| {
+                let v = *v as usize;
+                if v == u {
+                    return true;
+                }
+                let (lo, hi) = (u.min(v), u.max(v) as u32);
+                up_head[first_up[lo] as usize..first_up[lo + 1] as usize]
+                    .binary_search(&hi)
+                    .is_ok()
+            })
+        })
+    })
 }
 
 /// The arrays only customization reads.
@@ -307,7 +540,7 @@ impl Customizer<'_> {
             .collect::<FxHashMap<_, _>>();
         let parent_index = ranks
             .iter()
-            .map(|y| index.get(&self.t.parent[*y as usize]).copied())
+            .map(|y| index.get(&self.t.parent(*y as usize)).copied())
             .collect::<Vec<_>>();
         let mut children = vec![0u32; ranks.len()];
         for parent in parent_index.iter().flatten() {
@@ -781,9 +1014,6 @@ impl RankAdjacency {
 /// Every rank's upward list (see [`eliminate`]), in the buffers of the
 /// task, or the top, that built it.
 struct Lists {
-    /// The elimination-tree parent of every rank: the lowest of its upward
-    /// neighbours, `NO_NODE` for a root.
-    parent: Vec<u32>,
     /// By rank: the task that built its list, or [`TOP`].
     owner: Vec<u32>,
     tasks: Vec<Vec<u32>>,
@@ -1054,7 +1284,6 @@ fn eliminate(adjacency: &RankAdjacency) -> Option<Lists> {
         }
     }
     Some(Lists {
-        parent: plain(links.parent),
         owner: plain(placement.owner),
         tasks,
         top,
@@ -1089,15 +1318,16 @@ impl Lists {
 
 impl CustomizationArrays {
     /// The arrays of `topology`, the topology of `g`.
-    pub fn build(g: &CchGraph<'_>, topology: &CchArcs) -> Self {
-        let (
-            (first_down, down_tail, down_arc),
-            ((level_order, level_start), (edge_arc, edge_blocks)),
-        ) = rayon::join(
-            || Self::down_lists(topology),
-            || rayon::join(|| Self::levels(topology), || Self::edge_arcs(g, topology)),
-        );
-        Self {
+    /// `None` when the topology lacks the arc of one of `g`'s edges (a
+    /// stored topology of another graph, or damaged).
+    pub fn build(g: &CchGraph<'_>, topology: &CchArcs) -> Option<Self> {
+        let ((first_down, down_tail, down_arc), ((level_order, level_start), edge_arcs)) =
+            rayon::join(
+                || Self::down_lists(topology),
+                || rayon::join(|| Self::levels(topology), || Self::edge_arcs(g, topology)),
+            );
+        let (edge_arc, edge_blocks) = edge_arcs?;
+        Some(Self {
             first_down,
             down_tail,
             down_arc,
@@ -1105,13 +1335,13 @@ impl CustomizationArrays {
             level_start,
             edge_arc,
             edge_blocks,
-        }
+        })
     }
 
     /// By rank: downward arcs as (lower node, its arc to this one), in rank
     /// order (`first_down`, `down_tail`, `down_arc`).
     fn down_lists(topology: &CchArcs) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-        let (first_up, up_head) = (topology.first_up.as_slice(), topology.up_head.as_slice());
+        let (first_up, up_head) = (&*topology.first_up, &*topology.up_head);
         let n = first_up.len() - 1;
         let arcs = up_head.len();
         // Downward lists: each of a few ranges of upper ends goes over every
@@ -1166,12 +1396,14 @@ impl CustomizationArrays {
                     .map(|first| first - base)
                     .collect::<Vec<_>>();
                 for x in 0..n {
-                    for a in first_up[x]..first_up[x + 1] {
-                        let y = up_head[a as usize] as usize;
+                    let start = first_up[x] as usize;
+                    let heads = &up_head[start..first_up[x + 1] as usize];
+                    for (a, y) in (start..).zip(heads) {
+                        let y = *y as usize;
                         if (low..high).contains(&y) {
                             let at = &mut fill[y - low];
                             tails[*at as usize] = x as u32;
-                            arcs_of[*at as usize] = a;
+                            arcs_of[*at as usize] = a as u32;
                             *at += 1;
                         }
                     }
@@ -1183,13 +1415,12 @@ impl CustomizationArrays {
     /// Ranks in elimination-tree level order, leaves first, and where each
     /// level starts (`level_order`, `level_start`).
     fn levels(topology: &CchArcs) -> (Vec<u32>, Vec<u32>) {
-        let parent = topology.parent.as_slice();
-        let n = parent.len();
+        let n = topology.node_count();
         // Elimination-tree levels, then the ranks by level (in rank order
         // within a level), by chunks of ranks in parallel.
         let mut level = vec![0u32; n];
         for x in 0..n {
-            let p = parent[x];
+            let p = topology.parent(x);
             if p != NO_NODE {
                 level[p as usize] = level[p as usize].max(level[x] + 1);
             }
@@ -1234,17 +1465,16 @@ impl CustomizationArrays {
 
     /// Per package edge its arc, and the edge blocks (`edge_arc`,
     /// `edge_blocks`).
-    fn edge_arcs(g: &CchGraph<'_>, topology: &CchArcs) -> (Vec<u32>, Vec<u32>) {
+    fn edge_arcs(g: &CchGraph<'_>, topology: &CchArcs) -> Option<(Vec<u32>, Vec<u32>)> {
         let n = g.node_count();
-        let (rank, first_up, up_head) = (
-            topology.rank.as_slice(),
-            topology.first_up.as_slice(),
-            topology.up_head.as_slice(),
-        );
+        if topology.node_count() != n {
+            return None;
+        }
+        let (order, up_head) = (&topology.order, &*topology.up_head);
         let ends = |u: usize, e: u32| {
             let v = g.edge_target[e as usize] as usize;
             (v != u).then(|| {
-                let (ru, rv) = (rank[u], rank[v]);
+                let (ru, rv) = (order.rank(u as u32), order.rank(v as u32));
                 if ru < rv { (ru, rv) } else { (rv, ru) }
             })
         };
@@ -1259,30 +1489,30 @@ impl CustomizationArrays {
             chunks.push(chunk);
             rest = tail;
         }
-        chunks
-            .into_par_iter()
-            .enumerate()
-            .for_each(|(block, arcs_of)| {
-                let first_edge = g.first_out[block * BLOCK] as usize;
-                for u in block * BLOCK..((block + 1) * BLOCK).min(n) {
-                    for e in g.first_out[u]..g.first_out[u + 1] {
-                        let Some((lo, hi)) = ends(u, e) else {
-                            continue;
-                        };
-                        let list = &up_head
-                            [first_up[lo as usize] as usize..first_up[lo as usize + 1] as usize];
-                        let at = list.binary_search(&hi).expect("every edge has an arc");
-                        let arc = first_up[lo as usize] + at as u32;
-                        arcs_of[e as usize - first_edge] =
-                            if rank[u] < rank[g.edge_target[e as usize] as usize] {
-                                arc | UP_BIT
-                            } else {
-                                arc
-                            };
-                    }
+        // A stored topology may lack an edge's arc (a damaged package): then
+        // there is no customization.
+        let complete = chunks.into_par_iter().enumerate().all(|(block, arcs_of)| {
+            let first_edge = g.first_out[block * BLOCK] as usize;
+            for u in block * BLOCK..((block + 1) * BLOCK).min(n) {
+                for e in g.first_out[u]..g.first_out[u + 1] {
+                    let Some((lo, hi)) = ends(u, e) else {
+                        continue;
+                    };
+                    let arcs = topology.up(lo as usize);
+                    let Ok(at) = up_head[arcs.clone()].binary_search(&hi) else {
+                        return false;
+                    };
+                    let arc = (arcs.start + at) as u32;
+                    arcs_of[e as usize - first_edge] = if lo == order.rank(u as u32) {
+                        arc | UP_BIT
+                    } else {
+                        arc
+                    };
                 }
-            });
-        (edge_arc, edge_blocks)
+            }
+            true
+        });
+        complete.then_some((edge_arc, edge_blocks))
     }
 
     pub fn heap_bytes(&self) -> usize {

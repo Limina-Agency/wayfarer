@@ -51,6 +51,7 @@ use wayfarer_costing::{
     EdgeCostInputs, NoOverrides, RouteCostingOptions,
 };
 use wayfarer_package::MobilityProfile;
+use wayfarer_package::cch::{CchArcs, CchGraph, CustomizationArrays};
 use wayfarer_package::cch_order::CellTreeEntry;
 use wayfarer_package::format::{
     EDGE_FLAG_BARRIER_AT_TARGET, EDGE_FLAG_COMPLEX_RESTRICTION_FIRST,
@@ -87,6 +88,8 @@ pub struct PackageBuildOptions {
     /// The package format to write: format 3 (the default,
     /// `docs/design/format-3.md`), or format 2 for engines older than 0.6.
     pub package_format: PackageFormat,
+    /// The CCH potentials the package stores (format 3 with `cch_order`).
+    pub stored_potentials: StoredPotentials,
 }
 
 impl Default for PackageBuildOptions {
@@ -95,8 +98,29 @@ impl Default for PackageBuildOptions {
             profiles: vec![MobilityProfile::Wheeled, MobilityProfile::OnFoot],
             cch_order: true,
             package_format: PackageFormat::V3,
+            stored_potentials: StoredPotentials::default(),
         }
     }
+}
+
+/// The CCH potentials a package stores (`docs/design/stored-potentials.md`):
+/// the topology and the metrics of some cost columns, which the engine then
+/// reads in place instead of building them on the first route. They are
+/// derived data, outside the dataset hash: a package routes the same with or
+/// without them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum StoredPotentials {
+    /// None: the engine builds the topology and each column's metric on
+    /// first use.
+    None,
+    /// The topology and the metric of the column `wheeled` and `default`
+    /// route on.
+    #[default]
+    Default,
+    /// The topology and every cost column's metric.
+    All,
 }
 
 /// What the package build made: counts of what it stored and its timings.
@@ -145,6 +169,10 @@ pub struct PackageBuildReport {
     pub assemble_ms: u128,
     /// Computing the CCH order (nested dissection).
     pub cch_order_ms: u128,
+    /// Building the stored CCH topology and customizing the stored metrics.
+    pub stored_potentials_ms: u128,
+    /// Bytes of the stored CCH sections.
+    pub stored_potentials_byte_len: usize,
     pub request_ms: u128,
     pub total_ms: u128,
 }
@@ -1410,7 +1438,6 @@ fn build_package_from(
     }
     writer.put(Section::PieceChain, piece_bits.chain);
     writer.put(Section::PieceTree, piece_bits.tree);
-    writer.put(Section::EdgeCost, edge_cost);
     clock.lap("pieces")?;
 
     // Twins: stored as each edge's reverse edge (`Section::EdgeTwin`) and the
@@ -1444,9 +1471,43 @@ fn build_package_from(
     drop(heading_end);
     writer.put(Section::LoneHeadingEnd, lone_heading_end);
     writer.put(Section::EdgeTwin, edge_twin);
+    clock.lap("twins")?;
+
+    // Stored potentials, from the adjacency, the lone in-edges and the costs.
+    if nodes_by_rank {
+        let potentials_started = Instant::now();
+        let columns = match options.stored_potentials {
+            StoredPotentials::None => None,
+            // The topology alone when Wheeled has no column.
+            StoredPotentials::Default => {
+                let column = profile_columns[profile_slot(MobilityProfile::Wheeled)];
+                Some(if column == NO_COLUMN {
+                    0
+                } else {
+                    1u32 << column
+                })
+            }
+            StoredPotentials::All => Some((1u32 << column_count) - 1),
+        };
+        if let Some(columns) = columns {
+            let graph = CchGraph {
+                first_out: &first_out,
+                edge_target: &edge_target,
+                lone_in_edge: &lone_in_edge,
+                lone_in_present: &lone_in_present,
+            };
+            let (first_up, up_head, weights) = stored_potentials(&graph, &edge_cost, columns)?;
+            report.stored_potentials_byte_len =
+                8 * first_up.len() + 4 * up_head.len() + 4 * weights.len();
+            writer.put_cch_topology(first_up, up_head);
+            writer.put_cch_metric(columns, weights);
+            report.stored_potentials_ms = potentials_started.elapsed().as_millis();
+            clock.lap("stored potentials")?;
+        }
+    }
+    writer.put(Section::EdgeCost, edge_cost);
     writer.put(Section::LoneInPresent, lone_in_present);
     writer.put(Section::LoneInEdge, lone_in_edge);
-    clock.lap("twins")?;
 
     // Request sections (correlation, legs).
     let request_started = Instant::now();
@@ -1602,6 +1663,39 @@ fn build_package_from(
         .saturating_sub(report.cch_order_ms);
     report.total_ms = started.elapsed().as_millis();
     Ok((writer, report))
+}
+
+/// `first_up`, `up_head` and the metrics' weights of [`stored_potentials`].
+type StoredCch = (Vec<u64>, Vec<u32>, Vec<f32>);
+
+/// The CCH topology of `graph` (nodes numbered by rank) and the metrics of
+/// the cost columns in `columns` (a bitmask): `first_up`, `up_head`, and per
+/// column in column order the up then the down weights of every arc. The
+/// engine's own build and customization, so the same bits.
+fn stored_potentials(
+    graph: &CchGraph<'_>,
+    edge_cost: &[f32],
+    columns: u32,
+) -> Result<StoredCch, RoutingPackageError> {
+    let arcs = CchArcs::build(graph, None).ok_or_else(|| {
+        RoutingPackageError::Unsupported("the CCH topology exceeds 2^31 arcs".into())
+    })?;
+    let edges = graph.edge_count();
+    let mut weights = Vec::with_capacity(2 * arcs.arc_count() * columns.count_ones() as usize);
+    if columns != 0 {
+        let arrays = CustomizationArrays::build(graph, &arcs)
+            .expect("a built topology has an arc for every edge");
+        for column in (0..32).filter(|column| columns & (1 << column) != 0) {
+            let cost = &edge_cost[column * edges..(column + 1) * edges];
+            let (up, down) = wayfarer_package::cch::customize(&arcs, &arrays, cost);
+            weights.extend_from_slice(&up);
+            weights.extend_from_slice(&down);
+        }
+    }
+    let CchArcs {
+        first_up, up_head, ..
+    } = arcs;
+    Ok((first_up.into_vec(), up_head.into_vec(), weights))
 }
 
 /// Each edge's twin ([`Section::EdgeTwin`]): the edge the adjacency rule

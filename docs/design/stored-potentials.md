@@ -1,9 +1,22 @@
 # Stored potentials: the CCH topology and metrics in the package
 
-Status: design (POT 4), for review. Nothing here is built yet. It fixes what
-POT 5 (`feat/stored-cch-topology`) and POT 6 (`feat/stored-cch-metrics`) write
-behind the format-3 switch, and what FMT 5 (cell-major numbering) has to leave
-room for. Stored potentials go on by default with the format-3 release (0.7).
+Status: built (POT 5 and POT 6 in one branch, `perf/stored-cch-potentials`).
+Where the build differs from this design:
+
+- `CchMetric` is one section for all stored columns (`param` is their
+  bitmask), each column's up weights then its down weights, not one section
+  per column with interleaved pairs (`docs/design/format-3.md`, section 6).
+- The structure checks run at open, as every other section's do, until
+  lazy validation (POT 2) moves them to first use. They also check that
+  each node's heads but its parent are its parent's heads (which makes
+  every upward neighbour an ancestor and every lower triangle's third arc
+  exist) and that the arcs cover every edge.
+- A stored topology builds no customization arrays until a customization
+  needs them.
+- `--stored-potentials none|default|all` (no per-profile list yet, and no
+  `--no-stored-potentials`: `none` says it); `CompileRequest.storedPotentials`.
+
+The rest of this document is the design as reviewed.
 
 Inputs: `wayfarer/src/package/cch.rs` (the potentials as built today),
 `docs/design/format-3.md` (sections 3, 6 and 8, which reserve the ids), the

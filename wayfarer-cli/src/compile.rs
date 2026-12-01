@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use clap::Args;
 use wayfarer_compiler::{
     CancelToken, CompileError, CompileProgress, CompileRequest, CompileStage, MemoryProfile,
-    MobilityProfile, compile,
+    MobilityProfile, StoredPotentials, compile,
 };
 
 use crate::query::parse_profile;
@@ -31,7 +31,8 @@ pub(crate) const CANCELLED_STATUS: i32 = 130;
 ///
 /// Instead of paths and flags, `--request` takes the compile as JSON
 /// ({"input", "output", "scratchDir", "graphId", "country", "memory":
-/// "standard"|"low", "threads", "profiles"}), the same JSON the C ABI takes.
+/// "standard"|"low", "threads", "profiles", "storedPotentials"}), the same
+/// JSON the C ABI takes.
 /// With `--protocol` the command speaks the host protocol (version 1): JSON
 /// events on stdout, for applications that run the compiler as a child
 /// process; see the wayfarer-cli README.
@@ -83,6 +84,18 @@ pub(crate) struct CompileArgs {
         conflicts_with = "request"
     )]
     profiles: Option<Vec<MobilityProfile>>,
+    /// The CCH potentials the package stores, which the engine then reads
+    /// in place instead of building on the first route: none, default (the
+    /// topology and the metric wheeled routes on) or all (every stored
+    /// profile's metric). The default adds about a third to the package
+    /// [default: default].
+    #[arg(
+        long,
+        value_name = "WHICH",
+        value_parser = parse_stored_potentials,
+        conflicts_with = "request"
+    )]
+    stored_potentials: Option<StoredPotentials>,
     /// The package format to write: 3 (the default), or 2 for engines
     /// older than 0.6.
     #[arg(
@@ -119,8 +132,20 @@ impl CompileArgs {
         };
         request.threads = self.threads.map(NonZeroUsize::get);
         request.profiles = self.profiles.clone();
+        request.stored_potentials = self.stored_potentials;
         request.package_format = self.package_format.unwrap_or_default();
         Some(request)
+    }
+}
+
+fn parse_stored_potentials(value: &str) -> Result<StoredPotentials, String> {
+    match value {
+        "none" => Ok(StoredPotentials::None),
+        "default" => Ok(StoredPotentials::Default),
+        "all" => Ok(StoredPotentials::All),
+        _ => Err(format!(
+            "unknown stored potentials {value} (none, default or all)"
+        )),
     }
 }
 
