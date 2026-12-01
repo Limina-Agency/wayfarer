@@ -2244,9 +2244,26 @@ fn strict_default_columns_mask_the_stored_columns() {
         let costed = columns::ColumnHandle::Derived(Arc::new(costed));
         let strict = columns::ColumnHandle::Derived(strict);
         let (strict, costed) = (strict.column(&view), costed.column(&view));
-        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(strict.cost), bits(costed.cost), "{profile:?}");
-        assert_eq!(bits(strict.duration), bits(costed.duration), "{profile:?}");
+        // Read through the column, as the searches do: the strict column is
+        // the stored one with its destination-only edges blocked.
+        if graph.file().column_for(profile).is_some() {
+            assert!(strict.blocked.is_some(), "{profile:?}: masked, not copied");
+        }
+        let bits = |values: &dyn Fn(u32) -> f32| {
+            (0..view.edge_count as u32)
+                .map(|edge| values(edge).to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            bits(&|edge| strict.cost(edge)),
+            bits(&|edge| costed.cost(edge)),
+            "{profile:?}"
+        );
+        assert_eq!(
+            bits(&|edge| strict.duration(edge)),
+            bits(&|edge| costed.duration(edge)),
+            "{profile:?}"
+        );
         assert_eq!(
             strict.heuristic_cost_per_m.to_bits(),
             costed.heuristic_cost_per_m.to_bits(),
@@ -2261,8 +2278,10 @@ fn strict_default_columns_mask_the_stored_columns() {
             let stored = &view.edge_cost[column * view.edge_count..(column + 1) * view.edge_count];
             masked += stored
                 .iter()
-                .zip(strict.cost)
-                .filter(|(stored, strict)| stored.is_finite() && !strict.is_finite())
+                .enumerate()
+                .filter(|(edge, stored)| {
+                    stored.is_finite() && !strict.cost(*edge as u32).is_finite()
+                })
                 .count();
         }
     }
