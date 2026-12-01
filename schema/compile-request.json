@@ -48,6 +48,17 @@
         "null"
       ]
     },
+    "storedPotentials": {
+      "description": "The CCH potentials the package stores, read in place by the engine\ninstead of built on a profile's first route: a set of `\"topology\"`,\n`\"all\"` (every stored profile's metric) and profiles (`\"wheeled\"`,\n`\"on_foot\"`, …: the metric of the column the profile routes on, which\nit must have). `[]` stores none. Each metric adds about 8 bytes an\narc (365 MiB on Poland) and saves its profile's first route about\n0.9 GB of heap; the topology adds 263 MiB on Poland. Default:\n`[\"wheeled\"]`, or the topology alone when `wheeled` is not stored.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StoredPotentials"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "threads": {
       "description": "Threads for the compile: a rayon pool of this many is built for it (the\nglobal pool is not used) and the ingest runs this many decode workers,\nplus a reader thread. `None` runs on the current rayon pool (the global\none, or the caller's inside `ThreadPool::install`, which is how a\ncaller sets thread names, stack sizes or priorities) with one decode\nworker per thread of that pool (at most two with\n[`MemoryProfile::Low`]). The package's bytes are the same for every\nthread count.",
       "type": [
@@ -112,6 +123,34 @@
           "const": "legged"
         }
       ]
+    },
+    "StoredPotential": {
+      "description": "An item of [`StoredPotentials`].",
+      "anyOf": [
+        {
+          "description": "`\"topology\"`: the topology alone; `\"all\"`: every column's metric.",
+          "$ref": "#/$defs/StoredPotentialSet"
+        },
+        {
+          "description": "A profile (`\"wheeled\"`, `\"on_foot\"`, …): the metric of the column it\nroutes on (`default` is `wheeled`'s).",
+          "$ref": "#/$defs/MobilityProfile"
+        }
+      ]
+    },
+    "StoredPotentialSet": {
+      "description": "See [`StoredPotential::Set`].",
+      "type": "string",
+      "enum": [
+        "topology",
+        "all"
+      ]
+    },
+    "StoredPotentials": {
+      "description": "The CCH potentials a package stores (`docs/design/stored-potentials.md`),\na set: the topology, with the metrics of the cost columns its items name.\nThe engine reads them in place instead of building them on a profile's\nfirst route; a profile whose metric is not stored customizes it then,\nfrom the stored topology. They are derived data, outside the dataset\nhash: a package routes the same with or without them. Empty: none, and\nthe engine builds the topology too. Default: `[wheeled]`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/StoredPotential"
+      }
     }
   }
 }

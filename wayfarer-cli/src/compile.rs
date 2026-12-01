@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use clap::Args;
 use wayfarer_compiler::{
     CancelToken, CompileError, CompileProgress, CompileRequest, CompileStage, MemoryProfile,
-    MobilityProfile, compile,
+    MobilityProfile, StoredPotential, StoredPotentialSet, StoredPotentials, compile,
 };
 
 use crate::query::parse_profile;
@@ -31,7 +31,8 @@ pub(crate) const CANCELLED_STATUS: i32 = 130;
 ///
 /// Instead of paths and flags, `--request` takes the compile as JSON
 /// ({"input", "output", "scratchDir", "graphId", "country", "memory":
-/// "standard"|"low", "threads", "profiles"}), the same JSON the C ABI takes.
+/// "standard"|"low", "threads", "profiles", "storedPotentials"}), the same
+/// JSON the C ABI takes.
 /// With `--protocol` the command speaks the host protocol (version 1): JSON
 /// events on stdout, for applications that run the compiler as a child
 /// process; see the wayfarer-cli README.
@@ -83,6 +84,19 @@ pub(crate) struct CompileArgs {
         conflicts_with = "request"
     )]
     profiles: Option<Vec<MobilityProfile>>,
+    /// The CCH potentials the package stores, which the engine then reads
+    /// in place instead of building on a profile's first route: none, or
+    /// any of topology, all (every stored profile's metric) and profiles
+    /// (wheeled, on_foot, …: the metric of the column the profile routes
+    /// on), comma-separated. Each metric adds about 8 bytes an arc
+    /// [default: wheeled].
+    #[arg(
+        long,
+        value_name = "WHICH,...",
+        value_parser = parse_stored_potentials,
+        conflicts_with = "request"
+    )]
+    stored_potentials: Option<StoredPotentials>,
     /// The package format to write: 3 (the default), or 2 for engines
     /// older than 0.6.
     #[arg(
@@ -119,9 +133,32 @@ impl CompileArgs {
         };
         request.threads = self.threads.map(NonZeroUsize::get);
         request.profiles = self.profiles.clone();
+        request.stored_potentials = self.stored_potentials.clone();
         request.package_format = self.package_format.unwrap_or_default();
         Some(request)
     }
+}
+
+fn parse_stored_potentials(value: &str) -> Result<StoredPotentials, String> {
+    if value == "none" {
+        return Ok(StoredPotentials::none());
+    }
+    value
+        .split(',')
+        .map(|item| match item {
+            "topology" => Ok(StoredPotential::Set(StoredPotentialSet::Topology)),
+            "all" => Ok(StoredPotential::Set(StoredPotentialSet::All)),
+            profile => parse_profile(profile)
+                .map(StoredPotential::Profile)
+                .map_err(|_| {
+                    format!(
+                        "unknown stored potentials `{profile}` (none, or topology, all \
+                         and profiles, comma-separated)"
+                    )
+                }),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(StoredPotentials)
 }
 
 fn parse_package_format(value: &str) -> Result<PackageFormat, String> {

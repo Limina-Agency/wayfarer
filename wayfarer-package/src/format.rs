@@ -367,11 +367,24 @@ pub enum Section {
     /// Format 3 (id 142), replacing [`Section::SharedInfoCostTuple`]: u32
     /// costing tuple rows ([`CostTuples`]).
     SharedInfoCostTuple32,
+    /// Format 3 (id 322), optional, with [`Section::CchUpHead`]: the CCH
+    /// topology of the node order ([`crate::cch::CchArcs`]), by rank: where
+    /// each rank's upward arcs start (`node_count + 1` u64). Derived data:
+    /// neither REQUIRED nor IDENTITY. Needs nodes numbered by rank.
+    CchFirstUp,
+    /// Format 3 (id 323), optional: per CCH arc the rank of its higher end
+    /// (see [`Section::CchFirstUp`]).
+    CchUpHead,
+    /// Format 3 (id 324), optional, with the topology: customized CCH
+    /// metrics ([`crate::cch::customize`]) of the stored columns whose bits
+    /// the entry's `param` sets, in column order; per column the weights
+    /// lower → higher rank of every arc, then higher → lower (f32).
+    CchMetric,
 }
 
 /// Every section this build knows, of any format; the internal index of
 /// [`Section`] (not its format-3 id, see [`Section::id`]).
-pub const SECTION_COUNT: usize = Section::SharedInfoCostTuple32 as usize + 1;
+pub const SECTION_COUNT: usize = Section::CchMetric as usize + 1;
 /// The sections a format-2 table lists, in slot order: `Metadata` to
 /// `CchRank`.
 pub const FORMAT2_SECTION_COUNT: usize = Section::CchRank as usize + 1;
@@ -489,6 +502,9 @@ pub const SECTIONS: [Section; SECTION_COUNT] = [
     Section::GridBlocks,
     Section::GridBlockCellStart,
     Section::SharedInfoCostTuple32,
+    Section::CchFirstUp,
+    Section::CchUpHead,
+    Section::CchMetric,
 ];
 
 /// Whether a section is in format-3 packages.
@@ -501,6 +517,9 @@ pub enum Presence {
     Conditional,
     /// Not in format 3; its id is never reused.
     Retired,
+    /// In a format-3 package or not, as its compile chose (the stored CCH
+    /// potentials).
+    Optional,
 }
 
 impl Section {
@@ -531,6 +550,9 @@ impl Section {
             Self::GridBlocks => 138,
             Self::GridBlockCellStart => 139,
             Self::SharedInfoCostTuple32 => 142,
+            Self::CchFirstUp => 322,
+            Self::CchUpHead => 323,
+            Self::CchMetric => 324,
             other => other as u32,
         }
     }
@@ -555,6 +577,9 @@ impl Section {
             138 => Some(Self::GridBlocks),
             139 => Some(Self::GridBlockCellStart),
             142 => Some(Self::SharedInfoCostTuple32),
+            322 => Some(Self::CchFirstUp),
+            323 => Some(Self::CchUpHead),
+            324 => Some(Self::CchMetric),
             id if (id as usize) < FORMAT2_SECTION_COUNT => Self::from_index(id as usize),
             _ => None,
         }
@@ -606,12 +631,14 @@ impl Section {
             | Self::GridCellStart
             | Self::SharedInfoCostTuple => Presence::Retired,
             Self::NodeLatE7 | Self::NodeLngE7 | Self::CchCellTree => Presence::Conditional,
+            Self::CchFirstUp | Self::CchUpHead | Self::CchMetric => Presence::Optional,
             _ => Presence::Mandatory,
         }
     }
 
     /// The `param` a format-3 table entry of the section carries: the
-    /// record revision for [`Section::AttrClassBytes`], 0 for the others.
+    /// record revision for [`Section::AttrClassBytes`], 0 for the others
+    /// (but [`Section::CchMetric`], whose `param` is its columns).
     pub fn format_3_param(self) -> u32 {
         match self {
             Section::AttrClassBytes => LEG_ATTRS_REVISION,
@@ -628,12 +655,13 @@ impl Section {
     pub fn format_3_flags(self) -> u32 {
         match self {
             Self::Metadata => SECTION_REQUIRED,
-            Self::CchCellTree => 0,
+            Self::CchCellTree | Self::CchFirstUp | Self::CchUpHead | Self::CchMetric => 0,
             _ => SECTION_REQUIRED | SECTION_IDENTITY,
         }
     }
 
-    /// Whether a package of `format` with `layout` holds the section.
+    /// Whether a package of `format` with `layout` must hold the section (an
+    /// optional section is never required).
     pub fn is_written(self, format: PackageFormat, layout: PackageLayout) -> bool {
         match format {
             PackageFormat::V2 => self.in_format_2(),
@@ -643,7 +671,7 @@ impl Section {
                     Self::CchCellTree => layout.nodes_by_rank,
                     _ => !layout.node_e7_derived,
                 },
-                Presence::Retired => false,
+                Presence::Retired | Presence::Optional => false,
             },
         }
     }
@@ -795,6 +823,9 @@ pub const SECTION_ELEMENT_BYTES: [usize; SECTION_COUNT] = [
     16, // GridBlocks: (key u64, base u64) per covered block (format 3)
     4, // GridBlockCellStart: block-relative cell starts (format 3)
     4, // SharedInfoCostTuple32 (format 3)
+    8, // CchFirstUp (format 3, optional)
+    4, // CchUpHead (format 3, optional)
+    4, // CchMetric: f32 weights (format 3, optional)
 ];
 
 pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
@@ -909,6 +940,9 @@ pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
     "GridBlocks",
     "GridBlockCellStart",
     "SharedInfoCostTuple32",
+    "CchFirstUp",
+    "CchUpHead",
+    "CchMetric",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1326,6 +1360,9 @@ pub struct PackageFile {
     /// package was written with; 0 for format 2, whose records hold exactly
     /// revision 1's fields.
     pub(crate) leg_attrs_revision: u32,
+    /// The columns [`Section::CchMetric`] holds, as a bitmask (its param); 0
+    /// when the section is absent.
+    pub(crate) cch_metric_columns: u32,
     /// In format 3 the costing model, SAR factors and mode mask union come
     /// from [`Section::PackageParams`] (see [`Self::params`]), not the JSON.
     pub(crate) metadata: RoutingPackageMetadata,
@@ -2118,6 +2155,7 @@ impl PackageFile {
         skip_padding(&mut file, &mut at, file_len)?;
         // Structure (bounds, monotone offsets, index ranges) on the hashed bytes.
         let graph = Self::open(path)?;
+        graph.check_stored_potentials_exact()?;
         Ok(RoutingPackageVerification {
             dataset_hash: graph.dataset_hash,
             content_hash: graph.content_hash,
@@ -2295,6 +2333,7 @@ impl PackageFile {
             content_hash: header.root_checksum_hex,
             unknown_sections: header.unknown_sections,
             leg_attrs_revision: header.leg_attrs_revision,
+            cch_metric_columns: header.cch_metric_columns,
             metadata,
             params,
             profiles,
@@ -2590,6 +2629,7 @@ impl PackageFile {
             return invalid("edge ids are not distinct or span too many values");
         }
         self.check_twins()?;
+        self.check_stored_potentials()?;
         let pool_len = self.slice::<u32>(Section::SharedInfoRouteRefPool).len();
         let starts = self.slice::<u32>(Section::SharedInfoRouteRefStart);
         if starts.first().is_some_and(|first| *first != 0)
@@ -2731,6 +2771,112 @@ impl PackageFile {
                 "piece kinds are invalid".into(),
             ))
         }
+    }
+
+    /// The stored CCH sections (`docs/design/stored-potentials.md`): the
+    /// topology needs nodes numbered by rank, and must be one (see
+    /// [`crate::cch::check_stored_arcs`]) whose arcs cover every edge; a
+    /// metric needs the topology, names stored columns, holds two weights
+    /// per arc and column, and no weight is negative or NaN. What the
+    /// searches and the customization rely on; that the arrays are the ones
+    /// the package's graph gives is [`Self::verify`]'s check.
+    fn check_stored_potentials(&self) -> Result<(), RoutingPackageError> {
+        let invalid = |what: &str| {
+            Err(RoutingPackageError::Invalid(format!(
+                "the stored CCH {what} is invalid"
+            )))
+        };
+        let first_up = self.slice::<u64>(Section::CchFirstUp);
+        let up_head = self.slice::<u32>(Section::CchUpHead);
+        let metric = self.slice::<f32>(Section::CchMetric);
+        let topology = self.has_section(Section::CchFirstUp);
+        if topology != self.has_section(Section::CchUpHead) {
+            return invalid("topology");
+        }
+        if topology {
+            let view = self.view();
+            let graph = crate::cch::CchGraph {
+                first_out: view.first_out,
+                edge_target: view.edge_target,
+                lone_in_edge: view.lone_in_edge,
+                lone_in_present: view.lone_in_present,
+            };
+            if !self.layout.nodes_by_rank
+                || first_up.len() != self.counts.node_count + 1
+                || !crate::cch::check_stored_arcs(first_up, up_head)
+                || !crate::cch::arcs_cover_edges(&graph, first_up, up_head)
+            {
+                return invalid("topology");
+            }
+        }
+        if !self.has_section(Section::CchMetric) {
+            return Ok(());
+        }
+        let columns = self.cch_metric_columns;
+        let stored_columns = u32::try_from(self.counts.column_count)
+            .ok()
+            .filter(|count| *count < 32)
+            .map_or(u32::MAX, |count| (1u32 << count) - 1);
+        let expected = (columns.count_ones() as usize)
+            .checked_mul(2)
+            .and_then(|weights| weights.checked_mul(up_head.len()));
+        if !topology
+            || columns == 0
+            || columns & !stored_columns != 0
+            || expected != Some(metric.len())
+            || !all_of(metric, |weight| *weight >= 0.0)
+        {
+            return invalid("metric");
+        }
+        Ok(())
+    }
+
+    /// Whether the stored CCH sections are the ones the package's graph
+    /// gives, bit for bit: the topology built from its node graph, and each
+    /// stored column's metric customized from the column's costs. They are
+    /// derived data, outside the identity hash (format-3 section 3), so a
+    /// package with them must route as one without them.
+    fn check_stored_potentials_exact(&self) -> Result<(), RoutingPackageError> {
+        use crate::cch::{CchArcs, CchGraph, CustomizationArrays};
+        if !self.has_section(Section::CchFirstUp) {
+            return Ok(());
+        }
+        let invalid = |what: &str| {
+            RoutingPackageError::Invalid(format!(
+                "the stored CCH {what} is not the one the package's graph gives"
+            ))
+        };
+        let view = self.view();
+        let graph = CchGraph {
+            first_out: view.first_out,
+            edge_target: view.edge_target,
+            lone_in_edge: view.lone_in_edge,
+            lone_in_present: view.lone_in_present,
+        };
+        let arcs = CchArcs::build(&graph, None).ok_or_else(|| invalid("topology"))?;
+        if *arcs.first_up != *view.cch_first_up || *arcs.up_head != *view.cch_up_head {
+            return Err(invalid("topology"));
+        }
+        if view.cch_metric_columns == 0 {
+            return Ok(());
+        }
+        let arrays =
+            CustomizationArrays::build(&graph, &arcs).ok_or_else(|| invalid("topology"))?;
+        let same = |a: &[f32], b: &[f32]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+        };
+        let edges = view.edge_count;
+        for column in 0..self.counts.column_count {
+            let Some((up, down)) = view.stored_cch_metric(column) else {
+                continue;
+            };
+            let cost = &view.edge_cost[column * edges..(column + 1) * edges];
+            let (built_up, built_down) = crate::cch::customize(&arcs, &arrays, cost);
+            if !same(&built_up, up) || !same(&built_down, down) {
+                return Err(invalid("metric"));
+            }
+        }
+        Ok(())
     }
 
     /// Twins pair edges
@@ -2909,8 +3055,14 @@ impl PackageFile {
     }
 
     /// Whether the package holds `section` (in format 3 retired sections and
-    /// a conditional section its header leaves out are absent).
+    /// a conditional section its header leaves out are absent; an optional
+    /// one is there when its table has it).
     pub fn has_section(&self, section: Section) -> bool {
+        if self.package_format() == PackageFormat::V3
+            && section.format_3_presence() == Presence::Optional
+        {
+            return self.sections[section as usize] != (0, 0);
+        }
         section.is_written(self.package_format(), self.layout)
     }
 
@@ -3085,6 +3237,10 @@ impl PackageFile {
             conditional_pool: self.slice(Section::ConditionalPool),
             string_start: self.byte_offsets(Section::StringStart, Section::StringStart64),
             string_bytes: self.slice(Section::StringBytes),
+            cch_first_up: self.slice(Section::CchFirstUp),
+            cch_up_head: self.slice(Section::CchUpHead),
+            cch_metric: self.slice(Section::CchMetric),
+            cch_metric_columns: self.cch_metric_columns,
             node_count: self.counts.node_count,
             edge_count: self.counts.edge_count,
         }
@@ -3122,6 +3278,8 @@ pub struct ParsedHeader {
     /// The [`Section::AttrClassBytes`] entry's `param` (format 3), or 0
     /// (format 2, whose records hold exactly revision 1's fields).
     leg_attrs_revision: u32,
+    /// The [`Section::CchMetric`] entry's `param`, or 0 without one.
+    cch_metric_columns: u32,
     root_checksum_hex: String,
     identity_hash_hex: String,
 }
@@ -3300,6 +3458,7 @@ fn parse_header_v2(
         table: (HEADER_FIXED_BYTES, table_len),
         unknown_sections: Vec::new(),
         leg_attrs_revision: 0,
+        cch_metric_columns: 0,
         identity_hash_hex: root_checksum_hex.clone(),
         root_checksum_hex,
     })
@@ -3360,6 +3519,7 @@ fn parse_header_v3(
     let mut entries = Vec::with_capacity(entry_count);
     let mut unknown_sections = Vec::new();
     let mut leg_attrs_revision = 0;
+    let mut cch_metric_columns = 0;
     let mut identity = blake3::Hasher::new();
     identity.update(IDENTITY_HASH_TAG);
     let mut identity_header = header[..HEADER_FIXED_BYTES].to_vec();
@@ -3412,6 +3572,7 @@ fn parse_header_v3(
                 }
                 let param_ok = match known {
                     Section::AttrClassBytes => param >= 1,
+                    Section::CchMetric => param != 0,
                     _ => param == 0,
                 };
                 if elem as usize != known.element_bytes()
@@ -3431,6 +3592,9 @@ fn parse_header_v3(
                 }
                 if known == Section::AttrClassBytes {
                     leg_attrs_revision = param;
+                }
+                if known == Section::CchMetric {
+                    cch_metric_columns = param;
                 }
                 sections[known as usize] = (offset, len);
                 present[known as usize] = true;
@@ -3492,6 +3656,9 @@ fn parse_header_v3(
         ));
     }
     for section in SECTIONS {
+        if section.format_3_presence() == Presence::Optional {
+            continue;
+        }
         let expected = section.is_written(PackageFormat::V3, layout);
         if present[section as usize] != expected {
             return Err(invalid(format!(
@@ -3517,6 +3684,7 @@ fn parse_header_v3(
         table: (table_offset, table_len),
         unknown_sections,
         leg_attrs_revision,
+        cch_metric_columns,
         root_checksum_hex: root.to_hex().to_string(),
         identity_hash_hex: identity.finalize().to_hex().to_string(),
     })
@@ -3626,6 +3794,15 @@ pub struct Sections<'g> {
     pub conditional_pool: &'g [u32],
     pub string_start: ByteOffsets<'g>,
     pub string_bytes: &'g [u8],
+    /// The stored CCH topology (node ids are ranks), checked at open; empty
+    /// when the package stores none (see `docs/design/stored-potentials.md`).
+    pub cch_first_up: &'g [u64],
+    pub cch_up_head: &'g [u32],
+    /// The stored metrics: per column of `cch_metric_columns` (a bitmask),
+    /// in column order, the up weights of every arc then the down weights.
+    /// Read through [`Self::stored_cch_metric`].
+    pub cch_metric: &'g [f32],
+    pub cch_metric_columns: u32,
     pub node_count: usize,
     pub edge_count: usize,
 }
@@ -4183,6 +4360,22 @@ impl<'g> Sections<'g> {
             .filter(|edge| *edge != u32::MAX)
     }
 
+    /// The stored metric of cost column `column`, its up and down weights by
+    /// arc of the stored topology; `None` when the package stores none for
+    /// the column.
+    pub fn stored_cch_metric(&self, column: usize) -> Option<(&'g [f32], &'g [f32])> {
+        let bit = 1u32.checked_shl(column as u32)?;
+        if self.cch_metric_columns & bit == 0 {
+            return None;
+        }
+        let arcs = self.cch_up_head.len();
+        let index = (self.cch_metric_columns & (bit - 1)).count_ones() as usize;
+        let weights = self
+            .cch_metric
+            .get(2 * arcs * index..2 * arcs * (index + 1))?;
+        Some(weights.split_at(arcs))
+    }
+
     /// Every node's CCH rank: the stored ranks, the node ids when nodes are
     /// numbered by rank, `None` for a package without an order.
     pub fn cch_ranks(&self) -> Option<std::borrow::Cow<'g, [u32]>> {
@@ -4679,6 +4872,9 @@ pub struct PackageWriter {
     /// `CchCellTree`).
     nodes_by_rank: bool,
     sections: Vec<Option<SectionData>>,
+    /// [`Section::CchMetric`]'s columns (its `param`), set by
+    /// [`Self::put_cch_metric`].
+    cch_metric_columns: u32,
     /// The spill file and its length so far.
     spill: Option<(File, u64)>,
     /// The first failed spill write, reported by [`Self::write_to`].
@@ -4744,6 +4940,7 @@ impl PackageWriter {
             node_e7_derived: false,
             nodes_by_rank: false,
             sections: (0..SECTION_COUNT).map(|_| None).collect(),
+            cch_metric_columns: 0,
             spill: spill.map(|file| (file, 0)),
             spill_error: None,
             sealed: OnceLock::new(),
@@ -4840,6 +5037,10 @@ impl PackageWriter {
     /// Whether the package holds `section`: in the writer's format, and,
     /// for `NodeLatE7` and `NodeLngE7` in format 3, not derived.
     fn writes(&self, section: Section) -> bool {
+        if self.format == PackageFormat::V3 && section.format_3_presence() == Presence::Optional {
+            // The stored CCH sections, by rank.
+            return self.nodes_by_rank && self.sections[section as usize].is_some();
+        }
         section.is_written(
             self.format,
             PackageLayout {
@@ -4990,6 +5191,34 @@ impl PackageWriter {
         }
     }
 
+    /// Puts the stored CCH topology: [`Section::CchFirstUp`] and
+    /// [`Section::CchUpHead`]. Only a format-3 package with nodes numbered
+    /// by rank (its header's layout) holds them.
+    pub fn put_cch_topology(&mut self, first_up: Vec<u64>, up_head: Vec<u32>) {
+        self.put(Section::CchFirstUp, first_up);
+        self.put(Section::CchUpHead, up_head);
+    }
+
+    /// Puts the stored metrics of the cost columns in `columns` (a bitmask,
+    /// its [`Section::CchMetric`] `param`): per column in column order, the
+    /// up weights of every arc of the stored topology, then the down
+    /// weights. Dropped without a stored topology, or for no column.
+    pub fn put_cch_metric(&mut self, columns: u32, weights: Vec<f32>) {
+        if columns == 0 || self.sections[Section::CchUpHead as usize].is_none() {
+            return;
+        }
+        self.cch_metric_columns = columns;
+        self.put(Section::CchMetric, weights);
+    }
+
+    /// The `param` of a format-3 table entry of `section`.
+    fn param(&self, section: Section) -> u32 {
+        match section {
+            Section::CchMetric => self.cch_metric_columns,
+            _ => section.format_3_param(),
+        }
+    }
+
     pub fn put_metadata<Q: Serialize>(&mut self, metadata: &RoutingPackageMetadata<Q>) {
         let bytes = serde_json::to_vec(metadata).expect("metadata serializes");
         self.put(Section::Metadata, bytes);
@@ -5095,7 +5324,7 @@ impl PackageWriter {
                 PackageFormat::V3 => {
                     for ((section, offset), hash) in order.iter().zip(&hashes) {
                         table.extend_from_slice(&section.id().to_le_bytes());
-                        table.extend_from_slice(&section.format_3_param().to_le_bytes());
+                        table.extend_from_slice(&self.param(*section).to_le_bytes());
                         table.extend_from_slice(&section.format_3_flags().to_le_bytes());
                         table.extend_from_slice(&(section.element_bytes() as u32).to_le_bytes());
                         table.extend_from_slice(&(*offset as u64).to_le_bytes());

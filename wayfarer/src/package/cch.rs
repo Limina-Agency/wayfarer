@@ -44,7 +44,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 pub(crate) use wayfarer_package::cch::CustomizationArrays;
-use wayfarer_package::cch::{CchArcs, CchGraph, NO_NODE};
+use wayfarer_package::cch::{CchArcs, CchArray, CchGraph, NO_NODE};
 
 #[cfg(test)]
 use wayfarer_package::cch_order::is_permutation;
@@ -97,14 +97,22 @@ pub(crate) struct CchTopology {
 /// One customized metric: per arc, the weight lower → higher rank (`up`) and
 /// higher → lower (`down`).
 pub(crate) struct CchMetric {
-    up: Vec<f32>,
-    down: Vec<f32>,
+    up: CchArray<f32>,
+    down: CchArray<f32>,
     /// Unique in the process, so that a potential's memo can name the
     /// metric it was computed on (see [`PotentialScratch`]).
     id: u64,
 }
 
 impl CchMetric {
+    fn new(up: CchArray<f32>, down: CchArray<f32>) -> Self {
+        Self {
+            up,
+            down,
+            id: NEXT_METRIC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
     /// The weights up and down, by arc (tests).
     #[cfg(test)]
     pub(crate) fn weights(&self) -> (&[f32], &[f32]) {
@@ -216,6 +224,24 @@ impl CchPotentials {
     /// The metric of stored column `column`, customized on first use;
     /// `None` when the package has no such column.
     pub(crate) fn stored_metric(&self, g: &Sections<'_>, column: usize) -> Option<&CchMetric> {
+        // The package's metric, when it stores the topology it is on (the
+        // one `build` borrowed).
+        if self.topology.first_up.is_stored()
+            && let Some((up, down)) = g.stored_cch_metric(column)
+        {
+            let metric = self.metrics.get(column)?;
+            return Some(
+                &metric
+                    .ready
+                    .get_or_init(|| {
+                        // SAFETY: the package outlives its potentials (see
+                        // `CchTopology::build`).
+                        let (up, down) = unsafe { (CchArray::stored(up), CchArray::stored(down)) };
+                        (CchMetric::new(up, down), 0.0)
+                    })
+                    .0,
+            );
+        }
         let cost = g
             .edge_cost
             .get(column * g.edge_count..(column + 1) * g.edge_count)?;
@@ -238,7 +264,7 @@ impl CchPotentials {
         for (metric, ms) in self.metrics.iter().filter_map(|m| m.ready.get()) {
             stats.column_count += 1;
             stats.customize_ms += ms;
-            stats.heap_bytes += 4 * (metric.up.len() + metric.down.len());
+            stats.heap_bytes += metric.up.heap_bytes() + metric.down.heap_bytes();
         }
         stats
     }
@@ -364,21 +390,48 @@ fn cch_graph<'g>(g: &Sections<'g>) -> CchGraph<'g> {
 }
 
 impl CchTopology {
-    /// The topology of `g`'s node graph in its stored order; `None` without
-    /// a stored order, or when the arcs outgrow the 31-bit arc ids (far
-    /// beyond a regional package).
+    /// The topology the package stores, read in place; else the one of
+    /// `g`'s node graph in its stored order. `None` without a stored order,
+    /// or when the arcs outgrow the 31-bit arc ids (far beyond a regional
+    /// package).
+    ///
+    /// A stored topology builds no customization arrays here: only a
+    /// customization needs them (a column the package stores no metric
+    /// for, or an own metric), and builds them then. Its statistics leave
+    /// the elimination-tree height at 0.
     pub(crate) fn build(g: &Sections<'_>) -> Option<(Self, PotentialStats)> {
         let mut stats = PotentialStats {
             node_count: g.node_count,
             ..Default::default()
         };
         let started = Instant::now();
-        let ranks = g.cch_ranks()?;
+        if !g.cch_first_up.is_empty() {
+            // SAFETY: the package checked the arrays at open
+            // (`check_stored_arcs`), and outlives its potentials: a
+            // `RoutingPackage` holds both, drops its file before its
+            // potentials without reading them, and the potentials it hands
+            // out borrow it.
+            let arcs = unsafe { CchArcs::stored(g.cch_first_up, g.cch_up_head) };
+            stats.arc_count = arcs.arc_count();
+            stats.topology_ms = started.elapsed().as_secs_f64() * 1e3;
+            let topology = Self {
+                arcs,
+                customization: Mutex::new(None),
+                keep_customization: true,
+            };
+            return Some((topology, stats));
+        }
+        let ranks = if g.nodes_by_rank {
+            None
+        } else {
+            Some(g.cch_ranks()?)
+        };
         let graph = cch_graph(g);
-        let arcs = CchArcs::build(&graph, &ranks)?;
+        let arcs = CchArcs::build(&graph, ranks.as_deref())?;
         drop(ranks);
         stats.arc_count = arcs.arc_count();
-        let arrays = CustomizationArrays::build(&graph, &arcs);
+        let arrays = CustomizationArrays::build(&graph, &arcs)
+            .expect("a built topology has an arc for every edge");
         let topology = Self {
             arcs,
             customization: Mutex::new(None),
@@ -551,14 +604,19 @@ impl CchTopology {
             edge_arc,
             edge_blocks: source_blocks(&cch_graph(g)),
         };
+        let order = if rank.iter().enumerate().all(|(v, r)| v as u32 == *r) {
+            wayfarer_package::cch::CchOrder::Identity(n)
+        } else {
+            wayfarer_package::cch::CchOrder::Permutation { rank, node }
+        };
+        let arcs = CchArcs {
+            order,
+            first_up: CchArray::Built(first_up.into_iter().map(u64::from).collect()),
+            up_head: CchArray::Built(up_head),
+        };
+        assert!((0..n).all(|x| arcs.parent(x) == parent[x]));
         let topology = Self {
-            arcs: CchArcs {
-                rank,
-                node,
-                first_up,
-                up_head,
-                parent,
-            },
+            arcs,
             customization: Mutex::new(Some(Arc::new(arrays))),
             keep_customization: true,
         };
@@ -573,11 +631,11 @@ impl CchTopology {
         let (Some(a), Some(b)) = (ours, theirs) else {
             return false;
         };
-        self.rank == other.rank
-            && self.node == other.node
-            && self.first_up == other.first_up
-            && self.up_head == other.up_head
-            && self.parent == other.parent
+        let n = self.node_count();
+        n == other.node_count()
+            && (0..n as u32).all(|v| self.order.rank(v) == other.order.rank(v))
+            && *self.first_up == *other.first_up
+            && *self.up_head == *other.up_head
             && a.first_down == b.first_down
             && a.down_tail == b.down_tail
             && a.down_arc == b.down_arc
@@ -615,8 +673,13 @@ impl CchTopology {
             .customization
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        held.get_or_insert_with(|| Arc::new(CustomizationArrays::build(&cch_graph(g), self)))
-            .clone()
+        held.get_or_insert_with(|| {
+            Arc::new(
+                CustomizationArrays::build(&cch_graph(g), self)
+                    .expect("the topology has an arc for every edge (built, or checked at open)"),
+            )
+        })
+        .clone()
     }
 
     /// Drops the customization arrays when they are not kept and no
@@ -643,11 +706,7 @@ impl CchTopology {
         let arrays = self.customization_arrays(g);
         let (up, down) = wayfarer_package::cch::customize(&self.arcs, &arrays, cost);
         self.release_customization_arrays(arrays);
-        CchMetric {
-            up,
-            down,
-            id: NEXT_METRIC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        }
+        CchMetric::new(CchArray::Built(up), CchArray::Built(down))
     }
 
     /// [`wayfarer_package::cch::customize_sequential`] (tests).
@@ -866,10 +925,10 @@ impl<'a> CchPotential<'a> {
         let t = self.topology;
         let mut s = self.scratch.borrow_mut();
         let s = &mut *s;
-        s.begin(t.rank.len());
+        s.begin(t.node_count());
         s.ancestors.clear();
         for (node, initial) in targets {
-            let r = t.rank[*node as usize];
+            let r = t.order.rank(*node);
             if let Some(index) = s.find(r) {
                 let b = &mut s.entries[index].b;
                 *b = b.min(*initial);
@@ -878,11 +937,11 @@ impl<'a> CchPotential<'a> {
             let index = s.entry(r);
             s.entries[index].b = *initial;
             s.ancestors.push(r);
-            let mut x = t.parent[r as usize];
+            let mut x = t.parent(r as usize);
             while x != NO_NODE && s.find(x).is_none() {
                 s.entry(x);
                 s.ancestors.push(x);
-                x = t.parent[x as usize];
+                x = t.parent(x as usize);
             }
         }
         s.ancestors.sort_unstable();
@@ -935,7 +994,7 @@ impl<'a> CchPotential<'a> {
     #[inline]
     pub(crate) fn get(&self, node: u32) -> f64 {
         let t = self.topology;
-        let r = t.rank[node as usize];
+        let r = t.order.rank(node);
         let mut s = self.scratch.borrow_mut();
         let s = &mut *s;
         let memoised = s.find(r).map(|index| s.entries[index].pot);
@@ -950,7 +1009,7 @@ impl<'a> CchPotential<'a> {
                         break;
                     }
                     s.path.push(index as u32);
-                    x = t.parent[x as usize];
+                    x = t.parent(x as usize);
                 }
                 // pot(v) = min(B(v), min over upward arcs (v, y) of
                 // w(v -> y) + pot(y)) (forward; reversed: w(y -> v)). Every
@@ -1265,10 +1324,10 @@ impl<'a> GateDistances<'a> {
 /// `a` in the direction searched.
 fn elimination_search(t: &CchTopology, node: u32, weights: &[f32], out: &mut Vec<(u32, f64)>) {
     out.clear();
-    let mut x = t.rank[node as usize];
+    let mut x = t.order.rank(node);
     while x != NO_NODE {
         out.push((x, f64::INFINITY));
-        x = t.parent[x as usize];
+        x = t.parent(x as usize);
     }
     out[0].1 = 0.0;
     // Every upward arc of a node on the path leads to a later node on it.
@@ -1360,19 +1419,19 @@ fn exact_offsets(
 impl CchTopology {
     /// Nodes in the order.
     pub(crate) fn node_count(&self) -> usize {
-        self.rank.len()
+        self.arcs.node_count()
     }
 
     /// The package node at rank `rank`.
     pub(crate) fn node_at(&self, rank: u32) -> u32 {
-        self.node[rank as usize]
+        self.order.node(rank)
     }
 
     /// The elimination-tree parent of rank `rank` (`None` at a root). Nodes
     /// in different subtrees of one node share no edge: every edge joins a
     /// node to one of its ancestors.
     pub(crate) fn parent_of(&self, rank: u32) -> Option<u32> {
-        let parent = self.parent[rank as usize];
+        let parent = self.parent(rank as usize);
         (parent != NO_NODE).then_some(parent)
     }
 }
@@ -1392,7 +1451,7 @@ impl CchTopology {
         source: u32,
         target: u32,
     ) -> Vec<[f32; 2]> {
-        let n = self.rank.len();
+        let n = self.node_count();
         let mut distance = vec![[f32::INFINITY; 2]; n];
         let mut space = Vec::new();
         // Forward: up the tree along arcs low → high (`up`), then down along
@@ -1478,8 +1537,8 @@ pub(crate) fn via_plateaus(
     excluded: &rustc_hash::FxHashSet<u32>,
 ) -> (Vec<ViaCandidate>, Option<ViaTrees>) {
     let distance = topology.both_to_all(metric, source, target);
-    let rank = &topology.rank;
-    let total = f64::from(distance[rank[target as usize] as usize][0]);
+    let rank = |v: u32| topology.order.rank(v) as usize;
+    let total = f64::from(distance[rank(target)][0]);
     if !total.is_finite() || total <= 0.0 {
         return (Vec::new(), None);
     }
@@ -1498,7 +1557,7 @@ fn plateau_edges(
     distance: &[[f32; 2]],
     bound: f32,
 ) -> Vec<(u32, u32, u32)> {
-    let rank = &topology.rank;
+    let rank = |v: u32| topology.order.rank(v) as usize;
     // f32 sums along the sweeps: equal within a few ulps of the distance.
     let tolerance = |value: f32| 1e-5 * value.max(1.0) + 1e-5;
     let inside = |from: f32, to: f32| from + to <= bound;
@@ -1512,14 +1571,14 @@ fn plateau_edges(
                 if !inside(*from_u, *to_u) {
                     continue;
                 }
-                let u = topology.node[ru];
+                let u = topology.order.node(ru as u32);
                 for e in g.first_out[u as usize]..g.first_out[u as usize + 1] {
                     let w = g.edge_target[e as usize];
                     let c = costs[e as usize];
                     if w == u || !c.is_finite() {
                         continue;
                     }
-                    let [from_w, to_w] = distance[rank[w as usize] as usize];
+                    let [from_w, to_w] = distance[rank(w)];
                     if !inside(from_w, to_w) {
                         continue;
                     }
@@ -1548,22 +1607,22 @@ fn plateau_chains(
     min_plateau: f64,
     excluded: &rustc_hash::FxHashSet<u32>,
 ) -> Vec<ViaCandidate> {
-    let rank = &topology.rank;
-    let n = rank.len();
+    let rank = |v: u32| topology.order.rank(v) as usize;
+    let n = topology.node_count();
     // By the tail's rank: its plateau edge's index in `plateau`, plus one
     // (0: none); a tail has at most one.
     let mut next = vec![0u32; n];
     let mut heads = Bits::new(n);
     for (index, (u, _, w)) in plateau.iter().enumerate() {
-        next[rank[*u as usize] as usize] = index as u32 + 1;
-        heads.insert(rank[*w as usize] as usize);
+        next[rank(*u)] = index as u32 + 1;
+        heads.insert(rank(*w));
     }
     let from = |r: usize| distance[r][0];
     let mut seen = Bits::new(n);
     let mut candidates = Vec::new();
     let mut chain = Vec::new();
     for (start, _, _) in plateau {
-        let rs = rank[*start as usize] as usize;
+        let rs = rank(*start);
         if heads.contains(rs) || !seen.insert(rs) {
             continue;
         }
@@ -1572,7 +1631,7 @@ fn plateau_chains(
         let mut last = rs;
         while next[last] != 0 {
             let (_, edge, head) = plateau[next[last] as usize - 1];
-            let rh = rank[head as usize] as usize;
+            let rh = rank(head);
             chain.push((edge, rh));
             if !seen.insert(rh) {
                 break;
@@ -1637,19 +1696,21 @@ pub(crate) fn via_singles(
     trees: &ViaTrees,
     excluded: &rustc_hash::FxHashSet<u32>,
 ) -> Vec<ViaCandidate> {
-    let (distance, bound, rank) = (&trees.distance, trees.bound, &topology.rank);
+    let (distance, bound, rank) = (&trees.distance, trees.bound, |v: u32| {
+        topology.order.rank(v) as usize
+    });
     let mut singles = (0..g.node_count)
         .into_par_iter()
         .filter(|r| distance[*r][0] + distance[*r][1] <= bound)
         .flat_map_iter(|ru| {
-            let u = topology.node[ru];
+            let u = topology.order.node(ru as u32);
             (g.first_out[u as usize]..g.first_out[u as usize + 1]).filter_map(move |e| {
                 let w = g.edge_target[e as usize];
                 let c = costs[e as usize];
                 if w == u || !c.is_finite() || excluded.contains(&e) {
                     return None;
                 }
-                let cost = distance[ru][0] + c + distance[rank[w as usize] as usize][1];
+                let cost = distance[ru][0] + c + distance[rank(w)][1];
                 (cost <= bound).then_some((cost, e))
             })
         })
@@ -1681,7 +1742,7 @@ impl CchTopology {
     /// node to `node`), by rank, in metric units (PHAST: the elimination-tree
     /// search up from `node`, then one sweep down the ranks).
     pub(crate) fn one_to_all(&self, metric: &CchMetric, node: u32, reversed: bool) -> Vec<f32> {
-        let n = self.rank.len();
+        let n = self.node_count();
         // Forward: up the tree along arcs low → high (`up`), then down along
         // high → low (`down`). Backward the other way round.
         let (up_weights, down_weights) = if reversed {
@@ -1731,8 +1792,8 @@ pub(crate) fn via_candidates_reference(
         || topology.one_to_all(metric, source, false),
         || topology.one_to_all(metric, target, true),
     );
-    let rank = &topology.rank;
-    let total = f64::from(from[rank[target as usize] as usize]);
+    let rank = |v: u32| topology.order.rank(v) as usize;
+    let total = f64::from(from[rank(target)]);
     if !total.is_finite() || total <= 0.0 {
         return Vec::new();
     }
@@ -1740,7 +1801,7 @@ pub(crate) fn via_candidates_reference(
     // f32 sums along the sweeps: equal within a few ulps of the distance.
     let tolerance = |value: f32| 1e-5 * value.max(1.0) + 1e-5;
     let inside = |node: u32| {
-        let r = rank[node as usize] as usize;
+        let r = rank(node);
         from[r] + to[r] <= bound
     };
     // Plateau edges: (tail, edge, head), on both trees.
@@ -1748,14 +1809,14 @@ pub(crate) fn via_candidates_reference(
         .into_par_iter()
         .filter(|r| from[*r] + to[*r] <= bound)
         .filter_map(|ru| {
-            let u = topology.node[ru];
+            let u = topology.order.node(ru as u32);
             (g.first_out[u as usize]..g.first_out[u as usize + 1]).find_map(|e| {
                 let w = g.edge_target[e as usize];
                 let c = costs[e as usize];
                 if w == u || !c.is_finite() || !inside(w) {
                     return None;
                 }
-                let rw = rank[w as usize] as usize;
+                let rw = rank(w);
                 let on_from = (from[ru] + c - from[rw]).abs() <= tolerance(from[rw]);
                 let on_to = (to[rw] + c - to[ru]).abs() <= tolerance(to[ru]);
                 (on_from && on_to).then_some((u, e, w))
@@ -1788,15 +1849,15 @@ pub(crate) fn via_candidates_reference(
         if chain.iter().any(|(edge, _)| excluded.contains(edge)) {
             continue;
         }
-        let rs = rank[*start as usize] as usize;
-        let length = f64::from(from[rank[node as usize] as usize] - from[rs]);
+        let rs = rank(*start);
+        let length = f64::from(from[rank(node)] - from[rs]);
         if length < min_plateau * total {
             continue;
         }
         let middle = f64::from(from[rs]) + length / 2.0;
         let edge = chain
             .iter()
-            .find(|(_, head)| f64::from(from[rank[*head as usize] as usize]) >= middle)
+            .find(|(_, head)| f64::from(from[rank(*head)]) >= middle)
             .map_or(chain[0].0, |(edge, _)| *edge);
         candidates.push(ViaCandidate {
             edge,
@@ -1815,7 +1876,7 @@ pub(crate) fn via_candidates_reference(
         .into_par_iter()
         .filter(|r| from[*r] + to[*r] <= bound)
         .flat_map_iter(|ru| {
-            let u = topology.node[ru];
+            let u = topology.order.node(ru as u32);
             let (from, to) = (&from, &to);
             (g.first_out[u as usize]..g.first_out[u as usize + 1]).filter_map(move |e| {
                 let w = g.edge_target[e as usize];
@@ -1823,7 +1884,7 @@ pub(crate) fn via_candidates_reference(
                 if w == u || !c.is_finite() || excluded.contains(&e) {
                     return None;
                 }
-                let cost = from[ru] + c + to[rank[w as usize] as usize];
+                let cost = from[ru] + c + to[rank(w)];
                 (cost <= bound).then_some((cost, e))
             })
         })

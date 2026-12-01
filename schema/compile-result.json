@@ -288,6 +288,20 @@
           "default": 0,
           "minimum": 0
         },
+        "storedPotentialsByteLen": {
+          "description": "Bytes of the stored CCH sections.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "storedPotentialsMs": {
+          "description": "Building the stored CCH topology and customizing the stored metrics.",
+          "type": "integer",
+          "format": "uint128",
+          "default": 0,
+          "minimum": 0
+        },
         "tierExceptionCount": {
           "type": "integer",
           "format": "uint",
@@ -334,6 +348,8 @@
         "barrierNodeCount",
         "assembleMs",
         "cchOrderMs",
+        "storedPotentialsMs",
+        "storedPotentialsByteLen",
         "requestMs",
         "totalMs"
       ]

@@ -14,7 +14,7 @@ use wayfarer_road_graph::RoadGraphPackageManifest;
 use crate::job::{self, Report};
 use crate::{
     CompileStage, PackageBuildOptions, PackageBuildReport, RoadGraphCompileRequest,
-    RouteArchiveCompileRequest, compile_route_archive,
+    RouteArchiveCompileRequest, StoredPotentials, compile_route_archive,
 };
 
 /// What to compile, where to, and how. The JSON form (camelCase, unknown
@@ -82,6 +82,16 @@ pub struct CompileRequest {
     /// bytes. Default: `["wheeled", "on_foot"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profiles: Option<Vec<MobilityProfile>>,
+    /// The CCH potentials the package stores, read in place by the engine
+    /// instead of built on a profile's first route: a set of `"topology"`,
+    /// `"all"` (every stored profile's metric) and profiles (`"wheeled"`,
+    /// `"on_foot"`, …: the metric of the column the profile routes on, which
+    /// it must have). `[]` stores none. Each metric adds about 8 bytes an
+    /// arc (365 MiB on Poland) and saves its profile's first route about
+    /// 0.9 GB of heap; the topology adds 263 MiB on Poland. Default:
+    /// `["wheeled"]`, or the topology alone when `wheeled` is not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_potentials: Option<StoredPotentials>,
     /// The package format: format 3 unless set. Format 2 is for engines
     /// older than 0.6, which don't open format 3; it is not part of the JSON
     /// request.
@@ -108,6 +118,7 @@ impl CompileRequest {
             memory: MemoryProfile::default(),
             threads: None,
             profiles: None,
+            stored_potentials: None,
             package_format: PackageFormat::V3,
             road_graph_snapshot: None,
         }
@@ -149,6 +160,12 @@ impl CompileRequest {
         self
     }
 
+    /// See [`CompileRequest::stored_potentials`](#structfield.stored_potentials).
+    pub fn stored_potentials(mut self, stored: StoredPotentials) -> Self {
+        self.stored_potentials = Some(stored);
+        self
+    }
+
     /// The package build's options: the profiles to store, in slot order
     /// without repeats, so that the same set always gives the same columns.
     pub(crate) fn package_build_options(&self) -> PackageBuildOptions {
@@ -160,6 +177,7 @@ impl CompileRequest {
             options.profiles = profiles;
         }
         options.package_format = self.package_format;
+        options.stored_potentials = self.stored_potentials.clone();
         options
     }
 
