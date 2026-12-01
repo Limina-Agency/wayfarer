@@ -5,6 +5,74 @@ engine, service and C ABI crates) and `wayfarer-compiler-v*` (the compiler, the
 `wayfarer` binary and their crates). Each entry names the package format, the
 costing model and the C ABI version a release reads or writes.
 
+## 0.7.0 (2026-12-01)
+
+Both lines. Package format 3 written (reads 2 and 3), costing model 1, C ABI
+version 1 (unchanged). Packages are the same bytes as 0.6.0's, and routes,
+matrices and isochrones without a pricer are unchanged. This release adds
+terrain portals: routes that start or end on open ground, priced by a
+least-cost search over an incident surface (FEAT-X11, plan W3,
+`docs/design/portals.md`).
+
+### Migrating from 0.6
+
+- **Nothing to recompile.** The package format, the costing model and the C
+  ABI are unchanged, and JSON requests and results only gain an optional
+  `pricing` object on a leg's `offNetwork` stretches, present only when the
+  stretch was priced by a terrain pricer.
+- **Rust API (breaking),** from the pull requests' compatibility notes and
+  the diff against 0.6.0. Struct literals need the new fields; `::new` and
+  `Default` are unchanged.
+  - `wayfarer`: `CandidateAccess` is no longer `Copy` and gains `priced`
+    (#122). `RouteOffNetworkOptions` gains `pricer` (Rust only, not on the
+    wire; #122). `RouteAccessStretch` gains `pricing` (#124).
+  - `wayfarer-compiler`: `CompileRequest` gains the hidden
+    `road_graph_snapshot` (test support, #128).
+  - `wayfarer-terrain`, `wayfarer-package`, `wayfarer-costing`,
+    `wayfarer-road-graph`, `wayfarer-service`, `wayfarer-sar`,
+    `wayfarer-layer`, `wayfarer-terrain-compiler`, `wayfarer-line-network`
+    and `wayfarer-ffi` have no breaking change.
+
+### Changes
+
+- **Added: terrain portals** (#122, #123, #124, #128; FEAT-X11). A new
+  optional `terrain` feature on `wayfarer` adds `wayfarer::portals`, whose
+  `TerrainPricer` prices an endpoint on open ground by one bounded search
+  over an incident surface (30 minutes for walkers, 10 for vehicles) and
+  keeps, for each candidate edge, the legal portal with the least access
+  time plus switch cost (10 s on foot, 45 s by vehicle) plus the rest of the
+  edge. No exit from motorways, motorroads, bridges, tunnels, ferries or
+  layers other than 0, across a barrier line or team block, on steep or
+  risky posts; vehicles leave only tracks, unpaved and minor roads. An
+  endpoint within 25 m of a usable road, off the surface, or on a profile
+  without a surface profile keeps 0.6's straight-line access (`force`
+  overrides the 25 m rule for SAR). Routes, matrices, isochrones,
+  alternatives and trips stay exact over the candidate set.
+- **Added: priced access** (#122). The `AccessPricer` trait, set through
+  `RouteOffNetworkOptions::pricer` (`AccessPricerHandle`), prices an
+  off-network endpoint's candidates in place of the straight-line formula;
+  `AccessRole` says whether the point is an origin or a destination, and
+  `PricedAccess` carries the cost, duration, distance and drawn path. With
+  a pricer and no `maxCandidates`, an endpoint keeps every candidate the
+  pricer returns, up to 64 (`ACCESS_PRICED_DEFAULT_CANDIDATES`, #128);
+  without one the default stays 16.
+- **Added: stretch pricing in route results** (#124). A terrain-priced
+  stretch reports `pricing`: its `source`, the surface's `surfaceHash`, the
+  path's `confidence` (certainty, layer and team shares, closure risk,
+  `atEdge`) and `truncated` when candidates were cut
+  (`RouteAccessPricing`, `RouteAccessConfidence`,
+  `RouteAccessTruncation`).
+- **Added: terrain fields** (#122). `Search::run_field` runs a bounded
+  search from or towards a cell (`Toward`), and `path_to` reads a walking
+  path from it; `Incident::grid` is public.
+- **Fixed: terrain fusion could loop until memory ran out** (#128) on a
+  segment that ends exactly on a cell edge going down or left.
+- **Tests and tooling:** `examples/portal_parity` checks portals against the
+  reference oracle on a real terrain surface (on the E14 Tatra surface with
+  the Małopolskie extract: no route, matrix or total mismatches); the parity
+  harnesses build their oracle packages in format 2 (#128); the nightly
+  `route_parity` fuzz target expects format 3 (#126).
+
 ## 0.6.0 (2026-11-27)
 
 Both lines. **Package format 3** written (reads 2 and 3), costing model 1, C

@@ -6,8 +6,9 @@ Status: proposal, written against 0.1.3 (2026-11-17), updated on
 terrain in format 4, `docs/design/format-4.md`), and on 2026-11-27 for
 0.6.0: there was no 0.5, and 0.6 ships Tranche 1, format 3 by default, the
 search-and-rescue planning crate (3.2) and the experimental terrain crates;
-Tranche 2 moves to 0.7. Section
-2.1 says what 0.2.0 shipped, 2.2 what 0.3.0, 0.4.0 and 0.6.0 shipped; items
+Tranche 2 moves to 0.7; and on 2026-12-01 for 0.7.0, which ships terrain
+portals (FEAT-X11) and moves Tranche 2 to 0.8. Section
+2.1 says what 0.2.0 shipped, 2.2 what 0.3.0, 0.4.0, 0.6.0 and 0.7.0 shipped; items
 in section 7 that are done say so and name their
 pull requests. The API-0 decisions (`docs/design/api-0-decisions.md`) and
 the format-3 decisions (`docs/design/format-3.md`, section 13) are folded
@@ -105,7 +106,7 @@ leg building (turning a found path into geometry, maneuvers and attributes)
 is the next speed win (PERF-13). The tail-latency and landmark-size
 weaknesses above are resolved.
 
-### 2.2 Shipped in 0.3.0 (2026-11-22), 0.4.0 (2026-11-23) and 0.6.0 (2026-11-27)
+### 2.2 Shipped in 0.3.0 (2026-11-22), 0.4.0 (2026-11-23), 0.6.0 (2026-11-27) and 0.7.0 (2026-12-01)
 
 Measured on a 4-core cloud machine with 15 GiB (`CHANGELOG.md` has the
 details and the migration notes).
@@ -165,6 +166,15 @@ planning (`wayfarer-sar`, #111) and the experimental off-road terrain
 crates (`wayfarer-layer`, `wayfarer-terrain`, FEAT-X7 to X10, #112 to #120)
 with the terrain compile path for apps (`wayfarer-terrain-compiler` and
 `wayfarer terrain compile`, FEAT-X14, #116).
+
+Shipped in 0.7.0 (2026-12-01): terrain portals (FEAT-X11, #122, #123,
+#124, #128). Behind the engine's `terrain` feature, `TerrainPricer` prices
+a route's off-network ends by a least-cost search over an incident surface,
+with exit rules per profile and a switch cost, through the new
+`AccessPricer` seam; route results report the stretch's surface hash,
+confidence and truncation. Exact against the reference oracle on the E14
+Tatra surface with the Małopolskie extract. Packages, costing and the C ABI
+are unchanged.
 
 ## 3. Gap analysis
 
@@ -890,7 +900,7 @@ Sub-lanes run independently of each other.
 | FEAT-X8 | Layer store (M): reads and validates layer files by hash (footprint, validity window, confidence, purpose), and a writer so host producers emit valid files (`docs/design/terrain-layers.md`, E10) | P1 | FEAT-X7 |
 | FEAT-X9 | Fusion and incident surface (L): replaces X4's per-request raster. Layer fusion and the cost rules, a parallel build, incremental re-fusion of the touched blocks, surface files and deltas, content and recipe hashes, epochs and `same_until` (`docs/design/incident-surface.md`, E10, E14) | P1 | FEAT-X8 |
 | FEAT-X10 | Surface search (M): 16-connected integer Dijkstra and A* on the surface, canonical paths, route confidence; landmarks (ALT) for long 4×4 searches (E5, E14) | P1 | FEAT-X9 |
-| FEAT-X11 | Portals (L): joins open ground to the road graph, a portal per road-crossed cell, exit legality per profile, a switch cost, seeds into the CCH search as X1 does, truncation reported; the first piece a user sees | P1 | FEAT-X1, FEAT-X10 |
+| FEAT-X11 | Portals (L): joins open ground to the road graph, a portal per road-crossed cell, exit legality per profile, a switch cost, seeds into the CCH search as X1 does, truncation reported; the first piece a user sees. **Done in 0.7** (#122, #123, #124, #128): Rust only, behind the engine's `terrain` feature; the C ABI and host calls come with FEAT-X13 | P1 | FEAT-X1, FEAT-X10 |
 | FEAT-X12 | Off-network isochrones and SAR readers (L): a joint road-and-surface Dijkstra (was X5a); team reach, track coverage and probability v2 in `wayfarer-sar` read the surface | P2 (P1 for SAR) | FEAT-X11, FEAT-A1 |
 | FEAT-X13 | Incident API and FFI (M): open terrain, add layers and overlays, build or update a surface at an epoch, route and isochrone with confidence, read, verify and apply surface files; the same calls in C ABI 2 with opaque handles and byte buffers | P1 | FEAT-X9, FEAT-X11 |
 | FEAT-X14 | Terrain compile path (L, TERR lane): DEM reader (GEM-15, GLO-30, SRTM, NASADEM, any geographic GeoTIFF), WorldCover with OSM on top and multipolygon assembly, linear features, steepness-max, written as a terrain file (later format 4's sections); byte-identical builds. Apps compile their own terrain with it, since no prebuilt file ships: a `wayfarer` CLI command, a `wayfarer-compiler` call and a C entry point, taking an area and source files the app downloads. It produces FEAT-T4's grid and X3a's land cover | P1 | REG-11 |
@@ -1082,7 +1092,8 @@ A sketch to show how releases pull from lanes, not a commitment:
 | 0.4 | Released 2026-11-23: FEAT-A4, A7, A9, A11, P4; FFI-6 with `include`; PERF-16 (open to first route); fat LTO and mimalloc (SC-1, SC-2); compiler input fixes; FFI-12 deprecation; the format-3 design |
 | 0.5 | Not released: its Tranche 1 work shipped in 0.6 |
 | 0.6 | Released 2026-11-27: Tranche 1 (first route: parallel CCH topology #98, parallel checks #102, background warm-up #105; FEAT-X1 and X6 #108; FEAT-A1, A2 core, A10; FEAT-P0a and P0d; FEAT-G0 and G4a; the walking pace model #99); package format 3 written by default (#110, from Tranche 3), format 2 still read; `wayfarer-sar` (#111); terrain: `wayfarer-layer` and `wayfarer-terrain` on crates.io (FEAT-X7 to X10, experimental, contracts v1) and the terrain compile path for apps (`wayfarer-terrain-compiler` and `wayfarer terrain compile`, FEAT-X14, #116), no prebuilt terrain file |
-| 0.7 | Tranche 2, moved from 0.6: FEAT-X1b, X2a, A3, A8, A5; FEAT-G1 with Polish and G5a; FEAT-W0 and W0b (decision D3); FEAT-P2 compiler side; FEAT-D2 (clip) and D3 (several extracts); lean leg records; API-0b (builders, `apiVersion` and `warnings`, one release tag). Tranche 3's rest: stored CCH topology and metrics as optional format-3 sections (the first route costs about one search); format 2 still read through 0.8 |
+| 0.7 | Released 2026-12-01: terrain portals (FEAT-X11, #122, #123, #124, #128): off-network endpoints priced by a least-cost search over an incident surface behind the engine's `terrain` feature, stretch pricing and truncation in route results; packages, costing and C ABI unchanged |
+| 0.8 | Tranche 2, moved from 0.6 and 0.7: FEAT-X1b, X2a, A3, A8, A5; FEAT-G1 with Polish and G5a; FEAT-W0 and W0b (decision D3); FEAT-P2 compiler side; FEAT-D2 (clip) and D3 (several extracts); lean leg records; API-0b (builders, `apiVersion` and `warnings`, one release tag). Tranche 3's rest: stored CCH topology and metrics as optional format-3 sections (the first route costs about one search); format 2 still read through 0.8 |
 | 0.8 – 0.9 | Format-3 optional sections as each is ready (FEAT-P1, P2 extras, G4b, W4); QA-2 and QA-3 scheduled; QA-4 |
 | 0.10 – 0.11 | API-1 (modules and names), API-2 (internal crates), FFI-3 (release artifacts), EXP-5b step 2 (real seam) |
 | 0.12 – 0.2x | API-3, API-4, API-5; FEAT-X6 default flip (≈0.13); API-7a time object (≈0.17), with the default isochrone order (cost or fastest time), then FEAT-W1/W2 and API-7b presets; REG-4 with FFI-4 |
