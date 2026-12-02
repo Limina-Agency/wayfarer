@@ -13,6 +13,15 @@
 //! share one column. Columns are kept in a small LRU (its capacity is set by
 //! the package's memory profile).
 //!
+//! Where nothing needs a scan of every edge, a column is not costed up
+//! front: the strict column of a stored column's options is that column
+//! with a destination-only bit per edge, and a column under penalty options
+//! (the avoid options, `prefer_paved`, `prefer_known_route_refs`,
+//! `allow_ford`) on a profile with its own stored column is bounded by the
+//! costing algebra ([`least_cost_ratio`]). Both are read a page of 1,024
+//! edges at a time, computed when a search first reads it, so a first
+//! request costs only the pages it touches.
+//!
 //! CCH potentials stay lower bounds by scaling: with `r = min_e derived_e /
 //! base_e` over the edges the derived column can use, every derived path
 //! costs at least `r` times its base-column cost, so `r` times a potential of
@@ -29,7 +38,7 @@
 //! columns share a metric of their own, with every path at R5's package
 //! minimum factor).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -57,6 +66,29 @@ const FACTOR_MARGIN: f64 = 1.0 - 1e-6;
 /// this is bounded by its own metric's (see [`metric_costs`]).
 const OWN_METRIC_BELOW_FACTOR: f64 = 0.9;
 
+/// Edges per page of a column computed a page at a time ([`PagedValues`],
+/// [`PagedMask`]): 2^10, 8 KiB of costs and durations.
+const PAGE_BITS: u32 = 10;
+const PAGE_EDGES: usize = 1 << PAGE_BITS;
+const PAGE_WORDS: usize = PAGE_EDGES / 64;
+
+/// One page of a [`PagedValues`]: each edge's (cost, duration).
+type ValuePage = [[f32; 2]; PAGE_EDGES];
+
+/// A paged part of a column with the graph its pages are computed from.
+pub(crate) struct Paged<'c, T> {
+    pages: &'c T,
+    view: &'c SearchGraph<'c>,
+}
+
+impl<T> Clone for Paged<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Paged<'_, T> {}
+
 /// Borrowed view of one cost column, as the searches read it.
 #[derive(Clone, Copy)]
 pub(crate) struct CostColumn<'c> {
@@ -65,7 +97,10 @@ pub(crate) struct CostColumn<'c> {
     /// Edges this column cannot use although `cost` and `duration` give
     /// them values, one bit per edge (a stored column read with some edges
     /// masked, see [`DerivedValues::Masked`]).
-    pub blocked: Option<&'c [u64]>,
+    pub blocked: Option<Paged<'c, PagedMask>>,
+    /// A derived column's costs and durations, computed a page at a time
+    /// (see [`DerivedValues::Paged`]); `cost` and `duration` are then empty.
+    paged: Option<Paged<'c, PagedValues>>,
     /// Per-request durations replacing the column's (conditional tags
     /// evaluated at the request's time; costs go through the searches' cost
     /// overrides).
@@ -94,6 +129,9 @@ pub(crate) enum PotentialBase {
 impl<'c> CostColumn<'c> {
     #[inline]
     pub(crate) fn cost(&self, edge: u32) -> f32 {
+        if let Some(paged) = self.paged {
+            return paged.pages.page(paged.view, edge)[edge as usize % PAGE_EDGES][0];
+        }
         if self.is_blocked(edge) {
             return f32::INFINITY;
         }
@@ -102,8 +140,10 @@ impl<'c> CostColumn<'c> {
 
     #[inline]
     fn is_blocked(&self, edge: u32) -> bool {
-        self.blocked
-            .is_some_and(|blocked| blocked[edge as usize / 64] & (1 << (edge % 64)) != 0)
+        self.blocked.is_some_and(|blocked| {
+            let words = blocked.pages.page(blocked.view, edge);
+            words[edge as usize % PAGE_EDGES / 64] & (1 << (edge % 64)) != 0
+        })
     }
 
     #[inline]
@@ -112,6 +152,9 @@ impl<'c> CostColumn<'c> {
             && let Some(duration) = overrides.get(&edge)
         {
             return *duration;
+        }
+        if let Some(paged) = self.paged {
+            return paged.pages.page(paged.view, edge)[edge as usize % PAGE_EDGES][1];
         }
         if self.is_blocked(edge) {
             return f32::INFINITY;
@@ -142,22 +185,160 @@ pub(crate) struct DerivedColumn {
 
 /// A derived column's costs and durations.
 enum DerivedValues {
-    /// One of each per edge (8 bytes per edge).
+    /// One of each per edge (8 bytes per edge), costed when the column was
+    /// derived.
     Owned { cost: Vec<f32>, duration: Vec<f32> },
     /// Stored column `column`, with the edges whose bits are set in
-    /// `blocked` unusable (1 bit per edge): the strict destination-only
-    /// column of a stored column's options.
-    Masked { column: usize, blocked: Vec<u64> },
+    /// `blocked` unusable (1 bit per edge, a page at a time): the strict
+    /// destination-only column of a stored column's options.
+    Masked { column: usize, blocked: PagedMask },
+    /// Costed a page of edges at a time, when a search first reads one: a
+    /// column whose bound needs no scan (see [`least_cost_ratio`]).
+    Paged(PagedValues),
 }
 
 impl DerivedColumn {
-    /// The costs and durations of a column derived edge by edge (not
-    /// masked).
+    /// The costs and durations of a column costed edge by edge when it was
+    /// derived ([`derive_column`]).
     pub(crate) fn owned_values(&self) -> (&[f32], &[f32]) {
         match &self.values {
             DerivedValues::Owned { cost, duration } => (cost, duration),
-            DerivedValues::Masked { .. } => panic!("a masked column holds no values"),
+            _ => panic!("the column holds no values of its own"),
         }
+    }
+
+    /// Whether the column is read a page at a time (paged or masked).
+    #[cfg(test)]
+    pub(crate) fn is_paged(&self) -> bool {
+        !matches!(self.values, DerivedValues::Owned { .. })
+    }
+
+    /// Bytes held for the column's values: every edge's for a column costed
+    /// when derived, the pages read so far for a paged one.
+    #[cfg(test)]
+    pub(crate) fn value_bytes(&self) -> usize {
+        match &self.values {
+            DerivedValues::Owned { cost, duration } => (cost.len() + duration.len()) * 4,
+            DerivedValues::Masked { blocked, .. } => {
+                blocked
+                    .pages
+                    .iter()
+                    .filter(|page| page.get().is_some())
+                    .count()
+                    * size_of::<[u64; PAGE_WORDS]>()
+            }
+            DerivedValues::Paged(pages) => pages.page_bytes(),
+        }
+    }
+}
+
+/// The destination-only edges, one bit per edge, a page of
+/// [`PAGE_EDGES`] edges at a time.
+pub(crate) struct PagedMask {
+    pages: Box<[OnceLock<Box<[u64; PAGE_WORDS]>>]>,
+}
+
+impl PagedMask {
+    fn new(edge_count: usize) -> Self {
+        Self {
+            pages: (0..edge_count.div_ceil(PAGE_EDGES))
+                .map(|_| OnceLock::new())
+                .collect(),
+        }
+    }
+
+    /// The bits of the page holding `edge`, set when first read.
+    #[inline]
+    fn page(&self, view: &SearchGraph<'_>, edge: u32) -> &[u64; PAGE_WORDS] {
+        let page = edge as usize >> PAGE_BITS;
+        self.pages[page].get_or_init(|| {
+            let mut words = Box::new([0u64; PAGE_WORDS]);
+            let first = page * PAGE_EDGES;
+            for edge in first..(first + PAGE_EDGES).min(view.edge_count) {
+                let tuple = view.cost_tuple(view.edge_shared_info[edge] as usize);
+                if EdgeCostFlags(view.si_cost_flags[tuple]).has(EdgeCostFlags::DESTINATION_ONLY) {
+                    let offset = edge - first;
+                    words[offset / 64] |= 1 << (offset % 64);
+                }
+            }
+            words
+        })
+    }
+}
+
+/// A derived column's costs and durations, a page of [`PAGE_EDGES`] edges
+/// at a time, costed from the attribute sections when first read.
+pub(crate) struct PagedValues {
+    key: ColumnKey,
+    pages: Box<[OnceLock<Box<ValuePage>>]>,
+}
+
+impl PagedValues {
+    fn new(key: ColumnKey, edge_count: usize) -> Self {
+        Self {
+            key,
+            pages: (0..edge_count.div_ceil(PAGE_EDGES))
+                .map(|_| OnceLock::new())
+                .collect(),
+        }
+    }
+
+    /// The (cost, duration) pairs of the page holding `edge`, costed when
+    /// first read, exactly as [`derive_column_from`] costs every edge.
+    #[inline]
+    fn page(&self, view: &SearchGraph<'_>, edge: u32) -> &ValuePage {
+        let page = edge as usize >> PAGE_BITS;
+        self.pages[page].get_or_init(|| {
+            let key = self.key;
+            let options = RouteOptions {
+                costing: key.costing,
+                ..RouteOptions::default()
+            };
+            let policy = CostingPolicy::with_destination_only_policy(
+                key.profile,
+                &options,
+                key.allow_destination_only,
+            )
+            .with_sar_relaxations(key.sar);
+            let bit = view.profile_bit(key.profile);
+            let mask = key.profile.mobility_mode_mask();
+            let mut values = Box::new([[f32::INFINITY; 2]; PAGE_EDGES]);
+            let first = page * PAGE_EDGES;
+            let last = (first + PAGE_EDGES).min(view.edge_count);
+            for edge in first..last {
+                let inputs = view.cost_inputs(edge as u32, bit, mask);
+                if let EdgeCostDecision::Allowed(costed) = policy.edge_cost_inputs(&inputs) {
+                    values[edge - first] = [costed.cost as f32, costed.duration_s as f32];
+                }
+            }
+            if key.costing.conditional_restriction_eval_at_ms.is_some() {
+                let conditional = view.conditional_edges;
+                let start = conditional.partition_point(|edge| (*edge as usize) < first);
+                for edge in conditional[start..]
+                    .iter()
+                    .take_while(|edge| (**edge as usize) < last)
+                {
+                    values[*edge as usize - first] =
+                        match view.edge_cost_decision(&policy, *edge, bit, mask) {
+                            EdgeCostDecision::Allowed(costed) => {
+                                [costed.cost as f32, costed.duration_s as f32]
+                            }
+                            _ => [f32::INFINITY; 2],
+                        };
+                }
+            }
+            values
+        })
+    }
+
+    /// Bytes held by the pages costed so far.
+    #[cfg(test)]
+    fn page_bytes(&self) -> usize {
+        self.pages
+            .iter()
+            .filter(|page| page.get().is_some())
+            .count()
+            * size_of::<ValuePage>()
     }
 }
 
@@ -255,7 +436,7 @@ impl ColumnHandle {
     /// bound it customized: here, before a matrix fans its cells out over
     /// the threads, the customization itself runs in parallel (see
     /// `cch::StoredMetric`).
-    pub(crate) fn column<'a>(&'a self, view: &SearchGraph<'a>) -> CostColumn<'a> {
+    pub(crate) fn column<'a>(&'a self, view: &'a SearchGraph<'a>) -> CostColumn<'a> {
         let column = self.column_only(view);
         if let (Some(potentials), Some((PotentialBase::Stored(stored), _))) =
             (view.cch, column.potential)
@@ -265,7 +446,7 @@ impl ColumnHandle {
         column
     }
 
-    fn column_only<'a>(&'a self, view: &SearchGraph<'a>) -> CostColumn<'a> {
+    fn column_only<'a>(&'a self, view: &'a SearchGraph<'a>) -> CostColumn<'a> {
         match self {
             Self::Stored {
                 column,
@@ -290,6 +471,7 @@ fn stored_column<'a>(view: &SearchGraph<'a>, column: usize) -> CostColumn<'a> {
         cost: &view.edge_cost[range.clone()],
         duration: &view.edge_duration[range],
         blocked: None,
+        paged: None,
         duration_overrides: None,
         heuristic_cost_per_m: 0.0,
         junction: None,
@@ -299,18 +481,24 @@ fn stored_column<'a>(view: &SearchGraph<'a>, column: usize) -> CostColumn<'a> {
 
 impl DerivedColumn {
     /// The column as the searches read it.
-    fn column<'a>(&'a self, view: &SearchGraph<'a>) -> CostColumn<'a> {
-        let (cost, duration, blocked) = match &self.values {
-            DerivedValues::Owned { cost, duration } => (cost.as_slice(), duration.as_slice(), None),
+    fn column<'a>(&'a self, view: &'a SearchGraph<'a>) -> CostColumn<'a> {
+        let (cost, duration, blocked, paged): (&[f32], &[f32], _, _) = match &self.values {
+            DerivedValues::Owned { cost, duration } => (cost, duration, None, None),
             DerivedValues::Masked { column, blocked } => {
                 let stored = stored_column(view, *column);
-                (stored.cost, stored.duration, Some(blocked.as_slice()))
+                let blocked = Paged {
+                    pages: blocked,
+                    view,
+                };
+                (stored.cost, stored.duration, Some(blocked), None)
             }
+            DerivedValues::Paged(pages) => (&[], &[], None, Some(Paged { pages, view })),
         };
         CostColumn {
             cost,
             duration,
             blocked,
+            paged,
             duration_overrides: None,
             heuristic_cost_per_m: self.heuristic_cost_per_m,
             junction: self.junction,
@@ -504,12 +692,19 @@ impl RoutingPackage {
             && costing == RouteCostingOptions::default().normalized())
         .then(|| self.file().column_for(profile))
         .flatten();
-        let derived = derive_column_from(
-            &view,
-            key,
-            self.file().column_for(bound_profile(profile)),
-            masked,
-        );
+        let bound_column = self.file().column_for(bound_profile(profile));
+        // The profile's own stored column, of this build's costing model,
+        // when it is also the bounding one: its costs are the profile's under
+        // default options, which the costing algebra relates to `key`'s.
+        let own = (!self.recost && sar.is_none())
+            .then(|| self.file().column_for(profile))
+            .flatten()
+            .filter(|column| Some(*column) == bound_column)
+            .map(|column| OwnColumn {
+                column,
+                heuristic_cost_per_m: self.file().heuristic_cost_per_m(profile),
+            });
+        let derived = derive_column_from(&view, key, bound_column, masked, own);
         if crate::debug::trace() {
             eprintln!(
                 "compact: derived {:?} column in {:.1} ms (potentials {:?}, k={:.4})",
@@ -676,25 +871,132 @@ impl ColumnStats {
     }
 }
 
+/// A column costed edge by edge, with its bounds from a scan of every edge
+/// (see [`derive_column_from`]).
 pub(super) fn derive_column(
     view: &SearchGraph<'_>,
     key: ColumnKey,
     bound_column: Option<usize>,
 ) -> DerivedColumn {
-    derive_column_from(view, key, bound_column, None)
+    derive_column_from(view, key, bound_column, None, None)
+}
+
+/// A profile's stored column when it is also the column bounding the
+/// profile's derived columns, and of this build's costing model: its costs
+/// are the profile's under default options.
+#[derive(Clone, Copy)]
+pub(super) struct OwnColumn {
+    pub(super) column: usize,
+    /// Its straight-line factor.
+    pub(super) heuristic_cost_per_m: f64,
+}
+
+/// The least ratio of an edge's cost under `costing` to its cost under the
+/// default options, for the same profile, over every edge either can use
+/// (`costing` normalized, no SAR relaxations): `None` when an option it
+/// sets can lower a cost by a factor the options alone don't bound (speed
+/// preferences, fixed and top speeds, emergency overrides, a conditional
+/// evaluation time).
+///
+/// Edge costs are products of factors (`RouteCostBreakdown::
+/// edge_cost_without_turn`). Against the defaults, the avoid options, the
+/// destination-only penalty and `allow_ford` only raise factors or close
+/// edges, `prefer_paved` lowers the paved surface factor to `1 - 0.08 p`,
+/// and `prefer_known_route_refs` lowers the route-ref factor to
+/// `1 - 0.25 q`; the duration doesn't change. Every option is named here,
+/// so a new one doesn't compile until it is placed.
+pub(crate) fn least_cost_ratio(costing: &RouteCostingOptions) -> Option<f64> {
+    let RouteCostingOptions {
+        avoid_tracks: _,
+        avoid_paths: _,
+        avoid_motorways: _,
+        avoid_destination_only: _,
+        allow_ford: _,
+        avoid_tolls: _,
+        avoid_ferries: _,
+        avoid_gates: _,
+        avoid_access_restricted: _,
+        prefer_paved,
+        prefer_known_route_refs,
+        emergency_override_strength,
+        speed_preference,
+        fixed_speed_kph,
+        top_speed_kph,
+        conditional_restriction_eval_at_ms,
+    } = *costing;
+    let defaults = RouteCostingOptions::default().normalized();
+    if emergency_override_strength != defaults.emergency_override_strength
+        || speed_preference != defaults.speed_preference
+        || fixed_speed_kph != defaults.fixed_speed_kph
+        || top_speed_kph != defaults.top_speed_kph
+        || conditional_restriction_eval_at_ms.is_some()
+    {
+        return None;
+    }
+    let paved = wayfarer_costing::prefer_paved_surface_factor(
+        wayfarer_costing::SurfaceCostClass::Paved,
+        costing,
+    );
+    let route_refs = 1.0 - wayfarer_costing::bounded(prefer_known_route_refs) * 0.25;
+    debug_assert!(prefer_paved >= 0.0);
+    Some(paved.min(1.0) * route_refs)
 }
 
 /// [`derive_column`]; with `masked`, a stored column that has `key`'s
 /// costing except for allowing destination-only edges, which `key` does not:
 /// the column is then that column with its destination-only edges unusable,
 /// without costing every edge again.
+///
+/// With `own` (the profile's stored column, which also bounds the column),
+/// a masked column or one whose costs [`least_cost_ratio`] relates to the
+/// stored ones is not scanned at all: its potential factor and
+/// straight-line factor follow from that ratio, it can use only edges the
+/// stored column can (so it walks with the stored column's piece kinds),
+/// and its values are read a page at a time, costed on first read. A first
+/// request on it then costs only the pages its searches touch.
 pub(super) fn derive_column_from(
     view: &SearchGraph<'_>,
     key: ColumnKey,
     bound_column: Option<usize>,
     masked: Option<usize>,
+    own: Option<OwnColumn>,
 ) -> DerivedColumn {
     let started = Instant::now();
+    let quick = match (masked, own) {
+        (Some(column), Some(own)) if own.column == column => Some((1.0, own)),
+        (None, Some(own)) if key.sar.is_none() => least_cost_ratio(&key.costing)
+            .filter(|ratio| ratio * FACTOR_MARGIN >= OWN_METRIC_BELOW_FACTOR || view.cch.is_none())
+            .map(|ratio| (ratio, own)),
+        _ => None,
+    };
+    if let Some((ratio, own)) = quick {
+        let factor = ratio * FACTOR_MARGIN;
+        let (values, heuristic_cost_per_m) = match masked {
+            // The stored costs on fewer edges: the stored factor holds.
+            Some(column) => (
+                DerivedValues::Masked {
+                    column,
+                    blocked: PagedMask::new(view.edge_count),
+                },
+                own.heuristic_cost_per_m,
+            ),
+            None => (
+                DerivedValues::Paged(PagedValues::new(key, view.edge_count)),
+                own.heuristic_cost_per_m * factor,
+            ),
+        };
+        return DerivedColumn {
+            values,
+            heuristic_cost_per_m,
+            junction: JunctionDelay::for_profile(key.profile),
+            build_ms: started.elapsed().as_secs_f64() * 1e3,
+            marks: view
+                .piece_kinds
+                .column(own.column)
+                .map(|_| ColumnMarks::Stored(own.column)),
+            potential: Some((PotentialBase::Stored(own.column), factor)),
+        };
+    }
     let options = RouteOptions {
         costing: key.costing,
         ..RouteOptions::default()
@@ -718,27 +1020,10 @@ pub(super) fn derive_column_from(
     let values = match masked {
         // The stored column, with its destination-only edges blocked: one
         // bit per edge instead of a copy of its costs and durations.
-        Some(column) => {
-            let mut blocked = vec![0u64; edge_count.div_ceil(64)];
-            blocked
-                .par_chunks_mut(CHUNK / 64)
-                .enumerate()
-                .for_each(|(chunk, words)| {
-                    let first = chunk * CHUNK;
-                    for (offset, word) in words.iter_mut().enumerate() {
-                        let start = first + offset * 64;
-                        for edge in start..(start + 64).min(edge_count) {
-                            let tuple = view.cost_tuple(view.edge_shared_info[edge] as usize);
-                            if EdgeCostFlags(view.si_cost_flags[tuple])
-                                .has(EdgeCostFlags::DESTINATION_ONLY)
-                            {
-                                *word |= 1 << (edge - start);
-                            }
-                        }
-                    }
-                });
-            DerivedValues::Masked { column, blocked }
-        }
+        Some(column) => DerivedValues::Masked {
+            column,
+            blocked: PagedMask::new(edge_count),
+        },
         None => {
             let mut cost = vec![f32::INFINITY; edge_count];
             let mut duration = vec![f32::INFINITY; edge_count];

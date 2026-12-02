@@ -2216,6 +2216,144 @@ fn derived_default_columns_equal_stored_columns() {
     }
 }
 
+/// A column under penalty options (the avoid options, `prefer_paved`,
+/// `prefer_known_route_refs`, `allow_ford`) is not scanned: it is costed a
+/// page at a time as it is read, to the same bits as costing every edge,
+/// and its potential and straight-line factors from the costing algebra
+/// bound every edge it can use, no tighter than a scan's.
+#[test]
+fn penalty_option_columns_are_paged_and_read_as_costed_ones() {
+    let dir = tempdir().unwrap();
+    let reader = persist(&costing_grid_graph(), &dir.path().join("costing.mrt"));
+    let graph = reader.package.clone();
+    let view = graph.view();
+    let defaults = crate::RouteCostingOptions::default();
+    let option_sets = [
+        crate::RouteCostingOptions {
+            avoid_motorways: 1.0,
+            ..defaults
+        },
+        crate::RouteCostingOptions {
+            avoid_tolls: 0.5,
+            avoid_ferries: 1.0,
+            avoid_gates: 0.3,
+            avoid_tracks: 0.7,
+            avoid_paths: 0.2,
+            ..defaults
+        },
+        crate::RouteCostingOptions {
+            prefer_paved: 1.0,
+            avoid_access_restricted: 1.0,
+            ..defaults
+        },
+        crate::RouteCostingOptions {
+            prefer_known_route_refs: 0.2,
+            allow_ford: false,
+            avoid_destination_only: 0.6,
+            ..defaults
+        },
+        // 0.75: below the stored column's useful bound, so its own metric's
+        // potentials bound it, after a scan.
+        crate::RouteCostingOptions {
+            prefer_known_route_refs: 1.0,
+            ..defaults
+        },
+        // A speed option: no algebra, scanned.
+        crate::RouteCostingOptions {
+            top_speed_kph: Some(40.0),
+            ..defaults
+        },
+    ];
+    let mut paged = 0;
+    let mut seen = std::collections::HashSet::new();
+    for profile in ALL_TEST_PROFILES {
+        for (index, costing) in option_sets.iter().enumerate() {
+            for allow_destination_only in [true, false] {
+                let context = format!("{profile:?} options {index} {allow_destination_only}");
+                let columns::ColumnHandle::Derived(derived) =
+                    graph.request_column(profile, costing, allow_destination_only)
+                else {
+                    panic!("{context}: not derived");
+                };
+                let expect_paged = columns::least_cost_ratio(&costing.normalized())
+                    .is_some_and(|ratio| ratio >= 0.9)
+                    && graph.file().column_for(profile).is_some()
+                    && graph.file().column_for(profile)
+                        == graph.file().column_for(columns::bound_profile(profile));
+                assert_eq!(derived.is_paged(), expect_paged, "{context}");
+                let fresh = seen.insert((
+                    format!("{:?}", columns::canonical(profile)),
+                    index,
+                    allow_destination_only,
+                ));
+                if expect_paged && fresh {
+                    assert_eq!(derived.value_bytes(), 0, "{context}: costed before read");
+                }
+                let scanned = columns::derive_column(
+                    &view,
+                    columns::ColumnKey {
+                        profile: columns::canonical(profile),
+                        costing: costing.normalized(),
+                        allow_destination_only,
+                        sar: None,
+                    },
+                    graph.file().column_for(columns::bound_profile(profile)),
+                );
+                let handle = columns::ColumnHandle::Derived(derived.clone());
+                let scanned = columns::ColumnHandle::Derived(Arc::new(scanned));
+                let (column, scanned) = (handle.column(&view), scanned.column(&view));
+                for edge in 0..view.edge_count as u32 {
+                    assert_eq!(
+                        column.cost(edge).to_bits(),
+                        scanned.cost(edge).to_bits(),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        column.duration(edge).to_bits(),
+                        scanned.duration(edge).to_bits(),
+                        "{context}"
+                    );
+                }
+                if !expect_paged {
+                    continue;
+                }
+                paged += 1;
+                let Some((columns::PotentialBase::Stored(stored), factor)) = column.potential
+                else {
+                    panic!("{context}: no stored bound");
+                };
+                let Some((_, scanned_factor)) = scanned.potential else {
+                    panic!("{context}: the scan found no bound");
+                };
+                assert!(
+                    factor <= scanned_factor * (1.0 + 1e-6),
+                    "{context}: {factor} > {scanned_factor}"
+                );
+                for edge in 0..view.edge_count {
+                    let cost = column.cost(edge as u32);
+                    if cost.is_finite() {
+                        let base = view.edge_cost[stored * view.edge_count + edge];
+                        assert!(base.is_finite(), "{context}: opens edge {edge}");
+                        assert!(
+                            f64::from(cost) >= factor * f64::from(base),
+                            "{context}: edge {edge}"
+                        );
+                    }
+                }
+                assert!(
+                    column.heuristic_cost_per_m <= scanned.heuristic_cost_per_m,
+                    "{context}"
+                );
+                assert!(
+                    handle.piece_kinds(&view).is_some()
+                        == view.piece_kinds.column(stored).is_some()
+                );
+            }
+        }
+    }
+    assert!(paged > 10, "{paged}");
+}
+
 /// A strict column (destination-only edges unusable) under default options
 /// is its stored column with the destination-only edges masked: the same
 /// bits as costing every edge again, and the same factor and potentials.
