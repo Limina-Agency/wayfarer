@@ -317,13 +317,22 @@ pub fn check_stored_arcs(first_up: &[u64], up_head: &[u32]) -> bool {
         })
 }
 
-/// [`check_stored_arcs`]'s per-node checks over `nodes`; `first_up` must
-/// already be checked to ascend from 0 to `up_head`'s length.
+/// [`check_stored_arcs`]'s per-node checks over `nodes`. A list whose
+/// bounds in `first_up` don't ascend within `up_head` fails the check, so
+/// it never panics; a node's check reads its parent's list, which another
+/// range may hold (a per-cell check needs the cell's ancestors checked).
 pub fn check_arcs_range(first_up: &[u64], up_head: &[u32], nodes: std::ops::Range<usize>) -> bool {
-    let n = first_up.len() - 1;
-    let up = |x: usize| &up_head[first_up[x] as usize..first_up[x + 1] as usize];
+    let Some(n) = first_up.len().checked_sub(1) else {
+        return nodes.is_empty();
+    };
+    let up = |x: usize| {
+        let (start, end) = (*first_up.get(x)?, *first_up.get(x + 1)?);
+        up_head.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
+    };
     nodes.into_iter().all(|x| {
-        let heads = up(x);
+        let Some(heads) = up(x) else {
+            return false;
+        };
         let Some((&parent, rest)) = heads.split_first() else {
             return true;
         };
@@ -333,7 +342,9 @@ pub fn check_arcs_range(first_up: &[u64], up_head: &[u32], nodes: std::ops::Rang
         if heads.windows(2).any(|pair| pair[0] >= pair[1]) {
             return false;
         }
-        let inherited = up(parent as usize);
+        let Some(inherited) = up(parent as usize) else {
+            return false;
+        };
         rest.iter()
             .all(|head| inherited.binary_search(head).is_ok())
     })

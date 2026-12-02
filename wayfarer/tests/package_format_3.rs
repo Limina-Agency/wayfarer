@@ -2100,3 +2100,124 @@ fn the_cell_directory_is_checked() {
     };
     assert!(error.to_string().contains("cell directory"), "{error}");
 }
+
+/// Monaco's directory cut finer than a compile cuts it, so it has many
+/// cells: levels of at most 256 and 1,024 nodes.
+const FINE_LEVELS: [u32; 2] = [256, 1024];
+
+#[test]
+fn every_cell_passes_the_checks_open_runs_and_the_cells_cover_the_package() {
+    let package = open(&monaco().1).unwrap();
+    let lone_edges = package.view().lone_in_edge.len();
+    for directory in [
+        package.cell_directory().unwrap(),
+        package.build_cell_directory(&FINE_LEVELS).unwrap().unwrap(),
+    ] {
+        for level in 0..directory.level_count() {
+            let entries = directory.level(level);
+            let mut lone = 0;
+            for index in 0..entries.len() {
+                package.check_cell(&directory, level, index).unwrap();
+                let ranges = directory.ranges(level, index);
+                let range = |r: std::ops::Range<u64>| r.start as usize..r.end as usize;
+                lone += package
+                    .check_ranges(
+                        range(ranges.nodes),
+                        range(ranges.edges),
+                        range(ranges.shared),
+                    )
+                    .unwrap();
+            }
+            // The entries' out-edges are every edge once.
+            assert_eq!(lone, lone_edges, "level {level}");
+        }
+    }
+    let fine = package.build_cell_directory(&FINE_LEVELS).unwrap().unwrap();
+    assert!(fine.level(0).iter().filter(|entry| entry.is_cell()).count() > 4);
+    // A range past the package is refused, not a panic.
+    let c = package.counts();
+    assert!(
+        package
+            .check_ranges(0..c.node_count + 1, 0..0, 0..0)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_fault_fails_the_cell_that_holds_it_and_no_other() {
+    let package = open(&monaco().1).unwrap();
+    let directory = package.build_cell_directory(&FINE_LEVELS).unwrap().unwrap();
+    let cells = directory.level(0).len();
+    // The entry of level 0 whose ranges hold an id of `kind`.
+    let holder = |kind: &str, id: u64| {
+        (0..cells)
+            .find(|index| {
+                let ranges = directory.ranges(0, *index);
+                match kind {
+                    "node" => ranges.nodes.contains(&id),
+                    "edge" => ranges.edges.contains(&id),
+                    _ => ranges.shared.contains(&id),
+                }
+            })
+            .unwrap()
+    };
+    let view = package.view();
+    let (edge, node, shared) = (view.edge_count / 2, view.node_count / 3, 7usize);
+    // Faults in an entry's own bytes (a bad target would also fail its
+    // twin's cell, which reads it).
+    let faults: [(Section, &str, usize, Vec<u8>, &str); 5] = [
+        (
+            Section::EdgeCost,
+            "edge",
+            edge * 4,
+            (-1.0f32).to_le_bytes().to_vec(),
+            "costs",
+        ),
+        (
+            Section::EdgeHeadingStart,
+            "edge",
+            edge * 2,
+            400u16.to_le_bytes().to_vec(),
+            "headings",
+        ),
+        (Section::EdgeJunction, "edge", edge, vec![0xff], "junction"),
+        (
+            Section::SharedInfoLegalReason,
+            "shared",
+            shared,
+            vec![0xff],
+            "legal reasons",
+        ),
+        (
+            Section::NodeSourceIdHigh,
+            "node",
+            node * 2,
+            NO_SOURCE_NODE_HIGH.to_le_bytes().to_vec(),
+            "source ids",
+        ),
+    ];
+    for (section, kind, at, value, message) in faults {
+        let mut raw = format_3();
+        let position = raw.position(section.id()).unwrap();
+        raw.sections[position].bytes[at..at + value.len()].copy_from_slice(&value);
+        let bytes = raw.encode();
+        // `open` refuses it.
+        assert!(open(&bytes).is_err(), "{section:?}");
+        let broken = PackageFile::from_bytes_unvalidated(&bytes).unwrap();
+        let id = match kind {
+            "node" => node,
+            "edge" => edge,
+            _ => shared,
+        } as u64;
+        let bad = holder(kind, id);
+        for index in 0..cells {
+            let checked = broken.check_cell(&directory, 0, index);
+            if index == bad {
+                let error = checked.unwrap_err().to_string();
+                assert!(error.contains(message), "{section:?}: {error}");
+            } else {
+                checked.unwrap_or_else(|error| panic!("{section:?}, cell {index}: {error}"));
+            }
+        }
+    }
+}
