@@ -201,7 +201,8 @@
     "sarCapability.legalAccessMinFactor",
     "sarCapability.unavailable",
     "sarCapability.vehicleOnPathsMinFactor",
-    "sarCapability.wrongWayMinFactor"
+    "sarCapability.wrongWayMinFactor",
+    "validation"
   ],
   "route": [
     "alternatives",
@@ -899,7 +900,8 @@
     "sections",
     "sections[].blake3",
     "sections[].byteLen",
-    "sections[].name"
+    "sections[].name",
+    "trustToken"
   ],
   "versions": [
     "abi",

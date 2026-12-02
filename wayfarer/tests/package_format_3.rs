@@ -9,7 +9,8 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use wayfarer::{
-    GeoPoint, MobilityProfile, RouteMatrixRequest, RouteRequest, RoutingEngine, RoutingPackage,
+    GeoPoint, MobilityProfile, RouteMatrixRequest, RoutePackageMemoryProfile, RouteRequest,
+    RoutingEngine, RoutingPackage,
 };
 use wayfarer_compiler::{CancelToken, CompileRequest, StoredPotentials, compile};
 use wayfarer_package::cch_order::{CELL_TREE_ENTRY_BYTES, CellTreeEntry, NO_PARENT};
@@ -19,9 +20,9 @@ use wayfarer_package::cell_directory::{
 use wayfarer_package::format::{
     HEADER_V3_LAYOUT_FLAGS, LAYOUT_NODES_BY_RANK, LEG_ATTRS_REVISION, NO_SLOT_COLUMN,
     NO_SOURCE_NODE_HIGH, NODE_OWNER_SECTION_ID, PARAM_MUST_UNDERSTAND, PROFILE_SLOT_BYTES,
-    PackageFile, PackageFormat, PackageParams, ProfileSlot, REGION_HAS_NODE_OWNER,
-    REGION_INFO_BYTES, RegionInfo, RoutingPackageError, SECTION_IDENTITY, SECTION_REQUIRED,
-    Section, param_key, profile_code,
+    PackageFile, PackageFormat, PackageParams, PackageValidation, ProfileSlot,
+    REGION_HAS_NODE_OWNER, REGION_INFO_BYTES, RegionInfo, RoutingPackageError, SECTION_IDENTITY,
+    SECTION_REQUIRED, Section, ValidationMode, param_key, profile_code,
 };
 use wayfarer_package::raw::{RawPackage, RawSection, resign};
 
@@ -2220,4 +2221,96 @@ fn a_fault_fails_the_cell_that_holds_it_and_no_other() {
             }
         }
     }
+}
+
+/// Where `section`'s bytes start in `bytes`, an encoding of `raw`.
+fn section_offset(raw: &RawPackage, bytes: &[u8], section: Section) -> usize {
+    let wanted = &raw.sections[raw.position(section.id()).unwrap()].bytes;
+    (0..bytes.len() - wanted.len())
+        .step_by(64)
+        .find(|at| &bytes[*at..*at + wanted.len()] == wanted.as_slice())
+        .unwrap()
+}
+
+#[test]
+fn a_verified_package_opens_trusted_until_it_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("routing.mrt");
+    let bytes = &monaco().1;
+    std::fs::write(&path, bytes).unwrap();
+    let verified = PackageFile::verify(&path).unwrap();
+    let token = verified.trust_token.clone().unwrap();
+    let trusted = PackageValidation::Trusted(token.clone());
+    {
+        let package = PackageFile::open_with(&path, &trusted).unwrap();
+        assert_eq!(package.validation(), ValidationMode::Trusted);
+        assert_eq!(package.content_hash(), verified.content_hash);
+        assert_eq!(
+            PackageFile::open(&path).unwrap().validation(),
+            ValidationMode::Full
+        );
+        // Another file's hash, length, time or build: every check.
+        let mut parts = token.split(':').map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(parts.len(), 5);
+        for (part, value) in [
+            (1, "0".repeat(64)),
+            (2, "1".into()),
+            (3, "7".into()),
+            (4, "0.0.0".into()),
+        ] {
+            let saved = std::mem::replace(&mut parts[part], value);
+            let other = PackageValidation::Trusted(parts.join(":"));
+            let package = PackageFile::open_with(&path, &other).unwrap();
+            assert_eq!(package.validation(), ValidationMode::Full, "part {part}");
+            parts[part] = saved;
+        }
+        for other in [
+            PackageValidation::Full,
+            PackageValidation::Trusted(String::new()),
+        ] {
+            let package = PackageFile::open_with(&path, &other).unwrap();
+            assert_eq!(package.validation(), ValidationMode::Full);
+        }
+        // The engine routes on a trusted open as on a full one.
+        let opened = |validation: &PackageValidation| {
+            let package =
+                RoutingPackage::open_with(&path, RoutePackageMemoryProfile::Desktop, validation)
+                    .unwrap();
+            RoutingEngine::from_package(Arc::new(package))
+        };
+        let (full, fast) = (opened(&PackageValidation::Full), opened(&trusted));
+        assert_eq!(fast.package().validation(), ValidationMode::Trusted);
+        let points = points();
+        for to in &points[1..] {
+            let request = RouteRequest::new(points[0], *to, MobilityProfile::Wheeled);
+            let route = |engine: &RoutingEngine| {
+                let mut value =
+                    serde_json::to_value(engine.route(request.clone()).unwrap()).unwrap();
+                zero_timings(&mut value);
+                value
+            };
+            assert_eq!(route(&full), route(&fast));
+        }
+    }
+    // A byte changed in place after the verify, header and table kept: the
+    // modification time moves, the token no longer matches, and the full
+    // checks refuse the heading.
+    let raw = format_3();
+    let mut changed = bytes.clone();
+    let at = section_offset(&raw, bytes, Section::EdgeHeadingStart);
+    changed[at..at + 2].copy_from_slice(&400u16.to_le_bytes());
+    std::fs::write(&path, &changed).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let error = PackageFile::open_with(&path, &trusted).unwrap_err();
+    assert!(error.to_string().contains("headings"), "{error}");
+    // Put back, the bytes are the verified ones but the time isn't.
+    std::fs::write(&path, bytes).unwrap();
+    let package = PackageFile::open_with(&path, &trusted).unwrap();
+    assert_eq!(package.validation(), ValidationMode::Full);
 }

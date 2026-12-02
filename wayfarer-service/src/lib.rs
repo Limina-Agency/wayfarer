@@ -51,8 +51,8 @@ use wayfarer::PackageQualityStatus;
 use wayfarer::internals::Correlator;
 use wayfarer::{
     CancelToken, CorrelationPolicy, GeoPoint, LegRequest, LegResult, MobilityProfile,
-    RouteEndpointOptions, RouteFailure, RoutePackageMemoryProfile, RoutingEngine, RoutingPackage,
-    RoutingPackageError, RoutingPackageVerification,
+    PackageValidation, RouteEndpointOptions, RouteFailure, RoutePackageMemoryProfile,
+    RoutingEngine, RoutingPackage, RoutingPackageError, RoutingPackageVerification,
 };
 
 pub mod geojson;
@@ -334,6 +334,9 @@ pub struct RoutingService {
     cache: Mutex<SourceCache<RoutingSourceId, Arc<CachedSource>>>,
     admissions: Mutex<HashMap<RoutingSourceId, Weak<Mutex<()>>>>,
     handles: Mutex<HashMap<RoutingSourceId, Vec<Weak<CachedSource>>>>,
+    /// The trust token of each archive [`Self::verify_source`] verified, by
+    /// path: opening it again skips the checks the verify ran.
+    trust_tokens: Mutex<HashMap<PathBuf, String>>,
 }
 
 impl Default for RoutingService {
@@ -354,19 +357,30 @@ impl RoutingService {
             cache: Mutex::new(SourceCache::new(capacity)),
             admissions: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
+            trust_tokens: Mutex::new(HashMap::new()),
         }
     }
 
     /// Checks a source's package file end to end (every section against its
     /// checksum, padding, length and structure): the install-time check for a
     /// package that came over a network. It reads the whole file once and
-    /// does not touch the cache.
+    /// does not touch the cache. A later open of the same, unchanged file
+    /// trusts the verify: it reads the header, section table and cell
+    /// directory instead of checking every section again
+    /// ([`wayfarer::PackageValidation::Trusted`]).
     pub fn verify_source(
         &self,
         source: &RoutingSource,
     ) -> Result<RoutingPackageVerification, RoutingServiceError> {
-        RoutingPackage::verify(source.archive_path())
-            .map_err(|error| RoutingServiceError::PackageVerificationFailed(error.to_string()))
+        let path = source.archive_path();
+        let verified = RoutingPackage::verify(path);
+        if let Ok(mut tokens) = self.trust_tokens.lock() {
+            match verified.as_ref().ok().and_then(|v| v.trust_token.clone()) {
+                Some(token) => tokens.insert(path.to_path_buf(), token),
+                None => tokens.remove(path),
+            };
+        }
+        verified.map_err(|error| RoutingServiceError::PackageVerificationFailed(error.to_string()))
     }
 
     /// Opens and validates a source, retaining a bounded archive handle on
@@ -559,9 +573,18 @@ impl RoutingService {
         }
 
         // Opening checks the header, the root checksum and every section's
-        // structure, never hashing the whole file (see `verify_source`).
-        let package = RoutingPackage::open_with_profile(source.archive_path(), self.memory_profile)
-            .map_err(|error| Box::new(readiness_from_package_error(source, error)))?;
+        // structure, never hashing the whole file (see `verify_source`), or
+        // on a file `verify_source` verified and that hasn't changed since,
+        // the header, table and cell directory.
+        let validation = self
+            .trust_tokens
+            .lock()
+            .ok()
+            .and_then(|tokens| tokens.get(source.archive_path()).cloned())
+            .map_or(PackageValidation::Full, PackageValidation::Trusted);
+        let package =
+            RoutingPackage::open_with(source.archive_path(), self.memory_profile, &validation)
+                .map_err(|error| Box::new(readiness_from_package_error(source, error)))?;
         let package = Arc::new(package);
         let metadata = package.metadata();
         let quality = source_quality(metadata.quality.status);
@@ -1474,6 +1497,16 @@ mod tests {
             Some(verified.dataset_hash.as_str())
         );
         assert_eq!(readiness.tile_count, 0);
+        // The verified file opens trusted; a service that didn't verify it
+        // opens it with every check.
+        let validation = |service: &RoutingService| {
+            service
+                .execute(&route, |_, package, _| package.validation())
+                .unwrap()
+        };
+        assert_eq!(validation(&service), wayfarer::ValidationMode::Trusted);
+        let other = RoutingService::new(1, RoutePackageMemoryProfile::Mobile);
+        assert_eq!(validation(&other), wayfarer::ValidationMode::Full);
 
         // A corrupted byte past the header fails verification only.
         let mut bytes = std::fs::read(&path).unwrap();

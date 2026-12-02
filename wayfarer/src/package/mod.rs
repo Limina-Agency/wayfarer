@@ -57,8 +57,9 @@ pub(crate) use wayfarer_package::format::*;
 /// u16 mask.
 const AUTOMATA_SLOTS: usize = 16;
 pub use wayfarer_package::format::{
-    PackageCounts, PackageQuality, PackageQualityStatus, ROUTING_PACKAGE_FORMAT_VERSION,
-    RoutingPackageError, RoutingPackageMetadata, RoutingPackageSection, RoutingPackageVerification,
+    PackageCounts, PackageQuality, PackageQualityStatus, PackageValidation,
+    ROUTING_PACKAGE_FORMAT_VERSION, RoutingPackageError, RoutingPackageMetadata,
+    RoutingPackageSection, RoutingPackageVerification, ValidationMode,
 };
 
 /// How much memory a package keeps for queries. Desktop keeps a search state
@@ -271,6 +272,23 @@ impl RoutingPackage {
         memory: RoutePackageMemoryProfile,
     ) -> Result<Self, RoutingPackageError> {
         Self::with_runtime(PackageFile::open(path)?, memory)
+    }
+
+    /// Opens a package with the checks `validation` names: a trust token
+    /// from [`Self::verify`] of the same file skips the checks the verify
+    /// ran (see [`PackageFile::open_with`]); [`Self::validation`] says
+    /// which checks ran.
+    pub fn open_with(
+        path: &Path,
+        memory: RoutePackageMemoryProfile,
+        validation: &PackageValidation,
+    ) -> Result<Self, RoutingPackageError> {
+        Self::with_runtime(PackageFile::open_with(path, validation)?, memory)
+    }
+
+    /// The checks the open ran: every check, or a trusted open's.
+    pub fn validation(&self) -> ValidationMode {
+        self.file.validation()
     }
 
     /// Opens a package held in memory (desktop memory profile).

@@ -1395,6 +1395,8 @@ pub struct PackageFile {
     /// The nodes with an OSM id, sorted by it (then by node), built on first
     /// use (see [`Sections::nodes_with_osm_id`]).
     pub(crate) osm_node_lookup: OnceLock<Vec<u32>>,
+    /// Which checks the open ran.
+    pub(crate) validation: ValidationMode,
 }
 
 impl std::fmt::Debug for PackageFile {
@@ -2061,6 +2063,68 @@ pub struct RoutingPackageVerification {
     pub byte_len: u64,
     /// In file order.
     pub sections: Vec<RoutingPackageSection>,
+    /// The token that lets [`PackageFile::open_with`] skip the checks this
+    /// verify ran, until the file changes ([`PackageValidation::Trusted`]).
+    /// `None` when the file changed during the verify or its modification
+    /// time can't be read.
+    pub trust_token: Option<String>,
+}
+
+/// The checks an open runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PackageValidation {
+    /// Every check of [`PackageFile::open`].
+    #[default]
+    Full,
+    /// A [`RoutingPackageVerification::trust_token`] of the file: when it
+    /// matches the file (its root checksum, length and modification time)
+    /// and this build's version, the open checks the header, the section
+    /// table, the cell tree, the cell directory and the cells of the
+    /// coarsest level's top runs, and nothing else; `verify` checked the
+    /// rest. Any other token opens with every check.
+    Trusted(String),
+}
+
+/// The checks an open ran ([`PackageFile::validation`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ValidationMode {
+    /// Every check of [`PackageFile::open`].
+    #[default]
+    Full,
+    /// The checks of [`PackageValidation::Trusted`], on a token that matched.
+    Trusted,
+}
+
+/// What a trust token binds: the root checksum (`content_hash`), the file's
+/// length and modification time (`stamp`), and the version of the build
+/// whose checks passed. `None` without a modification time.
+fn trust_token(content_hash: &str, stamp: &std::fs::Metadata) -> Option<String> {
+    let modified = stamp
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!(
+        "wft1:{content_hash}:{}:{modified}:{}",
+        stamp.len(),
+        env!("CARGO_PKG_VERSION")
+    ))
+}
+
+/// Maps the package file at `path`, with its metadata as the open handle
+/// sees it.
+fn map_package(path: &Path) -> Result<(Mmap, std::fs::Metadata), RoutingPackageError> {
+    let file = File::open(path)?;
+    let stamp = file.metadata()?;
+    // SAFETY: packages are written atomically (temp file + rename, see
+    // `move_into_place`) and never modified in place; the mapping is
+    // validated before any use. `File::open` shares delete access on
+    // Windows, which lets a newer package be moved into place while this
+    // one stays mapped.
+    let map = unsafe { Mmap::map(&file)? };
+    Ok((map, stamp))
 }
 
 impl PackageFile {
@@ -2075,14 +2139,65 @@ impl PackageFile {
     /// are not hashed (see [`Self::verify`]). An older package format is
     /// `Outdated`.
     pub fn open(path: &Path) -> Result<Self, RoutingPackageError> {
-        let file = File::open(path)?;
-        // SAFETY: packages are written atomically (temp file + rename, see
-        // `move_into_place`) and never modified in place; the mapping is
-        // validated before any use. `File::open` shares delete access on
-        // Windows, which lets a newer package be moved into place while this
-        // one stays mapped.
-        let map = unsafe { Mmap::map(&file)? };
-        Self::from_storage(Storage::Mapped(map), true)
+        Self::from_storage(Storage::Mapped(map_package(path)?.0), true)
+    }
+
+    /// Opens a package with the checks `validation` names. A trust token
+    /// that doesn't match the file (it changed since the verify, or another
+    /// build verified it) opens with every check, as [`Self::open`];
+    /// [`Self::validation`] says which ran. On a token that matches, the
+    /// open reads the header, the section table, the cell tree and
+    /// directory and the top cells: O(cells), not O(file).
+    pub fn open_with(
+        path: &Path,
+        validation: &PackageValidation,
+    ) -> Result<Self, RoutingPackageError> {
+        let PackageValidation::Trusted(token) = validation else {
+            return Self::open(path);
+        };
+        let (map, stamp) = map_package(path)?;
+        let mut graph = Self::from_storage(Storage::Mapped(map), false)?;
+        if trust_token(&graph.content_hash, &stamp).as_deref() == Some(token.as_str())
+            && graph.check_trusted().is_ok()
+        {
+            graph.validation = ValidationMode::Trusted;
+            return Ok(graph);
+        }
+        graph.validate()?;
+        graph.validate_request_sections()?;
+        Ok(graph)
+    }
+
+    /// The checks the open ran.
+    pub fn validation(&self) -> ValidationMode {
+        self.validation
+    }
+
+    /// What a trusted open checks besides the header and table, which
+    /// parsing them checks: the cell tree, the cell directory's structure
+    /// and the cells of the coarsest level's top runs (the separators no
+    /// cell holds, which a route's search reaches first).
+    fn check_trusted(&self) -> Result<(), RoutingPackageError> {
+        if self.layout.nodes_by_rank
+            && !crate::cch_order::is_cell_tree(&self.cell_tree(), self.counts.node_count)
+        {
+            return Err(RoutingPackageError::Invalid(
+                "the cell tree is invalid".into(),
+            ));
+        }
+        self.check_cell_directory()?;
+        let Some(directory) = self.cell_directory() else {
+            return Ok(());
+        };
+        let Some(top) = directory.level_count().checked_sub(1) else {
+            return Ok(());
+        };
+        for (index, entry) in directory.level(top).iter().enumerate() {
+            if !entry.is_cell() {
+                self.check_cell(&directory, top, index)?;
+            }
+        }
+        Ok(())
     }
 
     /// Opens a package held in memory.
@@ -2120,7 +2235,8 @@ impl PackageFile {
     pub fn verify(path: &Path) -> Result<RoutingPackageVerification, RoutingPackageError> {
         use std::io::{Seek, SeekFrom};
         let mut file = File::open(path)?;
-        let byte_len = file.metadata()?.len();
+        let stamp = file.metadata()?;
+        let byte_len = stamp.len();
         let file_len = usize::try_from(byte_len)
             .map_err(|_| RoutingPackageError::Invalid("file exceeds the address space".into()))?;
         let mut prefix = vec![0u8; HEADER_FIXED_BYTES.min(file_len)];
@@ -2189,11 +2305,18 @@ impl PackageFile {
         let graph = Self::open(path)?;
         graph.check_stored_potentials_exact()?;
         graph.check_cell_directory_exact()?;
+        // The file `open` mapped is the one hashed if the path still names a
+        // file of the same length and modification time.
+        let unchanged = std::fs::metadata(path).is_ok_and(|now| {
+            now.len() == stamp.len() && now.modified().ok() == stamp.modified().ok()
+        });
+        let trust_token = trust_token(&graph.content_hash, &stamp).filter(|_| unchanged);
         Ok(RoutingPackageVerification {
             dataset_hash: graph.dataset_hash,
             content_hash: graph.content_hash,
             byte_len,
             sections,
+            trust_token,
         })
     }
 
@@ -2374,6 +2497,7 @@ impl PackageFile {
             edge_id_lookup: OnceLock::new(),
             region,
             osm_node_lookup: OnceLock::new(),
+            validation: ValidationMode::Full,
         };
         if validate {
             graph.validate()?;

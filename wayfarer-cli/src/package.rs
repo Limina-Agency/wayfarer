@@ -118,6 +118,7 @@ pub(crate) fn verify(args: VerifyArgs) -> Result<(), Failure> {
         "datasetHash": verification.dataset_hash,
         "contentHash": verification.content_hash,
         "byteLen": verification.byte_len,
+        "trustToken": verification.trust_token,
         "sections": verification.sections.iter().map(|section| json!({
             "name": section.name,
             "id": section.id,
