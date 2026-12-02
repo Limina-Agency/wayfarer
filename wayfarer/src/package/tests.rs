@@ -1414,6 +1414,67 @@ fn destination_only_pockets_match_the_reference() {
     }
 }
 
+/// Pockets found by walks are the components a union-find over every
+/// destination-only edge gives, each named by its least edge.
+#[test]
+fn walked_pockets_are_the_destination_only_components() {
+    use wayfarer_costing::EdgeCostFlags;
+    let dir = tempdir().unwrap();
+    let reader = persist(&grid_with_private_block(), &dir.path().join("grid.mrt"));
+    let package = reader.package.clone();
+    let view = package.view();
+    let mut walked_any = false;
+    for profile in ALL_TEST_PROFILES {
+        let bit = view.profile_bit(profile);
+        let holds = |edge: u32| {
+            let tuple = view.cost_tuple(view.edge_shared_info[edge as usize] as usize);
+            view.edge_access.profiles(edge as usize) & bit != 0
+                && EdgeCostFlags(view.si_cost_flags[tuple]).has(EdgeCostFlags::DESTINATION_ONLY)
+        };
+        let mut parent = (0..view.node_count as u32).collect::<Vec<_>>();
+        fn find(parent: &mut [u32], mut node: u32) -> u32 {
+            while parent[node as usize] != node {
+                node = parent[node as usize];
+            }
+            node
+        }
+        let held = (0..view.edge_count as u32)
+            .filter(|edge| holds(*edge))
+            .collect::<Vec<_>>();
+        for edge in &held {
+            let a = find(&mut parent, view.edge_source(*edge as usize));
+            let b = find(&mut parent, view.edge_target[*edge as usize]);
+            parent[a.max(b) as usize] = a.min(b);
+        }
+        let mut components = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+        for edge in &held {
+            let root = find(&mut parent, view.edge_source(*edge as usize));
+            components.entry(root).or_default().push(*edge);
+        }
+        let pockets = package.destination_pockets(profile);
+        assert!(!pockets.is_empty(), "{profile:?}");
+        for edge in 0..view.edge_count as u32 {
+            assert_eq!(
+                pockets.pocket_of(&view, edge).is_some(),
+                holds(edge),
+                "{profile:?} {edge}"
+            );
+        }
+        for members in components.values() {
+            for edge in members {
+                assert_eq!(
+                    pockets.pocket_of(&view, *edge),
+                    Some(members[0]),
+                    "{profile:?}"
+                );
+            }
+            assert_eq!(&*pockets.pocket_edges(members[0]), members.as_slice());
+            walked_any = true;
+        }
+    }
+    assert!(walked_any);
+}
+
 /// The grid with its 2x2 north-west corner ringed by destination-only ways:
 /// a drive between the corner and the rest needs the relaxed pass.
 fn grid_with_private_ring() -> RoadGraph {

@@ -1003,7 +1003,7 @@ impl RoutingEngine {
             let mut own = candidates
                 .iter()
                 .filter_map(|candidate| resolve_location(view, candidate))
-                .filter_map(|edge| pockets.pocket_of(edge))
+                .filter_map(|edge| pockets.pocket_of(&view, edge))
                 .collect::<Vec<_>>();
             own.sort_unstable();
             own.dedup();
@@ -1014,7 +1014,7 @@ impl RoutingEngine {
         // The pockets the strict pass unblocked, by edge id.
         let mut unblocked = FxHashMap::default();
         for pocket in source_pockets.iter().chain(&target_pockets).flatten() {
-            for edge in pockets.pocket_edges(*pocket) {
+            for edge in pockets.pocket_edges(*pocket).iter() {
                 unblocked.insert(view.edge_id(*edge as usize), *pocket);
             }
         }
@@ -1048,11 +1048,8 @@ impl RoutingEngine {
         }
         let mut counts = (0, 0, 0);
         for (key, retry) in groups {
-            // One edge of each pocket names it.
-            let endpoints = key
-                .iter()
-                .filter_map(|pocket| pockets.pocket_edges(*pocket).first().copied())
-                .collect::<Vec<_>>();
+            // A pocket is named by its least edge, which lies in it.
+            let endpoints = key.clone();
             let mut confined = matrix_cell_grid(source_candidates.len(), target_count);
             let (expansions, visited, settled) = self.matrix_cells(
                 request,
