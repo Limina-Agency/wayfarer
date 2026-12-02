@@ -452,6 +452,11 @@ pub struct RouteShapeDynamicOverlay {
 pub struct RouteEdgeAttribution {
     pub edge_id: u64,
     pub shared_edge_info_id: u64,
+    /// The OpenStreetMap way the edge lies on, where the package records one (none where
+    /// the compiler joined ways into one edge): what a map names the road by, so a route
+    /// can be drawn on that road's own surface or deck rather than found by position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub osm_way_id: Option<i64>,
     pub road_type: RoadType,
     pub name: Option<String>,
     pub ref_name: Option<String>,
