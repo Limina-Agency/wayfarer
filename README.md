@@ -16,10 +16,10 @@ connectivity, on roads that change by the hour.
   The compiler is a library: it runs inside your app's process (from Rust, or
   `wayfarer_compile_*` in the C library), with progress, cancellation, a
   thread budget and a low-memory profile. A region the size of Małopolskie
-  (194 MiB extract) compiles in about 18 s with a memory peak of about
+  (194 MiB extract) compiles in about 19 s with a memory peak of about
   0.5 GiB on a 4-core cloud machine (0.2 took about 17 s and 1.2 GiB on an
-  8-core laptop), and a country the size of Poland in about 4 minutes with
-  4.5 GiB (see Limits).
+  8-core laptop), and a country the size of Poland in about 4.5 minutes
+  with 4.7 GiB (see Limits).
 - **Everything in-process.** No routing server, no sidecar, no tile folder:
   one file, memory-mapped, and one library call per request. The same
   package works on every platform: packages are byte-identical wherever and
@@ -32,8 +32,12 @@ connectivity, on roads that change by the hour.
   walks p95 21–22 ms and two alternatives p95 37–40 ms (0.2.0 on the same
   machine: 8–11, 23–29 and 79–87 ms), and a 100×100 vehicle matrix took
   2.2 s on an 8-core laptop with 0.2 (`benchmarks/gates`). Searches are
-  bounded by CCH potentials built from a node order stored in the package. Packages are compact: Małopolskie's is
-  176 MiB, 0.79× Valhalla's tiles for the same region.
+  bounded by CCH potentials, and the package stores their topology and the
+  drive metric, so the first drive reads them in place instead of building
+  them: a cold first request on Małopolskie takes 62–73 ms (255–265 ms in
+  0.7.0). Packages are compact: Małopolskie's is 220 MiB with the stored
+  potentials and 170 MiB without them, against 224 MiB of Valhalla tiles
+  for the same region.
 - **Change the roads per request.** Closures, blocked bridges, slow-go
   stretches, newly opened tracks and ad-hoc connectors are overlays on a
   request, not a recompile. Overlay sets bind to a package by its hash, so a
@@ -43,7 +47,10 @@ connectivity, on roads that change by the hour.
   and path-width limits at a stated cost, reach the last stretch off the
   network, and get every relaxed stretch reported. Emergency vehicles may cross private and
   destination-only roads; every route reports where its legal access is
-  qualified.
+  qualified. From Rust, the optional `terrain` feature prices a start or
+  end on open ground by a least-cost search over a terrain surface the app
+  compiles (`wayfarer::portals`, experimental), instead of a straight line
+  to the road.
 
 Route quality is checked against Valhalla on the same extract
 (`benchmarks/valhalla/README.md`): median length and time within 1%, path
@@ -56,17 +63,27 @@ overlap 0.97.
 
   | Extract | Nodes, edges | Package | Compile | Peak memory |
   |---|---|---|---|---|
-  | Małopolskie (194 MiB) | 1.07 M, 2.57 M | 176 MiB | about 18 s | 0.5 GiB |
-  | Poland (2.3 GiB) | 10.6 M, 27.3 M | 1.84 GiB | about 4 min | 4.5 GiB |
-  | Germany (5.5 GiB) | 23.6 M, 60.4 M | 4.26 GiB | about 11 min | 10.2 GiB |
+  | Małopolskie (194 MiB) | 1.07 M, 2.57 M | 220 MiB | about 19 s | 0.5 GiB |
+  | Poland (2.3 GiB) | 10.6 M, 27.3 M | 2.36 GiB | about 4.5 min | 4.7 GiB |
+  | Germany (5.5 GiB) | 23.6 M, 60.5 M | 5.49 GiB | about 12 min | 11.7 GiB |
 
-  Packages and compile memory grow with the road network, so a compile of
-  Germany needs about 11 GiB free; larger extracts (Europe) are untested
-  and need more than 16 GB. A country package opens in one or two seconds,
-  but its first route customizes the CCH potentials: about 6–7 s and
-  1.5 GiB of heap on Poland, and 30 s and 4.2 GiB on Germany as 0.3.0
-  measured it (`prepare_potentials` does it ahead of time). Routes after that take milliseconds (an 890 km drive
-  across either country: 14–17 ms).
+  Packages include the stored CCH topology and drive metric (the default;
+  with `--stored-potentials none` they are 170 MiB, 1.74 GiB and
+  4.05 GiB). Packages and compile memory grow with the road network, so a
+  compile of Germany needs about 12 GiB free; larger extracts (Europe) are
+  untested and need more than 16 GB. A country package opens in under a
+  second with a warm page cache (1.5 s cold on Poland). Its first drive
+  reads the stored potentials in place: about 0.5 s and 46 MiB of heap kept
+  on Poland (5 s and 1.5 GiB in 0.7.0), and about 2 s and 87 MiB on
+  Germany. A cost column without a stored metric is customized on its
+  first route: the first walk takes about 2.5 s and 0.9 GiB of heap on
+  Poland (0.37 GiB kept on the Mobile profile) and about 8 s and 2.1 GiB on
+  Germany. Store that column too (`--stored-potentials wheeled,on_foot`),
+  or customize it ahead of time with `prepare_potentials`. `Tracked`,
+  `Emergency` and SAR routes customize their own metric on first use in
+  the same way. Warm drives take tens of milliseconds: 31–34 ms for
+  340–460 km across Poland, 64 ms for 570 km across Germany
+  (`wayfarer/examples/open_memory.rs` measures open and first routes).
 - **No elevation.** Costs and durations ignore climbs: there is no elevation
   model, and OSM `incline` tags are stored but not costed. A host that cares
   can add cost overlays.
@@ -94,8 +111,9 @@ overlap 0.97.
 | `wayfarer-sar` | Search and rescue planning over the engine: reach prediction (probability of area), likely routes, team assignment and track coverage |
 | `wayfarer-ffi` | The C ABI (`include/wayfarer.h`): JSON requests and results |
 | `wayfarer-compiler` | The compiler library: `compile` a `CompileRequest`, with progress and cancellation, or poll a `CompileJob` |
-| `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `isochrone`, `match`, `snap` |
+| `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `isochrone`, `match`, `snap`, `pace`, `sar`, `terrain` |
 | `wayfarer-road-graph`, `wayfarer-line-network` | The compiler's road graph and line network |
+| `wayfarer-terrain`, `wayfarer-layer`, `wayfarer-terrain-compiler` | Experimental off-road terrain: terrain files and layers on a global lattice, fused into an incident surface for least-cost search, and the compiler of terrain files from elevation and land-cover tiles (`wayfarer terrain compile`) |
 
 The compiler reads PBF through [`osm-pbf-ingest`](https://github.com/Limina-Agency/osm-pbf-ingest),
 published from its own repository.
@@ -108,6 +126,14 @@ curl -LO https://download.geofabrik.de/europe/monaco-latest.osm.pbf
 target/release/wayfarer compile monaco-latest.osm.pbf -o routing.mrt --country MC
 target/release/wayfarer info routing.mrt
 ```
+
+By default a package stores the CCH topology and the `wheeled` metric, so
+the first drive doesn't build them. `--stored-potentials` picks what is
+stored: `none`, or a comma-separated set of `topology`, `all` and profile
+names (`wheeled,on_foot`; each comes with the topology). On Poland the
+topology adds about 263 MiB and each metric about 365 MiB. A profile
+without a stored metric customizes one on its first route. `verify`
+rebuilds the stored topology and metrics and compares them bit for bit.
 
 `compile` prints progress on stderr and the result (size, dataset hash,
 versions, counts) as JSON on stdout; `--low-memory` trades speed for memory
@@ -160,11 +186,15 @@ which strings and handles the caller frees.
 
 - **Package format.** An engine opens formats
   `MIN_READ_FORMAT_VERSION..=ROUTING_PACKAGE_FORMAT_VERSION` (2..=3 since
-  0.5, which writes format 3; 0.2.0 dropped format 1, so recompile older
+  0.6, which writes format 3; 0.2.0 dropped format 1, so recompile older
   packages). Engines before 0.6 don't open format 3. A layout change bumps
   the format and keeps reading the previous one for at least a release;
   every readable format has a frozen package under
-  `fixtures/routing/format-<N>/` that the tests open and route.
+  `fixtures/routing/format-<N>/` that the tests open and route. New
+  optional sections don't bump it: an engine skips optional sections it
+  doesn't know, so a 0.7.0 engine opens a package with stored potentials
+  and builds the potentials itself, as before. Adding them changes the
+  package's content hash but not its dataset hash.
 - **Costing model.** A package records the costing model its costs were baked
   with (`COSTING_MODEL_VERSION`). An engine opens packages of its own model and
   of older ones; an older model's package is re-costed from its stored costing
