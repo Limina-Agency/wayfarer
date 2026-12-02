@@ -1,8 +1,10 @@
 //! The routing package format: header, section table, sections, the
 //! section view queries read, the shape codec and the writer.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -380,11 +382,16 @@ pub enum Section {
     /// the entry's `param` sets, in column order; per column the weights
     /// lower → higher rank of every arc, then higher → lower (f32).
     CchMetric,
+    /// Format 3 (id 321), optional: the package's cells at two levels
+    /// ([`crate::cell_directory`]), one 64-byte
+    /// [`crate::cell_directory::CellEntry`] each. Derived data: neither
+    /// REQUIRED nor IDENTITY. Needs nodes numbered by rank.
+    CellDirectory,
 }
 
 /// Every section this build knows, of any format; the internal index of
 /// [`Section`] (not its format-3 id, see [`Section::id`]).
-pub const SECTION_COUNT: usize = Section::CchMetric as usize + 1;
+pub const SECTION_COUNT: usize = Section::CellDirectory as usize + 1;
 /// The sections a format-2 table lists, in slot order: `Metadata` to
 /// `CchRank`.
 pub const FORMAT2_SECTION_COUNT: usize = Section::CchRank as usize + 1;
@@ -505,6 +512,7 @@ pub const SECTIONS: [Section; SECTION_COUNT] = [
     Section::CchFirstUp,
     Section::CchUpHead,
     Section::CchMetric,
+    Section::CellDirectory,
 ];
 
 /// Whether a section is in format-3 packages.
@@ -553,6 +561,7 @@ impl Section {
             Self::CchFirstUp => 322,
             Self::CchUpHead => 323,
             Self::CchMetric => 324,
+            Self::CellDirectory => 321,
             other => other as u32,
         }
     }
@@ -580,6 +589,7 @@ impl Section {
             322 => Some(Self::CchFirstUp),
             323 => Some(Self::CchUpHead),
             324 => Some(Self::CchMetric),
+            321 => Some(Self::CellDirectory),
             id if (id as usize) < FORMAT2_SECTION_COUNT => Self::from_index(id as usize),
             _ => None,
         }
@@ -631,7 +641,9 @@ impl Section {
             | Self::GridCellStart
             | Self::SharedInfoCostTuple => Presence::Retired,
             Self::NodeLatE7 | Self::NodeLngE7 | Self::CchCellTree => Presence::Conditional,
-            Self::CchFirstUp | Self::CchUpHead | Self::CchMetric => Presence::Optional,
+            Self::CchFirstUp | Self::CchUpHead | Self::CchMetric | Self::CellDirectory => {
+                Presence::Optional
+            }
             _ => Presence::Mandatory,
         }
     }
@@ -655,7 +667,11 @@ impl Section {
     pub fn format_3_flags(self) -> u32 {
         match self {
             Self::Metadata => SECTION_REQUIRED,
-            Self::CchCellTree | Self::CchFirstUp | Self::CchUpHead | Self::CchMetric => 0,
+            Self::CchCellTree
+            | Self::CchFirstUp
+            | Self::CchUpHead
+            | Self::CchMetric
+            | Self::CellDirectory => 0,
             _ => SECTION_REQUIRED | SECTION_IDENTITY,
         }
     }
@@ -826,6 +842,7 @@ pub const SECTION_ELEMENT_BYTES: [usize; SECTION_COUNT] = [
     8, // CchFirstUp (format 3, optional)
     4, // CchUpHead (format 3, optional)
     4, // CchMetric: f32 weights (format 3, optional)
+    crate::cell_directory::CELL_ENTRY_BYTES, // CellDirectory: one CellEntry per cell (format 3, optional)
 ];
 
 pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
@@ -943,6 +960,7 @@ pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
     "CchFirstUp",
     "CchUpHead",
     "CchMetric",
+    "CellDirectory",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -2156,6 +2174,7 @@ impl PackageFile {
         // Structure (bounds, monotone offsets, index ranges) on the hashed bytes.
         let graph = Self::open(path)?;
         graph.check_stored_potentials_exact()?;
+        graph.check_cell_directory_exact()?;
         Ok(RoutingPackageVerification {
             dataset_hash: graph.dataset_hash,
             content_hash: graph.content_hash,
@@ -2630,6 +2649,7 @@ impl PackageFile {
         }
         self.check_twins()?;
         self.check_stored_potentials()?;
+        self.check_cell_directory()?;
         let pool_len = self.slice::<u32>(Section::SharedInfoRouteRefPool).len();
         let starts = self.slice::<u32>(Section::SharedInfoRouteRefStart);
         if starts.first().is_some_and(|first| *first != 0)
@@ -2827,6 +2847,110 @@ impl PackageFile {
             || !all_of(metric, |weight| *weight >= 0.0)
         {
             return invalid("metric");
+        }
+        Ok(())
+    }
+
+    /// The cell directory's structure, when the package has one (see
+    /// [`Self::cell_directory`]).
+    fn check_cell_directory(&self) -> Result<(), RoutingPackageError> {
+        if !self.has_section(Section::CellDirectory) {
+            return Ok(());
+        }
+        if !self.layout.nodes_by_rank || self.cell_directory().is_none() {
+            return Err(RoutingPackageError::Invalid(
+                "the cell directory is invalid".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The cell directory ([`Section::CellDirectory`]), when the package
+    /// has a valid one: its entries tile the package level by level and fit
+    /// the cell tree and the adjacency
+    /// ([`crate::cell_directory::check_entries`]). `open` refuses a package
+    /// whose directory doesn't.
+    pub fn cell_directory(&self) -> Option<crate::cell_directory::CellDirectory> {
+        use crate::cell_directory::{CELL_ENTRY_BYTES, CellEntry};
+        if !self.has_section(Section::CellDirectory) {
+            return None;
+        }
+        let (offset, len) = self.sections[Section::CellDirectory as usize];
+        let entries = self.storage.bytes()[offset..offset + len]
+            .as_chunks::<CELL_ENTRY_BYTES>()
+            .0
+            .iter()
+            .map(CellEntry::from_bytes)
+            .collect::<Option<Vec<_>>>()?;
+        crate::cell_directory::check_entries(
+            entries,
+            self.cell_totals(),
+            &self.cell_tree(),
+            self.slice::<u32>(Section::NodeFirstOut),
+        )
+    }
+
+    /// Where a cell directory's levels end: the package's totals.
+    fn cell_totals(&self) -> crate::cell_directory::CellTotals {
+        crate::cell_directory::CellTotals {
+            node_count: self.counts.node_count as u64,
+            edge_count: self.counts.edge_count as u64,
+            shared_count: self.counts.shared_info_count as u64,
+            shape_len: self.sections[Section::ShapeBytes as usize].1 as u64,
+        }
+    }
+
+    /// Whether the cell directory is the one the package's sections give,
+    /// bit for bit ([`crate::cell_directory::build`] at the directory's own
+    /// levels' node bounds is not recoverable from the entries, so it is
+    /// rebuilt at [`crate::cell_directory::CELL_LEVEL_NODES`], the bounds a
+    /// compile writes). Derived data, outside the identity hash.
+    fn check_cell_directory_exact(&self) -> Result<(), RoutingPackageError> {
+        use crate::cell_directory::{CELL_LEVEL_NODES, DirectoryInputs};
+        if !self.has_section(Section::CellDirectory) {
+            return Ok(());
+        }
+        let invalid = || {
+            RoutingPackageError::Invalid(
+                "the cell directory is not the one the package's sections give".into(),
+            )
+        };
+        let tree = self.cell_tree();
+        let inputs = DirectoryInputs {
+            tree: &tree,
+            totals: self.cell_totals(),
+            first_out: self.slice::<u32>(Section::NodeFirstOut),
+            edge_shared_info: self.slice::<u32>(Section::EdgeSharedInfo),
+            first_up: self.slice::<u64>(Section::CchFirstUp),
+        };
+        let shape_start = self.slice::<u64>(Section::ShapeStart64);
+        let shape_bytes = self.slice::<u8>(Section::ShapeBytes);
+        let shape_of = |shared: u64| -> Result<u64, RoutingPackageError> {
+            let block = shared as usize / SHAPE_START_STRIDE;
+            let start = *shape_start.get(block).ok_or_else(invalid)?;
+            let mut at = start as usize;
+            for _ in 0..shared as usize % SHAPE_START_STRIDE {
+                at = skip_shape(shape_bytes, at).ok_or_else(invalid)?;
+            }
+            Ok(at as u64)
+        };
+        let bytes = self.storage.bytes();
+        let built = crate::cell_directory::build(
+            &inputs,
+            &CELL_LEVEL_NODES,
+            shape_of,
+            |section| self.sections[section as usize].1,
+            |section, range| {
+                let (offset, _) = self.sections[section as usize];
+                Ok(Cow::Borrowed(
+                    &bytes[offset + range.start..offset + range.end],
+                ))
+            },
+        )?
+        .ok_or_else(invalid)?;
+        let (offset, len) = self.sections[Section::CellDirectory as usize];
+        if built.to_bytes() != bytes[offset..offset + len] {
+            return Err(invalid());
         }
         Ok(())
     }
@@ -4875,6 +4999,8 @@ pub struct PackageWriter {
     /// [`Section::CchMetric`]'s columns (its `param`), set by
     /// [`Self::put_cch_metric`].
     cch_metric_columns: u32,
+    /// The header's counts, set by [`Self::set_header`].
+    counts: Option<PackageCounts>,
     /// The spill file and its length so far.
     spill: Option<(File, u64)>,
     /// The first failed spill write, reported by [`Self::write_to`].
@@ -4941,6 +5067,7 @@ impl PackageWriter {
             nodes_by_rank: false,
             sections: (0..SECTION_COUNT).map(|_| None).collect(),
             cch_metric_columns: 0,
+            counts: None,
             spill: spill.map(|file| (file, 0)),
             spill_error: None,
             sealed: OnceLock::new(),
@@ -5023,6 +5150,7 @@ impl PackageWriter {
         }
         self.node_e7_derived = layout.node_e7_derived;
         self.nodes_by_rank = layout.nodes_by_rank;
+        self.counts = Some(counts);
         if self.format == PackageFormat::V2 {
             let words = counts.column_count * counts.node_count.div_ceil(64);
             for section in RESERVED_ZERO_SECTIONS {
@@ -5209,6 +5337,107 @@ impl PackageWriter {
         }
         self.cch_metric_columns = columns;
         self.put(Section::CchMetric, weights);
+    }
+
+    /// Puts [`Section::CellDirectory`], built from the sections put so far
+    /// ([`crate::cell_directory::build`] with `levels`), so it is put last,
+    /// after every section its hashes cover. Only a format-3 package with
+    /// nodes numbered by rank and a header holds one; one whose shared
+    /// infos don't follow their first edge gets none. Returns whether it
+    /// was put.
+    pub fn put_cell_directory(&mut self, levels: &[u32]) -> std::io::Result<bool> {
+        use crate::cell_directory::{CellTotals, DirectoryInputs};
+        let Some(counts) = self.counts else {
+            return Ok(false);
+        };
+        if self.format != PackageFormat::V3 || !self.nodes_by_rank || levels.is_empty() {
+            return Ok(false);
+        }
+        let tree = self
+            .read_all(Section::CchCellTree)?
+            .as_chunks::<{ crate::cch_order::CELL_TREE_ENTRY_BYTES }>()
+            .0
+            .iter()
+            .map(crate::cch_order::CellTreeEntry::from_bytes)
+            .collect::<Vec<_>>();
+        let first_out = u32s(&self.read_all(Section::NodeFirstOut)?);
+        let edge_shared_info = u32s(&self.read_all(Section::EdgeSharedInfo)?);
+        let first_up = self
+            .read_all(Section::CchFirstUp)?
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|bytes| u64::from_le_bytes(*bytes))
+            .collect::<Vec<_>>();
+        let shape_start = u64s(&self.read_all(Section::ShapeStart64)?);
+        let inputs = DirectoryInputs {
+            tree: &tree,
+            totals: CellTotals {
+                node_count: counts.node_count as u64,
+                edge_count: counts.edge_count as u64,
+                shared_count: counts.shared_info_count as u64,
+                shape_len: self.section_len(Section::ShapeBytes as usize) as u64,
+            },
+            first_out: &first_out,
+            edge_shared_info: &edge_shared_info,
+            first_up: &first_up,
+        };
+        let shape_of = |shared: u64| -> std::io::Result<u64> {
+            let invalid = || std::io::Error::other("a shape start is out of bounds");
+            let block = shared as usize / SHAPE_START_STRIDE;
+            let (start, end) = (
+                *shape_start.get(block).ok_or_else(invalid)?,
+                *shape_start.get(block + 1).ok_or_else(invalid)?,
+            );
+            let bytes = self.read_range(Section::ShapeBytes, start as usize..end as usize)?;
+            let mut at = 0;
+            for _ in 0..shared as usize % SHAPE_START_STRIDE {
+                at = skip_shape(&bytes, at).ok_or_else(invalid)?;
+            }
+            Ok(start + at as u64)
+        };
+        let directory = crate::cell_directory::build(
+            &inputs,
+            levels,
+            shape_of,
+            |section| self.section_len(section as usize),
+            |section, range| self.read_range(section, range),
+        )?;
+        drop((tree, first_out, edge_shared_info, first_up, shape_start));
+        let Some(directory) = directory else {
+            return Ok(false);
+        };
+        self.put(Section::CellDirectory, directory.to_bytes());
+        Ok(true)
+    }
+
+    /// A section's bytes `range`: borrowed when it is in memory, read from
+    /// the spill file when it was spilled (empty when it was not put).
+    fn read_range(&self, section: Section, range: Range<usize>) -> std::io::Result<Cow<'_, [u8]>> {
+        match (&self.sections[section as usize], &self.spill) {
+            (Some(SectionData::Spilled { offset, len, .. }), Some((file, _))) => {
+                use std::io::{Read, Seek, SeekFrom};
+                if range.start > range.end || range.end > *len {
+                    return Err(std::io::Error::other("a section range is out of bounds"));
+                }
+                let mut file = file;
+                file.seek(SeekFrom::Start(offset + range.start as u64))?;
+                let mut bytes = vec![0u8; range.len()];
+                file.read_exact(&mut bytes)?;
+                Ok(Cow::Owned(bytes))
+            }
+            _ => self
+                .section_bytes(section as usize)
+                .unwrap_or_default()
+                .get(range)
+                .map(Cow::Borrowed)
+                .ok_or_else(|| std::io::Error::other("a section range is out of bounds")),
+        }
+    }
+
+    /// A section's bytes (see [`Self::read_range`]).
+    fn read_all(&self, section: Section) -> std::io::Result<Cow<'_, [u8]>> {
+        self.read_range(section, 0..self.section_len(section as usize))
     }
 
     /// The `param` of a format-3 table entry of `section`.
@@ -5417,6 +5646,26 @@ impl PackageWriter {
             .expect("writing to a Vec cannot fail");
         out
     }
+}
+
+/// Little-endian u32s of `bytes` (a trailing partial value is dropped).
+fn u32s(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_le_bytes(*bytes))
+        .collect()
+}
+
+/// Little-endian u64s of `bytes` (likewise).
+fn u64s(bytes: &[u8]) -> Vec<u64> {
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|bytes| u64::from_le_bytes(*bytes))
+        .collect()
 }
 
 /// A section's checksum: BLAKE3 over its bytes.

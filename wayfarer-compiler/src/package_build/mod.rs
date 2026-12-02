@@ -53,6 +53,7 @@ use wayfarer_costing::{
 use wayfarer_package::MobilityProfile;
 use wayfarer_package::cch::{CchArcs, CchGraph, CustomizationArrays};
 use wayfarer_package::cch_order::CellTreeEntry;
+use wayfarer_package::cell_directory::CELL_LEVEL_NODES;
 use wayfarer_package::format::{
     EDGE_FLAG_BARRIER_AT_TARGET, EDGE_FLAG_COMPLEX_RESTRICTION_FIRST,
     EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_LINK, EDGE_FLAG_SHAPE_REVERSED,
@@ -92,6 +93,10 @@ pub struct PackageBuildOptions {
     /// `None`: the default, the topology and `wheeled`'s metric, or the
     /// topology alone when `wheeled` has no column.
     pub stored_potentials: Option<StoredPotentials>,
+    /// Write the cell directory (format 3 with `cch_order`;
+    /// `docs/design/paged-package.md` section 4.2), the default. Derived
+    /// data: a package without it routes the same.
+    pub cell_directory: bool,
 }
 
 impl Default for PackageBuildOptions {
@@ -101,6 +106,7 @@ impl Default for PackageBuildOptions {
             cch_order: true,
             package_format: PackageFormat::V3,
             stored_potentials: None,
+            cell_directory: true,
         }
     }
 }
@@ -1717,6 +1723,12 @@ fn build_package_from(
             .collect::<Vec<u8>>(),
     );
     writer.put(Section::EdgeTarget, edge_target);
+
+    // The cell directory, last: its hashes cover the sections above.
+    if nodes_by_rank && options.cell_directory {
+        writer.put_cell_directory(&CELL_LEVEL_NODES)?;
+        clock.lap("cell directory")?;
+    }
 
     report.node_count = node_count;
     report.edge_count = edge_count;

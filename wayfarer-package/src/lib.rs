@@ -66,6 +66,7 @@ pub mod barrier;
 mod cancel;
 pub mod cch;
 pub mod cch_order;
+pub mod cell_directory;
 #[doc(hidden)]
 pub mod codec;
 pub mod format;

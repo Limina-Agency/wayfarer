@@ -1,6 +1,24 @@
 {
-  "byteLen": 872704,
-  "contentHash": "150f383b6c159e5ee171dbf11d6b37a25b0c90152af26d5a06c4c7375cca6dbc",
+  "byteLen": 873024,
+  "cellDirectory": {
+    "levels": [
+      {
+        "cellNodes": 3131,
+        "cells": 1,
+        "largestCellNodes": 3131,
+        "level": 0,
+        "topRuns": 1
+      },
+      {
+        "cellNodes": 3131,
+        "cells": 1,
+        "largestCellNodes": 3131,
+        "level": 1,
+        "topRuns": 1
+      }
+    ]
+  },
+  "contentHash": "19d52597c324038f254941aa9cee2ee16653f5dc95cbdf159c913e19a0537642",
   "costingModelVersion": 1,
   "countryCode": "MC",
   "datasetHash": "3cf80c8be60b0234d7fee0f986c386364b1b38f660e614b392093f5b0939077a",

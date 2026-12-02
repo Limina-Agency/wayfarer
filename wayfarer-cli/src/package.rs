@@ -83,6 +83,30 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
             "flags": region.flags,
         });
     }
+    // The cell directory, per level: how many cells and top runs, and the
+    // node counts of the cells.
+    if let Some(directory) = package.cell_directory() {
+        let levels = (0..directory.level_count())
+            .map(|level| {
+                let entries = directory.level(level);
+                let cell_nodes = (0..entries.len())
+                    .filter(|index| entries[*index].is_cell())
+                    .map(|index| {
+                        let nodes = directory.ranges(level, index).nodes;
+                        nodes.end - nodes.start
+                    })
+                    .collect::<Vec<_>>();
+                json!({
+                    "level": level,
+                    "cells": cell_nodes.len(),
+                    "topRuns": entries.len() - cell_nodes.len(),
+                    "cellNodes": cell_nodes.iter().sum::<u64>(),
+                    "largestCellNodes": cell_nodes.iter().max().copied().unwrap_or(0),
+                })
+            })
+            .collect::<Vec<_>>();
+        info["cellDirectory"] = json!({ "levels": levels });
+    }
     print_json(&info)
 }
 

@@ -13,6 +13,9 @@ use wayfarer::{
 };
 use wayfarer_compiler::{CancelToken, CompileRequest, StoredPotentials, compile};
 use wayfarer_package::cch_order::{CELL_TREE_ENTRY_BYTES, CellTreeEntry, NO_PARENT};
+use wayfarer_package::cell_directory::{
+    CELL_ENTRY_BYTES, CELL_FLAG_SUBTREE, CELL_HASH_BYTES, CellEntry, NO_TREE_NODE,
+};
 use wayfarer_package::format::{
     HEADER_V3_LAYOUT_FLAGS, LAYOUT_NODES_BY_RANK, LEG_ATTRS_REVISION, NO_SLOT_COLUMN,
     NO_SOURCE_NODE_HIGH, NODE_OWNER_SECTION_ID, PARAM_MUST_UNDERSTAND, PROFILE_SLOT_BYTES,
@@ -1728,9 +1731,19 @@ fn format_3_stores_the_wheeled_potentials_outside_the_identity() {
     let metric = &raw.sections[raw.position(Section::CchMetric.id()).unwrap()];
     assert_eq!(metric.param, 1);
     // Every other section is the same bytes, and the stored ones come last.
+    // (The cell directory, which hashes the stored arcs too, aside.)
     let bare_raw = RawPackage::parse(bare).unwrap();
-    assert_eq!(bare_raw.sections.len() + 3, raw.sections.len());
-    for (a, b) in bare_raw.sections.iter().zip(&raw.sections) {
+    let directory = Section::CellDirectory.id();
+    let without_directory = |raw: &RawPackage| {
+        raw.sections
+            .iter()
+            .filter(|section| section.id != directory)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let (bare_sections, sections) = (without_directory(&bare_raw), without_directory(&raw));
+    assert_eq!(bare_sections.len() + 3, sections.len());
+    for (a, b) in bare_sections.iter().zip(&sections) {
         assert_eq!((a.id, a.param, &a.bytes), (b.id, b.param, &b.bytes));
     }
     // Two weights per arc, and `verify` finds them the ones the graph gives.
@@ -1942,4 +1955,148 @@ fn stored_potentials_are_checked() {
         "{}",
         open_error(&raw)
     );
+}
+
+/// The entries of the format-3 Monaco package's cell directory.
+fn directory_entries(raw: &RawPackage) -> Vec<CellEntry> {
+    let at = raw.position(Section::CellDirectory.id()).unwrap();
+    raw.sections[at]
+        .bytes
+        .as_chunks::<CELL_ENTRY_BYTES>()
+        .0
+        .iter()
+        .map(|bytes| CellEntry::from_bytes(bytes).unwrap())
+        .collect()
+}
+
+fn with_directory(edit: impl FnOnce(&mut Vec<CellEntry>)) -> RawPackage {
+    let mut raw = format_3();
+    let mut entries = directory_entries(&raw);
+    edit(&mut entries);
+    let at = raw.position(Section::CellDirectory.id()).unwrap();
+    raw.sections[at].bytes = entries.into_iter().flat_map(CellEntry::to_bytes).collect();
+    raw
+}
+
+#[test]
+fn format_3_writes_a_cell_directory_outside_the_identity() {
+    let raw = format_3();
+    let at = raw.position(Section::CellDirectory.id()).unwrap();
+    let entry = &raw.sections[at];
+    assert_eq!((entry.flags, entry.param), (0, 0));
+    assert_eq!(entry.element_bytes as usize, CELL_ENTRY_BYTES);
+    // Written after the cell tree, before the stored potentials (by id).
+    assert!(raw.position(Section::CchCellTree.id()).unwrap() < at);
+    assert!(raw.position(Section::CchFirstUp.id()).unwrap() > at);
+    // Two levels, each tiling the ranks: Monaco is one cell after the chain
+    // nodes no cell owns.
+    let package = open(&monaco().1).unwrap();
+    let directory = package.cell_directory().expect("a cell directory");
+    assert_eq!(directory.level_count(), 2);
+    let tree = package.cell_tree();
+    let view = package.view();
+    for level in 0..2 {
+        let entries = directory.level(level);
+        let cells = entries.iter().filter(|entry| entry.is_cell()).count();
+        assert!(cells >= 1, "level {level}");
+        let last = directory.ranges(level, entries.len() - 1);
+        assert_eq!(last.nodes.end as usize, view.node_count);
+        assert_eq!(last.edges.end as usize, view.edge_count);
+        for (index, entry) in entries.iter().enumerate() {
+            let ranges = directory.ranges(level, index);
+            assert_eq!(
+                u64::from(view.first_out[ranges.nodes.start as usize]),
+                ranges.edges.start
+            );
+            if entry.is_cell() {
+                let subtree = tree[entry.tree_node as usize];
+                assert_eq!(u64::from(subtree.first_rank), ranges.nodes.start);
+            } else {
+                assert_eq!(entry.tree_node, NO_TREE_NODE);
+            }
+            // Its edges use no shared info past its range: shared infos
+            // follow their first edge.
+            for edge in ranges.edges.clone() {
+                assert!(u64::from(view.edge_shared_info[edge as usize]) < ranges.shared.end);
+            }
+        }
+    }
+    // Derived data: without it the package opens with the same identity.
+    let mut bare = format_3();
+    bare.sections.remove(at);
+    let bare = open(&bare.encode()).unwrap();
+    assert_eq!(bare.dataset_hash(), package.dataset_hash());
+    assert!(bare.cell_directory().is_none());
+    // `verify` rebuilds it and finds it the same.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("routing.mrt");
+    std::fs::write(&path, &monaco().1).unwrap();
+    PackageFile::verify(&path).unwrap();
+}
+
+#[test]
+fn the_cell_directory_is_checked() {
+    let invalid = |raw: &RawPackage| {
+        let error = open_error(raw);
+        assert!(error.contains("cell directory is invalid"), "{error}");
+    };
+    open(&with_directory(|_| {}).encode()).unwrap();
+    let first_cell = directory_entries(&format_3())
+        .iter()
+        .position(|entry| entry.flags == CELL_FLAG_SUBTREE)
+        .unwrap();
+    // Edges that don't start at the cell's first node's.
+    invalid(&with_directory(|entries| {
+        entries[first_cell].edge_start += 1
+    }));
+    // A cell naming a subtree that starts elsewhere, or none.
+    invalid(&with_directory(|entries| entries[first_cell].tree_node = 0));
+    invalid(&with_directory(|entries| {
+        entries[first_cell].tree_node = NO_TREE_NODE
+    }));
+    // A top run naming a subtree; an unknown flag.
+    invalid(&with_directory(|entries| {
+        let top = entries.iter().position(|entry| !entry.is_cell()).unwrap();
+        entries[top].tree_node = 0;
+    }));
+    invalid(&with_directory(|entries| entries[first_cell].flags |= 4));
+    // Levels out of order, a level that doesn't start at zero, starts past
+    // the totals.
+    invalid(&with_directory(|entries| entries.reverse()));
+    invalid(&with_directory(|entries| {
+        entries.remove(0);
+    }));
+    invalid(&with_directory(|entries| {
+        entries.last_mut().unwrap().shape_start = u64::MAX
+    }));
+    invalid(&with_directory(Vec::clear));
+    // Reserved bytes must be zero.
+    let mut raw = format_3();
+    let at = raw.position(Section::CellDirectory.id()).unwrap();
+    raw.sections[at].bytes[CELL_ENTRY_BYTES - 1] = 1;
+    invalid(&raw);
+    // A directory needs the rank layout.
+    let mut raw = format_3();
+    raw.sections
+        .retain(|section| section.id != Section::CchCellTree.id());
+    raw.header[HEADER_V3_LAYOUT_FLAGS] &= !(LAYOUT_NODES_BY_RANK as u8);
+    for id in [
+        Section::CchFirstUp.id(),
+        Section::CchUpHead.id(),
+        Section::CchMetric.id(),
+    ] {
+        raw.sections.retain(|section| section.id != id);
+    }
+    invalid(&raw);
+    // A hash that is not the cell's bytes' passes open, not verify.
+    let raw = with_directory(|entries| entries[first_cell].hash = [7; CELL_HASH_BYTES]);
+    let bytes = raw.encode();
+    open(&bytes).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("changed.mrt");
+    std::fs::write(&path, &bytes).unwrap();
+    let Err(error) = PackageFile::verify(&path) else {
+        panic!("verify passed");
+    };
+    assert!(error.to_string().contains("cell directory"), "{error}");
 }
