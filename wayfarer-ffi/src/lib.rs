@@ -141,6 +141,10 @@ struct OpenOptions {
     memory_profile: RoutePackageMemoryProfile,
     /// Start the background warm-up ([`RoutingPackage::warm_up_in_background`]).
     warm_up: bool,
+    /// The dirty memory kept between requests at most
+    /// ([`RoutingPackage::set_memory_budget`]); absent or null: the memory
+    /// profile's default (unbounded on desktop, 64 MiB on mobile).
+    memory_budget_bytes: Option<u64>,
 }
 
 struct Failure {
@@ -358,6 +362,7 @@ fn package_info(package: &RoutingPackage) -> Value {
         "nodeCount": counts.node_count,
         "edgeCount": counts.edge_count,
         "memoryProfile": package.memory_profile(),
+        "memory": package.memory_stats(),
         "quality": {
             "status": metadata.quality.status,
             "reasons": metadata.quality.reasons,
@@ -396,7 +401,8 @@ pub extern "C" fn wayfarer_versions() -> *mut c_char {
 }
 
 /// Opens the routing package at `path` (UTF-8). `options_json` is null or
-/// `{"memoryProfile": "desktop" | "mobile", "warmUp": bool}`. On success
+/// `{"memoryProfile": "desktop" | "mobile", "warmUp": bool,
+/// "memoryBudgetBytes": number}`. On success
 /// `*package` is the new handle and `*out_json` (if `out_json` is not null)
 /// the package info.
 ///
@@ -472,6 +478,9 @@ unsafe fn open_package(
     };
     let opened = RoutingPackage::open_with_profile(path, options.memory_profile)
         .map_err(Failure::package)?;
+    if let Some(budget) = options.memory_budget_bytes {
+        opened.set_memory_budget(Some(usize::try_from(budget).unwrap_or(usize::MAX)));
+    }
     let info = package_info(&opened);
     let opened = Arc::new(opened);
     if options.warm_up {

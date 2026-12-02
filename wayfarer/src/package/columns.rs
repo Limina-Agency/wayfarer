@@ -38,6 +38,7 @@
 //! columns share a metric of their own, with every path at R5's package
 //! minimum factor).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -214,20 +215,13 @@ impl DerivedColumn {
     }
 
     /// Bytes held for the column's values: every edge's for a column costed
-    /// when derived, the pages read so far for a paged one.
-    #[cfg(test)]
+    /// when derived, the pages read so far for a paged one (with its page
+    /// table).
     pub(crate) fn value_bytes(&self) -> usize {
         match &self.values {
             DerivedValues::Owned { cost, duration } => (cost.len() + duration.len()) * 4,
-            DerivedValues::Masked { blocked, .. } => {
-                blocked
-                    .pages
-                    .iter()
-                    .filter(|page| page.get().is_some())
-                    .count()
-                    * size_of::<[u64; PAGE_WORDS]>()
-            }
-            DerivedValues::Paged(pages) => pages.page_bytes(),
+            DerivedValues::Masked { blocked, .. } => blocked.heap_bytes(),
+            DerivedValues::Paged(pages) => pages.heap_bytes(),
         }
     }
 }
@@ -236,6 +230,8 @@ impl DerivedColumn {
 /// [`PAGE_EDGES`] edges at a time.
 pub(crate) struct PagedMask {
     pages: Box<[OnceLock<Box<[u64; PAGE_WORDS]>>]>,
+    /// Pages set so far.
+    filled: AtomicUsize,
 }
 
 impl PagedMask {
@@ -244,7 +240,14 @@ impl PagedMask {
             pages: (0..edge_count.div_ceil(PAGE_EDGES))
                 .map(|_| OnceLock::new())
                 .collect(),
+            filled: AtomicUsize::new(0),
         }
+    }
+
+    /// The page table and the pages set so far, in bytes.
+    fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.pages)
+            + self.filled.load(Ordering::Relaxed) * size_of::<[u64; PAGE_WORDS]>()
     }
 
     /// The bits of the page holding `edge`, set when first read.
@@ -252,6 +255,7 @@ impl PagedMask {
     fn page(&self, view: &SearchGraph<'_>, edge: u32) -> &[u64; PAGE_WORDS] {
         let page = edge as usize >> PAGE_BITS;
         self.pages[page].get_or_init(|| {
+            self.filled.fetch_add(1, Ordering::Relaxed);
             let mut words = Box::new([0u64; PAGE_WORDS]);
             let first = page * PAGE_EDGES;
             for edge in first..(first + PAGE_EDGES).min(view.edge_count) {
@@ -271,6 +275,8 @@ impl PagedMask {
 pub(crate) struct PagedValues {
     key: ColumnKey,
     pages: Box<[OnceLock<Box<ValuePage>>]>,
+    /// Pages costed so far.
+    filled: AtomicUsize,
 }
 
 impl PagedValues {
@@ -280,6 +286,7 @@ impl PagedValues {
             pages: (0..edge_count.div_ceil(PAGE_EDGES))
                 .map(|_| OnceLock::new())
                 .collect(),
+            filled: AtomicUsize::new(0),
         }
     }
 
@@ -289,6 +296,7 @@ impl PagedValues {
     fn page(&self, view: &SearchGraph<'_>, edge: u32) -> &ValuePage {
         let page = edge as usize >> PAGE_BITS;
         self.pages[page].get_or_init(|| {
+            self.filled.fetch_add(1, Ordering::Relaxed);
             let key = self.key;
             let options = RouteOptions {
                 costing: key.costing,
@@ -331,14 +339,9 @@ impl PagedValues {
         })
     }
 
-    /// Bytes held by the pages costed so far.
-    #[cfg(test)]
-    fn page_bytes(&self) -> usize {
-        self.pages
-            .iter()
-            .filter(|page| page.get().is_some())
-            .count()
-            * size_of::<ValuePage>()
+    /// The page table and the pages costed so far, in bytes.
+    fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.pages) + self.filled.load(Ordering::Relaxed) * size_of::<ValuePage>()
     }
 }
 
@@ -573,6 +576,25 @@ impl DerivedColumnCache {
         let column = entry.1.clone();
         entries.push(entry);
         Some(column)
+    }
+
+    /// Bytes held by the kept columns' values.
+    pub(crate) fn value_bytes(&self) -> usize {
+        self.entries.lock().map_or(0, |entries| {
+            entries.iter().map(|(_, column)| column.value_bytes()).sum()
+        })
+    }
+
+    /// Drops the least recently used column; false when none is kept. A
+    /// search still reading it keeps it until it ends.
+    pub(crate) fn evict_oldest(&self) -> bool {
+        self.entries.lock().is_ok_and(|mut entries| {
+            let any = !entries.is_empty();
+            if any {
+                entries.remove(0);
+            }
+            any
+        })
     }
 
     fn insert(&self, key: ColumnKey, column: Arc<DerivedColumn>) -> Arc<DerivedColumn> {

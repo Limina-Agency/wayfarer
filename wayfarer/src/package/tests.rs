@@ -2348,7 +2348,8 @@ fn penalty_option_columns_are_paged_and_read_as_costed_ones() {
                     allow_destination_only,
                 ));
                 if expect_paged && fresh {
-                    assert_eq!(derived.value_bytes(), 0, "{context}: costed before read");
+                    // The page table alone: no page of 8 KiB yet.
+                    assert!(derived.value_bytes() < 8 << 10, "{context}: costed before read");
                 }
                 let scanned = columns::derive_column(
                     &view,
@@ -2413,6 +2414,77 @@ fn penalty_option_columns_are_paged_and_read_as_costed_ones() {
         }
     }
     assert!(paged > 10, "{paged}");
+}
+
+/// The memory budget bounds what a package keeps between requests: over
+/// it, a search's end drops pooled search pages, derived columns, own
+/// metrics and walked pockets; requests still route, to the same results.
+#[test]
+fn the_memory_budget_bounds_what_is_kept() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("grid.mrt");
+    persist(&grid_with_private_block(), &path);
+    let open = || {
+        Arc::new(
+            RoutingPackage::open_with_profile(&path, RoutePackageMemoryProfile::Mobile).unwrap(),
+        )
+    };
+    let package = open();
+    assert_eq!(package.memory_budget(), Some(64 << 20));
+    let engine = RoutingEngine::from_package(package.clone());
+    let avoid = |request: &mut LegRequest| request.options.costing.avoid_tolls = 1.0;
+    let routes = |engine: &RoutingEngine| {
+        let mut costs = Vec::new();
+        for origin in grid_points() {
+            for destination in grid_points() {
+                for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+                    costs.push(route(engine, origin, destination, profile, avoid).map(|r| r.cost));
+                    costs.push(route(engine, origin, destination, profile, |_| {}).map(|r| r.cost));
+                }
+            }
+        }
+        costs
+    };
+    let expected = routes(&engine);
+    let kept = package.memory_stats();
+    assert!(kept.derived_column_bytes > 0, "{kept:?}");
+    assert!(kept.search_state_bytes > 0, "{kept:?}");
+    assert_eq!(
+        kept.total_bytes,
+        kept.budgeted_bytes + kept.potential_bytes,
+        "{kept:?}"
+    );
+    assert_eq!(
+        kept.budgeted_bytes,
+        kept.search_state_bytes
+            + kept.derived_column_bytes
+            + kept.own_metric_bytes
+            + kept.pocket_bytes
+    );
+    // Nothing kept: dropped at once, and again at the end of each search.
+    package.set_memory_budget(Some(0));
+    assert_eq!(
+        package.memory_stats().budgeted_bytes,
+        0,
+        "{:?}",
+        package.memory_stats()
+    );
+    assert_eq!(routes(&engine), expected);
+    let after = package.memory_stats();
+    assert_eq!(after.budgeted_bytes, 0, "{after:?}");
+    assert_eq!(after.budget_bytes, Some(0));
+    // Unbounded keeps them again.
+    package.set_memory_budget(None);
+    assert_eq!(routes(&engine), expected);
+    assert!(package.memory_stats().derived_column_bytes > 0);
+    // A fresh package with a budget routes the same.
+    let fresh = open();
+    fresh.set_memory_budget(Some(1 << 10));
+    assert_eq!(
+        routes(&RoutingEngine::from_package(fresh.clone())),
+        expected
+    );
+    assert!(fresh.memory_stats().budgeted_bytes <= 1 << 10);
 }
 
 /// A strict column (destination-only edges unusable) under default options

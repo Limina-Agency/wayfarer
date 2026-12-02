@@ -128,10 +128,15 @@ char *wayfarer_versions(void);
 
 /* Opens the package at `path` (UTF-8, also on Windows: see "Paths and
  * text"). `options_json` is NULL or {"memoryProfile": "desktop" |
- * "mobile", "warmUp": bool}. On success `*package` is the handle and
- * `*out_json` the package info. With "warmUp": true it returns at once and a
- * library thread builds what a first drive needs (about 0.3 s on a regional
- * package); a request that comes earlier waits only for what is left. */
+ * "mobile", "warmUp": bool, "memoryBudgetBytes": number}. On success
+ * `*package` is the handle and `*out_json` the package info. With "warmUp":
+ * true it returns at once and a library thread builds what a first drive
+ * needs (about 0.3 s on a regional package); a request that comes earlier
+ * waits only for what is left. "memoryBudgetBytes" bounds the dirty memory
+ * the package keeps between requests (pooled search pages, derived cost
+ * columns, own metrics, walked pockets; least recently used dropped first);
+ * absent, the memory profile's default: unbounded on desktop, 64 MiB on
+ * mobile. A request that needs more still runs. */
 int32_t wayfarer_open(const char *path,
                               const char *options_json,
                               WayfarerPackage **package,
@@ -152,7 +157,10 @@ void wayfarer_close(WayfarerPackage *package);
 /* The package's info: format and costing versions, counts, "datasetHash"
  * (what overlay sets and results bind to: the identity hash in format 3,
  * the root checksum in format 2), "contentHash" (the root checksum),
- * quality, and "sarCapability" (the SAR relaxations "available" and
+ * "memory" (the dirty memory it holds now, by part: "totalBytes",
+ * "budgetedBytes", "budgetBytes", "searchStateBytes", "derivedColumnBytes",
+ * "ownMetricBytes", "potentialBytes", "pocketBytes"), quality, and
+ * "sarCapability" (the SAR relaxations "available" and
  * "unavailable" on it, and on a package with SAR data the least
  * "legalAccessMinFactor", "wrongWayMinFactor" and
  * "vehicleOnPathsMinFactor" a request may set). */

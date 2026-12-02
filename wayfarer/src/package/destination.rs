@@ -70,6 +70,30 @@ impl DestinationPockets {
         !self.any
     }
 
+    /// Bytes held by the walked pockets (estimated: map entries and edge
+    /// lists).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let walked = self
+            .walked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        walked.pocket_of.capacity() * 9
+            + walked.edges.capacity() * 25
+            + walked
+                .edges
+                .values()
+                .map(|edges| edges.len() * 4)
+                .sum::<usize>()
+    }
+
+    /// Forgets the walked pockets; requests walk them again.
+    pub(crate) fn forget(&self) {
+        *self
+            .walked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Walked::default();
+    }
+
     /// Whether `edge` is destination-only and the profile may use it.
     fn holds(&self, graph: &SearchGraph<'_>, edge: u32) -> bool {
         let index = edge as usize;
