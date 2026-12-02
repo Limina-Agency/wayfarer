@@ -2410,6 +2410,7 @@ fn route_leg_attribution_preserves_road_graph_facts() {
         .unwrap();
     let edge = &result.legs[0].edges[0];
 
+    assert_eq!(edge.osm_way_id, Some(1), "the way the edge lies on");
     assert_eq!(edge.ref_name.as_deref(), Some("MSR-7"));
     assert_eq!(edge.surface.as_deref(), Some("gravel"));
     assert_eq!(edge.tracktype.as_deref(), Some("grade2"));

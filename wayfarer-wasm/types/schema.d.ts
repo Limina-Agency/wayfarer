@@ -1670,6 +1670,12 @@ export interface RouteEdgeAttribution {
   maxspeedKph: number | null;
   name: string | null;
   opposingEdgeId: number | null;
+  /**
+   * The OpenStreetMap way the edge lies on, where the package records one (none where
+   * the compiler joined ways into one edge): what a map names the road by, so a route
+   * can be drawn on that road's own surface or deck rather than found by position.
+   */
+  osmWayId?: number | null;
   refName: string | null;
   roadType: RoadType;
   roundaboutExitCount: number;
