@@ -16,6 +16,8 @@
 //! column with a pocket unblocked using no edge the stored column (which
 //! classified the pieces) cannot.
 
+use std::sync::{Arc, Mutex};
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use wayfarer_costing::{EdgeCostDecision, EdgeCostFlags};
@@ -24,81 +26,120 @@ use super::{RoutingPackage, SearchGraph, profile_slot};
 use crate::costing::CostingPolicy;
 use crate::types::{MobilityProfile, RouteOptions};
 
-/// The package's destination-only edges a profile may use, grouped into
-/// pockets.
-#[derive(Debug, Default)]
+/// The destination-only edges a profile may use, grouped into pockets as
+/// requests reach them. A pocket is found by a walk from one of its edges
+/// over the destination-only edges at its nodes, both ways, and is named
+/// by its least edge; the walks are kept, so each pocket is walked once.
+/// Nothing here scans every edge or node.
+#[derive(Debug)]
 pub(crate) struct DestinationPockets {
+    /// The profile's bit in the package's access masks.
+    bit: u16,
+    /// Whether any costing tuple is destination-only. When none is, no edge
+    /// is, and the strict column is the relaxed one.
+    any: bool,
+    walked: Mutex<Walked>,
+}
+
+#[derive(Debug, Default)]
+struct Walked {
+    /// Each walked edge's pocket.
     pocket_of: FxHashMap<u32, u32>,
-    /// `edges[first[pocket]..first[pocket + 1]]` are the pocket's edges.
-    first: Vec<u32>,
-    edges: Vec<u32>,
+    /// Each walked pocket's edges, ascending.
+    edges: FxHashMap<u32, Arc<[u32]>>,
 }
 
 impl DestinationPockets {
-    pub(crate) fn build(graph: SearchGraph<'_>, profile: MobilityProfile) -> Self {
-        let bit = graph.profile_bit(profile);
-        let destination_only = (0..graph.edge_count as u32)
-            .filter(|edge| {
-                let index = *edge as usize;
-                let tuple = graph.cost_tuple(graph.edge_shared_info[index] as usize);
-                graph.edge_access.profiles(index) & bit != 0
-                    && EdgeCostFlags(graph.si_cost_flags[tuple])
-                        .has(EdgeCostFlags::DESTINATION_ONLY)
-            })
-            .collect::<Vec<_>>();
-        if destination_only.is_empty() {
-            return Self::default();
-        }
-        let mut parent = (0..graph.node_count as u32).collect::<Vec<_>>();
-        fn find(parent: &mut [u32], mut node: u32) -> u32 {
-            while parent[node as usize] != node {
-                parent[node as usize] = parent[parent[node as usize] as usize];
-                node = parent[node as usize];
-            }
-            node
-        }
-        for edge in &destination_only {
-            let source = find(&mut parent, graph.edge_source(*edge as usize));
-            let target = find(&mut parent, graph.edge_target[*edge as usize]);
-            parent[source.max(target) as usize] = source.min(target);
-        }
-        let mut pocket_of_root = FxHashMap::<u32, u32>::default();
-        let mut members = Vec::<Vec<u32>>::new();
-        let mut pocket_of = FxHashMap::default();
-        for edge in destination_only {
-            let root = find(&mut parent, graph.edge_source(edge as usize));
-            let pocket = *pocket_of_root.entry(root).or_insert_with(|| {
-                members.push(Vec::new());
-                (members.len() - 1) as u32
-            });
-            members[pocket as usize].push(edge);
-            pocket_of.insert(edge, pocket);
-        }
-        let mut first = vec![0u32];
-        let mut edges = Vec::new();
-        for pocket in members {
-            edges.extend(pocket);
-            first.push(edges.len() as u32);
-        }
+    pub(crate) fn new(graph: SearchGraph<'_>, profile: MobilityProfile) -> Self {
         Self {
-            pocket_of,
-            first,
-            edges,
+            bit: graph.profile_bit(profile),
+            any: graph
+                .si_cost_flags
+                .iter()
+                .any(|flags| EdgeCostFlags(*flags).has(EdgeCostFlags::DESTINATION_ONLY)),
+            walked: Mutex::default(),
         }
     }
 
+    /// Whether the package may have destination-only edges: false when no
+    /// costing tuple is destination-only. (A package whose destination-only
+    /// tuples are only on edges the profile can't use runs its strict pass
+    /// on a column that blocks nothing more than the relaxed one, and finds
+    /// the same paths.)
     pub(crate) fn is_empty(&self) -> bool {
-        self.edges.is_empty()
+        !self.any
     }
 
-    /// The pocket `edge` lies in, if any.
-    pub(crate) fn pocket_of(&self, edge: u32) -> Option<u32> {
-        self.pocket_of.get(&edge).copied()
+    /// Whether `edge` is destination-only and the profile may use it.
+    fn holds(&self, graph: &SearchGraph<'_>, edge: u32) -> bool {
+        let index = edge as usize;
+        graph.edge_access.profiles(index) & self.bit != 0 && {
+            let tuple = graph.cost_tuple(graph.edge_shared_info[index] as usize);
+            EdgeCostFlags(graph.si_cost_flags[tuple]).has(EdgeCostFlags::DESTINATION_ONLY)
+        }
     }
 
-    /// The edges of `pocket`.
-    pub(crate) fn pocket_edges(&self, pocket: u32) -> &[u32] {
-        &self.edges[self.first[pocket as usize] as usize..self.first[pocket as usize + 1] as usize]
+    /// The pocket `edge` lies in, if any: the least edge of the pocket.
+    pub(crate) fn pocket_of(&self, graph: &SearchGraph<'_>, edge: u32) -> Option<u32> {
+        if !self.any || !self.holds(graph, edge) {
+            return None;
+        }
+        let mut walked = self
+            .walked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(pocket) = walked.pocket_of.get(&edge) {
+            return Some(*pocket);
+        }
+        let edges = self.walk(graph, edge);
+        let pocket = edges[0];
+        for member in &edges {
+            walked.pocket_of.insert(*member, pocket);
+        }
+        walked.edges.insert(pocket, edges.into());
+        Some(pocket)
+    }
+
+    /// The edges of `pocket`, ascending; empty for a pocket
+    /// [`Self::pocket_of`] hasn't named.
+    pub(crate) fn pocket_edges(&self, pocket: u32) -> Arc<[u32]> {
+        let walked = self
+            .walked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        walked.edges.get(&pocket).cloned().unwrap_or_default()
+    }
+
+    /// The destination-only edges the profile may use that are connected
+    /// to `edge` (one of them) through their nodes, ascending: those
+    /// leaving the nodes reached from `edge`'s ends over such edges, in
+    /// either direction.
+    fn walk(&self, graph: &SearchGraph<'_>, edge: u32) -> Vec<u32> {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![
+            graph.edge_source(edge as usize),
+            graph.edge_target[edge as usize],
+        ];
+        let mut edges = Vec::new();
+        while let Some(node) = stack.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            let node = node as usize;
+            for out in graph.first_out[node]..graph.first_out[node + 1] {
+                if self.holds(graph, out) {
+                    edges.push(out);
+                    stack.push(graph.edge_target[out as usize]);
+                }
+            }
+            for (into, source) in graph.in_edges(node) {
+                if self.holds(graph, into) {
+                    stack.push(source);
+                }
+            }
+        }
+        edges.sort_unstable();
+        edges
     }
 }
 
@@ -121,7 +162,7 @@ impl RoutingPackage {
     /// The pockets of `profile`, grouped on first use.
     pub(crate) fn destination_pockets(&self, profile: MobilityProfile) -> &DestinationPockets {
         self.destination_pockets[profile_slot(profile)]
-            .get_or_init(|| DestinationPockets::build(self.view(), profile))
+            .get_or_init(|| DestinationPockets::new(self.view(), profile))
     }
 
     /// [`strict_destination_only`] where the package has anything to confine:
@@ -155,13 +196,13 @@ impl RoutingPackage {
         let (bit, mask) = (graph.profile_bit(profile), profile.mobility_mode_mask());
         let mut seen = FxHashSet::default();
         for endpoint in endpoints {
-            let Some(pocket) = pockets.pocket_of.get(&endpoint) else {
+            let Some(pocket) = pockets.pocket_of(&graph, endpoint) else {
                 continue;
             };
-            if !seen.insert(*pocket) {
+            if !seen.insert(pocket) {
                 continue;
             }
-            for edge in pockets.pocket_edges(*pocket) {
+            for edge in pockets.pocket_edges(pocket).iter() {
                 if let EdgeCostDecision::Allowed(costed) =
                     graph.edge_cost_decision(&relaxed, *edge, bit, mask)
                 {
