@@ -437,6 +437,18 @@ bytes. Choices this design makes:
 A package without a directory opens whole, as today. A format-2 package
 can't have one (no rank numbering).
 
+*As built (PG-1, `feat/cell-directory`).* Each level tiles the ranks with
+cells and *top runs* (the ranks between cells), so an entry's ends are the
+next entry's starts within its level and the package's totals for the last;
+the global top is the top runs of level 1, not a separate pseudo-cell. A
+merged run of siblings names its first subtree and sets flag bit 1. The
+hash covers the dense sections listed in `cell_directory::HASHED_SECTIONS`
+plus the stored arcs. Node → cell is a binary search over the level's
+entries (`CellDirectory::entry_of_node`, about ten comparisons on Poland);
+the per-1,024-node table waits for PG-5, which is the first step that needs
+it on a hot path. On Małopolskie: 49 cells and 33 top runs at level 0, 6
+cells and 4 top runs at level 1; Monaco grows by 320 bytes.
+
 ### 4.3 Stored potentials, per cell
 
 The sibling stores `CchFirstUp`, `CchUpHead` and `CchMetric` (POT 5, POT 6)
