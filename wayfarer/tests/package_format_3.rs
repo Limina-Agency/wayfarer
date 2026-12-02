@@ -1220,6 +1220,28 @@ fn attribute_class_records_carry_their_revision() {
     assert!(file.request_view().unwrap().leg_shared_info(0).is_none());
 }
 
+/// Format 3 stores revision 2's attributes (Monaco tags `cycleway:left`,
+/// `bicycle=dismount`, `maxlength`, `hazmat` and `indoor`); format 2's
+/// revision-1 records have none of them.
+#[test]
+fn format_3_stores_bicycle_and_truck_attributes() {
+    use wayfarer_package::{CycleLane, Hazmat};
+    let v3 = leg_infos(&monaco().1);
+    assert!(v3.iter().any(|info| {
+        info.cycle_lane_forward == CycleLane::Lane || info.cycle_lane_backward == CycleLane::Lane
+    }));
+    assert!(v3.iter().any(|info| info.bicycle_dismount));
+    assert!(v3.iter().any(|info| info.max_length_cm == Some(1000)));
+    assert!(v3.iter().any(|info| info.hazmat_denied == Hazmat::ALL));
+    assert!(v3.iter().any(|info| info.is_indoor));
+    let v2 = leg_infos(&monaco().0);
+    for info in &v2 {
+        let mut cleared = info.clone();
+        cleared.clear_leg_revision_2();
+        assert_eq!(&cleared, info);
+    }
+}
+
 /// Every node states its OSM node id, the reverse lookup finds it, and the
 /// region info is a stand-alone package's over the nodes' extent.
 #[test]

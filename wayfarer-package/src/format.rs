@@ -44,7 +44,7 @@ pub const MAX_READ_FORMAT_VERSION: u32 = ROUTING_PACKAGE_FORMAT_VERSION;
 /// revision only appends fields to the one before (design section 5.3), so a
 /// reader decodes the fields of its own revision from a newer record and
 /// fills those an older record lacks with their defaults.
-pub const LEG_ATTRS_REVISION: u32 = 1;
+pub const LEG_ATTRS_REVISION: u32 = 2;
 pub const HEADER_FIXED_BYTES: usize = 256;
 /// A format-2 section table entry: offset u64, length u64, blake3.
 pub const TABLE_ENTRY_BYTES: usize = 48;

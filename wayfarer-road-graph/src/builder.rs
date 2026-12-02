@@ -1153,6 +1153,22 @@ impl SegmentTemplate {
             osm_reverse_mode_mask,
             hierarchy_tier,
             legal_reason,
+            // From the way's facts and relations, which the compile applies
+            // to the graph's shared infos after the build.
+            bicycle_network: 0,
+            cycle_lane_forward: CycleLane::None,
+            cycle_lane_backward: CycleLane::None,
+            has_shoulder_forward: false,
+            has_shoulder_backward: false,
+            bicycle_use_sidepath: false,
+            bicycle_dismount: false,
+            max_length_cm: None,
+            hgv: None,
+            hazmat_denied: 0,
+            hov: None,
+            is_indoor: false,
+            is_toll_cash_only: false,
+            lane_connectivity: Vec::new(),
         };
         Self {
             info,

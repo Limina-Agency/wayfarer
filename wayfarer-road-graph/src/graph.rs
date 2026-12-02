@@ -218,6 +218,13 @@ impl RoadGraph {
     }
 
     pub fn refresh_route_membership_metadata(&mut self) {
+        self.refresh_route_membership_metadata_with(&WayRelationAttributes::default());
+    }
+
+    /// Sets each shared info's relation-derived attributes: its route refs
+    /// from the graph's road route memberships, and its bicycle networks and
+    /// lane connectivity from `relations`, over its way and lineage ways.
+    pub fn refresh_route_membership_metadata_with(&mut self, relations: &WayRelationAttributes) {
         // Only road routes name the corridor a way belongs to: bus, hiking or
         // cycle routes would earn their ways the same-corridor turn discount.
         let mut route_refs_by_way = HashMap::<i64, BTreeSet<String>>::new();
@@ -254,8 +261,8 @@ impl RoadGraph {
             (Vec::new(), Some(SharedInfoLineage::new(self, |_| true)))
         };
         drop(info_ids);
-        // A class gets each distinct route-ref list once.
-        let mut changed = FxHashMap::<(u32, Vec<String>), u32>::default();
+        // A class gets each distinct set of relation attributes once.
+        let mut changed = FxHashMap::<(u32, RelationDerived), u32>::default();
         for info_index in 0..self.shared_edge_infos.len() {
             let info = self.shared_edge_infos.at(info_index);
             let lineage_ids = match &lineage {
@@ -264,20 +271,49 @@ impl RoadGraph {
                 None => &[],
             };
             let mut route_refs = BTreeSet::new();
+            let mut bicycle_network = 0;
+            let mut lane_connectivity = Vec::new();
             for way_id in std::iter::once(info.osm_way_id).chain(lineage_ids.iter().copied()) {
                 if let Some(values) = route_refs_by_way.get(&way_id) {
                     route_refs.extend(values.iter().cloned());
                 }
+                bicycle_network |= relations.bicycle_network(way_id);
+                lane_connectivity.extend(relations.lane_connectivity(way_id));
             }
-            if route_refs.iter().eq(info.attrs.route_refs.iter()) {
+            lane_connectivity.sort_by(|left, right| {
+                (
+                    left.to_way_id,
+                    left.via_node_id,
+                    &left.via_way_ids,
+                    &left.connectivity,
+                )
+                    .cmp(&(
+                        right.to_way_id,
+                        right.via_node_id,
+                        &right.via_way_ids,
+                        &right.connectivity,
+                    ))
+            });
+            lane_connectivity.dedup();
+            if route_refs.iter().eq(info.attrs.route_refs.iter())
+                && bicycle_network == info.attrs.bicycle_network
+                && lane_connectivity == info.attrs.lane_connectivity
+            {
                 continue;
             }
-            let key = (info.class, route_refs.into_iter().collect::<Vec<_>>());
+            let derived = RelationDerived {
+                route_refs: route_refs.into_iter().collect(),
+                bicycle_network,
+                lane_connectivity,
+            };
+            let key = (info.class, derived);
             let class = match changed.get(&key) {
                 Some(class) => *class,
                 None => {
                     let mut attrs = info.attrs.clone();
-                    attrs.route_refs = key.1.clone();
+                    attrs.route_refs = key.1.route_refs.clone();
+                    attrs.bicycle_network = key.1.bicycle_network;
+                    attrs.lane_connectivity = key.1.lane_connectivity.clone();
                     let class = self.shared_edge_infos.intern(attrs);
                     changed.insert(key, class);
                     class
@@ -324,6 +360,75 @@ impl RoadGraph {
 /// Every way id in the lineage of each shared info's directed edges, ascending
 /// and distinct per info: what a map of per-info sets held, as one sorted
 /// list of `(shared info id, way id)` pairs instead of a set per info.
+/// A shared info's attributes that come from relations, as
+/// [`RoadGraph::refresh_route_membership_metadata_with`] sets them.
+#[derive(PartialEq, Eq, Hash)]
+struct RelationDerived {
+    route_refs: Vec<String>,
+    bicycle_network: u8,
+    lane_connectivity: Vec<LaneConnectivity>,
+}
+
+/// Way attributes from relations other than road routes, by way id.
+#[derive(Debug, Clone, Default)]
+pub struct WayRelationAttributes {
+    /// [`BicycleNetwork`] bits by way id, sorted by way id, one entry a way.
+    bicycle_networks: Vec<(i64, u8)>,
+    /// `type=connectivity` relations, sorted by `from` way.
+    lane_connectivity: Vec<RoadLaneConnectivity>,
+}
+
+impl WayRelationAttributes {
+    /// From each way's bicycle network bits (a way may repeat; its bits are
+    /// joined) and the lane connectivity relations.
+    pub fn new(
+        mut bicycle_networks: Vec<(i64, u8)>,
+        mut lane_connectivity: Vec<RoadLaneConnectivity>,
+    ) -> Self {
+        bicycle_networks.sort_unstable();
+        bicycle_networks.dedup_by(|next, kept| {
+            if next.0 == kept.0 {
+                kept.1 |= next.1;
+                true
+            } else {
+                false
+            }
+        });
+        lane_connectivity.sort_by(|left, right| {
+            left.from_way_id
+                .cmp(&right.from_way_id)
+                .then(left.cmp(right))
+        });
+        lane_connectivity.dedup();
+        Self {
+            bicycle_networks,
+            lane_connectivity,
+        }
+    }
+
+    pub fn bicycle_network(&self, way_id: i64) -> u8 {
+        self.bicycle_networks
+            .binary_search_by_key(&way_id, |(id, _)| *id)
+            .map_or(0, |at| self.bicycle_networks[at].1)
+    }
+
+    /// The lane connectivity of the relations whose `from` way is `way_id`.
+    pub fn lane_connectivity(&self, way_id: i64) -> impl Iterator<Item = LaneConnectivity> + '_ {
+        let start = self
+            .lane_connectivity
+            .partition_point(|row| row.from_way_id < way_id);
+        self.lane_connectivity[start..]
+            .iter()
+            .take_while(move |row| row.from_way_id == way_id)
+            .map(|row| LaneConnectivity {
+                to_way_id: row.to_way_id,
+                via_node_id: row.via_node_id,
+                via_way_ids: row.via_way_ids.clone(),
+                connectivity: Arc::from(row.connectivity.as_str()),
+            })
+    }
+}
+
 struct SharedInfoLineage {
     info_ids: Vec<u64>,
     way_ids: Vec<i64>,

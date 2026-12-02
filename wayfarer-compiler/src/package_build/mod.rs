@@ -1593,6 +1593,11 @@ fn build_package_from(
         edge_profile_access: &edge_profile_access,
         shared_raw: &shared_raw,
         implied_ids,
+        leg_attrs_revision: if implied_ids {
+            wayfarer_package::format::LEG_ATTRS_REVISION
+        } else {
+            1
+        },
     })?;
     report.request_byte_len = request_sections.byte_len();
     report.request_opposing_exception_count = request_sections.opposing_exception_count();

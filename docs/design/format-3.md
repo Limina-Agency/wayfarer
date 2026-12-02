@@ -432,6 +432,32 @@ As built (draft revision 3, `LEG_ATTRS_REVISION` = 1):
 | 60 | `has_gate` | `bool` |
 | 61 | `is_access_restricted` | `bool` |
 
+- Revision 2 (`LEG_ATTRS_REVISION` = 2) appends the attributes bicycle,
+  truck and motorcycle profiles read (from `analysis/valhalla-content.md`,
+  items E, F, I and J). No stored profile reads them yet. A revision-1 or
+  format-2 record reads them as their defaults, and a format-2 package
+  is still written with revision 1's records. On Małopolskie they add
+  4.4 k attribute classes to 58.6 k (cycle lanes and HGV access split
+  some) and at least 7 bytes to each class record: 0.92 MB, or 0.4 %, on
+  a 231 MB package, all of it in the class sections.
+
+| Index | Field | Type |
+|---|---|---|
+| 62 | `bicycle_network` | `u8`: `BicycleNetwork` bits (icn, ncn, rcn, lcn, mtb), from route relations |
+| 63 | `flags` | `u32`: `LegFlags` bits: the cycle lane code (`CycleLane`: none, shared, lane, track, separate) along the way in bits 0 to 2 and against it in bits 3 to 5, then shoulder along (6) and against (7), `bicycle=use_sidepath` (8), `bicycle=dismount` (9), indoor (10), cash-only toll (11). Unknown bits are ignored and an unknown lane code reads as none. |
+| 64 | `max_length_cm` | `Option<u16>` (`maxlength`) |
+| 65 | `hgv` | `Option<u32>`: the raw `hgv` tag; `designated` is the truck network |
+| 66 | `hazmat_denied` | `u16`: `Hazmat` bits (`hazmat`, `hazmat:water`, `:explosive`, `:flammable`, `:gas`, ADR tunnel categories `hazmat:B` to `:E`, each `=no`) |
+| 67 | `hov` | `Option<u32>`: the raw `hov` tag |
+| 68 | `lane_connectivity` | `Vec<LegLaneConnectivity>`: the `type=connectivity` relations from this way, each `to_way_id i64`, `via_node_id Option<i64>`, `via_way_ids Vec<i64>`, `connectivity u32` (string id of the raw value, such as `1:1\|2:2,3`). The element's fields are frozen. |
+
+  Curvature (item G) is not a field: it is a property of a shared info's
+  shape, and a curvature per class would split classes by shape (63 k
+  become 133 k on Małopolskie). `wayfarer_package::curvature` computes it
+  from the stored shape. If a stored motorcycle profile needs it per edge,
+  it belongs in a per-shared-info column (1 byte, about 1.3 MB on
+  Małopolskie).
+
 - Revision 1's correlation part: `road_type` (u8 code; unknown reads
   `other`), flags (u8: service-like, destination-only, gate, access
   restricted, ferry; unknown bits ignored), `layer` (varint, 0 for none,

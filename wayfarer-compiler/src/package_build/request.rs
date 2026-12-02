@@ -40,6 +40,9 @@ pub(crate) struct RequestBuildInput<'a> {
     /// shared info `i` id `i + 1`); the build checks that they are and
     /// stores none.
     pub implied_ids: bool,
+    /// The [`wayfarer_package::request::LegAttrs`] revision of the class
+    /// records: format 2 has no revision and holds revision 1's fields.
+    pub leg_attrs_revision: u32,
 }
 
 /// Built request sections, ready for the writer.
@@ -459,7 +462,10 @@ pub(crate) fn build_request_sections(
     // function of the graph's attribute class alone, so each graph class is
     // encoded once, at its first use: `table.class` of a key it has seen adds
     // nothing, so classes and strings keep their first-use numbering.
-    let mut table = StringsAndClasses::default();
+    let mut table = StringsAndClasses {
+        leg_revision: Some(input.leg_attrs_revision),
+        ..StringsAndClasses::default()
+    };
     let mut shared_attr_class = Vec::with_capacity(shared_count);
     let mut package_class_of = vec![u32::MAX; input.shared_infos.class_count()];
     let mut conditional_shared = Vec::new();
@@ -473,6 +479,11 @@ pub(crate) fn build_request_sections(
             // hierarchy (since 2026-10-08), so none is stored.
             let mut stripped = info.attrs.clone();
             stripped.hierarchy_tier = None;
+            if input.leg_attrs_revision < 2 {
+                // Revision 1 has no field for these: keep classes that
+                // differ only in them one class, as before revision 2.
+                stripped.clear_leg_revision_2();
+            }
             let leg = codec::to_vec(&stripped).map_err(|error| {
                 RoutingPackageError::Unsupported(format!("shared info encoding: {error}"))
             })?;
