@@ -3,8 +3,8 @@
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use wayfarer_package::codec;
 use wayfarer_package::request::*;
+use wayfarer_package::{AttributeGroups, codec};
 use wayfarer_road_graph::{RoadNetwork, SharedEdgeInfos};
 
 use wayfarer_package::format::{
@@ -40,9 +40,10 @@ pub(crate) struct RequestBuildInput<'a> {
     /// shared info `i` id `i + 1`); the build checks that they are and
     /// stores none.
     pub implied_ids: bool,
-    /// The [`wayfarer_package::request::LegAttrs`] revision of the class
-    /// records: format 2 has no revision and holds revision 1's fields.
-    pub leg_attrs_revision: u32,
+    /// The optional attribute groups the classes store. With none, the
+    /// records are [`wayfarer_package::request::LegAttrs`] revision 1 (as
+    /// format 2's are), the bytes of a build without the groups.
+    pub attribute_groups: AttributeGroups,
 }
 
 /// Built request sections, ready for the writer.
@@ -463,7 +464,7 @@ pub(crate) fn build_request_sections(
     // encoded once, at its first use: `table.class` of a key it has seen adds
     // nothing, so classes and strings keep their first-use numbering.
     let mut table = StringsAndClasses {
-        leg_revision: Some(input.leg_attrs_revision),
+        leg_revision: input.attribute_groups.is_empty().then_some(1),
         ..StringsAndClasses::default()
     };
     let mut shared_attr_class = Vec::with_capacity(shared_count);
@@ -479,11 +480,9 @@ pub(crate) fn build_request_sections(
             // hierarchy (since 2026-10-08), so none is stored.
             let mut stripped = info.attrs.clone();
             stripped.hierarchy_tier = None;
-            if input.leg_attrs_revision < 2 {
-                // Revision 1 has no field for these: keep classes that
-                // differ only in them one class, as before revision 2.
-                stripped.clear_leg_revision_2();
-            }
+            // Classes that differ only in groups the package leaves out
+            // are one class.
+            stripped.keep_attribute_groups(input.attribute_groups);
             let leg = codec::to_vec(&stripped).map_err(|error| {
                 RoutingPackageError::Unsupported(format!("shared info encoding: {error}"))
             })?;

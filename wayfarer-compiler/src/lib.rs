@@ -74,7 +74,7 @@ pub use api::{
     host_protocol,
 };
 pub use compile_job::CompileJob;
-pub use wayfarer_package::{CancelToken, MobilityProfile};
+pub use wayfarer_package::{AttributeGroups, CancelToken, MobilityProfile};
 
 use job::{Job, ProgressFn};
 use profiling::Phase;

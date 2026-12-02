@@ -823,19 +823,22 @@ mod tests {
             rng.some(|r| r.pick(&[RoadHierarchyTier::Local, RoadHierarchyTier::Highway]));
         attrs.layer = rng.some(|r| r.next() as i16);
         attrs.is_access_restricted = rng.next().is_multiple_of(2);
-        attrs.bicycle_network = rng.next() as u8;
-        attrs.flags = rng.int() as u32;
-        attrs.max_length_cm = rng.some(|r| r.int() as u16);
-        attrs.hgv = u32s(rng);
-        attrs.hazmat_denied = rng.next() as u16;
-        attrs.lane_connectivity = (0..rng.next() % 3)
-            .map(|_| crate::request::LegLaneConnectivity {
-                to_way_id: rng.int() as i64,
-                via_node_id: rng.some(|r| r.int() as i64),
-                via_way_ids: rng.ids().into_iter().map(i64::from).collect(),
-                connectivity: rng.int() as u32,
-            })
-            .collect();
+        attrs.groups = rng.some(|rng| crate::request::LegGroupAttrs {
+            bicycle_network: rng.next() as u8,
+            flags: rng.int() as u32,
+            max_length_cm: rng.some(|r| r.int() as u16),
+            hgv: u32s(rng),
+            hazmat_denied: rng.next() as u16,
+            hov: None,
+            lane_connectivity: (0..rng.next() % 3)
+                .map(|_| crate::request::LegLaneConnectivity {
+                    to_way_id: rng.int() as i64,
+                    via_node_id: rng.some(|r| r.int() as i64),
+                    via_way_ids: rng.ids().into_iter().map(i64::from).collect(),
+                    connectivity: rng.int() as u32,
+                })
+                .collect(),
+        });
         attrs
     }
 

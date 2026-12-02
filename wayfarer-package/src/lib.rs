@@ -421,23 +421,134 @@ pub struct SharedEdgeInfo {
 }
 
 impl SharedEdgeInfo {
-    /// Clears the attributes leg attribute revision 2 added, for a package
-    /// whose class records are revision 1 (format 2).
-    pub fn clear_leg_revision_2(&mut self) {
-        self.bicycle_network = 0;
-        self.cycle_lane_forward = CycleLane::None;
-        self.cycle_lane_backward = CycleLane::None;
-        self.has_shoulder_forward = false;
-        self.has_shoulder_backward = false;
-        self.bicycle_use_sidepath = false;
-        self.bicycle_dismount = false;
-        self.max_length_cm = None;
-        self.hgv = None;
-        self.hazmat_denied = 0;
-        self.hov = None;
-        self.is_indoor = false;
-        self.is_toll_cash_only = false;
-        self.lane_connectivity = Vec::new();
+    /// Clears the attributes of the [`AttributeGroups`] not in `keep`, for a
+    /// package that stores only `keep` (format 2 and leg attribute revision
+    /// 1 store none).
+    pub fn keep_attribute_groups(&mut self, keep: AttributeGroups) {
+        if !keep.contains(AttributeGroups::BICYCLE) {
+            self.bicycle_network = 0;
+            self.cycle_lane_forward = CycleLane::None;
+            self.cycle_lane_backward = CycleLane::None;
+            self.has_shoulder_forward = false;
+            self.has_shoulder_backward = false;
+            self.bicycle_use_sidepath = false;
+            self.bicycle_dismount = false;
+        }
+        if !keep.contains(AttributeGroups::TRUCK) {
+            self.max_length_cm = None;
+            self.hgv = None;
+            self.hazmat_denied = 0;
+        }
+        if !keep.contains(AttributeGroups::ROAD_FLAGS) {
+            self.hov = None;
+            self.is_indoor = false;
+            self.is_toll_cash_only = false;
+        }
+        if !keep.contains(AttributeGroups::LANE_CONNECTIVITY) {
+            self.lane_connectivity = Vec::new();
+        }
+    }
+}
+
+/// The optional attribute groups of leg attribute revision 2, which a
+/// compile chooses (`--attributes`) and a package lists in its parameters,
+/// so a reader can tell "not stored" from "stored, and none here".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct AttributeGroups(pub u32);
+
+impl AttributeGroups {
+    pub const NONE: Self = Self(0);
+    /// `bicycle_network`, the cycle lanes, shoulders, `use_sidepath` and
+    /// `dismount`.
+    pub const BICYCLE: Self = Self(1 << 0);
+    /// `max_length_cm`, `hgv` and `hazmat_denied`.
+    pub const TRUCK: Self = Self(1 << 1);
+    /// `hov`, `is_indoor` and `is_toll_cash_only`.
+    pub const ROAD_FLAGS: Self = Self(1 << 2);
+    /// `lane_connectivity`.
+    pub const LANE_CONNECTIVITY: Self = Self(1 << 3);
+    pub const ALL: Self = Self(0b1111);
+    /// Each group with its name, in bit order.
+    pub const NAMED: [(Self, &'static str); 4] = [
+        (Self::BICYCLE, "bicycle"),
+        (Self::TRUCK, "truck"),
+        (Self::ROAD_FLAGS, "road_flags"),
+        (Self::LANE_CONNECTIVITY, "lane_connectivity"),
+    ];
+
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The groups' names, in bit order; unknown bits are left out.
+    pub fn names(self) -> Vec<&'static str> {
+        Self::NAMED
+            .iter()
+            .filter(|(group, _)| self.contains(*group))
+            .map(|(_, name)| *name)
+            .collect()
+    }
+
+    /// A group by name (`road-flags` and `road_flags` both work), or `all`
+    /// and `none`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.trim().replace('-', "_");
+        match name.as_str() {
+            "all" => Some(Self::ALL),
+            "none" => Some(Self::NONE),
+            _ => Self::NAMED
+                .iter()
+                .find(|(_, known)| *known == name)
+                .map(|(group, _)| *group),
+        }
+    }
+}
+
+impl Serialize for AttributeGroups {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.names())
+    }
+}
+
+impl<'de> Deserialize<'de> for AttributeGroups {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let names = Vec::<String>::deserialize(deserializer)?;
+        names.iter().try_fold(Self::NONE, |groups, name| {
+            Self::from_name(name)
+                .map(|group| groups.union(group))
+                .ok_or_else(|| {
+                    serde::de::Error::custom(format!(
+                        "unknown attribute group {name:?} (expected bicycle, truck, road_flags, \
+                         lane_connectivity, all or none)"
+                    ))
+                })
+        })
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for AttributeGroups {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "AttributeGroups".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let _ = generator;
+        schemars::json_schema!({
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": ["bicycle", "truck", "road_flags", "lane_connectivity", "all", "none"]
+            }
+        })
     }
 }
 

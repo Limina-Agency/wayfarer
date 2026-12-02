@@ -44,6 +44,9 @@ pub const MAX_READ_FORMAT_VERSION: u32 = ROUTING_PACKAGE_FORMAT_VERSION;
 /// revision only appends fields to the one before (design section 5.3), so a
 /// reader decodes the fields of its own revision from a newer record and
 /// fills those an older record lacks with their defaults.
+///
+/// A compile without optional attribute groups writes revision 1, the bytes
+/// of a build from before revision 2.
 pub const LEG_ATTRS_REVISION: u32 = 2;
 pub const HEADER_FIXED_BYTES: usize = 256;
 /// A format-2 section table entry: offset u64, length u64, blake3.
@@ -1022,6 +1025,10 @@ pub mod param_key {
     /// [`super::LATTICE_TICKS_PER_DEGREE`] ticks: latitude in the low 32
     /// bits, longitude in the high 32. Format 3; must understand.
     pub const REQUEST_GRID_SPACING: u32 = 11;
+    /// The [`crate::AttributeGroups`] the attribute classes store, written
+    /// when there are any (absent: none). Not must-understand: an engine
+    /// that doesn't know the groups doesn't read their fields either.
+    pub const ATTRIBUTE_GROUPS: u32 = 12;
 }
 
 /// Ticks of the global lattice per degree (a tick is 1/120″;
@@ -1074,6 +1081,9 @@ pub struct PackageParams {
     /// Format 3's request grid spacing in lattice ticks, (latitude,
     /// longitude); `None` in format 2, whose dense grid states its own.
     pub request_grid_spacing: Option<[u32; 2]>,
+    /// The optional attribute groups the attribute classes store (none in
+    /// format 2, and when the key is absent).
+    pub attribute_groups: crate::AttributeGroups,
 }
 
 impl PackageParams {
@@ -1089,7 +1099,7 @@ impl PackageParams {
             | REACH_CAP
             | DRAFT_REVISION
             | REQUEST_GRID_SPACING => Some(PARAM_MUST_UNDERSTAND),
-            MODE_MASK_UNION => Some(0),
+            MODE_MASK_UNION | ATTRIBUTE_GROUPS => Some(0),
             _ => None,
         }
     }
@@ -1121,6 +1131,9 @@ impl PackageParams {
                 REQUEST_GRID_SPACING,
                 u64::from(lat) | (u64::from(lng) << 32),
             ));
+        }
+        if !self.attribute_groups.is_empty() {
+            entries.push((ATTRIBUTE_GROUPS, u64::from(self.attribute_groups.0)));
         }
         entries
             .into_iter()
@@ -1214,6 +1227,9 @@ impl PackageParams {
                 }
                 spacing
             }),
+            attribute_groups: crate::AttributeGroups(
+                values.get(&ATTRIBUTE_GROUPS).map_or(0, |bits| *bits as u32),
+            ),
         })
     }
 }
@@ -2280,6 +2296,7 @@ impl PackageFile {
                 })?,
                 reach_cap: word(5).unwrap_or_default(),
                 request_grid_spacing: None,
+                attribute_groups: crate::AttributeGroups::NONE,
             }
         };
         let profiles = if header.version >= 3 {
@@ -2324,6 +2341,11 @@ impl PackageFile {
         } else {
             None
         };
+        if !params.attribute_groups.is_empty() && header.leg_attrs_revision < 2 {
+            return Err(RoutingPackageError::Invalid(
+                "the package lists attribute groups its attribute classes can't hold".into(),
+            ));
+        }
         let graph = Self {
             storage,
             counts: header.counts,
@@ -4875,6 +4897,9 @@ pub struct PackageWriter {
     /// [`Section::CchMetric`]'s columns (its `param`), set by
     /// [`Self::put_cch_metric`].
     cch_metric_columns: u32,
+    /// The attribute-class record revision the request sections were
+    /// encoded at ([`Self::set_leg_attrs_revision`]).
+    leg_attrs_revision: u32,
     /// The spill file and its length so far.
     spill: Option<(File, u64)>,
     /// The first failed spill write, reported by [`Self::write_to`].
@@ -4941,6 +4966,7 @@ impl PackageWriter {
             nodes_by_rank: false,
             sections: (0..SECTION_COUNT).map(|_| None).collect(),
             cch_metric_columns: 0,
+            leg_attrs_revision: LEG_ATTRS_REVISION,
             spill: spill.map(|file| (file, 0)),
             spill_error: None,
             sealed: OnceLock::new(),
@@ -5211,10 +5237,18 @@ impl PackageWriter {
         self.put(Section::CchMetric, weights);
     }
 
+    /// The revision of the attribute-class records put
+    /// ([`Section::AttrClassBytes`]'s `param`): [`LEG_ATTRS_REVISION`]
+    /// unless set, 1 for records without the optional attribute groups.
+    pub fn set_leg_attrs_revision(&mut self, revision: u32) {
+        self.leg_attrs_revision = revision;
+    }
+
     /// The `param` of a format-3 table entry of `section`.
     fn param(&self, section: Section) -> u32 {
         match section {
             Section::CchMetric => self.cch_metric_columns,
+            Section::AttrClassBytes => self.leg_attrs_revision,
             _ => section.format_3_param(),
         }
     }

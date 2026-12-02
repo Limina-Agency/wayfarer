@@ -349,7 +349,7 @@ With this, `maxlength`, `hazmat`, cycleway infrastructure, `dismount`
 (FEAT-P1, P2) and anything else per attribute class land in 1.x without a
 bump, and don't have to be ready for the format-3 release.
 
-As built (draft revision 3, `LEG_ATTRS_REVISION` = 1):
+As built (draft revision 3, `LEG_ATTRS_REVISION` = 2):
 
 - The `AttrClassBytes` entry's `param` is the revision; 0 is invalid in
   format 3, and the section appears once whatever its revision. A newer
@@ -432,24 +432,57 @@ As built (draft revision 3, `LEG_ATTRS_REVISION` = 1):
 | 60 | `has_gate` | `bool` |
 | 61 | `is_access_restricted` | `bool` |
 
-- Revision 2 (`LEG_ATTRS_REVISION` = 2) appends the attributes bicycle,
-  truck and motorcycle profiles read (from `analysis/valhalla-content.md`,
-  items E, F, I and J). No stored profile reads them yet. A revision-1 or
-  format-2 record reads them as their defaults, and a format-2 package
-  is still written with revision 1's records. On Małopolskie they add
-  4.4 k attribute classes to 58.6 k (cycle lanes and HGV access split
-  some) and at least 7 bytes to each class record: 0.92 MB, or 0.4 %, on
-  a 231 MB package, all of it in the class sections.
+- Revision 2 (`LEG_ATTRS_REVISION` = 2) appends one field, index 62
+  `groups: Option<LegGroupAttrs>`: the attributes bicycle, truck and
+  motorcycle profiles read (from `analysis/valhalla-content.md`, items E,
+  F, I and J). No stored profile reads them yet. They are a compile
+  option, in four groups (`CompileRequest::attribute_groups`, `wayfarer
+  compile --attributes bicycle,truck,road-flags,lane-connectivity|all`),
+  off by default. A build stores only the groups it was asked for (the
+  others are cleared before classes are deduplicated, so they can't split
+  classes) and lists them in `PackageParams` key 12. A build with no
+  group writes revision 1's records and `param` 1, so it costs nothing;
+  `groups` is `None` whenever every stored value is its default, so a
+  class with none of them costs one byte. A revision-1 or format-2 record
+  reads them as their defaults, and format 2 is always written with
+  revision 1's records.
 
-| Index | Field | Type |
+  `LegGroupAttrs` is itself a struct whose fields are frozen; new
+  attributes go in a later revision's field, not in it.
+
+| `LegGroupAttrs` field | Type | Group |
 |---|---|---|
-| 62 | `bicycle_network` | `u8`: `BicycleNetwork` bits (icn, ncn, rcn, lcn, mtb), from route relations |
-| 63 | `flags` | `u32`: `LegFlags` bits: the cycle lane code (`CycleLane`: none, shared, lane, track, separate) along the way in bits 0 to 2 and against it in bits 3 to 5, then shoulder along (6) and against (7), `bicycle=use_sidepath` (8), `bicycle=dismount` (9), indoor (10), cash-only toll (11). Unknown bits are ignored and an unknown lane code reads as none. |
-| 64 | `max_length_cm` | `Option<u16>` (`maxlength`) |
-| 65 | `hgv` | `Option<u32>`: the raw `hgv` tag; `designated` is the truck network |
-| 66 | `hazmat_denied` | `u16`: `Hazmat` bits (`hazmat`, `hazmat:water`, `:explosive`, `:flammable`, `:gas`, ADR tunnel categories `hazmat:B` to `:E`, each `=no`) |
-| 67 | `hov` | `Option<u32>`: the raw `hov` tag |
-| 68 | `lane_connectivity` | `Vec<LegLaneConnectivity>`: the `type=connectivity` relations from this way, each `to_way_id i64`, `via_node_id Option<i64>`, `via_way_ids Vec<i64>`, `connectivity u32` (string id of the raw value, such as `1:1\|2:2,3`). The element's fields are frozen. |
+| `bicycle_network` | `u8`: `BicycleNetwork` bits (icn, ncn, rcn, lcn, mtb), from route relations | bicycle |
+| `flags` | `u32`: `LegFlags` bits: the cycle lane code (`CycleLane`: none, shared, lane, track, separate) along the way in bits 0 to 2 and against it in bits 3 to 5, then shoulder along (6) and against (7), `bicycle=use_sidepath` (8), `bicycle=dismount` (9) (all bicycle), indoor (10), cash-only toll (11) (road flags). Unknown bits are ignored and an unknown lane code reads as none. | bicycle, road flags |
+| `max_length_cm` | `Option<u16>` (`maxlength`) | truck |
+| `hgv` | `Option<u32>`: string id of the raw `hgv` tag; `designated` is the truck network | truck |
+| `hazmat_denied` | `u16`: `Hazmat` bits (`hazmat`, `hazmat:water`, `:explosive`, `:flammable`, `:gas`, ADR tunnel categories `hazmat:B` to `:E`, each `=no`) | truck |
+| `hov` | `Option<u32>`: string id of the raw `hov` tag | road flags |
+| `lane_connectivity` | `Vec<LegLaneConnectivity>`: the `type=connectivity` relations from this way, each `to_way_id i64`, `via_node_id Option<i64>`, `via_way_ids Vec<i64>`, `connectivity u32` (string id of the raw value, such as `1:1\|2:2,3`). The element's fields are frozen. | lane connectivity |
+
+  Missing against empty: a reader checks `PackageParams` key 12 first. A
+  group not listed was not stored, so a profile that needs it fails with
+  `not_stored` (package-content.md §3.3) instead of reading the defaults
+  as "no cycle lane". A listed group with a default value is a real
+  absence in the data.
+
+  Cost per group on Małopolskie, against the same build with none
+  (230.79 MB, 58,655 classes); Kraków centre (5.94 MB, 2,953 classes) in
+  brackets:
+
+| Groups | Added bytes | Share | Added classes |
+|---|---|---|---|
+| bicycle | 595,712 (17,024) | 0.26 % (0.29 %) | 4,252 (102) |
+| truck | 72,192 (4,288) | 0.03 % | 92 (8) |
+| road flags | 64,384 (5,184) | 0.03 % | 42 (16) |
+| lane connectivity | 59,712 (3,008) | 0.03 % | 3 (0) |
+| all | 613,952 (20,352) | 0.27 % (0.34 %) | 4,384 (126) |
+
+  About 59 KB of every row is the one byte each class pays once any group
+  is on; the rest is the values and the classes they split. Cycle lanes
+  split most of the classes the bicycle group adds. All of it is in the
+  class sections (`AttrClassBytes`, `AttrClassRanges`, the strings);
+  no per-edge section grows.
 
   Curvature (item G) is not a field: it is a property of a shared info's
   shape, and a curvature per class would split classes by shape (63 k
@@ -482,6 +515,7 @@ Scalars a query depends on, as sorted 16-byte entries `key u32, flags u32
 | 9 | ISO country code, as a string id | no |
 | 10 | retired: the draft revision development builds wrote before the release (section 12); a package with it is refused as `Outdated` | yes |
 | 11 | request grid spacing in lattice ticks: latitude in the low 32 bits, longitude in the high 32; each must divide a degree (432,000 ticks, section 9) | yes |
+| 12 | the optional attribute groups stored (`AttributeGroups` bits: bicycle 1, truck 2, road flags 4, lane connectivity 8); absent means none. A package that lists any with `AttrClassBytes` below revision 2 is refused as invalid | no |
 
 An unknown key with bit 0 set refuses the package (`TooNew`); others are
 skipped. `RequestMeta` (id 47) is retired: its node and shared-info id bases

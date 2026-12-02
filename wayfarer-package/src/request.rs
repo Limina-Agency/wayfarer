@@ -557,10 +557,20 @@ pub struct LegAttrs {
     pub has_gate: bool,
     pub is_access_restricted: bool,
     // Revision 2.
+    /// The optional attribute groups' fields ([`crate::AttributeGroups`]):
+    /// `None` (one byte) for a class with none of them, which most classes
+    /// are, so a package pays seven bytes only where a group has a value.
+    pub groups: Option<LegGroupAttrs>,
+}
+
+/// The fields of the optional attribute groups, as revision 2's
+/// [`LegAttrs::groups`] stores them. Frozen with revision 2: a later
+/// revision adds a new [`LegAttrs`] field instead of a field here.
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LegGroupAttrs {
     pub bicycle_network: u8,
-    /// The cycle lanes and the revision's booleans as [`LegFlags`] bits:
-    /// one byte for a class with none, where separate fields would take
-    /// eight.
+    /// The cycle lanes and the groups' booleans as [`LegFlags`] bits.
     pub flags: u32,
     pub max_length_cm: Option<u16>,
     pub hgv: Option<u32>,
@@ -569,8 +579,8 @@ pub struct LegAttrs {
     pub lane_connectivity: Vec<LegLaneConnectivity>,
 }
 
-/// Bits of [`LegAttrs::flags`]. A reader ignores bits it doesn't know, and
-/// reads an unknown cycle lane code as none.
+/// Bits of [`LegGroupAttrs::flags`]. A reader ignores bits it doesn't know,
+/// and reads an unknown cycle lane code as none.
 pub struct LegFlags;
 
 impl LegFlags {
@@ -605,7 +615,7 @@ pub struct LegLaneConnectivity {
 
 /// How many fields each [`LegAttrs`] revision has, indexed by revision
 /// (revision 0 doesn't exist). The last entry is [`LEG_ATTRS_REVISION`]'s.
-pub const LEG_ATTRS_FIELDS: [usize; LEG_ATTRS_REVISION as usize + 1] = [0, 62, 69];
+pub const LEG_ATTRS_FIELDS: [usize; LEG_ATTRS_REVISION as usize + 1] = [0, 62, 63];
 
 /// Decodes an attribute class's leg part written at `revision`
 /// ([`crate::format::Section::AttrClassBytes`]'s table `param`; 0 for a
@@ -797,6 +807,24 @@ impl LegAttrs {
                 flags |= bit;
             }
         }
+        let groups = LegGroupAttrs {
+            bicycle_network,
+            flags,
+            max_length_cm,
+            hgv,
+            hazmat_denied,
+            hov,
+            lane_connectivity: lane_connectivity
+                .into_iter()
+                .map(|entry| LegLaneConnectivity {
+                    to_way_id: entry.to_way_id,
+                    via_node_id: entry.via_node_id,
+                    via_way_ids: entry.via_way_ids,
+                    connectivity: intern(&entry.connectivity),
+                })
+                .collect(),
+        };
+        let groups = (groups != LegGroupAttrs::default()).then_some(groups);
         Self {
             road_type,
             directional_access,
@@ -863,21 +891,7 @@ impl LegAttrs {
             is_ferry,
             has_gate,
             is_access_restricted,
-            bicycle_network,
-            flags,
-            max_length_cm,
-            hgv,
-            hazmat_denied,
-            hov,
-            lane_connectivity: lane_connectivity
-                .into_iter()
-                .map(|entry| LegLaneConnectivity {
-                    to_way_id: entry.to_way_id,
-                    via_node_id: entry.via_node_id,
-                    via_way_ids: entry.via_way_ids,
-                    connectivity: intern(&entry.connectivity),
-                })
-                .collect(),
+            groups,
         }
     }
 
@@ -895,6 +909,7 @@ impl LegAttrs {
                 .map(|id| string(id).map(|value| value.to_string()))
                 .collect()
         };
+        let groups = self.groups.unwrap_or_default();
         Some(SharedEdgeInfo {
             shared_edge_info_id: 0,
             osm_way_id: 0,
@@ -962,26 +977,26 @@ impl LegAttrs {
             has_gate: self.has_gate,
             is_access_restricted: self.is_access_restricted,
             legal_reason: 0,
-            bicycle_network: self.bicycle_network,
+            bicycle_network: groups.bicycle_network,
             cycle_lane_forward: LegFlags::cycle_lane(
-                self.flags,
+                groups.flags,
                 LegFlags::CYCLE_LANE_FORWARD_SHIFT,
             ),
             cycle_lane_backward: LegFlags::cycle_lane(
-                self.flags,
+                groups.flags,
                 LegFlags::CYCLE_LANE_BACKWARD_SHIFT,
             ),
-            has_shoulder_forward: self.flags & LegFlags::SHOULDER_FORWARD != 0,
-            has_shoulder_backward: self.flags & LegFlags::SHOULDER_BACKWARD != 0,
-            bicycle_use_sidepath: self.flags & LegFlags::BICYCLE_USE_SIDEPATH != 0,
-            bicycle_dismount: self.flags & LegFlags::BICYCLE_DISMOUNT != 0,
-            max_length_cm: self.max_length_cm,
-            hgv: text(self.hgv)?,
-            hazmat_denied: self.hazmat_denied,
-            hov: text(self.hov)?,
-            is_indoor: self.flags & LegFlags::INDOOR != 0,
-            is_toll_cash_only: self.flags & LegFlags::TOLL_CASH_ONLY != 0,
-            lane_connectivity: self
+            has_shoulder_forward: groups.flags & LegFlags::SHOULDER_FORWARD != 0,
+            has_shoulder_backward: groups.flags & LegFlags::SHOULDER_BACKWARD != 0,
+            bicycle_use_sidepath: groups.flags & LegFlags::BICYCLE_USE_SIDEPATH != 0,
+            bicycle_dismount: groups.flags & LegFlags::BICYCLE_DISMOUNT != 0,
+            max_length_cm: groups.max_length_cm,
+            hgv: text(groups.hgv)?,
+            hazmat_denied: groups.hazmat_denied,
+            hov: text(groups.hov)?,
+            is_indoor: groups.flags & LegFlags::INDOOR != 0,
+            is_toll_cash_only: groups.flags & LegFlags::TOLL_CASH_ONLY != 0,
+            lane_connectivity: groups
                 .lane_connectivity
                 .into_iter()
                 .map(|entry| {
@@ -2264,8 +2279,8 @@ mod tests {
             assert!(LEG_ATTRS_FIELDS.windows(2).all(|pair| pair[0] < pair[1]));
         }
 
-        /// Revision 2's fields at their defaults take one byte each.
-        const REVISION_2_DEFAULT_BYTES: usize = 7;
+        /// Revision 2's field at its default (no group values) is one byte.
+        const REVISION_2_DEFAULT_BYTES: usize = 1;
 
         /// `attrs` as revision 1 wrote it: without revision 2's fields,
         /// which must be at their defaults.
@@ -2337,7 +2352,10 @@ mod tests {
         #[test]
         fn unknown_flags_read_as_none() {
             let attrs = LegAttrs {
-                flags: 0b111 | (5 << 3) | (1 << 31),
+                groups: Some(super::super::LegGroupAttrs {
+                    flags: 0b111 | (5 << 3) | (1 << 31),
+                    ..Default::default()
+                }),
                 ..sample()
             };
             let back = decode_leg_attrs(&encode(&attrs), LEG_ATTRS_REVISION)
@@ -2448,7 +2466,15 @@ mod tests {
         /// the revision.
         #[test]
         fn a_short_record_is_invalid() {
-            let bytes = encode(&sample());
+            // With group values, so that no cut is a whole revision-1 record.
+            let bytes = encode(&LegAttrs {
+                groups: Some(super::super::LegGroupAttrs {
+                    bicycle_network: 1,
+                    hazmat_denied: 300,
+                    ..Default::default()
+                }),
+                ..sample()
+            });
             for cut in [1, 2, bytes.len() / 2, bytes.len() - 1] {
                 for revision in [0, 1, 2] {
                     assert!(

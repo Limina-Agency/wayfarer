@@ -115,6 +115,12 @@ without changing the package's bytes. `verify` checks every section against
 its checksum. From Rust, `wayfarer_compiler::compile` does the same in
 your process.
 
+`--attributes bicycle,truck,road-flags,lane-connectivity` (or `all`) also
+stores attributes for future bicycle and truck profiles: cycle networks and
+lanes, `maxlength`, `hgv` and hazmat, HOV, indoor and cash-only tolls, and
+lane connectivity. No profile reads them yet. They add about 0.3 % to a
+package, are off by default, and `info` lists the groups a package stores.
+
 ## Route from Rust
 
 (`wayfarer/examples/route.rs`)

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use osm_pbf_ingest::IngestBuildProfile;
 use serde::{Deserialize, Serialize};
 use wayfarer_package::format::{PackageFormat, profile_slot};
-use wayfarer_package::{CancelToken, MobilityProfile};
+use wayfarer_package::{AttributeGroups, CancelToken, MobilityProfile};
 use wayfarer_road_graph::RoadGraphPackageManifest;
 
 use crate::job::{self, Report};
@@ -92,6 +92,17 @@ pub struct CompileRequest {
     /// `["wheeled"]`, or the topology alone when `wheeled` is not stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_potentials: Option<StoredPotentials>,
+    /// The optional attribute groups the package stores for bicycle, truck
+    /// and lane-level features: a set of `"bicycle"` (cycle networks and
+    /// lanes, shoulders, sidepath and dismount), `"truck"` (`maxlength`,
+    /// `hgv`, hazmat), `"road_flags"` (HOV, indoor, cash-only tolls),
+    /// `"lane_connectivity"` (`type=connectivity` relations), or `"all"`.
+    /// No profile reads them yet. All four add about 0.27 % to a package
+    /// (0.6 MB on Małopolskie, nearly all of it the bicycle group); the
+    /// package lists the groups it stores. Default: none, which stores no
+    /// attribute record field beyond revision 1.
+    #[serde(default, skip_serializing_if = "AttributeGroups::is_empty")]
+    pub attribute_groups: AttributeGroups,
     /// The package format: format 3 unless set. Format 2 is for engines
     /// older than 0.6, which don't open format 3; it is not part of the JSON
     /// request.
@@ -119,6 +130,7 @@ impl CompileRequest {
             threads: None,
             profiles: None,
             stored_potentials: None,
+            attribute_groups: AttributeGroups::NONE,
             package_format: PackageFormat::V3,
             road_graph_snapshot: None,
         }
@@ -166,6 +178,12 @@ impl CompileRequest {
         self
     }
 
+    /// See [`CompileRequest::attribute_groups`](#structfield.attribute_groups).
+    pub fn attribute_groups(mut self, groups: AttributeGroups) -> Self {
+        self.attribute_groups = groups;
+        self
+    }
+
     /// The package build's options: the profiles to store, in slot order
     /// without repeats, so that the same set always gives the same columns.
     pub(crate) fn package_build_options(&self) -> PackageBuildOptions {
@@ -178,6 +196,7 @@ impl CompileRequest {
         }
         options.package_format = self.package_format;
         options.stored_potentials = self.stored_potentials.clone();
+        options.attribute_groups = self.attribute_groups;
         options
     }
 

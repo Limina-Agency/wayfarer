@@ -47,6 +47,7 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
         "edgeCount": counts.edge_count,
         "sharedInfoCount": counts.shared_info_count,
         "profileColumnCount": counts.column_count,
+        "attributeGroups": package.params().attribute_groups.names(),
         "quality": {
             "status": metadata.quality.status,
             "reasons": metadata.quality.reasons,

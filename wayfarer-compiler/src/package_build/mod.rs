@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use wayfarer_package::{RoadEdge, SharedEdgeInfo, TraversalDirection};
+use wayfarer_package::{AttributeGroups, RoadEdge, SharedEdgeInfo, TraversalDirection};
 use wayfarer_road_graph::{
     EdgeColumn, NodeColumn, ResolvedEdgeRestriction, RoadGraph, RoadGraphPackageManifest,
     RoadGraphQualityManifest, RoadNetwork, SharedInfoIndex, opposing_edge_indices_of,
@@ -92,6 +92,10 @@ pub struct PackageBuildOptions {
     /// `None`: the default, the topology and `wheeled`'s metric, or the
     /// topology alone when `wheeled` has no column.
     pub stored_potentials: Option<StoredPotentials>,
+    /// The optional attribute groups the attribute classes store (format 3
+    /// only: format 2's records have no fields for them). None writes leg
+    /// attribute revision 1, the bytes of a build without them.
+    pub attribute_groups: AttributeGroups,
 }
 
 impl Default for PackageBuildOptions {
@@ -101,6 +105,7 @@ impl Default for PackageBuildOptions {
             cch_order: true,
             package_format: PackageFormat::V3,
             stored_potentials: None,
+            attribute_groups: AttributeGroups::NONE,
         }
     }
 }
@@ -1576,7 +1581,13 @@ fn build_package_from(
     writer.put(Section::LoneInPresent, lone_in_present);
     writer.put(Section::LoneInEdge, lone_in_edge);
 
-    // Request sections (correlation, legs).
+    // Request sections (correlation, legs). Format 2 stores no attribute
+    // group.
+    let stored_attribute_groups = if implied_ids {
+        options.attribute_groups
+    } else {
+        AttributeGroups::NONE
+    };
     let request_started = Instant::now();
     let request_sections = request::build_request_sections(&request::RequestBuildInput {
         network: &network,
@@ -1593,11 +1604,7 @@ fn build_package_from(
         edge_profile_access: &edge_profile_access,
         shared_raw: &shared_raw,
         implied_ids,
-        leg_attrs_revision: if implied_ids {
-            wayfarer_package::format::LEG_ATTRS_REVISION
-        } else {
-            1
-        },
+        attribute_groups: stored_attribute_groups,
     })?;
     report.request_byte_len = request_sections.byte_len();
     report.request_opposing_exception_count = request_sections.opposing_exception_count();
@@ -1658,9 +1665,15 @@ fn build_package_from(
             default_component: request_sections.default_component(),
             reach_cap: wayfarer_package::request::SATURATION_CAP as u64,
             request_grid_spacing: Some([REQUEST_GRID_SPACING_TICKS; 2]),
+            attribute_groups: stored_attribute_groups,
         }
         .to_section(),
     );
+    writer.set_leg_attrs_revision(if stored_attribute_groups.is_empty() {
+        1
+    } else {
+        wayfarer_package::format::LEG_ATTRS_REVISION
+    });
     request_sections.put(&mut writer)?;
     clock.lap("request sections")?;
 

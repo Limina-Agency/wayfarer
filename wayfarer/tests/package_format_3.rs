@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use wayfarer::{
     GeoPoint, MobilityProfile, RouteMatrixRequest, RouteRequest, RoutingEngine, RoutingPackage,
 };
-use wayfarer_compiler::{CancelToken, CompileRequest, StoredPotentials, compile};
+use wayfarer_compiler::{AttributeGroups, CancelToken, CompileRequest, StoredPotentials, compile};
 use wayfarer_package::cch_order::{CELL_TREE_ENTRY_BYTES, CellTreeEntry, NO_PARENT};
 use wayfarer_package::format::{
     HEADER_V3_LAYOUT_FLAGS, LAYOUT_NODES_BY_RANK, LEG_ATTRS_REVISION, NO_SLOT_COLUMN,
@@ -38,6 +38,21 @@ fn monaco() -> &'static (Vec<u8>, Vec<u8>) {
         });
         let v3 = std::mem::take(&mut packages[1]);
         (std::mem::take(&mut packages[0]), v3)
+    })
+}
+
+/// Monaco in format 3 with every optional attribute group, once.
+fn monaco_with_attributes() -> &'static [u8] {
+    static PACKAGE: OnceLock<Vec<u8>> = OnceLock::new();
+    PACKAGE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+        let output = dir.path().join("monaco-attributes.mrt");
+        let request = CompileRequest::new(&pbf, &output)
+            .country("MC")
+            .attribute_groups(AttributeGroups::ALL);
+        compile(&request, &CancelToken::new(), |_| {}).unwrap();
+        std::fs::read(&output).unwrap()
     })
 }
 
@@ -1171,7 +1186,11 @@ fn leg_infos(bytes: &[u8]) -> Vec<wayfarer_package::SharedEdgeInfo> {
 /// fields this build doesn't know appended, still read.
 #[test]
 fn attribute_class_records_carry_their_revision() {
-    let raw = format_3();
+    // Without attribute groups a compile writes revision 1's records.
+    let plain = format_3();
+    let at = plain.position(Section::AttrClassBytes.id()).unwrap();
+    assert_eq!(plain.sections[at].param, 1);
+    let raw = RawPackage::parse(monaco_with_attributes()).unwrap();
     let at = raw.position(Section::AttrClassBytes.id()).unwrap();
     assert_eq!(raw.sections[at].param, LEG_ATTRS_REVISION);
     let mut bad = raw.clone();
@@ -1193,7 +1212,7 @@ fn attribute_class_records_carry_their_revision() {
     );
 
     // A newer revision: three more bytes after each record's leg part.
-    let before = leg_infos(&monaco().1);
+    let before = leg_infos(monaco_with_attributes());
     let starts_at = raw.position(Section::AttrClassStart64.id()).unwrap();
     let starts: Vec<u64> = raw.sections[starts_at]
         .bytes
@@ -1220,26 +1239,82 @@ fn attribute_class_records_carry_their_revision() {
     assert!(file.request_view().unwrap().leg_shared_info(0).is_none());
 }
 
-/// Format 3 stores revision 2's attributes (Monaco tags `cycleway:left`,
-/// `bicycle=dismount`, `maxlength`, `hazmat` and `indoor`); format 2's
-/// revision-1 records have none of them.
+/// With every attribute group, format 3 stores revision 2's attributes
+/// (Monaco tags `cycleway:left`, `bicycle=dismount`, `maxlength`, `hazmat`
+/// and `indoor`) and lists the groups; without, it stores and lists none,
+/// and only the attribute class sections and the parameters differ.
 #[test]
-fn format_3_stores_bicycle_and_truck_attributes() {
+fn attribute_groups_are_stored_and_listed_when_chosen() {
     use wayfarer_package::{CycleLane, Hazmat};
-    let v3 = leg_infos(&monaco().1);
-    assert!(v3.iter().any(|info| {
+    let with = open(monaco_with_attributes()).unwrap();
+    assert_eq!(with.params().attribute_groups, AttributeGroups::ALL);
+    let infos = leg_infos(monaco_with_attributes());
+    assert!(infos.iter().any(|info| {
         info.cycle_lane_forward == CycleLane::Lane || info.cycle_lane_backward == CycleLane::Lane
     }));
-    assert!(v3.iter().any(|info| info.bicycle_dismount));
-    assert!(v3.iter().any(|info| info.max_length_cm == Some(1000)));
-    assert!(v3.iter().any(|info| info.hazmat_denied == Hazmat::ALL));
-    assert!(v3.iter().any(|info| info.is_indoor));
-    let v2 = leg_infos(&monaco().0);
-    for info in &v2 {
-        let mut cleared = info.clone();
-        cleared.clear_leg_revision_2();
-        assert_eq!(&cleared, info);
+    assert!(infos.iter().any(|info| info.bicycle_dismount));
+    assert!(infos.iter().any(|info| info.max_length_cm == Some(1000)));
+    assert!(infos.iter().any(|info| info.hazmat_denied == Hazmat::ALL));
+    assert!(infos.iter().any(|info| info.is_indoor));
+
+    let (v2, v3) = monaco();
+    for bytes in [v2, v3] {
+        assert!(open(bytes).unwrap().params().attribute_groups.is_empty());
+        for info in leg_infos(bytes) {
+            let mut cleared = info.clone();
+            cleared.keep_attribute_groups(AttributeGroups::NONE);
+            assert_eq!(cleared, info);
+        }
     }
+    let (plain, with) = (
+        format_3(),
+        RawPackage::parse(monaco_with_attributes()).unwrap(),
+    );
+    let differing: Vec<_> = with
+        .sections
+        .iter()
+        .filter(|section| {
+            plain
+                .position(section.id)
+                .is_none_or(|at| plain.sections[at].bytes != section.bytes)
+        })
+        .map(|section| section.id)
+        .collect();
+    let class_sections = [
+        Section::AttrClassBytes,
+        Section::AttrClassStart64,
+        Section::SharedAttrClass,
+        Section::SharedInfoName,
+        Section::SharedInfoRef,
+        Section::SharedInfoRouteRefStart,
+        Section::SharedInfoRouteRefPool,
+        Section::StringBytes,
+        Section::StringStart64,
+        Section::ConditionalPool,
+        Section::PackageParams,
+        Section::Metadata,
+    ]
+    .map(Section::id);
+    assert!(
+        differing.iter().all(|id| class_sections.contains(id)),
+        "{differing:?}"
+    );
+
+    // A package listing groups its revision-1 classes can't hold is refused.
+    let mut lying = format_3();
+    let at = lying.position(Section::PackageParams.id()).unwrap();
+    let mut params = PackageParams::from_section(&lying.sections[at].bytes).unwrap();
+    params.attribute_groups = AttributeGroups::TRUCK;
+    lying.sections[at].bytes = params
+        .to_section()
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    assert!(
+        open_error(&lying).contains("attribute groups"),
+        "{}",
+        open_error(&lying)
+    );
 }
 
 /// Every node states its OSM node id, the reverse lookup finds it, and the

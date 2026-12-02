@@ -1,9 +1,10 @@
 {
-  "byteLen": 879360,
-  "contentHash": "e6c3cd3e13b88cba07aaa5c2f27db2d7a1199571bd4bf51e86f5efcb447fab3a",
+  "attributeGroups": [],
+  "byteLen": 872704,
+  "contentHash": "8d8d6239537c8e8e302998b16ca7edfb5db703e14f2770c8bdb9115e3f011d21",
   "costingModelVersion": 1,
   "countryCode": "MC",
-  "datasetHash": "8419719f2395b47abaad7739e262a410c15a9ce9ab70fd93b777c3bc59facad0",
+  "datasetHash": "3cf80c8be60b0234d7fee0f986c386364b1b38f660e614b392093f5b0939077a",
   "edgeCount": 8550,
   "formatVersion": 3,
   "graphId": "monaco",

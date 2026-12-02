@@ -1,4 +1,4 @@
-{"corpus": "krakow-centre-corpus.json", "corpusSha256": "89be6920769e77614e1041b5a2278ca7f32a7e83d7748b2fc0c1e5988357800b", "datasetHash": "52f6948e84ce3f0215dc7f911a45aac0619ed718ebf602de8e370b77f874c48a", "randomPairs": 60, "cases": {
+{"corpus": "krakow-centre-corpus.json", "corpusSha256": "89be6920769e77614e1041b5a2278ca7f32a7e83d7748b2fc0c1e5988357800b", "datasetHash": "86f7a58058d29182d08bb97d1ff57851af1f5180a36ab143cfe2f653d25017c1", "randomPairs": 60, "cases": {
 "krakow-local-core": {"cost": 388.2182109062491, "status": "ok", "visited": 220},
 "krakow-kazimierz-podgorze-local": {"cost": 301.2011035102157, "status": "ok", "visited": 224},
 "krakow-rynek-wawel": {"cost": 358.92772544384, "status": "ok", "visited": 164},
