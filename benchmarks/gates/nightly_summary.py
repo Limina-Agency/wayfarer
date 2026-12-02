@@ -98,6 +98,22 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def parse_probe(path):
+    """The open's and the first request's file and heap MiB from paged_probe's output."""
+    text = open(path, encoding='utf-8').read()
+    probe = {}
+    opened = re.search(r'^open [0-9.]+ ms, file ([0-9.]+) MiB, heap \+([0-9.]+) MiB', text, re.M)
+    if opened:
+        probe['openFileMib'], probe['openHeapMib'] = float(opened.group(1)), float(opened.group(2))
+    lines = text.splitlines()
+    header = next((at for at, line in enumerate(lines) if line.startswith('request ')), None)
+    if header is not None and header + 1 < len(lines):
+        fields = lines[header + 1].split()
+        if len(fields) >= 4:
+            probe['firstFileMib'], probe['firstHeapMib'] = float(fields[-2]), float(fields[-1])
+    return probe
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--region', default='malopolskie')
@@ -110,6 +126,8 @@ def main():
     parser.add_argument('--phase')
     parser.add_argument('--timing')
     parser.add_argument('--timing-skipped')
+    parser.add_argument('--probe')
+    parser.add_argument('--probe-status', type=int, default=0)
     parser.add_argument('--json', required=True)
     args = parser.parse_args()
 
@@ -122,6 +140,8 @@ def main():
         result['latencyByClass'] = classes(corpus, parse_phase(args.phase))
     if args.timing:
         result['timing'] = {'baselineCommit': args.baseline_commit, **parse_timing(args.timing)}
+    if args.probe:
+        result['probe'] = {'passed': args.probe_status == 0, **parse_probe(args.probe)}
     with open(args.json, 'w', encoding='utf-8') as file:
         json.dump(result, file, indent=2)
         file.write('\n')
@@ -171,6 +191,21 @@ def main():
     elif args.timing_skipped:
         out.write('### Against the last release\n\n')
         out.write(open(args.timing_skipped, encoding='utf-8').read().strip() + '\n')
+    if args.probe:
+        probe = result['probe']
+        verdict = 'within its bounds' if probe['passed'] else f'**over a bound** (exit {args.probe_status})'
+        out.write(f'\n### Memory of a cold open and first request: {verdict}\n\n')
+        out.write('examples/paged_probe, mobile profile, page cache dropped before the open: the '
+                  'package file pages read (mincore) and the heap grown (RssAnon).\n\n')
+        out.write('| | file MiB | heap MiB |\n|---|---:|---:|\n')
+        out.write(f"| open | {probe.get('openFileMib', float('nan')):.2f} | "
+                  f"{probe.get('openHeapMib', float('nan')):.2f} |\n")
+        out.write(f"| first request | {probe.get('firstFileMib', float('nan')):.2f} | "
+                  f"{probe.get('firstHeapMib', float('nan')):.2f} |\n\n")
+        bounds = [line for line in open(args.probe, encoding='utf-8').read().splitlines()
+                  if 'bound' in line]
+        if bounds:
+            out.write('```text\n' + '\n'.join(bounds) + '\n```\n')
 
 
 if __name__ == '__main__':
