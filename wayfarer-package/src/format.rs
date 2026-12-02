@@ -380,11 +380,29 @@ pub enum Section {
     /// the entry's `param` sets, in column order; per column the weights
     /// lower → higher rank of every arc, then higher → lower (f32).
     CchMetric,
+    /// Format 3 (id 257), optional, with [`Section::PortalEdge`]: one 64-byte
+    /// [`RegionNeighbour`] per neighbouring region the portals lead to.
+    /// Neither REQUIRED nor IDENTITY, so a bundle can record a re-match
+    /// without changing the region's identity.
+    RegionNeighbours,
+    /// Format 3 (id 258), optional: the stub nodes, owned by a neighbour, as
+    /// bits (`[node / 64]`, bit `node % 64`). Present exactly when
+    /// [`RegionInfo::flags`] has [`REGION_HAS_NODE_OWNER`]. IDENTITY, not
+    /// REQUIRED: an engine that ignores it routes over the stubs, which are
+    /// real roads compiled with the same rules.
+    NodeOwner,
+    /// Format 3 (id 259), optional: one 8-byte [`PortalEdge`] per edge
+    /// between an owned node and a stub, sorted by edge. IDENTITY.
+    PortalEdge,
+    /// Format 3 (id 260), optional: one 24-byte [`PortalRef`] per portal
+    /// edge, in [`Section::PortalEdge`] order: how a neighbour names the same
+    /// edge. IDENTITY.
+    PortalRef,
 }
 
 /// Every section this build knows, of any format; the internal index of
 /// [`Section`] (not its format-3 id, see [`Section::id`]).
-pub const SECTION_COUNT: usize = Section::CchMetric as usize + 1;
+pub const SECTION_COUNT: usize = Section::PortalRef as usize + 1;
 /// The sections a format-2 table lists, in slot order: `Metadata` to
 /// `CchRank`.
 pub const FORMAT2_SECTION_COUNT: usize = Section::CchRank as usize + 1;
@@ -505,6 +523,10 @@ pub const SECTIONS: [Section; SECTION_COUNT] = [
     Section::CchFirstUp,
     Section::CchUpHead,
     Section::CchMetric,
+    Section::RegionNeighbours,
+    Section::NodeOwner,
+    Section::PortalEdge,
+    Section::PortalRef,
 ];
 
 /// Whether a section is in format-3 packages.
@@ -518,7 +540,7 @@ pub enum Presence {
     /// Not in format 3; its id is never reused.
     Retired,
     /// In a format-3 package or not, as its compile chose (the stored CCH
-    /// potentials).
+    /// potentials, a region's stubs and portals).
     Optional,
 }
 
@@ -553,6 +575,10 @@ impl Section {
             Self::CchFirstUp => 322,
             Self::CchUpHead => 323,
             Self::CchMetric => 324,
+            Self::RegionNeighbours => 257,
+            Self::NodeOwner => 258,
+            Self::PortalEdge => 259,
+            Self::PortalRef => 260,
             other => other as u32,
         }
     }
@@ -580,6 +606,10 @@ impl Section {
             322 => Some(Self::CchFirstUp),
             323 => Some(Self::CchUpHead),
             324 => Some(Self::CchMetric),
+            257 => Some(Self::RegionNeighbours),
+            258 => Some(Self::NodeOwner),
+            259 => Some(Self::PortalEdge),
+            260 => Some(Self::PortalRef),
             id if (id as usize) < FORMAT2_SECTION_COUNT => Self::from_index(id as usize),
             _ => None,
         }
@@ -631,7 +661,13 @@ impl Section {
             | Self::GridCellStart
             | Self::SharedInfoCostTuple => Presence::Retired,
             Self::NodeLatE7 | Self::NodeLngE7 | Self::CchCellTree => Presence::Conditional,
-            Self::CchFirstUp | Self::CchUpHead | Self::CchMetric => Presence::Optional,
+            Self::CchFirstUp
+            | Self::CchUpHead
+            | Self::CchMetric
+            | Self::RegionNeighbours
+            | Self::NodeOwner
+            | Self::PortalEdge
+            | Self::PortalRef => Presence::Optional,
             _ => Presence::Mandatory,
         }
     }
@@ -647,15 +683,24 @@ impl Section {
     }
 
     /// The flags a format-3 entry of the section carries: every section a
-    /// format-3 package holds is REQUIRED but the cell tree; all but the JSON
-    /// metadata (which no query reads) and the cell tree are IDENTITY. The
-    /// cell tree only says how the ranks group into cells: a query never
-    /// reads it, and the node order it describes is in the identity through
-    /// every per-node section.
+    /// format-3 package holds is REQUIRED but the cell tree, the stored
+    /// potentials and the region sections; all but the JSON metadata (which
+    /// no query reads), the cell tree, the stored potentials and the region
+    /// neighbours are IDENTITY. The cell tree only says how the ranks group
+    /// into cells: a query never reads it, and the node order it describes
+    /// is in the identity through every per-node section. The stubs and
+    /// portals say which nodes the region owns and how its seams are named,
+    /// so they are in the identity, but an engine that ignores them answers
+    /// every request as before (`docs/design/format-3.md`, section 3).
     pub fn format_3_flags(self) -> u32 {
         match self {
             Self::Metadata => SECTION_REQUIRED,
-            Self::CchCellTree | Self::CchFirstUp | Self::CchUpHead | Self::CchMetric => 0,
+            Self::CchCellTree
+            | Self::CchFirstUp
+            | Self::CchUpHead
+            | Self::CchMetric
+            | Self::RegionNeighbours => 0,
+            Self::NodeOwner | Self::PortalEdge | Self::PortalRef => SECTION_IDENTITY,
             _ => SECTION_REQUIRED | SECTION_IDENTITY,
         }
     }
@@ -826,6 +871,10 @@ pub const SECTION_ELEMENT_BYTES: [usize; SECTION_COUNT] = [
     8, // CchFirstUp (format 3, optional)
     4, // CchUpHead (format 3, optional)
     4, // CchMetric: f32 weights (format 3, optional)
+    REGION_NEIGHBOUR_BYTES, // RegionNeighbours (format 3, optional)
+    8, // NodeOwner: u64 stub bits (format 3, optional)
+    PORTAL_EDGE_BYTES, // PortalEdge (format 3, optional)
+    PORTAL_REF_BYTES, // PortalRef (format 3, optional)
 ];
 
 pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
@@ -943,6 +992,10 @@ pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
     "CchFirstUp",
     "CchUpHead",
     "CchMetric",
+    "RegionNeighbours",
+    "NodeOwner",
+    "PortalEdge",
+    "PortalRef",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1484,9 +1537,124 @@ pub const REGION_INFO_BYTES: usize = 96;
 /// [`RegionInfo::flags`] bit 0: the package holds foreign-owned stub nodes,
 /// listed in a `NodeOwner` section (id [`NODE_OWNER_SECTION_ID`]).
 pub const REGION_HAS_NODE_OWNER: u32 = 1 << 0;
-/// The format-3 id reserved for `NodeOwner` (`docs/design/format-3.md`,
-/// section 6), which this build doesn't read.
+/// The format-3 id of [`Section::NodeOwner`] (`docs/design/format-3.md`,
+/// section 6).
 pub const NODE_OWNER_SECTION_ID: u32 = 258;
+/// The bytes of one [`RegionNeighbour`] ([`Section::RegionNeighbours`]).
+pub const REGION_NEIGHBOUR_BYTES: usize = 64;
+/// The bytes of one [`PortalEdge`] ([`Section::PortalEdge`]).
+pub const PORTAL_EDGE_BYTES: usize = 8;
+/// The bytes of one [`PortalRef`] ([`Section::PortalRef`]).
+pub const PORTAL_REF_BYTES: usize = 24;
+/// [`PortalEdge::flags`] bit 0: the edge enters the region, from a stub to an
+/// owned node (clear: it leaves, from an owned node to a stub).
+pub const PORTAL_ENTERING: u16 = 1 << 0;
+/// A [`PortalRef`] end that has no OSM node (a crossing the compiler
+/// inserted, or a plaza centre). OSM ids are positive, so 0 names none. A
+/// real seam keeps such nodes out of its cut; a virtual one can't choose.
+pub const PORTAL_REF_NO_NODE: i64 = 0;
+
+/// One neighbouring region in [`Section::RegionNeighbours`]: who the
+/// portals with its index lead to, and what they were matched against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RegionNeighbour {
+    /// The neighbour's [`RegionInfo::region_id`].
+    pub region_id: [u8; 16],
+    /// The neighbour's identity hash the portals were matched against; zero
+    /// when they were not matched against a separate package (a virtual
+    /// seam, whose neighbour is the rest of the same package).
+    pub identity_hash: [u8; 32],
+    /// The [`PortalEdge`]s whose neighbour index is this entry.
+    pub portal_count: u32,
+    /// Of those, the ones the neighbour's portal table has no match for.
+    pub unmatched_count: u32,
+}
+
+impl RegionNeighbour {
+    pub fn to_bytes(self) -> [u8; REGION_NEIGHBOUR_BYTES] {
+        let mut bytes = [0u8; REGION_NEIGHBOUR_BYTES];
+        bytes[0..16].copy_from_slice(&self.region_id);
+        bytes[16..48].copy_from_slice(&self.identity_hash);
+        bytes[48..52].copy_from_slice(&self.portal_count.to_le_bytes());
+        bytes[52..56].copy_from_slice(&self.unmatched_count.to_le_bytes());
+        bytes
+    }
+
+    /// An entry's bytes; `None` when its reserved bytes are not zero.
+    pub fn from_bytes(bytes: &[u8; REGION_NEIGHBOUR_BYTES]) -> Option<Self> {
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        bytes[56..].iter().all(|byte| *byte == 0).then(|| Self {
+            region_id: bytes[0..16].try_into().unwrap(),
+            identity_hash: bytes[16..48].try_into().unwrap(),
+            portal_count: u32_at(48),
+            unmatched_count: u32_at(52),
+        })
+    }
+}
+
+/// One edge between an owned node and a stub ([`Section::PortalEdge`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortalEdge {
+    /// The package's edge.
+    pub edge: u32,
+    /// Its index into [`Section::RegionNeighbours`]: the stub's owner.
+    pub neighbour: u16,
+    /// [`PORTAL_ENTERING`]; other bits are zero.
+    pub flags: u16,
+}
+
+impl PortalEdge {
+    /// Whether the edge enters the region (stub → owned node).
+    pub fn entering(&self) -> bool {
+        self.flags & PORTAL_ENTERING != 0
+    }
+
+    pub fn to_bytes(self) -> [u8; PORTAL_EDGE_BYTES] {
+        let mut bytes = [0u8; PORTAL_EDGE_BYTES];
+        bytes[0..4].copy_from_slice(&self.edge.to_le_bytes());
+        bytes[4..6].copy_from_slice(&self.neighbour.to_le_bytes());
+        bytes[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; PORTAL_EDGE_BYTES]) -> Self {
+        Self {
+            edge: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            neighbour: u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+            flags: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+        }
+    }
+}
+
+/// How a neighbour names a portal edge ([`Section::PortalRef`]): the OSM
+/// way and the OSM nodes the edge leaves and reaches
+/// ([`PORTAL_REF_NO_NODE`] for an end without one). A negative way id is a
+/// plaza of that OSM way, as in edge references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortalRef {
+    pub way_id: i64,
+    pub from_node: i64,
+    pub to_node: i64,
+}
+
+impl PortalRef {
+    pub fn to_bytes(self) -> [u8; PORTAL_REF_BYTES] {
+        let mut bytes = [0u8; PORTAL_REF_BYTES];
+        bytes[0..8].copy_from_slice(&self.way_id.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.from_node.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.to_node.to_le_bytes());
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; PORTAL_REF_BYTES]) -> Self {
+        let i64_at = |at: usize| i64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        Self {
+            way_id: i64_at(0),
+            from_node: i64_at(8),
+            to_node: i64_at(16),
+        }
+    }
+}
 /// [`Section::NodeSourceIdHigh`] of a node with no OSM node (a crossing the
 /// compiler inserted, or a plaza centre); its low part is zero.
 pub const NO_SOURCE_NODE_HIGH: u16 = u16::MAX;
@@ -2156,6 +2324,7 @@ impl PackageFile {
         // Structure (bounds, monotone offsets, index ranges) on the hashed bytes.
         let graph = Self::open(path)?;
         graph.check_stored_potentials_exact()?;
+        graph.check_portals_exact()?;
         Ok(RoutingPackageVerification {
             dataset_hash: graph.dataset_hash,
             content_hash: graph.content_hash,
@@ -2306,10 +2475,7 @@ impl PackageFile {
                     "the package needs region flags {unknown_flags:#x}, which this build doesn't read"
                 )));
             }
-            let has_node_owner = header
-                .unknown_sections
-                .iter()
-                .any(|section| section.id == NODE_OWNER_SECTION_ID);
+            let has_node_owner = header.sections[Section::NodeOwner as usize] != (0, 0);
             if (region.flags & REGION_HAS_NODE_OWNER != 0) != has_node_owner {
                 return Err(RoutingPackageError::Invalid(
                     "region info and the node owner section disagree".into(),
@@ -2630,6 +2796,7 @@ impl PackageFile {
         }
         self.check_twins()?;
         self.check_stored_potentials()?;
+        self.check_region_sections()?;
         let pool_len = self.slice::<u32>(Section::SharedInfoRouteRefPool).len();
         let starts = self.slice::<u32>(Section::SharedInfoRouteRefStart);
         if starts.first().is_some_and(|first| *first != 0)
@@ -2877,6 +3044,132 @@ impl PackageFile {
             }
         }
         Ok(())
+    }
+
+    /// The region sections (`docs/design/format-3.md`, section 6): the stub
+    /// bits cover the nodes and no more; portal edges, their references and
+    /// the neighbours come together and need the stubs; portal edges are
+    /// sorted and distinct, name a neighbour, and each joins an owned node
+    /// and a stub in the direction its flag says; each neighbour counts its
+    /// portals. That every edge between an owned node and a stub is listed,
+    /// and that each reference names its edge, is [`Self::verify`]'s check.
+    fn check_region_sections(&self) -> Result<(), RoutingPackageError> {
+        let invalid = |what: &str| {
+            Err(RoutingPackageError::Invalid(format!(
+                "the region's {what} are invalid"
+            )))
+        };
+        let node_count = self.counts.node_count;
+        let owner = self.slice::<u64>(Section::NodeOwner);
+        if self.has_section(Section::NodeOwner) {
+            let tail_bits = node_count % 64;
+            if owner.len() != node_count.div_ceil(64)
+                || (tail_bits != 0 && owner[owner.len() - 1] >> tail_bits != 0)
+            {
+                return invalid("stub nodes");
+            }
+        }
+        let portals = self.has_section(Section::PortalEdge);
+        if portals != self.has_section(Section::PortalRef)
+            || portals != self.has_section(Section::RegionNeighbours)
+        {
+            return invalid("portal sections");
+        }
+        if !portals {
+            return Ok(());
+        }
+        if !self.has_section(Section::NodeOwner) {
+            return invalid("portal sections");
+        }
+        let neighbours = self.region_neighbours().ok_or_else(|| {
+            RoutingPackageError::Invalid("the region's neighbours are invalid".into())
+        })?;
+        if neighbours.is_empty() || neighbours.len() > usize::from(u16::MAX) + 1 {
+            return invalid("neighbours");
+        }
+        let view = self.view();
+        let count = view.portal_edge_count();
+        if view.portal_ref.len() / PORTAL_REF_BYTES != count {
+            return invalid("portal references");
+        }
+        let mut per_neighbour = vec![0u64; neighbours.len()];
+        let mut previous = None;
+        for index in 0..count {
+            let portal = view.portal_edge(index);
+            let edge = portal.edge as usize;
+            if previous.is_some_and(|previous| previous >= portal.edge)
+                || edge >= self.counts.edge_count
+                || usize::from(portal.neighbour) >= neighbours.len()
+                || portal.flags & !PORTAL_ENTERING != 0
+            {
+                return invalid("portal edges");
+            }
+            previous = Some(portal.edge);
+            let source_stub = view.is_stub(view.edge_source(edge));
+            let target_stub = view.is_stub(view.edge_target[edge]);
+            if source_stub == target_stub || portal.entering() != source_stub {
+                return invalid("portal edges");
+            }
+            per_neighbour[usize::from(portal.neighbour)] += 1;
+        }
+        for (neighbour, portals) in neighbours.iter().zip(&per_neighbour) {
+            if u64::from(neighbour.portal_count) != *portals
+                || neighbour.unmatched_count > neighbour.portal_count
+            {
+                return invalid("neighbours");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the portal edges are every edge between an owned node and a
+    /// stub, and each reference names its edge: its shared info's way and
+    /// the OSM nodes of its ends ([`PORTAL_REF_NO_NODE`] for an end without
+    /// one).
+    fn check_portals_exact(&self) -> Result<(), RoutingPackageError> {
+        if !self.has_section(Section::NodeOwner) {
+            return Ok(());
+        }
+        let view = self.view();
+        let mut listed = 0usize;
+        let mut next = 0usize;
+        let count = view.portal_edge_count();
+        for edge in 0..self.counts.edge_count {
+            let crossing =
+                view.is_stub(view.edge_source(edge)) != view.is_stub(view.edge_target[edge]);
+            if !crossing {
+                continue;
+            }
+            if next >= count || view.portal_edge(next).edge as usize != edge {
+                return Err(RoutingPackageError::Invalid(format!(
+                    "edge {edge} joins an owned node and a stub but is not a portal edge"
+                )));
+            }
+            if view.portal_ref(next) != view.portal_ref_of_edge(edge) {
+                return Err(RoutingPackageError::Invalid(format!(
+                    "portal edge {edge}'s reference does not name it"
+                )));
+            }
+            next += 1;
+            listed += 1;
+        }
+        if listed != count {
+            return Err(RoutingPackageError::Invalid(
+                "a portal edge does not join an owned node and a stub".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The region's neighbours ([`Section::RegionNeighbours`]), empty without
+    /// the section; `None` when an entry's reserved bytes are not zero.
+    pub fn region_neighbours(&self) -> Option<Vec<RegionNeighbour>> {
+        self.slice::<u8>(Section::RegionNeighbours)
+            .as_chunks::<REGION_NEIGHBOUR_BYTES>()
+            .0
+            .iter()
+            .map(RegionNeighbour::from_bytes)
+            .collect()
     }
 
     /// Twins pair edges
@@ -3241,6 +3534,9 @@ impl PackageFile {
             cch_up_head: self.slice(Section::CchUpHead),
             cch_metric: self.slice(Section::CchMetric),
             cch_metric_columns: self.cch_metric_columns,
+            node_owner: self.slice(Section::NodeOwner),
+            portal_edge: self.slice(Section::PortalEdge),
+            portal_ref: self.slice(Section::PortalRef),
             node_count: self.counts.node_count,
             edge_count: self.counts.edge_count,
         }
@@ -3803,6 +4099,14 @@ pub struct Sections<'g> {
     /// Read through [`Self::stored_cch_metric`].
     pub cch_metric: &'g [f32],
     pub cch_metric_columns: u32,
+    /// The stub nodes' bits ([`Section::NodeOwner`]), checked at open; empty
+    /// when the package owns every node. Read through [`Self::is_stub`].
+    pub node_owner: &'g [u64],
+    /// The portal edges and their references ([`Section::PortalEdge`],
+    /// [`Section::PortalRef`]), checked at open. Read through
+    /// [`Self::portal_edge`] and [`Self::portal_ref`].
+    pub portal_edge: &'g [u8],
+    pub portal_ref: &'g [u8],
     pub node_count: usize,
     pub edge_count: usize,
 }
@@ -4358,6 +4662,74 @@ impl<'g> Sections<'g> {
             .get(usize::try_from(slot).ok()?)
             .copied()
             .filter(|edge| *edge != u32::MAX)
+    }
+
+    /// Whether `node` is a stub, owned by a neighbouring region
+    /// ([`Section::NodeOwner`]); false in a package that owns every node.
+    #[inline]
+    pub fn is_stub(&self, node: u32) -> bool {
+        self.node_owner
+            .get(node as usize / 64)
+            .is_some_and(|bits| bits >> (node % 64) & 1 != 0)
+    }
+
+    /// The number of portal edges ([`Section::PortalEdge`]).
+    pub fn portal_edge_count(&self) -> usize {
+        self.portal_edge.len() / PORTAL_EDGE_BYTES
+    }
+
+    /// Portal edge `index` (below [`Self::portal_edge_count`]).
+    pub fn portal_edge(&self, index: usize) -> PortalEdge {
+        let at = index * PORTAL_EDGE_BYTES;
+        PortalEdge::from_bytes(
+            self.portal_edge[at..at + PORTAL_EDGE_BYTES]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// The reference of portal edge `index`.
+    pub fn portal_ref(&self, index: usize) -> PortalRef {
+        let at = index * PORTAL_REF_BYTES;
+        PortalRef::from_bytes(
+            self.portal_ref[at..at + PORTAL_REF_BYTES]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// How a neighbour names `edge`: its shared info's way and the OSM nodes
+    /// of its ends.
+    pub fn portal_ref_of_edge(&self, edge: usize) -> PortalRef {
+        let node = |node: u32| self.osm_node_id(node).unwrap_or(PORTAL_REF_NO_NODE);
+        PortalRef {
+            way_id: self.si_way.get(self.edge_shared_info[edge] as usize),
+            from_node: node(self.edge_source(edge)),
+            to_node: node(self.edge_target[edge]),
+        }
+    }
+
+    /// The edges `reference` names: out of the nodes of its from-node, to
+    /// the nodes of its to-node, on its way. Usually one; none when an end
+    /// has no OSM node or the package doesn't hold the edge.
+    pub fn edges_of_portal_ref(&self, reference: PortalRef) -> Vec<u32> {
+        if reference.from_node == PORTAL_REF_NO_NODE || reference.to_node == PORTAL_REF_NO_NODE {
+            return Vec::new();
+        }
+        let targets = self.nodes_with_osm_id(reference.to_node);
+        let mut edges = Vec::new();
+        for source in self.nodes_with_osm_id(reference.from_node) {
+            let source = *source as usize;
+            for edge in self.first_out[source]..self.first_out[source + 1] {
+                let edge = edge as usize;
+                if targets.contains(&self.edge_target[edge])
+                    && self.si_way.get(self.edge_shared_info[edge] as usize) == reference.way_id
+                {
+                    edges.push(edge as u32);
+                }
+            }
+        }
+        edges
     }
 
     /// The stored metric of cost column `column`, its up and down weights by

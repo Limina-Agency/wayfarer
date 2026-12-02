@@ -49,6 +49,8 @@ enum Command {
     Compile(compile::CompileArgs),
     Info(package::InfoArgs),
     Verify(package::VerifyArgs),
+    #[command(name = "virtual-seam")]
+    VirtualSeam(package::VirtualSeamArgs),
     Route(query::RouteArgs),
     Matrix(query::MatrixArgs),
     Nearest(query::NearestArgs),
@@ -96,6 +98,7 @@ fn main() {
         Command::Compile(args) => compile::run(args),
         Command::Info(args) => package::info(args),
         Command::Verify(args) => package::verify(args),
+        Command::VirtualSeam(args) => package::virtual_seam(args),
         Command::Route(args) => query::route(args),
         Command::Matrix(args) => query::matrix(args),
         Command::Nearest(args) => query::nearest(args),

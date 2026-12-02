@@ -72,6 +72,15 @@ length, counts and quality as JSON. `wayfarer verify <routing.mrt>` checks
 every section against its checksum and prints the sections (name, byte length,
 BLAKE3) as JSON.
 
+`wayfarer virtual-seam <routing.mrt> -o <region.mrt> [--side 0|1]` writes the
+package as one region of a virtual seam along the top cut of its own
+dissection: side 0 owns the cut's first child, side 1 every other node, and
+each side's other nodes become stubs, with the edges between them as portal
+edges (`docs/design/format-3.md`, section 6). The package keeps every node and
+edge and routes as before; it is a prototype of the region sections ahead of
+bundles. `wayfarer info` then shows the stub count, portal edges and
+neighbours under `region`.
+
 ## Routing on a package
 
 ```sh

@@ -586,7 +586,7 @@ meets fewer of them (1,724,113 entries against 1,776,124).
 | 0–93 | Format 2's slot numbers, for the sections that survive unchanged: `Metadata` 0, the graph, costs, restrictions, shapes, costing tuples, request sections, attribute classes, strings, junctions, barriers, `NodeXyzFixed`, piece bits, twins, lone in-edges | as today's checks |
 | retired | 6, 22, 24, 27, 28–31, 34, 47–49, 51, 52, 56, 58, 66, 70, 71, 73, 79–85, 93 | never reused |
 | 128–191 | Layout changes of the bump: 128 `ProfileSlots`, 129 `PackageParams`, 130 `EdgeAccess` (u16), 131 `SimpleMask` (u16), 132 `ComplexMask` (u16), 133 `BarrierAccess` (u32), 134 `NodeReachSaturated` (u16), 135 `ShapeStart` (u64), 136 `AttrClassStart` (u64), 137 `StringStart` (u64), 138 `GridBlocks`, 139 `GridBlockCellStart` (block-relative u32), 140/141 `NodeSourceId`, 142 `SharedInfoCostTuple` (u32) | mandatory |
-| 256–319 | Regions: 256 `RegionInfo` (mandatory); reserved: 257 `RegionNeighbours`, 258 `NodeOwner`, 259 `PortalEdge`, 260 `PortalRef`, 261 `PortalClique` (param = column), 262 `PortalBound` (param = column), 263 `ComponentPortal` | optional |
+| 256–319 | Regions: 256 `RegionInfo` (mandatory); 257 `RegionNeighbours`, 258 `NodeOwner`, 259 `PortalEdge`, 260 `PortalRef` (read, written by a virtual seam); reserved: 261 `PortalClique` (param = column), 262 `PortalBound` (param = column), 263 `ComponentPortal` | optional |
 | 320–383 | Cells and stored potentials: 320 `CchCellTree` (written from format 3 on); 322 `CchFirstUp`, 323 `CchUpHead`, 324 `CchMetric` (param = its columns, a bitmask; written by default, `docs/design/stored-potentials.md`); reserved: 321 `CellDirectory`, 325 `InEdgeIndex` (SC-4) | optional |
 | 512–639 | Feature content: reserved 517 `DirectionalDestinations` (G4b), 518 `ConditionalTurnRestrictions` (W4), 519 `SharedInfoLimits` (P2); 512–516 and 520 are terrain, kept out of format 3 (`format-4.md`) | optional |
 | `0x8000_0000`+ | Experimental | never REQUIRED |
@@ -608,6 +608,28 @@ in the release that first writes it):
 | `CellDirectory` | 64 B | per cell: tree node u32, level u16, flags u16, node, edge, shared-info and shape-byte ranges (start u64 each, the ends are the next cell's starts) [32], blake3 of the cell's bytes truncated to 16 bytes [16], zero [8] |
 | `CchFirstUp` / `CchUpHead` | u64 / u32 | per rank: first up-arc (n + 1 entries); per arc: the higher end's rank |
 | `CchMetric` | f32 | per column of its `param` (a bitmask), in column order: the up weight of every arc, then the down weight of every arc |
+
+*As built (region sections).* `RegionNeighbours`, `NodeOwner`, `PortalEdge`
+and `PortalRef` are read and checked, and `wayfarer virtual-seam` (the
+`wayfarer_package::region` module) writes them: it cuts a package along the
+top cut of its own dissection into side 0 (the cut's first child) and side 1
+(every other node), each the other's stubs, so both sides list the same
+portal edges in opposite directions. The package keeps every node and edge
+and routes exactly as before. `NodeOwner`, `PortalEdge` and `PortalRef` are
+IDENTITY and not REQUIRED (section 3); `RegionNeighbours` is neither, so a
+bundle can record a re-match without changing the identity. A
+`RegionNeighbour`'s last 8 bytes are zero, and a zero identity hash means the
+portals were not matched against a separate package (a virtual seam's
+neighbour is the rest of the same package). A `PortalRef` end without an OSM
+node is 0. Open refuses stub bits that don't cover exactly the nodes (or set
+bits past them), portal edges, references and neighbours that don't come
+together or come without `NodeOwner`, a reference count other than the portal
+count, portal edges out of order, repeated or out of range, naming a missing
+neighbour, carrying an unknown flag, or not joining an owned node and a stub
+in the direction their flag says, and a neighbour whose portal count is not
+its portals' or whose unmatched count exceeds it. `verify` also checks that
+every edge between an owned node and a stub is a portal edge and that each
+reference names its edge's way and end nodes.
 
 `CchFirstUp` is u64 because arc counts reach 2^31 between Europe and the
 planet (section 10); the engine's in-memory `UP_BIT` packing is its own business.
@@ -909,8 +931,10 @@ count (edges, shared infos, restrictions) and stays u32.
   restrictions, truck limits) and
   **stored potentials and the cell directory**: optional sections, one
   release at a time after the bump, on reserved ids.
-- **Portals, cliques, bounds, owner bits, neighbours**: not written before
-  1.0 (the regions analysis, section 6.7).
+- **Cliques, bounds, component portals**: not written before 1.0 (the
+  regions analysis, section 6.7). Owner bits, portal edges, portal
+  references and neighbours are read, and written by a virtual seam
+  (section 6, as built), ahead of bundles that compile real halos.
 - **The OM-10 diet** (durations as a speed index, 16-bit deltas for edge
   targets and twins) and SC-8's correlation boxes. These change core sections,
   so under "one id, one layout" and the 1.x policy (section 13) they ride

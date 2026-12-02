@@ -1,5 +1,6 @@
 //! `wayfarer info` and `wayfarer verify`: a package's description and its
-//! checksums, as JSON on stdout.
+//! checksums, as JSON on stdout. `wayfarer virtual-seam`: a package cut into
+//! a region and the stubs of a virtual neighbour along its own dissection.
 
 use std::path::PathBuf;
 
@@ -8,6 +9,7 @@ use serde_json::json;
 use wayfarer_package::format::{
     MIN_READ_FORMAT_VERSION, PackageFile, ROUTING_PACKAGE_FORMAT_VERSION,
 };
+use wayfarer_package::region;
 
 use crate::{Failure, print_json};
 
@@ -26,6 +28,56 @@ pub(crate) struct VerifyArgs {
     /// The routing package.
     #[arg(value_name = "routing.mrt")]
     package: PathBuf,
+}
+
+/// Cut a package (format 3) into a region and a virtual neighbour along the
+/// first cut of its own dissection: the nodes on one side stay the
+/// region's, the others become stubs, and the edges between them portal
+/// edges. The package keeps every node and edge and routes as before; this
+/// exercises the region sections before bundles compile real halos.
+#[derive(Debug, Args)]
+pub(crate) struct VirtualSeamArgs {
+    /// The routing package.
+    #[arg(value_name = "routing.mrt")]
+    package: PathBuf,
+    /// Where to write the region (replaced only by a complete one).
+    #[arg(short, long, value_name = "region.mrt")]
+    output: PathBuf,
+    /// Which child of the dissection's root the region owns, in rank order.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1))]
+    side: u8,
+}
+
+pub(crate) fn virtual_seam(args: VirtualSeamArgs) -> Result<(), Failure> {
+    let path = &args.package;
+    let package = PackageFile::open(path)
+        .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+    let bytes = region::virtual_seam(&package, usize::from(args.side))
+        .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+    drop(package);
+    let output = &args.output;
+    let partial = output.with_extension("mrt.partial");
+    std::fs::write(&partial, &bytes)
+        .and_then(|()| std::fs::rename(&partial, output))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&partial);
+            Failure::new(format!("{}: {error}", output.display()))
+        })?;
+    let region = PackageFile::open(output)
+        .map_err(|error| Failure::new(format!("{}: {error}", output.display())))?;
+    let view = region.view();
+    let stubs = (0..view.node_count as u32)
+        .filter(|node| view.is_stub(*node))
+        .count();
+    print_json(&json!({
+        "path": output,
+        "byteLen": region.byte_len(),
+        "datasetHash": region.dataset_hash(),
+        "side": args.side,
+        "ownedNodeCount": view.node_count - stubs,
+        "stubNodeCount": stubs,
+        "portalEdgeCount": view.portal_edge_count(),
+    }))
 }
 
 pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
@@ -82,6 +134,33 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
             "cutParam": region.cut_param,
             "flags": region.flags,
         });
+        if package.has_section(wayfarer_package::format::Section::NodeOwner) {
+            let view = package.view();
+            let stubs = (0..view.node_count as u32)
+                .filter(|node| view.is_stub(*node))
+                .count();
+            let entering = (0..view.portal_edge_count())
+                .filter(|index| view.portal_edge(*index).entering())
+                .count();
+            info["region"]["stubNodeCount"] = json!(stubs);
+            info["region"]["portalEdges"] = json!({
+                "entering": entering,
+                "leaving": view.portal_edge_count() - entering,
+            });
+            info["region"]["neighbours"] = json!(
+                package
+                    .region_neighbours()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|neighbour| json!({
+                        "regionId": hex(&neighbour.region_id),
+                        "identityHash": hex(&neighbour.identity_hash),
+                        "portalCount": neighbour.portal_count,
+                        "unmatchedCount": neighbour.unmatched_count,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
     print_json(&info)
 }
