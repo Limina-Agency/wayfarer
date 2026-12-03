@@ -464,7 +464,7 @@ pub(crate) fn build_request_sections(
     // encoded once, at its first use: `table.class` of a key it has seen adds
     // nothing, so classes and strings keep their first-use numbering.
     let mut table = StringsAndClasses {
-        leg_revision: input.attribute_groups.is_empty().then_some(1),
+        leg_revision: input.attribute_groups.leg_groups().is_empty().then_some(1),
         ..StringsAndClasses::default()
     };
     let mut shared_attr_class = Vec::with_capacity(shared_count);

@@ -121,6 +121,12 @@ lanes, `maxlength`, `hgv` and hazmat, HOV, indoor and cash-only tolls, and
 lane connectivity. No profile reads them yet. They add about 0.3 % to a
 package, are off by default, and `info` lists the groups a package stores.
 
+`--attributes elevation --terrain region.wtr` stores climb, descent and
+grades per road segment, sampled from a terrain file made by
+`wayfarer terrain compile` (Copernicus DEM). It is not part of `all`, adds
+about 3 % to a package (7.7 MB on Małopolskie) and about 2 s to the compile,
+and no profile reads it yet; `info` names the terrain it came from.
+
 ## Route from Rust
 
 (`wayfarer/examples/route.rs`)

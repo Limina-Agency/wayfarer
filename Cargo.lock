@@ -1176,6 +1176,7 @@ dependencies = [
 name = "wayfarer-compiler"
 version = "0.7.0"
 dependencies = [
+ "libm",
  "memmap2",
  "osm-pbf-ingest",
  "petgraph",
@@ -1191,6 +1192,7 @@ dependencies = [
  "wayfarer-line-network",
  "wayfarer-package",
  "wayfarer-road-graph",
+ "wayfarer-terrain",
 ]
 
 [[package]]

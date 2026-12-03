@@ -219,8 +219,10 @@ shared infos, shapes, costs, restrictions, the request (snapping) sections,
 the attribute classes, `ProfileSlots`, `PackageParams`, `RegionInfo`,
 `NodeSourceId`. Not set on the JSON metadata, on derived data (cell tree,
 cell directory, stored potentials, in-edge index) and on content sections
-that only feed features a request asks for (elevation, DEM, barriers, land
-cover). The rule: two packages with the same identity hash give every id the
+that only feed features a request asks for (DEM, barriers, land cover).
+`SegmentElevation` (512) is IDENTITY although it is optional: the bicycle and
+truck costs will read it without being asked, so it changes plain answers and
+the identity hash follows the terrain. The rule: two packages with the same identity hash give every id the
 same meaning and every plain request the same answer; a request that uses an
 optional feature may differ, so result caches key on the content hash.
 
@@ -648,7 +650,7 @@ meets fewer of them (1,724,113 entries against 1,776,124).
 | 128–191 | Layout changes of the bump: 128 `ProfileSlots`, 129 `PackageParams`, 130 `EdgeAccess` (u16), 131 `SimpleMask` (u16), 132 `ComplexMask` (u16), 133 `BarrierAccess` (u32), 134 `NodeReachSaturated` (u16), 135 `ShapeStart` (u64), 136 `AttrClassStart` (u64), 137 `StringStart` (u64), 138 `GridBlocks`, 139 `GridBlockCellStart` (block-relative u32), 140/141 `NodeSourceId`, 142 `SharedInfoCostTuple` (u32) | mandatory |
 | 256–319 | Regions: 256 `RegionInfo` (mandatory); reserved: 257 `RegionNeighbours`, 258 `NodeOwner`, 259 `PortalEdge`, 260 `PortalRef`, 261 `PortalClique` (param = column), 262 `PortalBound` (param = column), 263 `ComponentPortal` | optional |
 | 320–383 | Cells and stored potentials: 320 `CchCellTree` (written from format 3 on); 322 `CchFirstUp`, 323 `CchUpHead`, 324 `CchMetric` (param = its columns, a bitmask; written by default, `docs/design/stored-potentials.md`); reserved: 321 `CellDirectory`, 325 `InEdgeIndex` (SC-4) | optional |
-| 512–639 | Feature content: reserved 517 `DirectionalDestinations` (G4b), 518 `ConditionalTurnRestrictions` (W4), 519 `SharedInfoLimits` (P2); 512–516 and 520 are terrain, kept out of format 3 (`format-4.md`) | optional |
+| 512–639 | Feature content: 512 `SegmentElevation` (the `elevation` attribute group, section 6.1); reserved 517 `DirectionalDestinations` (G4b), 518 `ConditionalTurnRestrictions` (W4), 519 `SharedInfoLimits` (P2); 513–516 and 520 are terrain, kept out of format 3 (`format-4.md`) | optional |
 | `0x8000_0000`+ | Experimental | never REQUIRED |
 
 Reserved layouts, so that the format-3 spec fixes their shape before anyone
@@ -679,6 +681,35 @@ the two slices it customizes into, and a potential, which reads one
 direction, reads half the bytes per arc. The three sections are written only
 with nodes numbered by rank, are neither REQUIRED nor IDENTITY, and come
 last in the file, so a package without them is the same bytes up to them.
+
+### 6.1 `SegmentElevation` (512)
+
+Written only with the `elevation` attribute group (`PackageParams` key 12
+bit 4, not part of `all`), from a terrain file (`.wtr`) given at compile
+time; `wayfarer_package::elevation` holds the layout. Three u16 words per
+shared info, along its stored shape:
+
+| Word | Field |
+|---|---|
+| 0 | climb in decimetres, saturating at `0xFFFE` |
+| 1 | descent in decimetres, saturating at `0xFFFE` |
+| 2 | four 4-bit grade codes, low to high: rise (climb-weighted grade of the rising parts), fall, steepest 100 m up, steepest 100 m down |
+
+Grade code `c` stands for 0, 10, 20 … 100, 120, 140, 170, 210, 260 ‰.
+An edge that runs against its shape swaps climb with descent, rise with
+fall and the two maxima. A shared info whose shape leaves the terrain
+stores `0xFFFF` in both height words and zero codes. The section is
+IDENTITY and not REQUIRED: an engine that doesn't know it routes as
+without elevation, and the identity hash changes with the terrain. The
+check: the section is present exactly when the group is, with
+3 × shared-info-count words. The JSON metadata's `elevation` object names
+the terrain hash, its spacing, its sources and the sampler version.
+
+How heights are sampled (30 m steps, bilinear on the terrain posts, one
+chain per way, local linear smoothing with a road-class bandwidth,
+straight lines on bridges, tunnels and ferries) is the compiler's
+`package_build/elevation.rs`. On Małopolskie with the 1″ terrain the
+section is 7.7 MB (3.3 % of the package) and sampling takes about 2 s.
 
 ## 7. Profile slots and masks: what the engine changes
 
@@ -963,8 +994,10 @@ count (edges, shared infos, restrictions) and stays u32.
 
 ## 11. What stays out of the bump
 
-- **Off-road terrain** (elevation, DEM grid, steepness, barrier lines, land
-  cover): kept for format 4 (`format-4.md`, Anton, 2026-11-24).
+- **Off-road terrain** (elevation profiles, DEM grid, steepness, barrier
+  lines, land cover): kept for format 4 (`format-4.md`, Anton, 2026-11-24).
+  Per-segment elevation (`SegmentElevation`, section 6.1) was moved into
+  format 3 as an optional section on 2026-12-03.
 - **Content sections** (directional destinations, conditional turn
   restrictions, truck limits) and
   **stored potentials and the cell directory**: optional sections, one

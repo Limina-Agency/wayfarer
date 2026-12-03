@@ -101,8 +101,18 @@ pub struct CompileRequest {
     /// (0.6 MB on Małopolskie, nearly all of it the bicycle group); the
     /// package lists the groups it stores. Default: none, which stores no
     /// attribute record field beyond revision 1.
+    ///
+    /// `"elevation"` (not part of `"all"`) stores climb, descent and grades
+    /// per road segment, sampled from the [`terrain`](#structfield.terrain)
+    /// file, which it needs: about 6 bytes a segment (7.7 MB, 3.3 % on
+    /// Małopolskie).
     #[serde(default, skip_serializing_if = "AttributeGroups::is_empty")]
     pub attribute_groups: AttributeGroups,
+    /// The terrain file (`.wtr`, from `wayfarer terrain compile`) the
+    /// `elevation` group samples heights from; read only with that group,
+    /// which needs it. Segments outside the terrain store no elevation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<PathBuf>,
     /// The package format: format 3 unless set. Format 2 is for engines
     /// older than 0.6, which don't open format 3; it is not part of the JSON
     /// request.
@@ -131,6 +141,7 @@ impl CompileRequest {
             profiles: None,
             stored_potentials: None,
             attribute_groups: AttributeGroups::NONE,
+            terrain: None,
             package_format: PackageFormat::V3,
             road_graph_snapshot: None,
         }
@@ -184,6 +195,12 @@ impl CompileRequest {
         self
     }
 
+    /// See [`CompileRequest::terrain`](#structfield.terrain).
+    pub fn terrain(mut self, path: impl Into<PathBuf>) -> Self {
+        self.terrain = Some(path.into());
+        self
+    }
+
     /// The package build's options: the profiles to store, in slot order
     /// without repeats, so that the same set always gives the same columns.
     pub(crate) fn package_build_options(&self) -> PackageBuildOptions {
@@ -197,6 +214,7 @@ impl CompileRequest {
         options.package_format = self.package_format;
         options.stored_potentials = self.stored_potentials.clone();
         options.attribute_groups = self.attribute_groups;
+        options.terrain = self.terrain.clone();
         options
     }
 
@@ -239,6 +257,17 @@ impl CompileRequest {
         }
         if self.profiles.as_ref().is_some_and(Vec::is_empty) {
             return invalid("the profile list is empty");
+        }
+        let elevation = self.attribute_groups.contains(AttributeGroups::ELEVATION);
+        match (elevation, &self.terrain) {
+            (true, None) => return invalid("the elevation group needs a terrain file"),
+            (false, Some(_)) => {
+                return invalid("a terrain file is read only with the elevation group");
+            }
+            (true, Some(path)) if path.as_os_str().is_empty() => {
+                return invalid("the terrain path is empty");
+            }
+            _ => {}
         }
         Ok(())
     }

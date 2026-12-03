@@ -68,6 +68,7 @@ pub mod cch;
 pub mod cch_order;
 #[doc(hidden)]
 pub mod codec;
+pub mod elevation;
 pub mod format;
 pub mod math;
 #[doc(hidden)]
@@ -467,14 +468,28 @@ impl AttributeGroups {
     pub const ROAD_FLAGS: Self = Self(1 << 2);
     /// `lane_connectivity`.
     pub const LANE_CONNECTIVITY: Self = Self(1 << 3);
+    /// Climb, descent and grades per shared info, sampled from a terrain
+    /// file ([`crate::format::Section::SegmentElevation`]). Not in the
+    /// attribute classes, and not part of [`Self::ALL`]: it needs a terrain
+    /// file as a second input.
+    pub const ELEVATION: Self = Self(1 << 4);
+    /// The four groups read from OSM tags (`all` in a request): the groups
+    /// the attribute classes store. [`Self::ELEVATION`] is asked for by name.
     pub const ALL: Self = Self(0b1111);
     /// Each group with its name, in bit order.
-    pub const NAMED: [(Self, &'static str); 4] = [
+    pub const NAMED: [(Self, &'static str); 5] = [
         (Self::BICYCLE, "bicycle"),
         (Self::TRUCK, "truck"),
         (Self::ROAD_FLAGS, "road_flags"),
         (Self::LANE_CONNECTIVITY, "lane_connectivity"),
+        (Self::ELEVATION, "elevation"),
     ];
+
+    /// The groups the attribute classes store ([`Self::ALL`]'s bits): the
+    /// ones that need leg attribute records of revision 2.
+    pub fn leg_groups(self) -> Self {
+        Self(self.0 & Self::ALL.0)
+    }
 
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -527,7 +542,7 @@ impl<'de> Deserialize<'de> for AttributeGroups {
                 .ok_or_else(|| {
                     serde::de::Error::custom(format!(
                         "unknown attribute group {name:?} (expected bicycle, truck, road_flags, \
-                         lane_connectivity, all or none)"
+                         lane_connectivity, elevation, all or none)"
                     ))
                 })
         })
@@ -546,7 +561,7 @@ impl schemars::JsonSchema for AttributeGroups {
             "type": "array",
             "items": {
                 "type": "string",
-                "enum": ["bicycle", "truck", "road_flags", "lane_connectivity", "all", "none"]
+                "enum": ["bicycle", "truck", "road_flags", "lane_connectivity", "elevation", "all", "none"]
             }
         })
     }

@@ -12,6 +12,7 @@
 //! every order and id in the package, follow from the graph itself rather
 //! than from the order the compiler built it in.
 
+mod elevation;
 mod order;
 mod pieces;
 mod request;
@@ -95,7 +96,11 @@ pub struct PackageBuildOptions {
     /// The optional attribute groups the attribute classes store (format 3
     /// only: format 2's records have no fields for them). None writes leg
     /// attribute revision 1, the bytes of a build without them.
+    /// [`AttributeGroups::ELEVATION`] samples [`Self::terrain`] into
+    /// `Section::SegmentElevation` (`elevation`).
     pub attribute_groups: AttributeGroups,
+    /// The terrain file the `elevation` group samples.
+    pub terrain: Option<std::path::PathBuf>,
 }
 
 impl Default for PackageBuildOptions {
@@ -106,6 +111,7 @@ impl Default for PackageBuildOptions {
             package_format: PackageFormat::V3,
             stored_potentials: None,
             attribute_groups: AttributeGroups::NONE,
+            terrain: None,
         }
     }
 }
@@ -252,6 +258,67 @@ pub struct PackageBuildReport {
     pub stored_potentials_byte_len: usize,
     pub request_ms: u128,
     pub total_ms: u128,
+    /// The `elevation` group, when it was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<ElevationReport>,
+}
+
+/// What the `elevation` group stored.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", default)]
+pub struct ElevationReport {
+    /// Bytes of `Section::SegmentElevation`.
+    pub byte_len: usize,
+    /// Shared infos with a sample outside the terrain (no elevation stored).
+    pub unknown_count: usize,
+    /// Climb summed over every shared info along its shape, in metres.
+    pub total_climb_m: u64,
+    /// Height samples taken (30 m steps and shape points).
+    pub sample_count: u64,
+    /// Terrain blocks the shapes touch (16 KiB of heights each in memory).
+    pub terrain_block_count: usize,
+    /// The terrain file's hash, in hex.
+    pub terrain_hash: String,
+    /// Wall time of reading the terrain and sampling, in milliseconds.
+    pub ms: u128,
+}
+
+/// The package's shared infos as the elevation sampler reads them: shapes as
+/// stored (E7), in package order.
+struct PackageSegments<'s, F> {
+    count: usize,
+    nodes: &'s [(u32, u32)],
+    info_of: &'s F,
+}
+
+impl<'g, F> elevation::Segments for PackageSegments<'_, F>
+where
+    F: Fn(u32) -> wayfarer_road_graph::SharedInfoRef<'g> + Sync,
+{
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn facts(&self, shared: usize) -> elevation::SegmentFacts {
+        let info = (self.info_of)(shared as u32);
+        elevation::SegmentFacts {
+            way: info.osm_way_id,
+            nodes: self.nodes[shared],
+            road_type: info.attrs.road_type,
+            level: info.attrs.is_bridge || info.attrs.is_tunnel || info.attrs.is_ferry,
+        }
+    }
+
+    fn shape(&self, shared: usize, out: &mut Vec<(i32, i32)>) {
+        out.clear();
+        out.extend(
+            (self.info_of)(shared as u32)
+                .geometry
+                .iter()
+                .map(|(lat, lng)| (to_e7(lat), to_e7(lng))),
+        );
+    }
 }
 
 /// The road graph's normalized identity tokens (corridor turn discounts
@@ -432,6 +499,7 @@ pub fn package_metadata(
             quality: manifest.quality.clone(),
             costing_model_version: COSTING_MODEL_VERSION,
             sar: SarPackageInfo::default(),
+            elevation: None,
         },
         None => RoutingPackageMetadata {
             graph_id: graph.graph_id.clone(),
@@ -445,6 +513,7 @@ pub fn package_metadata(
             quality: Default::default(),
             costing_model_version: COSTING_MODEL_VERSION,
             sar: SarPackageInfo::default(),
+            elevation: None,
         },
     }
 }
@@ -1349,6 +1418,57 @@ fn build_package_from(
     writer.put(Section::ExactShapePoints, exact_shape_points);
     clock.lap("shapes")?;
 
+    // The `elevation` group (format 3): heights per shared info from the
+    // terrain file, and where they came from in the metadata.
+    if implied_ids
+        && options
+            .attribute_groups
+            .contains(AttributeGroups::ELEVATION)
+    {
+        let started = Instant::now();
+        let path = options.terrain.as_deref().ok_or_else(|| {
+            RoutingPackageError::Unsupported("the elevation group needs a terrain file".into())
+        })?;
+        let segments = PackageSegments {
+            count: shared_count,
+            nodes: &si_nodes,
+            info_of: &info_of,
+        };
+        let bytes = std::fs::read(path).map_err(|error| {
+            RoutingPackageError::Unsupported(format!("terrain file {}: {error}", path.display()))
+        })?;
+        let terrain =
+            elevation::read_terrain(&bytes, &segments).map_err(RoutingPackageError::Unsupported)?;
+        drop(bytes);
+        let output = elevation::sample_elevation(&terrain, &segments);
+        drop(terrain);
+        let words = output
+            .records
+            .iter()
+            .flat_map(|record| record.to_words())
+            .collect::<Vec<u16>>();
+        let terrain_hash = wayfarer_terrain::hex(&output.hash);
+        report.elevation = Some(ElevationReport {
+            byte_len: words.len() * 2,
+            unknown_count: output.unknown_count,
+            total_climb_m: output.climb_dm / 10,
+            sample_count: output.sample_count,
+            terrain_block_count: output.terrain_blocks_kept,
+            terrain_hash: terrain_hash.clone(),
+            ms: started.elapsed().as_millis(),
+        });
+        writer.put(Section::SegmentElevation, words);
+        let mut metadata = metadata.clone();
+        metadata.elevation = Some(wayfarer_package::format::ElevationSource {
+            terrain_hash_hex: terrain_hash,
+            spacing_ticks: output.spacing_ticks,
+            sources: output.sources,
+            sampler_version: elevation::ELEVATION_SAMPLER_VERSION,
+        });
+        writer.put_metadata(&metadata);
+        clock.lap("elevation")?;
+    }
+
     // Node positions: unit vectors in fixed point, and E7 / exact positions
     // only when they cannot be recomputed from them. A node whose position
     // is not an E7 value reads its E7 position from its exact one, so only
@@ -1669,7 +1789,7 @@ fn build_package_from(
         }
         .to_section(),
     );
-    writer.set_leg_attrs_revision(if stored_attribute_groups.is_empty() {
+    writer.set_leg_attrs_revision(if stored_attribute_groups.leg_groups().is_empty() {
         1
     } else {
         wayfarer_package::format::LEG_ATTRS_REVISION
