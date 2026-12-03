@@ -2853,6 +2853,63 @@ fn a_container_map_cuts_a_package_into_containers_that_route_as_it() {
     assert!(invalid(no_index).contains("index"));
 }
 
+/// Monaco compiled as a whole bundle from its container map: the extract is
+/// split by the containers' footprints, every container compiles from its
+/// own input, each owns exactly its nodes, and the bundle opened from the
+/// manifest routes as the plain package.
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
+    use wayfarer::regions::Bundle;
+    use wayfarer_compiler::bundle_compile::{BundleCompile, compile_bundle};
+    use wayfarer_package::container_map::partition;
+
+    let plain_file = open(&monaco().1).unwrap();
+    let edges = plain_file.view().edge_count as u64;
+    let (map, _) = partition(&plain_file, edges / 5).unwrap();
+    assert!(map.containers.iter().all(|c| !c.footprint.is_empty()));
+    let dir = tempfile::tempdir().unwrap();
+    let map_path = dir.path().join("monaco.map.json");
+    std::fs::write(&map_path, map.to_json()).unwrap();
+    let job = BundleCompile {
+        input: Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf"),
+        map: map_path,
+        out_dir: dir.path().join("bundle"),
+        halo_m: 500,
+        threads: 2,
+        memory_budget: 1 << 30,
+        country: Some("MC".into()),
+        keep_inputs: true,
+    };
+    let report = compile_bundle(&job, &CancelToken::new(), &|_| {}).unwrap();
+    assert_eq!(report.containers.len(), map.containers.len());
+    for (built, entry) in report.containers.iter().zip(&map.containers) {
+        assert_eq!(built.owned_node_count as u64, entry.node_count);
+        assert_eq!(built.neighbour_count, entry.neighbours.len());
+    }
+    // Monaco is small for a 500 m halo, but some inputs hold less than the
+    // whole extract.
+    assert!(
+        report
+            .split
+            .containers
+            .iter()
+            .any(|input| input.way_count < report.split.way_count)
+    );
+    let bundle = Bundle::open(&report.manifest).unwrap();
+    for summary in bundle.summary() {
+        assert_eq!(summary.matched_leaving, summary.portal_edges_leaving);
+    }
+    let plain = Arc::new(RoutingPackage::from_bytes(&monaco().1).unwrap());
+    let (routed, crossing, same_edges) = bundle_route_parity(&bundle, &plain, 80);
+    assert!(routed >= 40, "{routed} routes");
+    assert!(crossing >= 10, "{crossing} routes crossed containers");
+    assert!(
+        same_edges * 10 >= routed * 8,
+        "{same_edges} of {routed} took the same edges"
+    );
+}
+
 /// Monaco's container pair opened as a bundle routes as the plain package:
 /// the same costs and edges (by OSM reference) on random pairs of points
 /// for wheeled and on foot, some crossing between the containers, by the

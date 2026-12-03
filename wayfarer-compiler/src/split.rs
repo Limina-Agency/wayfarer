@@ -1,0 +1,656 @@
+//! Splitting an OSM extract into the inputs of a container map's
+//! containers, in one streaming read of the ways and one of the nodes
+//! (`docs/design/format-3.md`, section 6).
+//!
+//! Each container's input holds every road way (the compile's own filter)
+//! with a node in the container's footprint buffered by the halo, whole,
+//! with its nodes (the tagged ones the compile keeps with their tags) and
+//! every relation with one of those ways as a member. The footprint is the
+//! map's grid of cells that hold the container's nodes, so an input stays
+//! close to its container whatever the container's shape, unlike a bounding
+//! box. A compile of the input by the map (`ContainerSpec::from_map`) then
+//! finds the container whole.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use osm_pbf_ingest::{
+    IngestBuildProfile, LocateOptions, NodeBatch, NormalizedRelation, Pass2Options, Pass2Sink,
+    RelationBatch, RelationMemberType, WayBatch, locate_nodes, run_pass2_with_options,
+};
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
+use wayfarer_package::container_map::ContainerMap;
+
+use crate::{is_kept_node, is_road_way};
+
+/// What [`split_by_map`] wrote.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitReport {
+    /// Road ways, their distinct nodes and the relations with a way member
+    /// in the input.
+    pub way_count: usize,
+    pub node_count: usize,
+    pub relation_count: usize,
+    pub containers: Vec<SplitContainer>,
+    pub collect_ms: u128,
+    pub locate_ms: u128,
+    pub write_ms: u128,
+}
+
+/// One container's input ([`SplitReport`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitContainer {
+    pub path: PathBuf,
+    pub way_count: usize,
+    pub node_count: usize,
+    pub relation_count: usize,
+    pub byte_len: u64,
+}
+
+/// An object's tags, owned.
+type OwnedTags = Vec<(Box<str>, Box<str>)>;
+
+struct SplitWay {
+    id: i64,
+    tags: OwnedTags,
+    refs: Vec<i64>,
+}
+
+#[derive(Default)]
+struct Collector {
+    ways: Vec<SplitWay>,
+    relations: Vec<NormalizedRelation>,
+}
+
+impl Pass2Sink for Collector {
+    fn on_relation_batch(&mut self, batch: RelationBatch) -> Result<(), String> {
+        self.relations
+            .extend(batch.relations.into_iter().filter(|relation| {
+                relation
+                    .members
+                    .iter()
+                    .any(|member| member.member_type == RelationMemberType::Way)
+            }));
+        Ok(())
+    }
+
+    fn on_way_batch(&mut self, batch: WayBatch) -> Result<(), String> {
+        self.ways.extend(batch.ways.into_iter().map(|way| {
+            SplitWay {
+                id: way.way_id,
+                tags: way
+                    .tags
+                    .iter()
+                    .map(|(key, value)| (Box::from(key), Box::from(value)))
+                    .collect(),
+                refs: way.node_ids,
+            }
+        }));
+        Ok(())
+    }
+
+    fn on_node_batch(&mut self, _batch: NodeBatch) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The containers whose buffered footprint holds each grid cell.
+struct CellIndex {
+    cell_e7: i32,
+    first_row: i32,
+    first_column: i32,
+    columns: usize,
+    rows: usize,
+    /// Per cell, an index into `sets`.
+    cell_set: Vec<u32>,
+    sets: Vec<Vec<u16>>,
+}
+
+impl CellIndex {
+    fn new(map: &ContainerMap, halo_m: f64) -> Self {
+        let cell_e7 = map.cell_e7.max(1);
+        let cell_deg = f64::from(cell_e7) * 1e-7;
+        let cell_m = cell_deg * 111_320.0;
+        let row_reach = (halo_m / cell_m).ceil() as i32;
+        let column_reach = |row: i32| {
+            // The widest latitude of the rows a run reaches, where a
+            // column is narrowest.
+            let lat = ((row.abs() + row_reach + 1) as f64 * cell_deg).min(89.0);
+            (halo_m / (cell_m * wayfarer_package::math::cos(lat.to_radians()))).ceil() as i32
+        };
+        let mut buffered: Vec<Vec<(i32, i32, i32)>> = Vec::with_capacity(map.containers.len());
+        let (mut min_row, mut max_row, mut min_column, mut max_column) =
+            (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        for container in &map.containers {
+            let mut runs = Vec::new();
+            for [row, first, last] in &container.footprint {
+                let reach = column_reach(*row);
+                for at in row - row_reach..=row + row_reach {
+                    runs.push((at, first - reach, last + reach));
+                }
+            }
+            for (row, first, last) in &runs {
+                min_row = min_row.min(*row);
+                max_row = max_row.max(*row);
+                min_column = min_column.min(*first);
+                max_column = max_column.max(*last);
+            }
+            buffered.push(runs);
+        }
+        if min_row > max_row {
+            return Self {
+                cell_e7,
+                first_row: 0,
+                first_column: 0,
+                columns: 0,
+                rows: 0,
+                cell_set: Vec::new(),
+                sets: vec![Vec::new()],
+            };
+        }
+        let rows = (max_row - min_row + 1) as usize;
+        let columns = (max_column - min_column + 1) as usize;
+        let mut cell_set = vec![0u32; rows * columns];
+        let mut sets: Vec<Vec<u16>> = vec![Vec::new()];
+        let mut interned: FxHashMap<Vec<u16>, u32> = FxHashMap::default();
+        interned.insert(Vec::new(), 0);
+        // Per set and container, the set with the container added.
+        let mut with: FxHashMap<(u32, u16), u32> = FxHashMap::default();
+        for (container, runs) in buffered.iter().enumerate() {
+            let container = container as u16;
+            for (row, first, last) in runs {
+                let base = (row - min_row) as usize * columns;
+                for column in *first..=*last {
+                    let cell = base + (column - min_column) as usize;
+                    let old = cell_set[cell];
+                    if sets[old as usize].last() == Some(&container) {
+                        continue;
+                    }
+                    cell_set[cell] = *with.entry((old, container)).or_insert_with(|| {
+                        let mut set = sets[old as usize].clone();
+                        set.push(container);
+                        *interned.entry(set.clone()).or_insert_with(|| {
+                            sets.push(set);
+                            (sets.len() - 1) as u32
+                        })
+                    });
+                }
+            }
+        }
+        Self {
+            cell_e7,
+            first_row: min_row,
+            first_column: min_column,
+            columns,
+            rows,
+            cell_set,
+            sets,
+        }
+    }
+
+    /// The containers whose buffered footprint holds a point (1e-7 degrees).
+    fn at(&self, lat_e7: i32, lng_e7: i32) -> &[u16] {
+        let row = lat_e7.div_euclid(self.cell_e7) - self.first_row;
+        let column = lng_e7.div_euclid(self.cell_e7) - self.first_column;
+        if row < 0 || column < 0 || row as usize >= self.rows || column as usize >= self.columns {
+            return &[];
+        }
+        &self.sets[self.cell_set[row as usize * self.columns + column as usize] as usize]
+    }
+}
+
+/// Splits `input` into one input per container of `map` in `out_dir`
+/// (`c{index}.osm.pbf`), each holding the road ways with a node within
+/// `halo_m` metres of the container's footprint (see the module docs).
+pub fn split_by_map(
+    input: &Path,
+    map: &ContainerMap,
+    halo_m: u32,
+    out_dir: &Path,
+    threads: usize,
+) -> Result<SplitReport, String> {
+    let threads = threads.max(1);
+    let profile = IngestBuildProfile::DesktopFull;
+    let started = Instant::now();
+    let mut collector = Collector::default();
+    run_pass2_with_options(
+        input,
+        profile,
+        Pass2Options::new()
+            .worker_threads(threads)
+            .skip_nodes()
+            .keep_ways(|tags| is_road_way(tags)),
+        &mut collector,
+        |_| {},
+        || false,
+    )?;
+    let Collector {
+        mut ways,
+        mut relations,
+    } = collector;
+    ways.sort_by_key(|way| way.id);
+    ways.dedup_by_key(|way| way.id);
+    relations.sort_by_key(|relation| relation.relation_id);
+    relations.dedup_by_key(|relation| relation.relation_id);
+    let collect_ms = started.elapsed().as_millis();
+
+    let located_at = Instant::now();
+    let mut node_ids: Vec<i64> = ways
+        .iter()
+        .flat_map(|way| way.refs.iter().copied())
+        .collect();
+    node_ids.par_sort_unstable();
+    node_ids.dedup();
+    let node_count = node_ids.len();
+    let located = locate_nodes(
+        input,
+        profile,
+        node_ids,
+        LocateOptions::new()
+            .worker_threads(threads)
+            .keep_nodes(|tags| is_kept_node(tags)),
+        |_| {},
+        || false,
+    )?;
+    let tagged: FxHashMap<i64, OwnedTags> = located
+        .tagged_nodes
+        .iter()
+        .map(|node| {
+            (
+                node.node_id,
+                node.tags
+                    .iter()
+                    .map(|(key, value)| (Box::from(key), Box::from(value)))
+                    .collect(),
+            )
+        })
+        .collect();
+    let locate_ms = located_at.elapsed().as_millis();
+
+    let written_at = Instant::now();
+    let index = CellIndex::new(map, f64::from(halo_m));
+    let count = map.containers.len();
+    // Each way goes to every container one of its nodes' cells reaches.
+    let way_containers: Vec<Vec<u16>> = ways
+        .par_iter()
+        .map(|way| {
+            let mut cursor = located.locations.cursor();
+            let mut set: Vec<u16> = Vec::new();
+            for node in &way.refs {
+                if let Some((lat, lng)) = cursor.get_decimicro(*node) {
+                    for container in index.at(lat, lng) {
+                        if !set.contains(container) {
+                            set.push(*container);
+                        }
+                    }
+                }
+            }
+            set
+        })
+        .collect();
+    let mut per_container: Vec<Vec<u32>> = vec![Vec::new(); count];
+    for (way, set) in way_containers.iter().enumerate() {
+        for container in set {
+            per_container[*container as usize].push(way as u32);
+        }
+    }
+    drop(way_containers);
+    std::fs::create_dir_all(out_dir).map_err(|error| format!("{}: {error}", out_dir.display()))?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let containers = pool.install(|| {
+        per_container
+            .par_iter()
+            .enumerate()
+            .map(|(container, way_indices)| {
+                write_container(
+                    &out_dir.join(format!("c{container}.osm.pbf")),
+                    &ways,
+                    way_indices,
+                    &relations,
+                    &located.locations,
+                    &tagged,
+                )
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })?;
+    Ok(SplitReport {
+        way_count: ways.len(),
+        node_count,
+        relation_count: relations.len(),
+        containers,
+        collect_ms,
+        locate_ms,
+        write_ms: written_at.elapsed().as_millis(),
+    })
+}
+
+fn write_container(
+    path: &Path,
+    ways: &[SplitWay],
+    way_indices: &[u32],
+    relations: &[NormalizedRelation],
+    locations: &osm_pbf_ingest::NodeLocations,
+    tagged: &FxHashMap<i64, OwnedTags>,
+) -> Result<SplitContainer, String> {
+    let mut node_ids: Vec<i64> = way_indices
+        .iter()
+        .flat_map(|way| ways[*way as usize].refs.iter().copied())
+        .collect();
+    node_ids.sort_unstable();
+    node_ids.dedup();
+    let way_ids: FxHashSet<i64> = way_indices
+        .iter()
+        .map(|way| ways[*way as usize].id)
+        .collect();
+    let kept_relations: Vec<&NormalizedRelation> = relations
+        .iter()
+        .filter(|relation| {
+            relation.members.iter().any(|member| {
+                member.member_type == RelationMemberType::Way && way_ids.contains(&member.member_id)
+            })
+        })
+        .collect();
+    let partial = path.with_extension("pbf.partial");
+    let file =
+        std::fs::File::create(&partial).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut out = std::io::BufWriter::new(file);
+    let io = |error: std::io::Error| format!("{}: {error}", path.display());
+    pbf::write_header(&mut out).map_err(io)?;
+    let mut nodes = Vec::with_capacity(pbf::OBJECTS_PER_BLOCK);
+    let mut node_count = 0;
+    for id in &node_ids {
+        let Some((lat, lng)) = locations.get_decimicro(*id) else {
+            continue;
+        };
+        nodes.push(pbf::Node {
+            id: *id,
+            lat,
+            lng,
+            tags: tagged.get(id).map(Vec::as_slice).unwrap_or_default(),
+        });
+        node_count += 1;
+        if nodes.len() == pbf::OBJECTS_PER_BLOCK {
+            pbf::write_nodes(&mut out, &nodes).map_err(io)?;
+            nodes.clear();
+        }
+    }
+    if !nodes.is_empty() {
+        pbf::write_nodes(&mut out, &nodes).map_err(io)?;
+    }
+    for chunk in way_indices.chunks(pbf::OBJECTS_PER_BLOCK) {
+        let chunk: Vec<pbf::Way<'_>> = chunk
+            .iter()
+            .map(|way| {
+                let way = &ways[*way as usize];
+                pbf::Way {
+                    id: way.id,
+                    tags: &way.tags,
+                    refs: &way.refs,
+                }
+            })
+            .collect();
+        pbf::write_ways(&mut out, &chunk).map_err(io)?;
+    }
+    for chunk in kept_relations.chunks(pbf::OBJECTS_PER_BLOCK) {
+        pbf::write_relations(&mut out, chunk).map_err(io)?;
+    }
+    let file = out.into_inner().map_err(|error| io(error.into_error()))?;
+    file.sync_all().map_err(io)?;
+    drop(file);
+    std::fs::rename(&partial, path).map_err(io)?;
+    Ok(SplitContainer {
+        path: path.to_path_buf(),
+        way_count: way_indices.len(),
+        node_count,
+        relation_count: kept_relations.len(),
+        byte_len: std::fs::metadata(path).map_err(io)?.len(),
+    })
+}
+
+/// A small OSM PBF writer: one primitive group per block, nodes as dense
+/// nodes at the default granularity (100 nanodegrees), no metadata, the
+/// file sorted by type then id.
+mod pbf {
+    use std::io::{self, Write};
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use osm_pbf_ingest::{NormalizedRelation, RelationMemberType};
+    use rustc_hash::FxHashMap;
+
+    pub(super) const OBJECTS_PER_BLOCK: usize = 8000;
+
+    pub(super) struct Node<'a> {
+        pub id: i64,
+        pub lat: i32,
+        pub lng: i32,
+        pub tags: &'a [(Box<str>, Box<str>)],
+    }
+
+    pub(super) struct Way<'a> {
+        pub id: i64,
+        pub tags: &'a [(Box<str>, Box<str>)],
+        pub refs: &'a [i64],
+    }
+
+    fn varint(buf: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            buf.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        buf.push(value as u8);
+    }
+
+    fn zigzag(value: i64) -> u64 {
+        ((value << 1) ^ (value >> 63)) as u64
+    }
+
+    fn key(buf: &mut Vec<u8>, field: u32, wire: u8) {
+        varint(buf, (u64::from(field) << 3) | u64::from(wire));
+    }
+
+    fn bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+        key(buf, field, 2);
+        varint(buf, data.len() as u64);
+        buf.extend_from_slice(data);
+    }
+
+    fn uint(buf: &mut Vec<u8>, field: u32, value: u64) {
+        key(buf, field, 0);
+        varint(buf, value);
+    }
+
+    fn packed(buf: &mut Vec<u8>, field: u32, values: impl Iterator<Item = u64>) {
+        let mut data = Vec::new();
+        for value in values {
+            varint(&mut data, value);
+        }
+        if !data.is_empty() {
+            bytes(buf, field, &data);
+        }
+    }
+
+    fn packed_delta(buf: &mut Vec<u8>, field: u32, values: impl Iterator<Item = i64>) {
+        let mut last = 0i64;
+        packed(
+            buf,
+            field,
+            values.map(|value| {
+                let delta = value.wrapping_sub(last);
+                last = value;
+                zigzag(delta)
+            }),
+        );
+    }
+
+    #[derive(Default)]
+    struct Strings<'a> {
+        index: FxHashMap<&'a str, u32>,
+        table: Vec<&'a str>,
+    }
+
+    impl<'a> Strings<'a> {
+        fn new() -> Self {
+            Self {
+                index: FxHashMap::default(),
+                table: vec![""],
+            }
+        }
+
+        fn get(&mut self, text: &'a str) -> u32 {
+            *self.index.entry(text).or_insert_with(|| {
+                self.table.push(text);
+                (self.table.len() - 1) as u32
+            })
+        }
+
+        fn encode(&self) -> Vec<u8> {
+            let mut buf = Vec::new();
+            for text in &self.table {
+                bytes(&mut buf, 1, text.as_bytes());
+            }
+            buf
+        }
+    }
+
+    fn frame(out: &mut impl Write, kind: &str, block: &[u8]) -> io::Result<()> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(block)?;
+        let compressed = encoder.finish()?;
+        let mut blob = Vec::with_capacity(compressed.len() + 16);
+        uint(&mut blob, 2, block.len() as u64);
+        bytes(&mut blob, 3, &compressed);
+        let mut header = Vec::new();
+        bytes(&mut header, 1, kind.as_bytes());
+        uint(&mut header, 3, blob.len() as u64);
+        out.write_all(&(header.len() as u32).to_be_bytes())?;
+        out.write_all(&header)?;
+        out.write_all(&blob)
+    }
+
+    pub(super) fn write_header(out: &mut impl Write) -> io::Result<()> {
+        let mut block = Vec::new();
+        bytes(&mut block, 4, b"OsmSchema-V0.6");
+        bytes(&mut block, 4, b"DenseNodes");
+        bytes(&mut block, 5, b"Sort.Type_then_ID");
+        bytes(&mut block, 16, b"wayfarer split");
+        frame(out, "OSMHeader", &block)
+    }
+
+    fn primitive_block(strings: &Strings<'_>, group: &[u8]) -> Vec<u8> {
+        let mut block = Vec::new();
+        bytes(&mut block, 1, &strings.encode());
+        bytes(&mut block, 2, group);
+        block
+    }
+
+    pub(super) fn write_nodes(out: &mut impl Write, nodes: &[Node<'_>]) -> io::Result<()> {
+        let mut strings = Strings::new();
+        let mut keys_vals = Vec::new();
+        let tagged = nodes.iter().any(|node| !node.tags.is_empty());
+        if tagged {
+            for node in nodes {
+                for (key, value) in node.tags {
+                    keys_vals.push(u64::from(strings.get(key)));
+                    keys_vals.push(u64::from(strings.get(value)));
+                }
+                keys_vals.push(0);
+            }
+        }
+        let mut dense = Vec::new();
+        packed_delta(&mut dense, 1, nodes.iter().map(|node| node.id));
+        packed_delta(&mut dense, 8, nodes.iter().map(|node| i64::from(node.lat)));
+        packed_delta(&mut dense, 9, nodes.iter().map(|node| i64::from(node.lng)));
+        packed(&mut dense, 10, keys_vals.into_iter());
+        let mut group = Vec::new();
+        bytes(&mut group, 2, &dense);
+        frame(out, "OSMData", &primitive_block(&strings, &group))
+    }
+
+    pub(super) fn write_ways(out: &mut impl Write, ways: &[Way<'_>]) -> io::Result<()> {
+        let mut strings = Strings::new();
+        let mut group = Vec::new();
+        for way in ways {
+            let mut message = Vec::new();
+            uint(&mut message, 1, way.id as u64);
+            let keys: Vec<u64> = way
+                .tags
+                .iter()
+                .map(|(key, _)| u64::from(strings.get(key)))
+                .collect();
+            let values: Vec<u64> = way
+                .tags
+                .iter()
+                .map(|(_, value)| u64::from(strings.get(value)))
+                .collect();
+            packed(&mut message, 2, keys.into_iter());
+            packed(&mut message, 3, values.into_iter());
+            packed_delta(&mut message, 8, way.refs.iter().copied());
+            bytes(&mut group, 3, &message);
+        }
+        frame(out, "OSMData", &primitive_block(&strings, &group))
+    }
+
+    pub(super) fn write_relations(
+        out: &mut impl Write,
+        relations: &[&NormalizedRelation],
+    ) -> io::Result<()> {
+        let mut strings = Strings::new();
+        let mut group = Vec::new();
+        for relation in relations {
+            let mut message = Vec::new();
+            uint(&mut message, 1, relation.relation_id as u64);
+            let keys: Vec<u64> = relation
+                .tags
+                .iter()
+                .map(|(key, _)| u64::from(strings.get(key)))
+                .collect();
+            let values: Vec<u64> = relation
+                .tags
+                .iter()
+                .map(|(_, value)| u64::from(strings.get(value)))
+                .collect();
+            packed(&mut message, 2, keys.into_iter());
+            packed(&mut message, 3, values.into_iter());
+            let roles: Vec<u64> = relation
+                .members
+                .iter()
+                .map(|member| u64::from(strings.get(&member.role)))
+                .collect();
+            packed(&mut message, 8, roles.into_iter());
+            packed_delta(
+                &mut message,
+                9,
+                relation.members.iter().map(|member| member.member_id),
+            );
+            packed(
+                &mut message,
+                10,
+                relation
+                    .members
+                    .iter()
+                    .map(|member| match member.member_type {
+                        RelationMemberType::Node => 0,
+                        RelationMemberType::Way => 1,
+                        RelationMemberType::Relation => 2,
+                    }),
+            );
+            bytes(&mut group, 4, &message);
+        }
+        frame(out, "OSMData", &primitive_block(&strings, &group))
+    }
+}
+
+/// The paths [`split_by_map`] writes in `out_dir`, by container.
+pub fn split_paths(out_dir: &Path, count: usize) -> Vec<PathBuf> {
+    (0..count)
+        .map(|container| out_dir.join(format!("c{container}.osm.pbf")))
+        .collect()
+}

@@ -126,6 +126,17 @@ container map that `--container` compiles each one by. It prints each
 container's id, node and edge counts, extent and neighbours, and the cut's
 size, as JSON.
 
+`wayfarer split <input.osm.pbf> --map map.json -o DIR [--halo-m M]` writes
+one input per container of the map (`DIR/c{index}.osm.pbf`): every road way
+with a node within `M` metres (default 2000) of the container's footprint,
+whole, with its nodes and relations. `wayfarer compile-bundle <input.osm.pbf>
+--map map.json -o DIR [--halo-m M] [--threads N] [--memory-gib G]
+[--country CC] [--keep-inputs]` splits the extract that way, compiles every
+container by the map (biggest first, as many at once as their predicted peak
+memory fits `G`, default three quarters of the machine's), and writes
+`DIR/c{index}.mrt` and `DIR/manifest.json`; it prints a report of the split
+and each compile as JSON.
+
 `wayfarer bundle <region.mrt>... -o manifest.json` writes a bundle's manifest:
 each region's path (relative to the manifest), region id, dataset and content
 hashes, border hash, neighbours, portal edge counts and the columns whose

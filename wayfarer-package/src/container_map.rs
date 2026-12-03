@@ -34,6 +34,9 @@ pub const MAP_VERSION: u32 = 1;
 
 const UNSET: u32 = u32::MAX;
 
+/// [`ContainerMap::cell_e7`]: 0.01°, about 1.1 km by 0.7 km at 50° N.
+pub const FOOTPRINT_CELL_E7: i32 = 100_000;
+
 /// A container map (`*.map.json`): the containers of one dataset and the cut
 /// between them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,6 +50,8 @@ pub struct ContainerMap {
     pub dataset_hash: String,
     /// The target number of edges per container.
     pub container_edges: u64,
+    /// The footprint grid's cell size in 1e-7 degrees.
+    pub cell_e7: i32,
     pub containers: Vec<MapContainer>,
     /// Node pairs between two containers.
     pub cut: Vec<MapCut>,
@@ -68,6 +73,12 @@ pub struct MapContainer {
     pub extent_e7: [i32; 4],
     /// The containers it shares node pairs with (indices).
     pub neighbours: Vec<u32>,
+    /// The grid cells ([`ContainerMap::cell_e7`]) that hold its nodes, as
+    /// runs `[row, first column, last column]`, rows ascending: a cell's row
+    /// is `floor(lat_e7 / cell_e7)`, its column `floor(lng_e7 / cell_e7)`.
+    /// What a splitter buffers by the halo to cut the container's input.
+    #[serde(default)]
+    pub footprint: Vec<[i32; 3]>,
 }
 
 /// A node pair of the cut: an edge joining them, named by its way and OSM
@@ -150,9 +161,10 @@ impl ContainerMap {
         *blake3::hash(self.to_json().as_bytes()).as_bytes()
     }
 
-    /// The map as JSON, one cut pair or island per line.
+    /// The map as JSON, one container, cut pair or island per line.
     pub fn to_json(&self) -> String {
         let mut text = serde_json::to_string_pretty(&ContainerMap {
+            containers: Vec::new(),
             cut: Vec::new(),
             islands: Vec::new(),
             ..self.clone()
@@ -166,6 +178,12 @@ impl ContainerMap {
                 format!("[\n    {}\n  ]", entries.join(",\n    "))
             }
         };
+        let containers = list(
+            self.containers
+                .iter()
+                .map(|container| serde_json::to_string(container).expect("a container serializes"))
+                .collect(),
+        );
         let cut = list(
             self.cut
                 .iter()
@@ -177,6 +195,10 @@ impl ContainerMap {
                 .iter()
                 .map(|island| serde_json::to_string(island).expect("an island serializes"))
                 .collect(),
+        );
+        text = text.replace(
+            "\"containers\": []",
+            &format!("\"containers\": {containers}"),
         );
         text = text.replace("\"cut\": []", &format!("\"cut\": {cut}"));
         text = text.replace("\"islands\": []", &format!("\"islands\": {islands}"));
@@ -470,6 +492,7 @@ pub fn partition(
             edge_count: 0,
             extent_e7: [0; 4],
             neighbours: Vec::new(),
+            footprint: Vec::new(),
         })
         .collect();
     let mut extents: Vec<Option<[i32; 4]>> = vec![None; count];
@@ -486,6 +509,25 @@ pub fn partition(
     }
     for (container, box_) in containers.iter_mut().zip(extents) {
         container.extent_e7 = box_.unwrap_or_default();
+    }
+    let mut cells: Vec<(u32, i32, i32)> = (0..node_count as u32)
+        .map(|node| {
+            let (lat, lng) = view.node_lat_lng(node);
+            (
+                label[node as usize],
+                to_e7(lat).div_euclid(FOOTPRINT_CELL_E7),
+                to_e7(lng).div_euclid(FOOTPRINT_CELL_E7),
+            )
+        })
+        .collect();
+    cells.sort_unstable();
+    cells.dedup();
+    for (own, row, column) in cells {
+        let runs = &mut containers[own as usize].footprint;
+        match runs.last_mut() {
+            Some(run) if run[0] == row && run[2] + 1 == column => run[2] = column,
+            _ => runs.push([row, column, column]),
+        }
     }
     // The cut: one entry per node pair, by its first edge in edge order.
     let mut pairs = FxHashSet::default();
@@ -555,6 +597,7 @@ pub fn partition(
         bundle_id: id(&dataset_hash, container_edges, b"bundle"),
         dataset_hash,
         container_edges,
+        cell_e7: FOOTPRINT_CELL_E7,
         containers,
         cut,
         islands,

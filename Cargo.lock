@@ -1176,6 +1176,7 @@ dependencies = [
 name = "wayfarer-compiler"
 version = "0.7.0"
 dependencies = [
+ "flate2",
  "memmap2",
  "osm-pbf-ingest",
  "petgraph",

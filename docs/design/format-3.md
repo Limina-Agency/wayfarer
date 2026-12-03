@@ -685,6 +685,21 @@ container's extent plus a couple of kilometres is enough. Poland at the
 default size is 20 containers of 0.7–2.0 M edges with 1,827 cut pairs,
 partitioned in 5 s.
 
+*As built (compiling a bundle).* The map also stores each container's
+footprint: the cells of a 0.01° grid that hold its nodes, as row runs.
+`wayfarer split` (`wayfarer_compiler::split`) reads an extract's ways once
+(the compile's own road filter) and the nodes they use once, buffers each
+footprint by the halo, and writes one PBF per container: every road way
+with a node in its buffered footprint, whole, with its nodes (the tagged
+ones the compile keeps with their tags) and every relation with one of
+those ways as a member. `wayfarer compile-bundle`
+(`wayfarer_compiler::bundle_compile`) splits, compiles the containers by
+the map biggest first, as many at once as their predicted peaks (210 bytes
+per edge of the map's count plus 40 % for the halo) fit the memory budget,
+and writes `manifest.json`. Poland's 20 containers compile in 185 s on 4
+cores (the single package: 285 s), with a peak of 4.0 GiB in the split,
+and hold 14.5 M nodes in all against 10.6 M owned.
+
 *As built (portal bounds and the overlay).* A container compile also
 writes `PortalBound`, for every column whose CCH metric it stores (a
 container compile stores every column's unless the request sets
