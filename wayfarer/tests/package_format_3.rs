@@ -2643,7 +2643,8 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
 
 /// Monaco's container pair opened as a bundle routes as the plain package:
 /// the same costs and edges (by OSM reference) on random pairs of points
-/// for wheeled and on foot, some crossing between the containers. Both
+/// for wheeled and on foot, some crossing between the containers, by the
+/// two-directional search and by the forward one. Both
 /// containers hold the whole extract, so every route is in both; the
 /// Poland gate checks containers clipped to their halos.
 #[cfg(feature = "experimental-regions")]
@@ -2710,9 +2711,24 @@ fn a_bundle_routes_across_containers_as_the_plain_package() {
                 .collect::<Vec<_>>()
         };
         let expected = package_route(&plain, profile, &origins, &destinations).unwrap();
+        let (bundle_origins, bundle_destinations) = (translate(&origins), translate(&destinations));
         let found = bundle
-            .route(profile, &translate(&origins), &translate(&destinations))
+            .route(profile, &bundle_origins, &bundle_destinations)
             .unwrap();
+        // The forward search alone finds the same cost.
+        let forward = bundle
+            .route_forward(profile, &bundle_origins, &bundle_destinations)
+            .unwrap();
+        match (&forward, &found) {
+            (None, None) => {}
+            (Some(forward), Some(found)) => assert!(
+                (forward.total_cost - found.total_cost).abs() <= 1e-9 * found.total_cost.max(1.0),
+                "case {case}: {} forward, {} both ways",
+                forward.total_cost,
+                found.total_cost
+            ),
+            _ => panic!("case {case}: the forward and two-directional searches disagree"),
+        }
         match (&expected, &found) {
             (None, None) => {}
             (Some(expected), Some(found)) => {

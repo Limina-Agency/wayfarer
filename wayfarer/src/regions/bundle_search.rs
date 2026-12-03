@@ -24,8 +24,8 @@ const SEED_TRAVERSED_FRACTION_EPSILON: f64 = 1e-9;
 pub(super) struct Side<'a> {
     pub(super) g: SearchGraph<'a>,
     pub(super) column: CostColumn<'a>,
-    profile_bit: u16,
-    automata: &'a ComplexAutomata,
+    pub(super) profile_bit: u16,
+    pub(super) automata: &'a ComplexAutomata,
 }
 
 impl<'a> Side<'a> {
@@ -43,13 +43,13 @@ impl<'a> Side<'a> {
         }
     }
 
-    fn cost(&self, edge: u32) -> f64 {
+    pub(super) fn cost(&self, edge: u32) -> f64 {
         f64::from(self.column.cost(edge))
     }
 
     /// Whether a path in `state`, whose last traversed edge is
     /// `last_traversed`, may not enter `next`.
-    fn restricted(&self, state: u32, last_traversed: Option<u32>, next: u32) -> bool {
+    pub(super) fn restricted(&self, state: u32, last_traversed: Option<u32>, next: u32) -> bool {
         last_traversed
             .is_some_and(|previous| self.g.simple_restricted(previous, next, self.profile_bit))
             || self.automata.forbids(state, next)

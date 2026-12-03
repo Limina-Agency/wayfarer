@@ -34,21 +34,34 @@
 //! container's own; on a crossing the state is rebuilt in the neighbour by
 //! replaying, on the neighbour's copies, the edges since the path's state
 //! was last the root (the automaton's state depends on nothing before that).
+//!
+//! [`Bundle::route`] searches from both ends (module `bundle_bidir`), with
+//! the package search's semantics: backward labels live in the container
+//! that owns their edge's source and cross back over entering portal edges
+//! onto the neighbour's leaving copy. The backward potential mirrors the
+//! forward one: `E(s)`, a Dijkstra forwards over the bounds from the
+//! origins, bounds the cost from the origins to entering state `s`, and
+//! container `C`'s potential is one reversed CCH potential from its own
+//! origins and its entering sources at their `E`. The sides use average
+//! potentials, so the stopping test of the package search holds.
+//! [`Bundle::route_forward`] is the one-directional A*, kept as a reference.
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustc_hash::FxHashMap;
 use wayfarer_package::bundle::Manifest;
 use wayfarer_package::format::{PortalRef, RoutingPackageError};
 
 use super::bounds::Ordered;
-use super::{RegionEdge, SeamError, bundle_search, with_plain_query};
+use super::{RegionEdge, SeamError, bundle_bidir, bundle_search, with_plain_query};
 use crate::package::SearchGraph;
-use crate::package::cch::{CchMetric, CchPotential, CchTopology, PotentialScratch};
+use crate::package::cch::{
+    CchMetric, CchPotential, CchTopology, POTENTIAL_MARGIN, PotentialScratch,
+};
 use crate::package::columns::{ColumnHandle, PotentialBase};
 use crate::package::search::analysis::resolve_location;
 use crate::package::search::{
@@ -122,14 +135,18 @@ pub struct BundlePath {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct BundleQueryStats {
-    /// Containers that hold a target or reach one over the overlay.
+    /// Containers whose forward potential holds a target or reaches one
+    /// over the overlay.
     pub guided_region_count: usize,
-    /// Entering portal states the overlay reached.
+    /// Entering portal states the overlay reached (both directions).
     pub reached_state_count: usize,
     /// The overlay and the potentials' set-up, microseconds.
     pub overlay_us: f64,
     /// The search, microseconds.
     pub search_us: f64,
+    /// Edges the two-directional search settled forwards (the rest it
+    /// settled backwards); `None` for the forward search.
+    pub forward_settled_count: Option<usize>,
     /// Labels that crossed into a neighbour.
     pub crossing_count: usize,
     /// Crossings whose restriction state was replayed in the neighbour.
@@ -177,6 +194,13 @@ pub(super) struct Region {
 /// Containers of one bundle, opened together (see the module docs).
 pub struct Bundle {
     pub(super) regions: Vec<Region>,
+    /// Potential scratch per container (forward, backward), pooled: a
+    /// scratch's slots take 4 bytes per node of its container, set on first
+    /// use.
+    scratch: Mutex<Vec<Vec<[PotentialScratch; 2]>>>,
+    /// Dense label slots and bound caches of the two-directional search per
+    /// container, pooled the same way.
+    search_state: Mutex<Vec<Vec<bundle_bidir::RegionState>>>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -279,7 +303,11 @@ impl Bundle {
                 regions[into].comes_from[row] = Some((at, column));
             }
         }
-        Ok(Self { regions })
+        Ok(Self {
+            regions,
+            scratch: Mutex::new(Vec::new()),
+            search_state: Mutex::new(Vec::new()),
+        })
     }
 
     /// The bundle a manifest (`wayfarer bundle`) names: its packages,
@@ -420,6 +448,15 @@ impl Bundle {
         Some((into, self.regions[into].entering[row]))
     }
 
+    /// Where entering edge `edge` of `region` comes from: the neighbour and
+    /// its copy of the edge.
+    pub(super) fn cross_back(&self, region: usize, edge: u32) -> Option<(usize, u32)> {
+        let here = &self.regions[region];
+        let row = here.entering.binary_search(&edge).ok()?;
+        let (from, column) = here.comes_from[row]?;
+        Some((from, self.regions[from].leaving[column]))
+    }
+
     /// Edge `edge` of container `from` in container `to`.
     pub(super) fn same_edge(&self, from: usize, edge: u32, to: usize) -> Option<u32> {
         find_edge(
@@ -431,12 +468,34 @@ impl Bundle {
 
     /// The best route from one of `origins` to one of `destinations` (each
     /// endpoint's candidates, as [`Self::snap`] gives them) for `profile`'s
-    /// stored column with the default costing; `None`: no path.
+    /// stored column with the default costing, by the two-directional
+    /// search; `None`: no path.
     pub fn route(
         &self,
         profile: MobilityProfile,
         origins: &[BundleLocation],
         destinations: &[BundleLocation],
+    ) -> Result<Option<BundlePath>, BundleError> {
+        self.route_by(profile, origins, destinations, true)
+    }
+
+    /// [`Self::route`] by the forward search alone (the first prototype,
+    /// kept for comparison).
+    pub fn route_forward(
+        &self,
+        profile: MobilityProfile,
+        origins: &[BundleLocation],
+        destinations: &[BundleLocation],
+    ) -> Result<Option<BundlePath>, BundleError> {
+        self.route_by(profile, origins, destinations, false)
+    }
+
+    fn route_by(
+        &self,
+        profile: MobilityProfile,
+        origins: &[BundleLocation],
+        destinations: &[BundleLocation],
+        bidirectional: bool,
     ) -> Result<Option<BundlePath>, BundleError> {
         for location in origins.iter().chain(destinations) {
             if location.region >= self.regions.len() {
@@ -542,37 +601,150 @@ impl Bundle {
             .map(|d| d.location.clone())
             .collect::<Vec<_>>();
 
-        // The potentials (see the module docs).
+        // The potentials (see the module docs). A candidate's node counts at
+        // what it adds to a path there: the rest of its edge and its
+        // approach cost.
+        let origin_approach = approach_costs(&origin_locations);
+        let destination_approach = approach_costs(&destination_locations);
         let mut targets = vec![Vec::new(); self.regions.len()];
-        for end in &destination_ends {
-            targets[end.region].push(views[end.region].edge_source(end.edge as usize));
+        for (index, (end, location)) in destination_ends
+            .iter()
+            .zip(&destination_locations)
+            .enumerate()
+        {
+            let cost = sides[end.region].cost(end.edge);
+            let fraction = location.fraction_along_edge.clamp(0.0, 1.0);
+            if cost.is_finite() {
+                targets[end.region].push((
+                    views[end.region].edge_source(end.edge as usize),
+                    cost * fraction + destination_approach[index],
+                ));
+            }
         }
-        let scratch: Vec<RefCell<PotentialScratch>> = (0..self.regions.len())
-            .map(|_| Default::default())
+        let mut sources = vec![Vec::new(); self.regions.len()];
+        for (index, (end, location)) in origin_ends.iter().zip(&origin_locations).enumerate() {
+            let cost = sides[end.region].cost(end.edge);
+            let remaining = (1.0 - location.fraction_along_edge).clamp(0.0, 1.0);
+            let view = views[end.region];
+            // The node the seed reaches, in the container that owns it.
+            let at = if view.is_stub(view.edge_target[end.edge as usize]) {
+                self.cross(end.region, end.edge)
+            } else {
+                Some((end.region, end.edge))
+            };
+            if let (true, Some((region, edge))) = (cost.is_finite(), at) {
+                sources[region].push((
+                    views[region].edge_target[edge as usize],
+                    cost * remaining + origin_approach[index],
+                ));
+            }
+        }
+        let pooled = self
+            .scratch
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .unwrap_or_else(|| {
+                (0..self.regions.len())
+                    .map(|_| Default::default())
+                    .collect()
+            });
+        let scratch: Vec<[RefCell<PotentialScratch>; 2]> = pooled
+            .into_iter()
+            .map(|pair| pair.map(RefCell::new))
             .collect();
-        let (potentials, mut stats) = self.potentials(&views, &guides, column, &targets, &scratch);
+        let forward_scratch = scratch.iter().map(|s| &s[0]).collect::<Vec<_>>();
+        let backward_scratch = scratch.iter().map(|s| &s[1]).collect::<Vec<_>>();
+        let (to_targets, reached, guided) =
+            self.guidance(&views, &guides, column, &targets, false, &forward_scratch);
+        let mut stats = BundleQueryStats {
+            guided_region_count: guided,
+            reached_state_count: reached,
+            ..Default::default()
+        };
+        let from_sources = if bidirectional {
+            let (from_sources, reached, _) =
+                self.guidance(&views, &guides, column, &sources, true, &backward_scratch);
+            stats.reached_state_count += reached;
+            from_sources
+        } else {
+            Vec::new()
+        };
         stats.overlay_us = started.elapsed().as_secs_f64() * 1e6;
+        let get = |potentials: &[Option<LazyPotential<'_>>], region: usize, node: u32| {
+            potentials[region]
+                .as_ref()
+                .map_or(f64::INFINITY, |potential| potential.get(node))
+        };
 
         let searched = std::time::Instant::now();
-        let search = bundle_search::Search {
-            bundle: self,
-            sides: &sides,
-            origins: &origin_locations,
-            destinations: &destination_locations,
-            origin_ends: &origin_ends,
-            destination_ends: &destination_ends,
-            potential: |region: usize, node: u32| {
-                potentials[region]
-                    .as_ref()
-                    .map_or(f64::INFINITY, |potential| potential.get(node))
-            },
+        let (path, counters) = if bidirectional {
+            let search = bundle_bidir::Search {
+                bundle: self,
+                sides: &sides,
+                origins: &origin_locations,
+                destinations: &destination_locations,
+                origin_ends: &origin_ends,
+                destination_ends: &destination_ends,
+                forward: |region: usize, node: u32| get(&to_targets, region, node),
+                backward: |region: usize, node: u32| get(&from_sources, region, node),
+            };
+            let mut state = self
+                .search_state
+                .lock()
+                .ok()
+                .and_then(|mut pool| pool.pop())
+                .unwrap_or_else(|| {
+                    views
+                        .iter()
+                        .map(|view| {
+                            bundle_bidir::RegionState::new(view.edge_count, view.node_count)
+                        })
+                        .collect()
+                });
+            let (path, counters) = search.run(&mut state);
+            if let Ok(mut pool) = self.search_state.lock() {
+                pool.push(state);
+            }
+            stats.forward_settled_count = Some(counters.settled_forward);
+            (
+                path,
+                bundle_search::Counters {
+                    settled: counters.settled,
+                    visited: counters.visited,
+                    labels: 0,
+                    crossings: counters.crossings,
+                    replayed: counters.replayed,
+                    unresolved_replays: counters.unresolved_replays,
+                    unmatched: counters.unmatched,
+                },
+            )
+        } else {
+            bundle_search::Search {
+                bundle: self,
+                sides: &sides,
+                origins: &origin_locations,
+                destinations: &destination_locations,
+                origin_ends: &origin_ends,
+                destination_ends: &destination_ends,
+                potential: |region: usize, node: u32| get(&to_targets, region, node),
+            }
+            .run()
         };
-        let (path, counters) = search.run();
         stats.search_us = searched.elapsed().as_secs_f64() * 1e6;
         stats.crossing_count = counters.crossings;
         stats.replayed_count = counters.replayed;
         stats.unresolved_replay_count = counters.unresolved_replays;
         stats.unmatched_crossing_count = counters.unmatched;
+        drop((to_targets, from_sources, forward_scratch, backward_scratch));
+        if let Ok(mut pool) = self.scratch.lock() {
+            pool.push(
+                scratch
+                    .into_iter()
+                    .map(|pair| pair.map(RefCell::into_inner))
+                    .collect(),
+            );
+        }
         Ok(path.map(|path| {
             let refs = path
                 .edges
@@ -587,8 +759,8 @@ impl Bundle {
                     .count(),
                 cost: path.cost,
                 total_cost: path.cost
-                    + approach_costs(&origin_locations)[path.origin_index]
-                    + approach_costs(&destination_locations)[path.destination_index],
+                    + origin_approach[path.origin_index]
+                    + destination_approach[path.destination_index],
                 distance_m: path.distance_m,
                 duration_s: path.duration_s,
                 edges: path.edges,
@@ -602,18 +774,35 @@ impl Bundle {
         }))
     }
 
-    /// Each container's potential towards `targets` (by container, package
-    /// nodes): see the module docs.
-    fn potentials<'a>(
+    /// Each container's potential towards `ends` (by container: package
+    /// nodes and their offsets in request costs), or with `reversed` from
+    /// them, and the overlay states and containers it reached (see the
+    /// module docs).
+    fn guidance<'a>(
         &self,
         views: &[SearchGraph<'a>],
         guides: &[Guide<'a>],
         column: usize,
-        targets: &[Vec<u32>],
-        scratch: &'a [RefCell<PotentialScratch>],
-    ) -> (Vec<Option<CchPotential<'a>>>, BundleQueryStats) {
-        // D starts at each entering source's distance to its container's
-        // targets (in the column's metric, a hair low).
+        ends: &[Vec<(u32, f64)>],
+        reversed: bool,
+        scratch: &[&'a RefCell<PotentialScratch>],
+    ) -> (Vec<Option<LazyPotential<'a>>>, usize, usize) {
+        // Offsets in the column's metric, as `CchPotential::with_offsets`
+        // takes them.
+        let metric_ends = ends
+            .iter()
+            .zip(guides)
+            .map(|(ends, guide)| {
+                let scale = guide.factor * POTENTIAL_MARGIN;
+                ends.iter()
+                    .map(|(node, offset)| (*node, offset / scale * (1.0 - 1e-12)))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        // Per entering portal state: forward, a bound from its source (the
+        // stub it crosses from) to the ends; reversed, from the ends to it.
+        // Each starts at the CCH distance in the container that holds the
+        // ends, in the column's metric, a hair low.
         let mut label: Vec<Vec<f64>> = self
             .regions
             .iter()
@@ -621,94 +810,121 @@ impl Bundle {
             .collect();
         let mut heap = BinaryHeap::new();
         for (at, region) in self.regions.iter().enumerate() {
-            if targets[at].is_empty() {
+            if metric_ends[at].is_empty() {
                 continue;
             }
             let guide = &guides[at];
-            let at_zero = targets[at]
-                .iter()
-                .map(|node| (*node, 0.0))
-                .collect::<Vec<_>>();
             let plain = CchPotential::new(
                 guide.topology,
                 guide.metric,
-                &at_zero,
-                false,
+                &metric_ends[at],
+                reversed,
                 1.0,
-                &scratch[at],
+                scratch[at],
             );
-            for (row, source) in region.entering_sources.iter().enumerate() {
-                let value = plain.get(*source);
-                if value.is_finite() {
-                    label[at][row] = value;
-                    heap.push(Reverse((Ordered(value), at, row)));
+            if reversed {
+                // From the ends to each leaving source: the state its edge
+                // crosses into.
+                for (column, source) in region.leaving_sources.iter().enumerate() {
+                    let value = plain.get(*source);
+                    if let (true, Some((into, row))) =
+                        (value.is_finite(), region.crosses_into[column])
+                        && value < label[into][row]
+                    {
+                        label[into][row] = value;
+                        heap.push(Reverse((Ordered(value), into, row)));
+                    }
+                }
+            } else {
+                for (row, source) in region.entering_sources.iter().enumerate() {
+                    let value = plain.get(*source);
+                    if value.is_finite() {
+                        label[at][row] = value;
+                        heap.push(Reverse((Ordered(value), at, row)));
+                    }
                 }
             }
         }
-        // Backwards over the overlay: the state a leaving edge crosses into
-        // bounds every row of its container.
+        // Over the overlay: forward backwards (the state a leaving edge
+        // crosses into bounds every row of its container), reversed onwards
+        // (a row bounds the state each leaving edge crosses into).
         let mut reached = 0;
         while let Some(Reverse((Ordered(value), at, row))) = heap.pop() {
             if value > label[at][row] {
                 continue;
             }
             reached += 1;
-            let Some((from, leaving)) = self.regions[at].comes_from[row] else {
-                continue;
-            };
-            let bounds = views[from].portal_bounds(column).expect("checked");
-            let width = self.regions[from].leaving.len();
-            for previous in 0..self.regions[from].entering.len() {
-                let candidate = value + f64::from(bounds[previous * width + leaving]);
-                if candidate < label[from][previous] {
-                    label[from][previous] = candidate;
-                    heap.push(Reverse((Ordered(candidate), from, previous)));
+            if reversed {
+                let bounds = views[at].portal_bounds(column).expect("checked");
+                let here = &self.regions[at];
+                let width = here.leaving.len();
+                for (leaving, into) in here.crosses_into.iter().enumerate() {
+                    let Some((into, next_row)) = *into else {
+                        continue;
+                    };
+                    let candidate = value + f64::from(bounds[row * width + leaving]);
+                    if candidate < label[into][next_row] {
+                        label[into][next_row] = candidate;
+                        heap.push(Reverse((Ordered(candidate), into, next_row)));
+                    }
+                }
+            } else {
+                let Some((from, leaving)) = self.regions[at].comes_from[row] else {
+                    continue;
+                };
+                let bounds = views[from].portal_bounds(column).expect("checked");
+                let width = self.regions[from].leaving.len();
+                for previous in 0..self.regions[from].entering.len() {
+                    let candidate = value + f64::from(bounds[previous * width + leaving]);
+                    if candidate < label[from][previous] {
+                        label[from][previous] = candidate;
+                        heap.push(Reverse((Ordered(candidate), from, previous)));
+                    }
                 }
             }
         }
+        // Forward: the ends and each leaving source at the bound of the
+        // state it crosses into. Reversed: the ends and each entering source
+        // at its own state's bound.
         let mut guided = 0;
         let potentials = self
             .regions
             .iter()
             .enumerate()
             .map(|(at, region)| {
-                let mut seeds = targets[at]
-                    .iter()
-                    .map(|node| (*node, 0.0))
-                    .collect::<Vec<_>>();
-                for (leaving, into) in region.crosses_into.iter().enumerate() {
-                    if let Some((into, row)) = into
-                        && label[*into][*row].is_finite()
-                    {
-                        seeds.push((
-                            region.leaving_sources[leaving],
-                            label[*into][*row] * OFFSET_MARGIN,
-                        ));
+                let mut seeds = metric_ends[at].clone();
+                if reversed {
+                    for (row, source) in region.entering_sources.iter().enumerate() {
+                        if label[at][row].is_finite() {
+                            seeds.push((*source, label[at][row] * OFFSET_MARGIN));
+                        }
+                    }
+                } else {
+                    for (leaving, into) in region.crosses_into.iter().enumerate() {
+                        if let Some((into, row)) = into
+                            && label[*into][*row].is_finite()
+                        {
+                            seeds.push((
+                                region.leaving_sources[leaving],
+                                label[*into][*row] * OFFSET_MARGIN,
+                            ));
+                        }
                     }
                 }
                 if seeds.is_empty() {
                     return None;
                 }
                 guided += 1;
-                let guide = &guides[at];
-                Some(CchPotential::new(
-                    guide.topology,
-                    guide.metric,
-                    &seeds,
-                    false,
-                    guide.factor,
-                    &scratch[at],
-                ))
+                Some(LazyPotential {
+                    guide: guides[at],
+                    seeds,
+                    reversed,
+                    scratch: scratch[at],
+                    built: std::cell::OnceCell::new(),
+                })
             })
             .collect();
-        (
-            potentials,
-            BundleQueryStats {
-                guided_region_count: guided,
-                reached_state_count: reached,
-                ..Default::default()
-            },
-        )
+        (potentials, reached, guided)
     }
 }
 
@@ -778,10 +994,38 @@ fn find_edge(
 
 /// What guides the search in one container: its CCH and the column's
 /// metric, scaled to the query's costs by `factor`.
+#[derive(Clone, Copy)]
 struct Guide<'a> {
     topology: &'a CchTopology,
     metric: &'a CchMetric,
     factor: f64,
+}
+
+/// A container's potential, built when the search first reaches the
+/// container: a route across many containers touches few of them.
+struct LazyPotential<'a> {
+    guide: Guide<'a>,
+    seeds: Vec<(u32, f64)>,
+    reversed: bool,
+    scratch: &'a RefCell<PotentialScratch>,
+    built: std::cell::OnceCell<CchPotential<'a>>,
+}
+
+impl LazyPotential<'_> {
+    fn get(&self, node: u32) -> f64 {
+        self.built
+            .get_or_init(|| {
+                CchPotential::new(
+                    self.guide.topology,
+                    self.guide.metric,
+                    &self.seeds,
+                    self.reversed,
+                    self.guide.factor,
+                    self.scratch,
+                )
+            })
+            .get(node)
+    }
 }
 
 /// The production search on one package (bidirectional, as a plain route

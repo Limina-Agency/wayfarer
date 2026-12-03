@@ -31,6 +31,7 @@
 
 mod bounds;
 mod bundle;
+mod bundle_bidir;
 mod bundle_search;
 mod seam;
 mod search;

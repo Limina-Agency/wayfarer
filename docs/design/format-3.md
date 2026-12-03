@@ -692,7 +692,17 @@ Dijkstra backwards over the portal bounds from the targets, so it uses
 nothing beyond what the containers store. Results name each edge by the
 container that owns its source, with its OSM reference. An edge matches
 across packages by its way and its ends' stored positions, which packages of
-one extract share.
+one extract share, and by shape where a closed way's two directions share
+both.
+
+The search runs from both ends, as the package search does. Backward labels
+live in the container that owns their edge's source and cross back over an
+entering portal edge onto the neighbour's leaving copy. The backward
+potential mirrors the forward one: a Dijkstra forwards over the bounds from
+the origins, and in each container a reversed CCH potential from its own
+origins and its entering portals' sources. The two sides use average
+potentials, so the package search's stopping test holds, and a join is
+checked against complex restrictions on the whole joined path.
 
 `CchFirstUp` is u64 because arc counts reach 2^31 between Europe and the
 planet (section 10); the engine's in-memory `UP_BIT` packing is its own business.
