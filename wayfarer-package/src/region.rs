@@ -30,7 +30,7 @@ pub struct Seam {
     pub portal_edges: Vec<PortalEdge>,
     /// [`Section::PortalRef`], in portal edge order.
     pub portal_refs: Vec<PortalRef>,
-    /// [`Section::RegionNeighbours`]: one neighbour, which owns every stub.
+    /// [`Section::RegionNeighbours`]: the neighbours that own the stubs.
     pub neighbours: Vec<RegionNeighbour>,
 }
 
@@ -42,28 +42,60 @@ pub struct Seam {
 /// [`REGION_HAS_NODE_OWNER`]; `neighbour`'s counts are filled in.
 pub fn seam(
     view: &Sections<'_>,
-    mut region: RegionInfo,
+    region: RegionInfo,
     stubs: Vec<u64>,
-    mut neighbour: RegionNeighbour,
+    neighbour: RegionNeighbour,
 ) -> Seam {
     assert_eq!(stubs.len(), view.node_count.div_ceil(64));
-    let is_stub = |node: u32| stubs[node as usize / 64] >> (node % 64) & 1 != 0;
+    let owner: Vec<Option<u16>> = (0..view.node_count)
+        .map(|node| (stubs[node / 64] >> (node % 64) & 1 != 0).then_some(0))
+        .collect();
+    seam_with_owners(view, region, &owner, vec![neighbour])
+}
+
+/// [`seam`] with several neighbours: `owner[node]` is `None` for the
+/// region's own nodes and the index into `neighbours` of a stub's owner.
+/// Every edge between an owned node and a stub is a portal edge of the
+/// stub's owner; each neighbour's counts are filled in.
+pub fn seam_with_owners(
+    view: &Sections<'_>,
+    mut region: RegionInfo,
+    owner: &[Option<u16>],
+    mut neighbours: Vec<RegionNeighbour>,
+) -> Seam {
+    assert_eq!(owner.len(), view.node_count);
+    let mut stubs = vec![0u64; view.node_count.div_ceil(64)];
+    for (node, _) in owner
+        .iter()
+        .enumerate()
+        .filter(|(_, owner)| owner.is_some())
+    {
+        stubs[node / 64] |= 1 << (node % 64);
+    }
     let mut portal_edges = Vec::new();
     let mut portal_refs = Vec::new();
+    for neighbour in &mut neighbours {
+        neighbour.portal_count = 0;
+        neighbour.unmatched_count = 0;
+    }
     for edge in 0..view.edge_count {
-        let source_stub = is_stub(view.edge_source(edge));
-        if source_stub == is_stub(view.edge_target[edge]) {
-            continue;
-        }
+        let source = owner[view.edge_source(edge) as usize];
+        let target = owner[view.edge_target[edge] as usize];
+        let (stub, entering) = match (source, target) {
+            (Some(stub), None) => (stub, true),
+            (None, Some(stub)) => (stub, false),
+            _ => continue,
+        };
+        neighbours[stub as usize].portal_count += 1;
         portal_edges.push(PortalEdge {
             edge: edge as u32,
-            neighbour: 0,
-            flags: if source_stub { PORTAL_ENTERING } else { 0 },
+            neighbour: stub,
+            flags: if entering { PORTAL_ENTERING } else { 0 },
         });
         portal_refs.push(view.portal_ref_of_edge(edge));
     }
     let extent = (0..view.node_count as u32)
-        .filter(|node| !is_stub(*node))
+        .filter(|node| owner[*node as usize].is_none())
         .map(|node| {
             let (lat, lng) = view.node_lat_lng(node);
             (to_e7(lat), to_e7(lng))
@@ -77,14 +109,12 @@ pub fn seam(
         .unwrap_or_default();
     region.extent_e7 = extent;
     region.flags |= REGION_HAS_NODE_OWNER;
-    neighbour.portal_count = portal_edges.len() as u32;
-    neighbour.unmatched_count = 0;
     Seam {
         region,
         node_owner: stubs,
         portal_edges,
         portal_refs,
-        neighbours: vec![neighbour],
+        neighbours,
     }
 }
 

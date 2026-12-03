@@ -40,8 +40,8 @@ use osm_pbf_ingest::{
     run_pass2_with_options,
 };
 pub use package_build::{
-    ContainerOptions, ContainerReport, PackageBuildOptions, PackageBuildReport, StoredPotential,
-    StoredPotentialSet, StoredPotentials,
+    ContainerOptions, ContainerReport, ContainerRule, PackageBuildOptions, PackageBuildReport,
+    StoredPotential, StoredPotentialSet, StoredPotentials,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;

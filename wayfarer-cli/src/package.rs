@@ -2,7 +2,8 @@
 //! checksums, as JSON on stdout. `wayfarer virtual-seam`: a package cut into
 //! a region and the stubs of a virtual neighbour along its own dissection.
 //! `wayfarer match-portals`: how two neighbouring containers' portal edges
-//! agree. `wayfarer bundle`: a bundle's manifest.
+//! agree. `wayfarer bundle`: a bundle's manifest. `wayfarer partition`: a
+//! container map cut along a package's own dissection.
 
 use std::path::PathBuf;
 
@@ -64,6 +65,24 @@ pub(crate) struct MatchPortalsArgs {
     second: PathBuf,
 }
 
+/// Cut a package (format 3, compiled whole) into the containers of a bundle
+/// along its own dissection, and write the container map that
+/// `--container '{"map": ..., "container": N}'` compiles each one by. Prints
+/// the containers and the cut as JSON.
+#[derive(Debug, Args)]
+pub(crate) struct PartitionArgs {
+    /// The routing package.
+    #[arg(value_name = "routing.mrt")]
+    package: PathBuf,
+    /// Where to write the map (replaced only by a complete one).
+    #[arg(short, long, value_name = "map.json")]
+    output: PathBuf,
+    /// The most edges a container holds, unless one dissection cell bigger
+    /// than this can't be split.
+    #[arg(long, value_name = "N", default_value_t = 2_000_000)]
+    container_edges: u64,
+}
+
 /// Write a bundle's manifest: its regions (containers compiled with
 /// `--container`, of one bundle), their ids and hashes, and per column with
 /// portal bounds how their portal edges matched. Region paths are stored
@@ -118,6 +137,41 @@ pub(crate) fn bundle(args: BundleArgs) -> Result<(), Failure> {
             Failure::new(format!("{}: {error}", args.output.display()))
         })?;
     print_json(&manifest)
+}
+
+pub(crate) fn partition(args: PartitionArgs) -> Result<(), Failure> {
+    let path = &args.package;
+    let package = PackageFile::open(path)
+        .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+    let (map, report) = wayfarer_package::container_map::partition(&package, args.container_edges)
+        .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+    let output = &args.output;
+    let partial = output.with_extension("json.partial");
+    std::fs::write(&partial, map.to_json())
+        .and_then(|()| std::fs::rename(&partial, output))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&partial);
+            Failure::new(format!("{}: {error}", output.display()))
+        })?;
+    print_json(&json!({
+        "bundleId": map.bundle_id,
+        "containerCount": map.containers.len(),
+        "containers": map.containers.iter().map(|container| json!({
+            "regionId": container.region_id,
+            "nodeCount": container.node_count,
+            "edgeCount": container.edge_count,
+            "extentE7": container.extent_e7,
+            "neighbours": container.neighbours,
+        })).collect::<Vec<_>>(),
+        "cutPairCount": map.cut.len(),
+        "islandCount": map.islands.len(),
+        "dissectionCells": report.cells,
+        "merged": report.merged,
+        "filledNodeCount": report.filled_nodes,
+        "movedNodeCount": report.moved_nodes,
+        "cutWithoutOsmNode": report.cut_without_osm_node,
+        "unanchoredPieces": report.unanchored_pieces,
+    }))
 }
 
 pub(crate) fn match_portals(args: MatchPortalsArgs) -> Result<(), Failure> {

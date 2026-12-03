@@ -87,19 +87,24 @@
   ],
   "$defs": {
     "ContainerSpec": {
-      "description": "A container compile ([`CompileRequest::container`]): one container of a\nbundle and its one neighbour (`docs/design/format-3.md`, section 6).\n\n```json\n{\"boundary\": \"west.geojson\", \"regionId\": \"0123456789abcdef0123456789abcdef\",\n \"neighbourId\": \"fedcba9876543210fedcba9876543210\", \"bandM\": 5000, \"haloM\": 10000}\n```\n\nThe input must hold the container and a halo of `haloM` around its\nborder (an extract clipped with the border buffered by that much). The\nnodes inside the border and farther than `bandM` from it are the\ncontainer's, those outside and farther are stubs, and the nodes within\n`bandM` go to one side or the other by the band's minimum cut. Both\ncontainers of a pair, compiled from their own halo inputs with the same\nborder (one with the polygon, one with its complement, or two polygons\nsharing the line), draw the same cut, so their portal edges match.\n\nThe container also stores its portal bounds (`PortalBound`): per column\nwhose CCH metric it stores, lower bounds on the cost from each entering\nportal edge to each leaving one. Unless the request sets\n`storedPotentials`, a container compile stores every column's metric.",
+      "description": "A container compile ([`CompileRequest::container`]): one container of a\nbundle (`docs/design/format-3.md`, section 6), cut by a container map or\nby a band along a border.\n\nBy a container map (`wayfarer partition`):\n\n```json\n{\"map\": \"poland.map.json\", \"container\": 3, \"haloM\": 2000}\n```\n\nThe input must hold the container whole, plus at least one edge beyond\neach of its cut pairs (an extract of the container's extent buffered by\n`haloM`). The map names the cut's node pairs by OSM way and nodes, and\nthe container's nodes are the ones the cut's ends of the container reach\nwithout crossing it; every other node is a stub of the container that\nowns it, so a container can have several neighbours. Region and bundle\nids come from the map.\n\nBy a band along a border, with one neighbour:\n\n```json\n{\"boundary\": \"west.geojson\", \"regionId\": \"0123456789abcdef0123456789abcdef\",\n \"neighbourId\": \"fedcba9876543210fedcba9876543210\", \"bandM\": 5000, \"haloM\": 10000}\n```\n\nThe input must hold the container and a halo of `haloM` around its\nborder (an extract clipped with the border buffered by that much). The\nnodes inside the border and farther than `bandM` from it are the\ncontainer's, those outside and farther are stubs, and the nodes within\n`bandM` go to one side or the other by the band's minimum cut. Both\ncontainers of a pair, compiled from their own halo inputs with the same\nborder (one with the polygon, one with its complement, or two polygons\nsharing the line), draw the same cut, so their portal edges match.\n\nEither way the container also stores its portal bounds (`PortalBound`):\nper column whose CCH metric it stores, lower bounds on the cost from each\nentering portal edge to each leaving one. Unless the request sets\n`storedPotentials`, a container compile stores every column's metric.",
       "type": "object",
       "properties": {
         "bandM": {
           "description": "How far either side of the border the cut may run, in metres.\nDefault: 5000.",
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint32",
-          "default": 5000,
           "minimum": 0
         },
         "boundary": {
           "description": "The container's border: a GeoJSON file with a Polygon or\nMultiPolygon (a geometry, a Feature or a FeatureCollection).",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "bundleId": {
           "description": "The bundle's id, 32 hex digits. Default: zero.",
@@ -107,6 +112,15 @@
             "string",
             "null"
           ]
+        },
+        "container": {
+          "description": "The container's index in `map`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         },
         "frozenCut": {
           "description": "Keep the cut of this package (the neighbour's container, or this\ncontainer's previous version) instead of drawing a new one: its\nportal edges are the cut.",
@@ -116,27 +130,35 @@
           ]
         },
         "haloM": {
-          "description": "The halo the input was clipped with, in metres, more than `bandM`.\nDefault: 10000.",
+          "description": "The halo the input was clipped with, in metres (recorded). With a\nborder, more than `bandM`. Default: 10000.",
           "type": "integer",
           "format": "uint32",
           "default": 10000,
           "minimum": 0
         },
+        "map": {
+          "description": "The container map (JSON, as `wayfarer partition` writes it). With\n`container`; not with `boundary`, `regionId`, `neighbourId`,\n`bundleId`, `bandM` or `frozenCut`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "neighbourId": {
           "description": "The neighbour's region id, 32 hex digits, different from `regionId`.",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "regionId": {
           "description": "This container's region id, 32 hex digits.",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "boundary",
-        "regionId",
-        "neighbourId"
-      ]
+      "additionalProperties": false
     },
     "MemoryProfile": {
       "description": "Memory against speed. It changes how much the ingest holds at once (batch\nand queue sizes) and its default number of decode workers, and so memory\nuse and speed; never the package's bytes.",

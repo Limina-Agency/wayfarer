@@ -111,25 +111,42 @@ impl Default for PackageBuildOptions {
     }
 }
 
-/// How a container compile cuts its package: the input holds the container
-/// and a halo around it, and the nodes beyond the container's border become
-/// stubs of the one neighbour ([`wayfarer_package::region::ContainerCut`]).
-/// The cut is applied to the written package before it is moved into
-/// place.
+/// How a container compile cuts its package. The cut is applied to the
+/// written package before it is moved into place.
 #[derive(Debug, Clone)]
 pub struct ContainerOptions {
-    /// The container's nominal border, with cells at least `band_m` wide.
-    pub boundary: std::sync::Arc<wayfarer_package::boundary::Boundary>,
-    /// The band around the border in which the cut may run, in metres.
-    pub band_m: u32,
-    /// The halo the input was clipped with, in metres.
+    /// The halo the input was clipped with, in metres (recorded).
     pub halo_m: u32,
-    pub region_id: [u8; 16],
-    pub bundle_id: [u8; 16],
-    pub neighbour_id: [u8; 16],
-    /// A package whose portal edges are the cut to keep (the neighbour's,
-    /// or this container's previous version) instead of a new minimum cut.
-    pub frozen_cut: Option<std::path::PathBuf>,
+    pub rule: ContainerRule,
+}
+
+/// Where a container's border runs.
+#[derive(Debug, Clone)]
+pub enum ContainerRule {
+    /// Container `container` of a container map
+    /// ([`wayfarer_package::container_map::map_seam`]): any number of
+    /// neighbours.
+    Map {
+        map: std::sync::Arc<wayfarer_package::container_map::ContainerMap>,
+        container: u32,
+    },
+    /// The input holds the container and a halo around it, and the nodes
+    /// beyond the container's border become stubs of the one neighbour
+    /// ([`wayfarer_package::region::ContainerCut`]).
+    Band {
+        /// The container's nominal border, with cells at least `band_m`
+        /// wide.
+        boundary: std::sync::Arc<wayfarer_package::boundary::Boundary>,
+        /// The band around the border in which the cut may run, in metres.
+        band_m: u32,
+        region_id: [u8; 16],
+        bundle_id: [u8; 16],
+        neighbour_id: [u8; 16],
+        /// A package whose portal edges are the cut to keep (the
+        /// neighbour's, or this container's previous version) instead of a
+        /// new minimum cut.
+        frozen_cut: Option<std::path::PathBuf>,
+    },
 }
 
 /// What a container cut made ([`ContainerOptions`]).
@@ -137,13 +154,24 @@ pub struct ContainerOptions {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", default)]
 pub struct ContainerReport {
-    /// Nodes the container owns, and stubs (owned by the neighbour).
+    /// Nodes the container owns, and stubs (owned by its neighbours).
     pub owned_node_count: usize,
     pub stub_node_count: usize,
-    /// Nodes within the band of the border, where the cut runs.
+    /// The neighbours that own stubs at the end of a portal edge.
+    pub neighbour_count: usize,
+    /// Nodes within the band of the border, where the cut runs (a band
+    /// cut).
     pub band_node_count: usize,
-    /// The minimum cut's size in node pairs (0 for a frozen cut).
+    /// The minimum cut's size in node pairs (0 for a frozen cut); with a
+    /// map, the map's cut pairs the package holds.
     pub cut_pair_count: usize,
+    /// With a map: its cut pairs the package holds no edge for (none of
+    /// them the container's), and stubs no cut reaches.
+    pub cut_unresolved_count: usize,
+    pub unlabelled_stub_count: usize,
+    /// With a map: stubs two other containers reach (near the input's
+    /// edge); they keep the first.
+    pub foreign_conflict_count: usize,
     /// Portal edges from a stub into the container, and out of it.
     pub portal_edges_entering: usize,
     pub portal_edges_leaving: usize,
@@ -2136,49 +2164,73 @@ fn cut_container(
 ) -> Result<ContainerReport, RoutingPackageError> {
     use wayfarer_package::region::{ContainerCut, container_package};
     let started = Instant::now();
-    let frozen = container
-        .frozen_cut
-        .as_deref()
-        .map(PackageFile::open)
-        .transpose()?;
-    let bytes = {
-        let file = PackageFile::open(temp)?;
-        let cut = ContainerCut {
-            boundary: &container.boundary,
-            band_m: f64::from(container.band_m),
-            halo_m: container.halo_m,
-            region_id: container.region_id,
-            bundle_id: container.bundle_id,
-            neighbour_id: container.neighbour_id,
-            frozen: frozen.as_ref(),
-        };
-        let (bytes, seam, cut_report) = container_package(&file, &cut)?;
-        let stubs: usize = seam
-            .node_owner
-            .iter()
-            .map(|word| word.count_ones() as usize)
-            .sum();
-        let entering = seam
-            .portal_edges
-            .iter()
-            .filter(|portal| portal.flags & PORTAL_ENTERING != 0)
-            .count();
-        let report = ContainerReport {
-            owned_node_count: file.view().node_count - stubs,
-            stub_node_count: stubs,
-            band_node_count: cut_report.band_count,
-            cut_pair_count: cut_report.cut_pairs,
-            portal_edges_entering: entering,
-            portal_edges_leaving: seam.portal_edges.len() - entering,
-            frozen_unresolved_count: cut_report.frozen_unresolved,
-            unmatched_portal_count: seam.neighbours[0].unmatched_count as usize,
-            portal_bound_columns: 0,
-            cut_ms: started.elapsed().as_millis(),
-            portal_bounds_ms: 0,
-        };
-        (bytes, report)
+    let file = PackageFile::open(temp)?;
+    let (bytes, seam, mut report) = match &container.rule {
+        ContainerRule::Map {
+            map,
+            container: index,
+        } => {
+            let (bytes, seam, cut) = wayfarer_package::container_map::map_package(
+                &file,
+                map,
+                *index as usize,
+                container.halo_m,
+            )?;
+            let report = ContainerReport {
+                cut_pair_count: cut.cut_resolved,
+                cut_unresolved_count: cut.cut_unresolved,
+                unlabelled_stub_count: cut.unlabelled_count,
+                foreign_conflict_count: cut.foreign_conflicts,
+                ..ContainerReport::default()
+            };
+            (bytes, seam, report)
+        }
+        ContainerRule::Band {
+            boundary,
+            band_m,
+            region_id,
+            bundle_id,
+            neighbour_id,
+            frozen_cut,
+        } => {
+            let frozen = frozen_cut.as_deref().map(PackageFile::open).transpose()?;
+            let cut = ContainerCut {
+                boundary,
+                band_m: f64::from(*band_m),
+                halo_m: container.halo_m,
+                region_id: *region_id,
+                bundle_id: *bundle_id,
+                neighbour_id: *neighbour_id,
+                frozen: frozen.as_ref(),
+            };
+            let (bytes, seam, cut) = container_package(&file, &cut)?;
+            let report = ContainerReport {
+                band_node_count: cut.band_count,
+                cut_pair_count: cut.cut_pairs,
+                frozen_unresolved_count: cut.frozen_unresolved,
+                unmatched_portal_count: seam.neighbours[0].unmatched_count as usize,
+                ..ContainerReport::default()
+            };
+            (bytes, seam, report)
+        }
     };
-    let (bytes, mut report) = bytes;
+    let stubs: usize = seam
+        .node_owner
+        .iter()
+        .map(|word| word.count_ones() as usize)
+        .sum();
+    let entering = seam
+        .portal_edges
+        .iter()
+        .filter(|portal| portal.flags & PORTAL_ENTERING != 0)
+        .count();
+    report.owned_node_count = file.view().node_count - stubs;
+    report.stub_node_count = stubs;
+    report.neighbour_count = seam.neighbours.len();
+    report.portal_edges_entering = entering;
+    report.portal_edges_leaving = seam.portal_edges.len() - entering;
+    report.cut_ms = started.elapsed().as_millis();
+    drop(file);
     let bounds_started = Instant::now();
     let bytes = wayfarer_package::region::with_portal_bounds(&bytes)?;
     report.portal_bound_columns = PackageFile::from_bytes(&bytes)?.view().portal_bound_columns;

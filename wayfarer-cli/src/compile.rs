@@ -107,11 +107,13 @@ pub(crate) struct CompileArgs {
         conflicts_with = "request"
     )]
     package_format: Option<PackageFormat>,
-    /// Compile one container of a bundle, as the JSON in FILE says
-    /// ({"boundary": "west.geojson", "regionId", "neighbourId", "bundleId",
-    /// "bandM", "haloM", "frozenCut"}; the request's "container"). The input
-    /// must be the container clipped with its halo; nodes beyond the border
-    /// become stubs of the neighbour.
+    /// Compile one container of a bundle, as the JSON in FILE says (the
+    /// request's "container"): {"map": "map.json", "container": N, "haloM"}
+    /// for a container of a map from `wayfarer partition`, or
+    /// {"boundary": "west.geojson", "regionId", "neighbourId", "bundleId",
+    /// "bandM", "haloM", "frozenCut"} for a band cut along a border. The
+    /// input must hold the container whole with a halo; nodes beyond it
+    /// become stubs of their containers.
     #[arg(long, value_name = "FILE", conflicts_with = "request")]
     container: Option<PathBuf>,
     /// Take the compile as JSON from FILE, or from stdin with `-`.

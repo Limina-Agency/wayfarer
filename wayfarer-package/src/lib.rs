@@ -74,6 +74,7 @@ pub mod cch;
 pub mod cch_order;
 #[doc(hidden)]
 pub mod codec;
+pub mod container_map;
 pub mod format;
 pub mod math;
 #[doc(hidden)]

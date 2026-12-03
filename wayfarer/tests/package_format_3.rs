@@ -2311,7 +2311,7 @@ fn monaco_container(dir: &Path, side: usize) -> wayfarer_compiler::ContainerSpec
         CONTAINER_IDS[side],
         CONTAINER_IDS[1 - side],
     );
-    spec.band_m = 300;
+    spec.band_m = Some(300);
     spec.halo_m = 800;
     spec
 }
@@ -2462,17 +2462,22 @@ fn a_container_compile_keeps_a_frozen_cut_and_checks_its_request() {
             Ok(_) => panic!("compiled"),
         }
     };
-    assert!(invalid(&|spec| spec.region_id = "xyz".into()).contains("regionId"));
+    assert!(invalid(&|spec| spec.region_id = Some("xyz".into())).contains("regionId"));
     assert!(invalid(&|spec| spec.neighbour_id = spec.region_id.clone()).contains("same id"));
-    assert!(invalid(&|spec| spec.halo_m = spec.band_m).contains("halo"));
-    assert!(invalid(&|spec| spec.band_m = 0).contains("band"));
-    assert!(invalid(&|spec| spec.boundary = dir.path().join("none.geojson")).contains("boundary"));
+    assert!(invalid(&|spec| spec.halo_m = spec.band_m.unwrap()).contains("halo"));
+    assert!(invalid(&|spec| spec.band_m = Some(0)).contains("band"));
+    assert!(
+        invalid(&|spec| spec.boundary = Some(dir.path().join("none.geojson"))).contains("boundary")
+    );
     std::fs::write(
         dir.path().join("point.geojson"),
         r#"{"type": "Point", "coordinates": [7.4, 43.7]}"#,
     )
     .unwrap();
-    assert!(invalid(&|spec| spec.boundary = dir.path().join("point.geojson")).contains("boundary"));
+    assert!(
+        invalid(&|spec| spec.boundary = Some(dir.path().join("point.geojson")))
+            .contains("boundary")
+    );
     let mut request = CompileRequest::new(&pbf, dir.path().join("v2.mrt"))
         .container(monaco_container(dir.path(), 0));
     request.package_format = PackageFormat::V2;
@@ -2641,30 +2646,21 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
     );
 }
 
-/// Monaco's container pair opened as a bundle routes as the plain package:
-/// the same costs and edges (by OSM reference) on random pairs of points
-/// for wheeled and on foot, some crossing between the containers, by the
-/// two-directional search and by the forward one. Both
-/// containers hold the whole extract, so every route is in both; the
-/// Poland gate checks containers clipped to their halos.
+/// Routes `cases` random pairs of points (wheeled and on foot alternately)
+/// in `bundle` and in `plain`, snapped on `plain` and translated onto the
+/// containers, and checks they agree: the same cost, distance and duration
+/// by the two-directional search, the same cost by the forward one, no
+/// unmatched crossing or unresolved replay, and every edge in its source's
+/// container. Returns the routes found, those that crossed containers and
+/// those that took the same edges.
 #[cfg(feature = "experimental-regions")]
-#[test]
-fn a_bundle_routes_across_containers_as_the_plain_package() {
+fn bundle_route_parity(
+    bundle: &wayfarer::regions::Bundle,
+    plain: &Arc<RoutingPackage>,
+    cases: usize,
+) -> (usize, usize, usize) {
     use wayfarer::SnapRequest;
-    use wayfarer::regions::{Bundle, BundleError, package_route};
-    use wayfarer_package::bundle::Manifest;
-
-    let (bytes, _) = monaco_containers();
-    let containers = bytes
-        .each_ref()
-        .map(|bytes| Arc::new(RoutingPackage::from_bytes(bytes).unwrap()));
-    let bundle = Bundle::new(containers.to_vec()).unwrap();
-    for (region, summary) in bundle.summary().iter().enumerate() {
-        assert_eq!(summary.region_id, CONTAINER_IDS[region]);
-        assert_eq!(summary.matched_leaving, summary.portal_edges_leaving);
-        assert!(summary.owned_node_count < summary.node_count);
-    }
-    let plain = Arc::new(RoutingPackage::from_bytes(&monaco().1).unwrap());
+    use wayfarer::regions::package_route;
     let engine = RoutingEngine::from_package(plain.clone());
     let view = plain.file().view();
     let point = |node: u32| {
@@ -2679,7 +2675,7 @@ fn a_bundle_routes_across_containers_as_the_plain_package() {
         (seed >> 33) as u32
     };
     let (mut routed, mut crossing, mut same_edges) = (0, 0, 0);
-    for case in 0..120 {
+    for case in 0..cases {
         let profile = if case % 2 == 0 {
             MobilityProfile::Wheeled
         } else {
@@ -2698,9 +2694,7 @@ fn a_bundle_routes_across_containers_as_the_plain_package() {
                 .map(|location| {
                     // The same edge in a container: same shape, in the same
                     // direction (a closed way's two directions share ends).
-                    let found = bundle
-                        .translate(&plain, location)
-                        .expect("a container edge");
+                    let found = bundle.translate(plain, location).expect("a container edge");
                     let there = bundle.package(found.region).file().view();
                     let (mut want, mut got) = (Vec::new(), Vec::new());
                     view.edge_shape(view.edge_for_id(location.edge_id).unwrap(), &mut want);
@@ -2710,7 +2704,7 @@ fn a_bundle_routes_across_containers_as_the_plain_package() {
                 })
                 .collect::<Vec<_>>()
         };
-        let expected = package_route(&plain, profile, &origins, &destinations).unwrap();
+        let expected = package_route(plain, profile, &origins, &destinations).unwrap();
         let (bundle_origins, bundle_destinations) = (translate(&origins), translate(&destinations));
         let found = bundle
             .route(profile, &bundle_origins, &bundle_destinations)
@@ -2756,6 +2750,139 @@ fn a_bundle_routes_across_containers_as_the_plain_package() {
             _ => panic!("case {case}: {expected:?} in the package, {found:?} in the bundle"),
         }
     }
+    (routed, crossing, same_edges)
+}
+
+/// Monaco cut by a container map into several containers, each compiled
+/// from the whole extract by the map: every node is owned by exactly one,
+/// some have several neighbours, every portal edge matches, and the bundle
+/// routes as the plain package.
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn a_container_map_cuts_a_package_into_containers_that_route_as_it() {
+    use wayfarer::regions::Bundle;
+    use wayfarer_package::container_map::{ContainerMap, partition};
+
+    let plain_file = open(&monaco().1).unwrap();
+    let plain_view = plain_file.view();
+    let edges = plain_view.edge_count as u64;
+    let (map, report) = partition(&plain_file, edges / 5).unwrap();
+    assert!(
+        map.containers.len() >= 4,
+        "{} containers",
+        map.containers.len()
+    );
+    assert_eq!(
+        map.containers.iter().map(|c| c.node_count).sum::<u64>(),
+        plain_view.node_count as u64
+    );
+    assert!(map.containers.iter().all(|c| c.edge_count * 4 >= edges / 5));
+    assert!(map.containers.iter().any(|c| c.neighbours.len() >= 2));
+    assert_eq!(report.unanchored_pieces, 0);
+    assert_eq!(ContainerMap::from_json(&map.to_json()).unwrap(), map);
+    // The same package cuts the same map.
+    assert_eq!(partition(&plain_file, edges / 5).unwrap().0, map);
+
+    let dir = tempfile::tempdir().unwrap();
+    let map_path = dir.path().join("monaco.map.json");
+    std::fs::write(&map_path, map.to_json()).unwrap();
+    let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+    let mut containers = Vec::new();
+    for (index, entry) in map.containers.iter().enumerate() {
+        let output = dir.path().join(format!("container-{index}.mrt"));
+        let request = CompileRequest::new(&pbf, &output).country("MC").container(
+            wayfarer_compiler::ContainerSpec::from_map(&map_path, index as u32),
+        );
+        let result = compile(&request, &CancelToken::new(), |_| {}).unwrap();
+        let cut = result.report.container.as_ref().unwrap();
+        assert_eq!(
+            cut.owned_node_count as u64, entry.node_count,
+            "container {index}"
+        );
+        assert_eq!(
+            cut.neighbour_count,
+            entry.neighbours.len(),
+            "container {index}"
+        );
+        assert_eq!(cut.cut_unresolved_count, 0);
+        let file = PackageFile::open(&output).unwrap();
+        let info = file.region_info().unwrap();
+        assert_eq!(
+            info.cut_rule,
+            wayfarer_package::format::cut_rule::CONTAINER_MAP
+        );
+        assert_eq!(info.cut_param, index as u32);
+        assert_eq!(info.boundary_hash, map.hash());
+        containers.push(Arc::new(RoutingPackage::open(&output).unwrap()));
+    }
+    let bundle = Bundle::new(containers).unwrap();
+    for summary in bundle.summary() {
+        assert_eq!(summary.matched_leaving, summary.portal_edges_leaving);
+    }
+    let plain = Arc::new(RoutingPackage::from_bytes(&monaco().1).unwrap());
+    let (routed, crossing, same_edges) = bundle_route_parity(&bundle, &plain, 120);
+    assert!(routed >= 60, "{routed} routes");
+    assert!(crossing >= 20, "{crossing} routes crossed containers");
+    assert!(
+        same_edges * 10 >= routed * 8,
+        "{same_edges} of {routed} took the same edges"
+    );
+
+    // Requests that mix the two rules, or name no container of the map,
+    // fail before the compile starts.
+    let invalid = |spec: wayfarer_compiler::ContainerSpec| {
+        let request = CompileRequest::new(&pbf, dir.path().join("bad.mrt")).container(spec);
+        match compile(&request, &CancelToken::new(), |_| {}) {
+            Err(error) => {
+                assert_eq!(error.code(), "invalid_request", "{error}");
+                error.to_string()
+            }
+            Ok(_) => panic!("compiled"),
+        }
+    };
+    let count = map.containers.len() as u32;
+    assert!(
+        invalid(wayfarer_compiler::ContainerSpec::from_map(&map_path, count))
+            .contains("not container")
+    );
+    let mut mixed = wayfarer_compiler::ContainerSpec::from_map(&map_path, 0);
+    mixed.band_m = Some(300);
+    assert!(invalid(mixed).contains("only map"));
+    let mut no_index = wayfarer_compiler::ContainerSpec::from_map(&map_path, 0);
+    no_index.container = None;
+    assert!(invalid(no_index).contains("index"));
+}
+
+/// Monaco's container pair opened as a bundle routes as the plain package:
+/// the same costs and edges (by OSM reference) on random pairs of points
+/// for wheeled and on foot, some crossing between the containers, by the
+/// two-directional search and by the forward one. Both
+/// containers hold the whole extract, so every route is in both; the
+/// Poland gate checks containers clipped to their halos.
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn a_bundle_routes_across_containers_as_the_plain_package() {
+    use wayfarer::SnapRequest;
+    use wayfarer::regions::{Bundle, BundleError};
+    use wayfarer_package::bundle::Manifest;
+
+    let (bytes, _) = monaco_containers();
+    let containers = bytes
+        .each_ref()
+        .map(|bytes| Arc::new(RoutingPackage::from_bytes(bytes).unwrap()));
+    let bundle = Bundle::new(containers.to_vec()).unwrap();
+    for (region, summary) in bundle.summary().iter().enumerate() {
+        assert_eq!(summary.region_id, CONTAINER_IDS[region]);
+        assert_eq!(summary.matched_leaving, summary.portal_edges_leaving);
+        assert!(summary.owned_node_count < summary.node_count);
+    }
+    let plain = Arc::new(RoutingPackage::from_bytes(&monaco().1).unwrap());
+    let (routed, crossing, same_edges) = bundle_route_parity(&bundle, &plain, 120);
+    let view = plain.file().view();
+    let point = |node: u32| {
+        let (lat, lng) = view.node_lat_lng(node);
+        GeoPoint::new(lat, lng)
+    };
     assert!(routed >= 60, "{routed} routes");
     assert!(
         crossing >= 10,

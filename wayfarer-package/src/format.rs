@@ -1692,6 +1692,10 @@ pub mod cut_rule {
     pub const BANDED_MIN_CUT: u32 = 2;
     /// A dissection cell ([`super::RegionInfo::cut_param`] is its level).
     pub const DISSECTION_CELL: u32 = 3;
+    /// A container of a container map
+    /// (`wayfarer_package::container_map`): [`super::RegionInfo::cut_param`]
+    /// is its index in the map and the boundary hash is the map's hash.
+    pub const CONTAINER_MAP: u32 = 4;
 }
 
 /// [`Section::RegionInfo`]: where the package sits in a bundle of regions

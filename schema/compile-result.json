@@ -77,7 +77,7 @@
       "type": "object",
       "properties": {
         "bandNodeCount": {
-          "description": "Nodes within the band of the border, where the cut runs.",
+          "description": "Nodes within the band of the border, where the cut runs (a band\ncut).",
           "type": "integer",
           "format": "uint",
           "default": 0,
@@ -90,7 +90,21 @@
           "minimum": 0
         },
         "cutPairCount": {
-          "description": "The minimum cut's size in node pairs (0 for a frozen cut).",
+          "description": "The minimum cut's size in node pairs (0 for a frozen cut); with a\nmap, the map's cut pairs the package holds.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "cutUnresolvedCount": {
+          "description": "With a map: its cut pairs the package holds no edge for (none of\nthem the container's), and stubs no cut reaches.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "foreignConflictCount": {
+          "description": "With a map: stubs two other containers reach (near the input's\nedge); they keep the first.",
           "type": "integer",
           "format": "uint",
           "default": 0,
@@ -103,8 +117,15 @@
           "default": 0,
           "minimum": 0
         },
+        "neighbourCount": {
+          "description": "The neighbours that own stubs at the end of a portal edge.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
         "ownedNodeCount": {
-          "description": "Nodes the container owns, and stubs (owned by the neighbour).",
+          "description": "Nodes the container owns, and stubs (owned by its neighbours).",
           "type": "integer",
           "format": "uint",
           "default": 0,
@@ -143,6 +164,12 @@
           "default": 0,
           "minimum": 0
         },
+        "unlabelledStubCount": {
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
         "unmatchedPortalCount": {
           "type": "integer",
           "format": "uint",
@@ -153,8 +180,12 @@
       "required": [
         "ownedNodeCount",
         "stubNodeCount",
+        "neighbourCount",
         "bandNodeCount",
         "cutPairCount",
+        "cutUnresolvedCount",
+        "unlabelledStubCount",
+        "foreignConflictCount",
         "portalEdgesEntering",
         "portalEdgesLeaving",
         "frozenUnresolvedCount",

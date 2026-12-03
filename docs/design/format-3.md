@@ -476,8 +476,8 @@ one.
 | 32 | 16 | extent of the owned nodes: min lat, min lng, max lat, max lng (E7, i32) | the nodes' bounding box |
 | 48 | 32 | boundary hash: FEAT-D2's canonical polygon hash of the region's boundary | the clip polygon's hash, or zero |
 | 80 | 4 | halo width in metres | zero |
-| 84 | 4 | cut rule: 0 none, 1 polygon, 2 banded min cut, 3 dissection cell | 0 |
-| 88 | 4 | cut parameter (band width in metres, or cell level) | zero |
+| 84 | 4 | cut rule: 0 none, 1 polygon, 2 banded min cut, 3 dissection cell, 4 container map | 0 |
+| 88 | 4 | cut parameter (band width in metres, cell level, or index in the container map) | zero |
 | 92 | 4 | flags: bit 0 the package holds foreign-owned stub nodes (`NodeOwner` present) | zero |
 
 A reader keeps an unknown cut rule (only region code acts on it, and it
@@ -651,8 +651,39 @@ that package's dataset hash. A portal reference with one end that has no
 OSM node (a node the compiler made) resolves through the other end and the
 way. `RegionInfo` records `BANDED_MIN_CUT`, the band
 in `cut_param`, the halo and the border's hash. The cut is applied to the
-written package before it is moved into place. One neighbour per container;
-several neighbours wait for the container map (R2b).
+written package before it is moved into place. A band cut has one
+neighbour; a container map gives several.
+
+*As built (container map).* `wayfarer partition` (`wayfarer_package::
+container_map::partition`) cuts a compiled package into containers along
+its own nested dissection: a cell of at most `--container-edges` edges
+(default 2 M) is a container, a bigger one gives way to its children, and
+the separators and chains of split cells go to the container that reaches
+them first in breadth-first order. Containers under a quarter of the target
+are merged into the neighbour they share the most node pairs with, or the
+nearest by extent when they share none (the extract's small disconnected
+pieces). A node the compiler made (no OSM node) can't name a cut pair
+another input finds again, so it and the nodes it joins go to one
+container, the one most of them are in. The map (`*.map.json`) stores each node pair between two
+containers by the `PortalRef` of an edge joining them and the containers
+owning its source and target, and one OSM node for every piece of a
+container that touches no cut. It holds no package ids, so it is frozen:
+any input that holds a container whole finds the same nodes. A container
+compile by the map (`{"map": ..., "container": N, "haloM": ...}`,
+`map_seam`) labels the cut's ends and the anchors, gives every other node
+the label of the nodes it reaches without crossing the cut, and owns the
+nodes with its own label; the rest are stubs, and each portal edge's stub
+names the container that owns it, so a container lists every neighbour it
+touches. A node reached from the container and another, or one of the
+container's own cut pairs missing from the input, fails the compile; near
+the input's edge, where the clip changes the graph, two other containers
+may both reach a stub, which keeps the first. `RegionInfo` records
+`CONTAINER_MAP`, the index in `cut_param` and the map's BLAKE3 hash as the
+boundary hash; region and bundle ids come from the map. With a frozen map
+the halo carries no meaning beyond the stubs at the cut, so an input of the
+container's extent plus a couple of kilometres is enough. Poland at the
+default size is 20 containers of 0.7–2.0 M edges with 1,827 cut pairs,
+partitioned in 5 s.
 
 *As built (portal bounds and the overlay).* A container compile also
 writes `PortalBound`, for every column whose CCH metric it stores (a

@@ -48,16 +48,29 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
   about 8 bytes an edge and its customization when the package opens, and
   saves computing and holding it on first use. The order doesn't matter.
 - `--container FILE`: compile one container of a bundle, as the
-  `ContainerSpec` JSON in `FILE` says (the request's `container`):
+  `ContainerSpec` JSON in `FILE` says (the request's `container`). A
+  container of a map from `wayfarer partition`:
+
+  ```json
+  {"map": "poland.map.json", "container": 3, "haloM": 2000}
+  ```
+
+  The input must hold the container whole and reach past its cut, for
+  example `osmium extract -b` with the container's extent (in the map)
+  buffered by `haloM`. Its nodes are the ones the map's cut pairs and
+  anchors of the container reach without crossing the cut; every other node
+  is a stub of the container that owns it, so a container has as many
+  neighbours as it touches. Region and bundle ids come from the map. A
+  container cut by a band along a border, with one neighbour:
 
   ```json
   {"boundary": "west.geojson", "regionId": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
    "neighbourId": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "bandM": 5000, "haloM": 10000}
   ```
 
-  The input must hold the container and a halo of `haloM` metres around its
-  border, for example `osmium extract -p` with the border buffered by that
-  much. Nodes inside the border and farther than `bandM` from it are the
+  For a band cut the input must hold the container and a halo of `haloM`
+  metres around its border, for example `osmium extract -p` with the border
+  buffered by that much. Nodes inside the border and farther than `bandM` from it are the
   container's, nodes outside and farther are stubs of the neighbour, and the
   nodes in the band go to one side or the other by the band's minimum cut,
   which both containers of a pair draw alike from their own halo inputs.
@@ -66,7 +79,7 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
   optional. A container compile stores every column's CCH metric unless
   `--stored-potentials` says otherwise, and the portal bounds of each. The
   result's `report.container` gives the owned, stub and band node counts,
-  the cut, the portal edges and the bound columns.
+  the neighbours, the cut, the portal edges and the bound columns.
 - `--request FILE` (or `-` for stdin): the compile as `CompileRequest` JSON
   instead of paths and flags, the same JSON the C ABI takes:
 
@@ -105,6 +118,13 @@ neighbours under `region`.
 containers' portal edges (compiled with `--container`): it prints how many
 both hold in opposite directions, in the same direction, and in one only, and
 exits with status 1 unless every portal edge matches.
+
+`wayfarer partition <routing.mrt> -o map.json [--container-edges N]` cuts a
+package compiled whole into the containers of a bundle along its own
+dissection (cells of at most `N` edges, default 2,000,000) and writes the
+container map that `--container` compiles each one by. It prints each
+container's id, node and edge counts, extent and neighbours, and the cut's
+size, as JSON.
 
 `wayfarer bundle <region.mrt>... -o manifest.json` writes a bundle's manifest:
 each region's path (relative to the manifest), region id, dataset and content
