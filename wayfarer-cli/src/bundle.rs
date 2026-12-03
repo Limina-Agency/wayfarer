@@ -15,7 +15,7 @@ use crate::{Failure, print_json};
 
 /// Split an extract into one input per container of a container map
 /// (`c{index}.osm.pbf` in the output directory): the road ways with a node
-/// within the halo of the container's footprint, whole, with their nodes
+/// within the halo of the container's cells, whole, with their nodes
 /// and relations. Prints what each holds as JSON.
 #[derive(Debug, Args)]
 pub(crate) struct SplitArgs {
@@ -28,7 +28,7 @@ pub(crate) struct SplitArgs {
     /// The output directory.
     #[arg(short, long, value_name = "DIR")]
     output: PathBuf,
-    /// How far past a container's footprint its input reaches, in metres.
+    /// How far past a container's cells its input reaches, in metres.
     #[arg(long, value_name = "M", default_value_t = 2000)]
     halo_m: u32,
     /// Worker threads (default: every core).
@@ -52,7 +52,7 @@ pub(crate) struct CompileBundleArgs {
     /// The output directory.
     #[arg(short, long, value_name = "DIR")]
     output: PathBuf,
-    /// How far past a container's footprint its input reaches, in metres.
+    /// How far past a container's cells its input reaches, in metres.
     #[arg(long, value_name = "M", default_value_t = 2000)]
     halo_m: u32,
     /// Threads in all (default: every core).

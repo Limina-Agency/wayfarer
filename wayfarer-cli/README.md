@@ -128,7 +128,7 @@ size, as JSON.
 
 `wayfarer split <input.osm.pbf> --map map.json -o DIR [--halo-m M]` writes
 one input per container of the map (`DIR/c{index}.osm.pbf`): every road way
-with a node within `M` metres (default 2000) of the container's footprint,
+with a node within `M` metres (default 2000) of the container's cells,
 whole, with its nodes and relations. `wayfarer compile-bundle <input.osm.pbf>
 --map map.json -o DIR [--halo-m M] [--threads N] [--memory-gib G]
 [--country CC] [--keep-inputs]` splits the extract that way, compiles every

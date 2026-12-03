@@ -647,58 +647,80 @@ inputs whatever their node numbering, and `wayfarer match-portals` checks
 that their portal edges agree. A frozen cut (`frozenCut`) keeps another
 package's portal edges as the cut: the smaller id's side then owns the band
 nodes its deep nodes reach without crossing them, and the neighbour records
-that package's dataset hash. A portal reference with one end that has no
-OSM node (a node the compiler made) resolves through the other end and the
-way. `RegionInfo` records `BANDED_MIN_CUT`, the band
+that package's dataset hash. A portal reference names an end that has no
+OSM node (a node the compiler made) by its position. `RegionInfo` records `BANDED_MIN_CUT`, the band
 in `cut_param`, the halo and the border's hash. The cut is applied to the
 written package before it is moved into place. A band cut has one
 neighbour; a container map gives several.
 
-*As built (container map).* `wayfarer partition` (`wayfarer_package::
-container_map::partition`) cuts a compiled package into containers along
-its own nested dissection: a cell of at most `--container-edges` edges
-(default 2 M) is a container, a bigger one gives way to its children, and
-the separators and chains of split cells go to the container that reaches
-them first in breadth-first order. Containers under a quarter of the target
-are merged into the neighbour they share the most node pairs with, or the
-nearest by extent when they share none (the extract's small disconnected
-pieces). A node the compiler made (no OSM node) can't name a cut pair
-another input finds again, so it and the nodes it joins go to one
-container, the one most of them are in. The map (`*.map.json`) stores each node pair between two
-containers by the `PortalRef` of an edge joining them and the containers
-owning its source and target, and one OSM node for every piece of a
-container that touches no cut. It holds no package ids, so it is frozen:
-any input that holds a container whole finds the same nodes. A container
-compile by the map (`{"map": ..., "container": N, "haloM": ...}`,
-`map_seam`) labels the cut's ends and the anchors, gives every other node
-the label of the nodes it reaches without crossing the cut, and owns the
-nodes with its own label; the rest are stubs, and each portal edge's stub
-names the container that owns it, so a container lists every neighbour it
-touches. A node reached from the container and another, or one of the
-container's own cut pairs missing from the input, fails the compile; near
-the input's edge, where the clip changes the graph, two other containers
-may both reach a stub, which keeps the first. `RegionInfo` records
-`CONTAINER_MAP`, the index in `cut_param` and the map's BLAKE3 hash as the
-boundary hash; region and bundle ids come from the map. With a frozen map
-the halo carries no meaning beyond the stubs at the cut, so an input of the
-container's extent plus a couple of kilometres is enough. Poland at the
-default size is 20 containers of 0.7–2.0 M edges with 1,827 cut pairs,
-partitioned in 5 s.
+*As built (container map).* A container map (`*.map.json`, version 2)
+gives every point an owner, so that any compile that holds a container
+whole finds the same nodes for it: a node at a point the map lists as an
+exception belongs to the container named there, any other node to the
+container that owns its cell of a 0.0025° grid (rows `floor(lat_e7 /
+25000)`). Each row is covered by runs of cells, one container each, with
+the gaps between the cells that hold nodes split between their neighbours,
+so a node the map was not cut from still has an owner, and a point beyond
+every run goes to the nearest one. Each cell's owner is the container with
+most of its nodes; the others are exceptions, so the map keeps a cut made on
+a graph exactly. The map names only positions (E7, as OSM stores them):
+no package or OSM ids. Nodes the compiler makes (no OSM node: plaza rings
+and crossings) are not in any dataset the map is cut from, so a compile
+gives each group of them the owner of the OSM node next to it with the
+smallest id, which every compile that holds the group agrees on.
 
-*As built (compiling a bundle).* The map also stores each container's
-footprint: the cells of a 0.01° grid that hold its nodes, as row runs.
-`wayfarer split` (`wayfarer_compiler::split`) reads an extract's ways once
-(the compile's own road filter) and the nodes they use once, buffers each
-footprint by the halo, and writes one PBF per container: every road way
-with a node in its buffered footprint, whole, with its nodes (the tagged
-ones the compile keeps with their tags) and every relation with one of
-those ways as a member. `wayfarer compile-bundle`
+`wayfarer partition` (`wayfarer_package::container_map::partition`) cuts a
+compiled package into containers along its own nested dissection: a cell
+of at most `--container-edges` edges (default 2 M) is a container, a
+bigger one gives way to its children, and the separators and chains of
+split cells go to the container that reaches them first in breadth-first
+order. Containers under a quarter of the target are merged into the
+neighbour they share the most node pairs with, or the nearest by extent
+when they share none (the extract's small disconnected pieces). A node the
+compiler made and the nodes it joins go to one container, the one most of
+them are in, so that no cut pair ends at one. Poland at the default size
+is 20 containers of 0.7–2.0 M edges with 1,827 cut pairs; the map holds
+15,787 exceptions (0.9 MB) and is cut in 7 s.
+
+Given an extract (`.pbf`), `wayfarer partition`
+(`wayfarer_compiler::partition_pbf`) cuts it without compiling it, for
+datasets too big to compile whole. The road ways (the compile's own
+filter) give a skeleton: the road nodes that end a way or are shared by
+two ways, joined by the stretches of way between them, which are about the
+edges a compile makes. The skeleton is ordered by the compiler's nested
+dissection and cut as a package is; two stretches joining one pair (which
+the compiler splits with nodes of its own) keep their ends together. Every
+other road node takes the container of the skeleton node before it on its
+way, so a cut stretch is cut at its last segment. The dataset hash is the
+extract's BLAKE3. Poland: 10.7 M skeleton nodes, 21 containers with 2,161
+cut pairs, 85,736 exceptions (3.0 MB), 100 s and 3.0 GiB on 4 cores.
+
+A container compile by the map (`{"map": ..., "container": N, "haloM":
+...}`, `map_seam`) owns the nodes the map gives the container; the rest
+are stubs, and each portal edge's stub names the container that owns it,
+so a container lists every neighbour it touches. `RegionInfo` records
+`CONTAINER_MAP`, the index in `cut_param` and the map's BLAKE3 hash as the
+boundary hash; region and bundle ids come from the map. A portal reference
+names an end without an OSM node by its position (`-1 - ((lat_e7 + 9e8)
+<< 32 | (lng_e7 + 2^31))`, negative where OSM ids are positive), so such
+portal edges match like the others.
+
+*As built (compiling a bundle).* `wayfarer split`
+(`wayfarer_compiler::split`) reads an extract's ways once (the compile's
+own road filter) and the nodes they use once, buffers each container's
+cells (its runs and exceptions, on a grid of 0.01° at least) by the halo,
+and writes one PBF per container: every road way with a node in its
+buffered cells, whole, with its nodes (the tagged ones the compile keeps
+with their tags) and every restriction or route relation with one of those
+ways as a member. `wayfarer compile-bundle`
 (`wayfarer_compiler::bundle_compile`) splits, compiles the containers by
 the map biggest first, as many at once as their predicted peaks (210 bytes
 per edge of the map's count plus 40 % for the halo) fit the memory budget,
-and writes `manifest.json`. Poland's 20 containers compile in 185 s on 4
-cores (the single package: 285 s), with a peak of 4.0 GiB in the split,
-and hold 14.5 M nodes in all against 10.6 M owned.
+and writes `manifest.json`. Poland from its extract: partition 100 s,
+then 21 containers in 162 s on 4 cores (the single package: 285 s) with a
+peak of 3.8 GiB in the split; every node is owned exactly once, all 4,746
+portal edges match, and 985 of 985 sampled routes equal the single
+package's, edge for edge.
 
 *As built (portal bounds and the overlay).* A container compile also
 writes `PortalBound`, for every column whose CCH metric it stores (a

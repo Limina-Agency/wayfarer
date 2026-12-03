@@ -2778,7 +2778,8 @@ fn a_container_map_cuts_a_package_into_containers_that_route_as_it() {
     );
     assert!(map.containers.iter().all(|c| c.edge_count * 4 >= edges / 5));
     assert!(map.containers.iter().any(|c| c.neighbours.len() >= 2));
-    assert_eq!(report.unanchored_pieces, 0);
+    assert_eq!(report.cut_without_osm_node, 0);
+    assert!(report.cut_pairs > 0);
     assert_eq!(ContainerMap::from_json(&map.to_json()).unwrap(), map);
     // The same package cuts the same map.
     assert_eq!(partition(&plain_file, edges / 5).unwrap().0, map);
@@ -2804,7 +2805,7 @@ fn a_container_map_cuts_a_package_into_containers_that_route_as_it() {
             entry.neighbours.len(),
             "container {index}"
         );
-        assert_eq!(cut.cut_unresolved_count, 0);
+        assert_eq!(cut.nearest_node_count, 0);
         let file = PackageFile::open(&output).unwrap();
         let info = file.region_info().unwrap();
         assert_eq!(
@@ -2867,7 +2868,7 @@ fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
     let plain_file = open(&monaco().1).unwrap();
     let edges = plain_file.view().edge_count as u64;
     let (map, _) = partition(&plain_file, edges / 5).unwrap();
-    assert!(map.containers.iter().all(|c| !c.footprint.is_empty()));
+    assert!((0..map.containers.len() as u32).all(|c| !map.container_cells(c).is_empty()));
     let dir = tempfile::tempdir().unwrap();
     let map_path = dir.path().join("monaco.map.json");
     std::fs::write(&map_path, map.to_json()).unwrap();

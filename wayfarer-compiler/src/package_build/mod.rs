@@ -162,16 +162,12 @@ pub struct ContainerReport {
     /// Nodes within the band of the border, where the cut runs (a band
     /// cut).
     pub band_node_count: usize,
-    /// The minimum cut's size in node pairs (0 for a frozen cut); with a
-    /// map, the map's cut pairs the package holds.
+    /// The minimum cut's size in node pairs (0 for a frozen cut or a map).
     pub cut_pair_count: usize,
-    /// With a map: its cut pairs the package holds no edge for (none of
-    /// them the container's), and stubs no cut reaches.
-    pub cut_unresolved_count: usize,
-    pub unlabelled_stub_count: usize,
-    /// With a map: stubs two other containers reach (near the input's
-    /// edge); they keep the first.
-    pub foreign_conflict_count: usize,
+    /// With a map: nodes its exceptions name, and nodes beyond its grid's
+    /// runs (owned by the nearest run).
+    pub exception_node_count: usize,
+    pub nearest_node_count: usize,
     /// Portal edges from a stub into the container, and out of it.
     pub portal_edges_entering: usize,
     pub portal_edges_leaving: usize,
@@ -2177,10 +2173,8 @@ fn cut_container(
                 container.halo_m,
             )?;
             let report = ContainerReport {
-                cut_pair_count: cut.cut_resolved,
-                cut_unresolved_count: cut.cut_unresolved,
-                unlabelled_stub_count: cut.unlabelled_count,
-                foreign_conflict_count: cut.foreign_conflicts,
+                exception_node_count: cut.exception_nodes,
+                nearest_node_count: cut.nearest_nodes,
                 ..ContainerReport::default()
             };
             (bytes, seam, report)

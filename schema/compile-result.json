@@ -90,21 +90,14 @@
           "minimum": 0
         },
         "cutPairCount": {
-          "description": "The minimum cut's size in node pairs (0 for a frozen cut); with a\nmap, the map's cut pairs the package holds.",
+          "description": "The minimum cut's size in node pairs (0 for a frozen cut or a map).",
           "type": "integer",
           "format": "uint",
           "default": 0,
           "minimum": 0
         },
-        "cutUnresolvedCount": {
-          "description": "With a map: its cut pairs the package holds no edge for (none of\nthem the container's), and stubs no cut reaches.",
-          "type": "integer",
-          "format": "uint",
-          "default": 0,
-          "minimum": 0
-        },
-        "foreignConflictCount": {
-          "description": "With a map: stubs two other containers reach (near the input's\nedge); they keep the first.",
+        "exceptionNodeCount": {
+          "description": "With a map: nodes its exceptions name, and nodes beyond its grid's\nruns (owned by the nearest run).",
           "type": "integer",
           "format": "uint",
           "default": 0,
@@ -112,6 +105,12 @@
         },
         "frozenUnresolvedCount": {
           "description": "With a frozen cut: its portal edges this package holds no edge for,\nand this package's portal edges the frozen package doesn't hold.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "nearestNodeCount": {
           "type": "integer",
           "format": "uint",
           "default": 0,
@@ -164,12 +163,6 @@
           "default": 0,
           "minimum": 0
         },
-        "unlabelledStubCount": {
-          "type": "integer",
-          "format": "uint",
-          "default": 0,
-          "minimum": 0
-        },
         "unmatchedPortalCount": {
           "type": "integer",
           "format": "uint",
@@ -183,9 +176,8 @@
         "neighbourCount",
         "bandNodeCount",
         "cutPairCount",
-        "cutUnresolvedCount",
-        "unlabelledStubCount",
-        "foreignConflictCount",
+        "exceptionNodeCount",
+        "nearestNodeCount",
         "portalEdgesEntering",
         "portalEdgesLeaving",
         "frozenUnresolvedCount",

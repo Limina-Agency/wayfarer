@@ -1565,10 +1565,32 @@ pub const PORTAL_REF_BYTES: usize = 24;
 /// [`PortalEdge::flags`] bit 0: the edge enters the region, from a stub to an
 /// owned node (clear: it leaves, from an owned node to a stub).
 pub const PORTAL_ENTERING: u16 = 1 << 0;
-/// A [`PortalRef`] end that has no OSM node (a crossing the compiler
-/// inserted, or a plaza centre). OSM ids are positive, so 0 names none. A
-/// real seam keeps such nodes out of its cut; a virtual one can't choose.
+/// A [`PortalRef`] end named by nothing: OSM ids are positive, so 0 names
+/// none. Packages name an end without an OSM node (a crossing the compiler
+/// inserted, or a plaza centre) by its position instead
+/// ([`portal_ref_position_node`]).
 pub const PORTAL_REF_NO_NODE: i64 = 0;
+
+/// How a [`PortalRef`] names an end without an OSM node: by its E7
+/// position, as a negative number (OSM ids are positive), so that every
+/// compile that makes the node names it alike.
+pub fn portal_ref_position_node(lat_e7: i32, lng_e7: i32) -> i64 {
+    let lat = (i64::from(lat_e7) + 900_000_000).clamp(0, (1 << 31) - 1);
+    let lng = i64::from(lng_e7) + (1 << 31);
+    -1 - ((lat << 32) | lng)
+}
+
+/// The E7 position a [`portal_ref_position_node`] names; `None` for an OSM
+/// node or [`PORTAL_REF_NO_NODE`].
+pub fn portal_ref_node_position(node: i64) -> Option<(i32, i32)> {
+    if node >= 0 {
+        return None;
+    }
+    let bits = -1 - node;
+    let lat = (bits >> 32) - 900_000_000;
+    let lng = (bits & 0xffff_ffff) - (1 << 31);
+    Some((lat as i32, lng as i32))
+}
 
 /// One neighbouring region in [`Section::RegionNeighbours`]: who the
 /// portals with its index lead to, and what they were matched against.
@@ -1643,8 +1665,8 @@ impl PortalEdge {
 }
 
 /// How a neighbour names a portal edge ([`Section::PortalRef`]): the OSM
-/// way and the OSM nodes the edge leaves and reaches
-/// ([`PORTAL_REF_NO_NODE`] for an end without one). A negative way id is a
+/// way and the OSM nodes the edge leaves and reaches (an end without one by
+/// its position, [`portal_ref_position_node`]). A negative way id is a
 /// plaza of that OSM way, as in edge references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PortalRef {
@@ -3176,8 +3198,7 @@ impl PackageFile {
 
     /// Whether the portal edges are every edge between an owned node and a
     /// stub, and each reference names its edge: its shared info's way and
-    /// the OSM nodes of its ends ([`PORTAL_REF_NO_NODE`] for an end without
-    /// one).
+    /// the OSM nodes of its ends (an end without one by its position).
     fn check_portals_exact(&self) -> Result<(), RoutingPackageError> {
         if !self.has_section(Section::NodeOwner) {
             return Ok(());
@@ -4788,9 +4809,15 @@ impl<'g> Sections<'g> {
     }
 
     /// How a neighbour names `edge`: its shared info's way and the OSM nodes
-    /// of its ends.
+    /// of its ends (an end without one by its position,
+    /// [`portal_ref_position_node`]).
     pub fn portal_ref_of_edge(&self, edge: usize) -> PortalRef {
-        let node = |node: u32| self.osm_node_id(node).unwrap_or(PORTAL_REF_NO_NODE);
+        let node = |node: u32| {
+            self.osm_node_id(node).unwrap_or_else(|| {
+                let (lat, lng) = self.node_e7(node);
+                portal_ref_position_node(lat, lng)
+            })
+        };
         PortalRef {
             way_id: self.si_way.get(self.edge_shared_info[edge] as usize),
             from_node: node(self.edge_source(edge)),
@@ -4798,59 +4825,65 @@ impl<'g> Sections<'g> {
         }
     }
 
+    /// Whether `node` is the end `name` names in a [`PortalRef`]: its OSM
+    /// node, its position for a node without one, any node without one for
+    /// [`PORTAL_REF_NO_NODE`].
+    fn is_portal_end(&self, node: u32, name: i64) -> bool {
+        match (self.osm_node_id(node), name) {
+            (Some(osm), name) => osm == name,
+            (None, PORTAL_REF_NO_NODE) => true,
+            (None, name) => portal_ref_node_position(name) == Some(self.node_e7(node)),
+        }
+    }
+
     /// The edges `reference` names: out of the nodes of its from-node, to
     /// the nodes of its to-node, on its way. Usually one; none when the
-    /// package doesn't hold the edge. An end without an OSM node
-    /// ([`PORTAL_REF_NO_NODE`]) matches the nodes without one (a from-end
-    /// without one scans every node, so this is meant for the few such
-    /// references); none when both ends lack one.
+    /// package doesn't hold the edge. When neither end is an OSM node, every
+    /// node is scanned, so this is meant for the few such references.
     pub fn edges_of_portal_ref(&self, reference: PortalRef) -> Vec<u32> {
         let on_way =
             |edge: usize| self.si_way.get(self.edge_shared_info[edge] as usize) == reference.way_id;
-        match (
-            reference.from_node == PORTAL_REF_NO_NODE,
-            reference.to_node == PORTAL_REF_NO_NODE,
-        ) {
-            (true, true) => Vec::new(),
-            (false, false) => {
-                let targets = self.nodes_with_osm_id(reference.to_node);
-                let mut edges = Vec::new();
-                for source in self.nodes_with_osm_id(reference.from_node) {
-                    let source = *source as usize;
-                    for edge in self.first_out[source]..self.first_out[source + 1] {
-                        let edge = edge as usize;
-                        if targets.contains(&self.edge_target[edge]) && on_way(edge) {
-                            edges.push(edge as u32);
-                        }
+        let mut edges = Vec::new();
+        if reference.from_node > 0 {
+            for source in self.nodes_with_osm_id(reference.from_node) {
+                let source = *source as usize;
+                for edge in self.first_out[source]..self.first_out[source + 1] {
+                    let edge = edge as usize;
+                    if self.is_portal_end(self.edge_target[edge], reference.to_node) && on_way(edge)
+                    {
+                        edges.push(edge as u32);
                     }
                 }
-                edges
             }
-            (from_missing, _) => {
-                let end_matches = |node: u32, osm: i64| match osm {
-                    PORTAL_REF_NO_NODE => self.osm_node_id(node).is_none(),
-                    osm => self.osm_node_id(node) == Some(osm),
-                };
-                let sources: Vec<u32> = if from_missing {
-                    (0..self.node_count as u32)
-                        .filter(|node| self.osm_node_id(*node).is_none())
-                        .collect()
-                } else {
-                    self.nodes_with_osm_id(reference.from_node).to_vec()
-                };
-                let mut edges = Vec::new();
-                for source in sources {
-                    let source = source as usize;
-                    for edge in self.first_out[source]..self.first_out[source + 1] {
-                        let edge = edge as usize;
-                        if end_matches(self.edge_target[edge], reference.to_node) && on_way(edge) {
-                            edges.push(edge as u32);
-                        }
+        } else if reference.to_node > 0 {
+            for target in self.nodes_with_osm_id(reference.to_node) {
+                for (edge, source) in self.in_edges(*target as usize) {
+                    if self.is_portal_end(source, reference.from_node) && on_way(edge as usize) {
+                        edges.push(edge);
                     }
                 }
-                edges
+            }
+            edges.sort_unstable();
+        } else if reference.from_node != PORTAL_REF_NO_NODE
+            || reference.to_node != PORTAL_REF_NO_NODE
+        {
+            for source in 0..self.node_count as u32 {
+                if self.osm_node_id(source).is_some()
+                    || !self.is_portal_end(source, reference.from_node)
+                {
+                    continue;
+                }
+                let source = source as usize;
+                for edge in self.first_out[source]..self.first_out[source + 1] {
+                    let edge = edge as usize;
+                    if self.is_portal_end(self.edge_target[edge], reference.to_node) && on_way(edge)
+                    {
+                        edges.push(edge as u32);
+                    }
+                }
             }
         }
+        edges
     }
 
     /// The stored metric of cost column `column`, its up and down weights by

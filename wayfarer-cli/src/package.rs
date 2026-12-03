@@ -3,7 +3,8 @@
 //! a region and the stubs of a virtual neighbour along its own dissection.
 //! `wayfarer match-portals`: how two neighbouring containers' portal edges
 //! agree. `wayfarer bundle`: a bundle's manifest. `wayfarer partition`: a
-//! container map cut along a package's own dissection.
+//! container map cut along a package's own dissection, or an extract's road
+//! skeleton.
 
 use std::path::PathBuf;
 
@@ -65,14 +66,16 @@ pub(crate) struct MatchPortalsArgs {
     second: PathBuf,
 }
 
-/// Cut a package (format 3, compiled whole) into the containers of a bundle
-/// along its own dissection, and write the container map that
-/// `--container '{"map": ..., "container": N}'` compiles each one by. Prints
-/// the containers and the cut as JSON.
+/// Cut a dataset into the containers of a bundle and write the container
+/// map that `--container '{"map": ..., "container": N}'` and
+/// `compile-bundle` compile each one by. The dataset is a package (format
+/// 3, compiled whole), cut along its own dissection, or an OpenStreetMap
+/// extract (`.pbf`), cut along the dissection of its road skeleton without
+/// compiling it. Prints the containers and the cut as JSON.
 #[derive(Debug, Args)]
 pub(crate) struct PartitionArgs {
-    /// The routing package.
-    #[arg(value_name = "routing.mrt")]
+    /// The routing package, or the extract.
+    #[arg(value_name = "routing.mrt|input.osm.pbf")]
     package: PathBuf,
     /// Where to write the map (replaced only by a complete one).
     #[arg(short, long, value_name = "map.json")]
@@ -81,6 +84,9 @@ pub(crate) struct PartitionArgs {
     /// than this can't be split.
     #[arg(long, value_name = "N", default_value_t = 2_000_000)]
     container_edges: u64,
+    /// Threads for an extract (default: all).
+    #[arg(long, value_name = "N")]
+    threads: Option<std::num::NonZeroUsize>,
 }
 
 /// Write a bundle's manifest: its regions (containers compiled with
@@ -141,6 +147,9 @@ pub(crate) fn bundle(args: BundleArgs) -> Result<(), Failure> {
 
 pub(crate) fn partition(args: PartitionArgs) -> Result<(), Failure> {
     let path = &args.package;
+    if path.extension().is_some_and(|extension| extension == "pbf") {
+        return partition_extract(&args);
+    }
     let package = PackageFile::open(path)
         .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
     let (map, report) = wayfarer_package::container_map::partition(&package, args.container_edges)
@@ -163,14 +172,51 @@ pub(crate) fn partition(args: PartitionArgs) -> Result<(), Failure> {
             "extentE7": container.extent_e7,
             "neighbours": container.neighbours,
         })).collect::<Vec<_>>(),
-        "cutPairCount": map.cut.len(),
-        "islandCount": map.islands.len(),
+        "cutPairCount": report.cut_pairs,
+        "cellRunCount": map.cells.len(),
+        "exceptionCount": map.exceptions.len(),
+        "occupiedCellCount": report.occupied_cells,
+        "mixedCellCount": report.mixed_cells,
         "dissectionCells": report.cells,
         "merged": report.merged,
         "filledNodeCount": report.filled_nodes,
         "movedNodeCount": report.moved_nodes,
         "cutWithoutOsmNode": report.cut_without_osm_node,
-        "unanchoredPieces": report.unanchored_pieces,
+    }))
+}
+
+fn partition_extract(args: &PartitionArgs) -> Result<(), Failure> {
+    let threads = args.threads.map_or_else(
+        || std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+        std::num::NonZeroUsize::get,
+    );
+    let (map, report) = wayfarer_compiler::partition_pbf::partition_pbf(
+        &args.package,
+        args.container_edges,
+        threads,
+        &wayfarer_package::CancelToken::new(),
+        &|line| eprintln!("{line}"),
+    )
+    .map_err(|error| Failure::new(format!("{}: {error}", args.package.display())))?;
+    let output = &args.output;
+    let partial = output.with_extension("json.partial");
+    std::fs::write(&partial, map.to_json())
+        .and_then(|()| std::fs::rename(&partial, output))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&partial);
+            Failure::new(format!("{}: {error}", output.display()))
+        })?;
+    print_json(&json!({
+        "bundleId": map.bundle_id,
+        "containerCount": map.containers.len(),
+        "containers": map.containers.iter().map(|container| json!({
+            "regionId": container.region_id,
+            "nodeCount": container.node_count,
+            "edgeCount": container.edge_count,
+            "extentE7": container.extent_e7,
+            "neighbours": container.neighbours,
+        })).collect::<Vec<_>>(),
+        "report": report,
     }))
 }
 

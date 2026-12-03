@@ -3,13 +3,13 @@
 //! (`docs/design/format-3.md`, section 6).
 //!
 //! Each container's input holds every road way (the compile's own filter)
-//! with a node in the container's footprint buffered by the halo, whole,
-//! with its nodes (the tagged ones the compile keeps with their tags) and
-//! every relation with one of those ways as a member. The footprint is the
-//! map's grid of cells that hold the container's nodes, so an input stays
-//! close to its container whatever the container's shape, unlike a bounding
-//! box. A compile of the input by the map (`ContainerSpec::from_map`) then
-//! finds the container whole.
+//! with a node in the container's cells (the map's runs and exceptions,
+//! [`ContainerMap::container_cells`]) buffered by the halo, whole, with its
+//! nodes (the tagged ones the compile keeps with their tags) and every
+//! restriction or route relation with one of those ways as a member. The
+//! cells follow the container whatever its shape, unlike a bounding box. A
+//! compile of the input by the map (`ContainerSpec::from_map`) then finds
+//! the container whole.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -68,12 +68,14 @@ struct Collector {
 
 impl Pass2Sink for Collector {
     fn on_relation_batch(&mut self, batch: RelationBatch) -> Result<(), String> {
+        // The relations a compile reads: turn restrictions and routes.
         self.relations
             .extend(batch.relations.into_iter().filter(|relation| {
-                relation
-                    .members
-                    .iter()
-                    .any(|member| member.member_type == RelationMemberType::Way)
+                matches!(relation.tags.get("type"), Some("restriction" | "route"))
+                    && relation
+                        .members
+                        .iter()
+                        .any(|member| member.member_type == RelationMemberType::Way)
             }));
         Ok(())
     }
@@ -98,7 +100,11 @@ impl Pass2Sink for Collector {
     }
 }
 
-/// The containers whose buffered footprint holds each grid cell.
+/// [`CellIndex`]'s cell size at least, in 1e-7 degrees.
+const INDEX_CELL_E7: i32 = 100_000;
+
+/// The containers whose cells, buffered by the halo, reach each cell of a
+/// grid.
 struct CellIndex {
     cell_e7: i32,
     first_row: i32,
@@ -112,7 +118,10 @@ struct CellIndex {
 
 impl CellIndex {
     fn new(map: &ContainerMap, halo_m: f64) -> Self {
-        let cell_e7 = map.cell_e7.max(1);
+        // A whole number of the map's cells, about 0.01°: a continent's
+        // grid stays small.
+        let factor = (INDEX_CELL_E7 / map.cell_e7.max(1)).max(1);
+        let cell_e7 = map.cell_e7.max(1) * factor;
         let cell_deg = f64::from(cell_e7) * 1e-7;
         let cell_m = cell_deg * 111_320.0;
         let row_reach = (halo_m / cell_m).ceil() as i32;
@@ -125,9 +134,23 @@ impl CellIndex {
         let mut buffered: Vec<Vec<(i32, i32, i32)>> = Vec::with_capacity(map.containers.len());
         let (mut min_row, mut max_row, mut min_column, mut max_column) =
             (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
-        for container in &map.containers {
+        for container in 0..map.containers.len() as u32 {
+            let mut coarse: Vec<[i32; 3]> = map
+                .container_cells(container)
+                .into_iter()
+                .map(|run| run.map(|at| at.div_euclid(factor)))
+                .collect();
+            // Fine rows interleave their columns once they share a row.
+            coarse.sort_unstable();
+            coarse.dedup_by(|next, kept| {
+                let joins = next[0] == kept[0] && next[1] <= kept[2] + 1;
+                if joins {
+                    kept[2] = kept[2].max(next[2]);
+                }
+                joins
+            });
             let mut runs = Vec::new();
-            for [row, first, last] in &container.footprint {
+            for [row, first, last] in &coarse {
                 let reach = column_reach(*row);
                 for at in row - row_reach..=row + row_reach {
                     runs.push((at, first - reach, last + reach));
@@ -192,7 +215,7 @@ impl CellIndex {
         }
     }
 
-    /// The containers whose buffered footprint holds a point (1e-7 degrees).
+    /// The containers whose buffered cells reach a point (1e-7 degrees).
     fn at(&self, lat_e7: i32, lng_e7: i32) -> &[u16] {
         let row = lat_e7.div_euclid(self.cell_e7) - self.first_row;
         let column = lng_e7.div_euclid(self.cell_e7) - self.first_column;
@@ -205,7 +228,7 @@ impl CellIndex {
 
 /// Splits `input` into one input per container of `map` in `out_dir`
 /// (`c{index}.osm.pbf`), each holding the road ways with a node within
-/// `halo_m` metres of the container's footprint (see the module docs).
+/// `halo_m` metres of the container's cells (see the module docs).
 pub fn split_by_map(
     input: &Path,
     map: &ContainerMap,

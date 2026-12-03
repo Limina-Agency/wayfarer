@@ -33,7 +33,7 @@ pub struct BundleCompile {
     pub map: PathBuf,
     /// Where the packages (`c{index}.mrt`) and `manifest.json` go.
     pub out_dir: PathBuf,
-    /// The halo each container's input gets around its footprint, in
+    /// The halo each container's input gets around its cells, in
     /// metres.
     pub halo_m: u32,
     /// Threads in all.

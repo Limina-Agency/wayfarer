@@ -53,6 +53,12 @@ impl NodeGraph {
                 }
             }
         }
+        Self::from_pairs(n, pairs)
+    }
+
+    /// The graph of `n` nodes joined by `pairs` (`(a, b)` with `a < b`, in
+    /// any order, repeats allowed).
+    pub fn from_pairs(n: usize, mut pairs: Vec<(u32, u32)>) -> Self {
         pairs.par_sort_unstable();
         pairs.dedup();
         let mut degree = vec![0u32; n + 1];
@@ -77,6 +83,10 @@ impl NodeGraph {
             head[first[i] as usize..first[i + 1] as usize].sort_unstable();
         }
         Self { first, head }
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.first.len().saturating_sub(1)
     }
 
     /// Undirected arcs (each counted once).
