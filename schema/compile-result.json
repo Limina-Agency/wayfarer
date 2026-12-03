@@ -110,6 +110,20 @@
           "default": 0,
           "minimum": 0
         },
+        "portalBoundColumns": {
+          "description": "The columns whose portal bounds the package stores (every column\nwith a stored CCH metric), as a bitmask.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "portalBoundsMs": {
+          "description": "Computing the portal bounds.",
+          "type": "integer",
+          "format": "uint128",
+          "default": 0,
+          "minimum": 0
+        },
         "portalEdgesEntering": {
           "description": "Portal edges from a stub into the container, and out of it.",
           "type": "integer",
@@ -145,7 +159,9 @@
         "portalEdgesLeaving",
         "frozenUnresolvedCount",
         "unmatchedPortalCount",
-        "cutMs"
+        "portalBoundColumns",
+        "cutMs",
+        "portalBoundsMs"
       ]
     },
     "MobilityProfile": {

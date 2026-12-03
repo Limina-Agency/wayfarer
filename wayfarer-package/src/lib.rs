@@ -68,6 +68,7 @@
 
 pub mod barrier;
 pub mod boundary;
+pub mod bundle;
 mod cancel;
 pub mod cch;
 pub mod cch_order;

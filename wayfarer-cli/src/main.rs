@@ -53,6 +53,7 @@ enum Command {
     VirtualSeam(package::VirtualSeamArgs),
     #[command(name = "match-portals")]
     MatchPortals(package::MatchPortalsArgs),
+    Bundle(package::BundleArgs),
     Route(query::RouteArgs),
     Matrix(query::MatrixArgs),
     Nearest(query::NearestArgs),
@@ -102,6 +103,7 @@ fn main() {
         Command::Verify(args) => package::verify(args),
         Command::VirtualSeam(args) => package::virtual_seam(args),
         Command::MatchPortals(args) => package::match_portals(args),
+        Command::Bundle(args) => package::bundle(args),
         Command::Route(args) => query::route(args),
         Command::Matrix(args) => query::matrix(args),
         Command::Nearest(args) => query::nearest(args),

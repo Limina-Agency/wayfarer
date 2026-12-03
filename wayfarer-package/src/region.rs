@@ -668,3 +668,169 @@ fn band_min_cut(
         .collect();
     (reached, flow + direct)
 }
+
+/// Distances in cost column `column`'s stored CCH metric from each of
+/// `sources` to each of `targets` (package nodes), row-major,
+/// `f64::INFINITY` for none; `None` when the package stores no metric for
+/// the column. These are exact shortest distances of a metric no higher
+/// than the column without turn costs, so lower bounds on route costs.
+///
+/// An up-down shortest path meets at a common elimination-tree ancestor, so
+/// each target's search up its ancestors (along the down weights) is
+/// bucketed at every ancestor, and each source's search up its ancestors
+/// (along the up weights) scans the buckets it meets.
+pub fn cch_distances(
+    view: &Sections<'_>,
+    column: usize,
+    sources: &[u32],
+    targets: &[u32],
+) -> Option<Vec<f64>> {
+    use rayon::prelude::*;
+    let (up, down) = view.stored_cch_metric(column)?;
+    // A stored topology means nodes are numbered by rank.
+    if view.cch_first_up.len() != view.node_count + 1 {
+        return None;
+    }
+    let mut buckets = rustc_hash::FxHashMap::<u32, Vec<(u32, f64)>>::default();
+    let mut space = Vec::new();
+    for (index, target) in targets.iter().enumerate() {
+        elimination_search(view, *target, down, &mut space);
+        for (ancestor, distance) in &space {
+            if distance.is_finite() {
+                buckets
+                    .entry(*ancestor)
+                    .or_default()
+                    .push((index as u32, *distance));
+            }
+        }
+    }
+    let rows: Vec<Vec<f64>> = sources
+        .par_iter()
+        .map_init(Vec::new, |space, source| {
+            let mut row = vec![f64::INFINITY; targets.len()];
+            elimination_search(view, *source, up, space);
+            for (ancestor, distance) in space.iter() {
+                if !distance.is_finite() {
+                    continue;
+                }
+                for (index, rest) in buckets.get(ancestor).into_iter().flatten() {
+                    let value = distance + rest;
+                    if value < row[*index as usize] {
+                        row[*index as usize] = value;
+                    }
+                }
+            }
+            row
+        })
+        .collect();
+    Some(rows.concat())
+}
+
+/// The search from `node` up its elimination-tree ancestors, in rank order:
+/// (ancestor, distance) into `out`, with `weights[arc]` the cost of each
+/// upward arc in the direction searched. Every upward arc of a node on the
+/// path leads to a later node on it.
+fn elimination_search(view: &Sections<'_>, node: u32, weights: &[f32], out: &mut Vec<(u32, f64)>) {
+    let first_up = view.cch_first_up;
+    let up_head = view.cch_up_head;
+    let parent = |x: u32| {
+        let arcs = first_up[x as usize] as usize..first_up[x as usize + 1] as usize;
+        (!arcs.is_empty()).then(|| up_head[arcs.start])
+    };
+    out.clear();
+    let mut x = Some(node);
+    while let Some(ancestor) = x {
+        out.push((ancestor, f64::INFINITY));
+        x = parent(ancestor);
+    }
+    out[0].1 = 0.0;
+    for i in 0..out.len() {
+        let (x, dx) = out[i];
+        if !dx.is_finite() {
+            continue;
+        }
+        let arcs = first_up[x as usize] as usize..first_up[x as usize + 1] as usize;
+        // The path is in rank order, and so are a node's upward arcs.
+        let mut j = i + 1;
+        for (head, weight) in up_head[arcs.clone()].iter().zip(&weights[arcs]) {
+            while out[j].0 < *head {
+                j += 1;
+            }
+            let value = dx + f64::from(*weight);
+            if value < out[j].1 {
+                out[j].1 = value;
+            }
+        }
+    }
+}
+
+/// The largest f32 at or below `value`.
+fn round_down(value: f64) -> f32 {
+    let rounded = value as f32;
+    if f64::from(rounded) > value {
+        rounded.next_down()
+    } else {
+        rounded
+    }
+}
+
+/// A region's portal bounds ([`Section::PortalBound`]) for every column
+/// whose CCH metric it stores: the columns as a bitmask, and per column in
+/// column order the bounds from each entering portal edge's source (a stub)
+/// to each leaving portal edge's source (an owned node), entering ×
+/// leaving, row-major, rounded down. A row so covers its entering edge and
+/// the rest of the way to where the leaving edge starts, so bounds chained
+/// through matching portals of neighbouring regions count each crossing
+/// once. `None` without portals or stored metrics.
+pub fn portal_bounds(view: &Sections<'_>) -> Option<(u32, Vec<f32>)> {
+    let (entering, leaving) = view.portal_sides();
+    if entering.is_empty() && leaving.is_empty() {
+        return None;
+    }
+    let source = |index: &u32| view.edge_source(view.portal_edge(*index as usize).edge as usize);
+    let sources: Vec<u32> = entering.iter().map(source).collect();
+    let targets: Vec<u32> = leaving.iter().map(source).collect();
+    let mut columns = 0u32;
+    let mut bounds = Vec::new();
+    for column in 0..32 {
+        if view.cch_metric_columns & (1 << column) == 0 {
+            continue;
+        }
+        let distances = cch_distances(view, column, &sources, &targets)?;
+        bounds.extend(distances.into_iter().map(round_down));
+        columns |= 1 << column;
+    }
+    (columns != 0).then_some((columns, bounds))
+}
+
+/// `package` with its portal bounds ([`portal_bounds`]) as a
+/// [`Section::PortalBound`] section (replacing one already there); the
+/// package unchanged when it has no portals or stored metrics. Bounds are
+/// derived data, so the identity stays.
+pub fn with_portal_bounds(package: &[u8]) -> Result<Vec<u8>, RoutingPackageError> {
+    let file = PackageFile::from_bytes(package)?;
+    let Some((columns, bounds)) = portal_bounds(&file.view()) else {
+        return Ok(package.to_vec());
+    };
+    drop(file);
+    let mut raw = RawPackage::parse(package)
+        .ok_or_else(|| RoutingPackageError::Invalid("not a format-3 package".into()))?;
+    let new = RawSection {
+        id: Section::PortalBound.id(),
+        param: columns,
+        flags: Section::PortalBound.format_3_flags(),
+        element_bytes: Section::PortalBound.element_bytes() as u32,
+        bytes: bounds
+            .iter()
+            .flat_map(|bound| bound.to_le_bytes())
+            .collect(),
+    };
+    raw.sections.retain(|old| old.id != new.id);
+    let at = raw
+        .sections
+        .iter()
+        .position(|old| (old.id, old.param) > (new.id, new.param))
+        .unwrap_or(raw.sections.len());
+    raw.sections.insert(at, new);
+    Ok(raw.encode())
+}

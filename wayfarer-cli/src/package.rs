@@ -2,7 +2,7 @@
 //! checksums, as JSON on stdout. `wayfarer virtual-seam`: a package cut into
 //! a region and the stubs of a virtual neighbour along its own dissection.
 //! `wayfarer match-portals`: how two neighbouring containers' portal edges
-//! agree.
+//! agree. `wayfarer bundle`: a bundle's manifest.
 
 use std::path::PathBuf;
 
@@ -62,6 +62,62 @@ pub(crate) struct MatchPortalsArgs {
     /// Its neighbour.
     #[arg(value_name = "second.mrt")]
     second: PathBuf,
+}
+
+/// Write a bundle's manifest: its regions (containers compiled with
+/// `--container`, of one bundle), their ids and hashes, and per column with
+/// portal bounds how their portal edges matched. Region paths are stored
+/// relative to the manifest's directory.
+#[derive(Debug, Args)]
+pub(crate) struct BundleArgs {
+    /// The regions.
+    #[arg(value_name = "region.mrt", required = true)]
+    regions: Vec<PathBuf>,
+    /// Where to write the manifest.
+    #[arg(short, long, value_name = "manifest.json")]
+    output: PathBuf,
+}
+
+pub(crate) fn bundle(args: BundleArgs) -> Result<(), Failure> {
+    let base = args
+        .output
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    let base = std::fs::canonicalize(if base.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        &base
+    })
+    .map_err(|error| Failure::new(format!("{}: {error}", args.output.display())))?;
+    let mut files = Vec::new();
+    for path in &args.regions {
+        let file = PackageFile::open(path)
+            .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+        let full = std::fs::canonicalize(path)
+            .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+        let relative = full
+            .strip_prefix(&base)
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or(full);
+        files.push((relative.to_string_lossy().replace('\\', "/"), file));
+    }
+    let regions: Vec<(String, &PackageFile)> = files
+        .iter()
+        .map(|(path, file)| (path.clone(), file))
+        .collect();
+    let manifest = wayfarer_package::bundle::Manifest::new(&regions)
+        .map_err(|error| Failure::new(error.to_string()))?;
+    let text = serde_json::to_string_pretty(&manifest)
+        .map_err(|error| Failure::new(format!("Failed to encode the manifest: {error}")))?;
+    let partial = args.output.with_extension("json.partial");
+    std::fs::write(&partial, text + "\n")
+        .and_then(|()| std::fs::rename(&partial, &args.output))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&partial);
+            Failure::new(format!("{}: {error}", args.output.display()))
+        })?;
+    print_json(&manifest)
 }
 
 pub(crate) fn match_portals(args: MatchPortalsArgs) -> Result<(), Failure> {
@@ -186,6 +242,11 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
                 "entering": entering,
                 "leaving": view.portal_edge_count() - entering,
             });
+            info["region"]["portalBoundColumns"] = json!(
+                (0..32)
+                    .filter(|column| view.portal_bound_columns & (1 << column) != 0)
+                    .collect::<Vec<_>>()
+            );
             info["region"]["neighbours"] = json!(
                 package
                     .region_neighbours()

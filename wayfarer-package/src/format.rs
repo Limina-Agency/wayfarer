@@ -398,11 +398,18 @@ pub enum Section {
     /// edge, in [`Section::PortalEdge`] order: how a neighbour names the same
     /// edge. IDENTITY.
     PortalRef,
+    /// Format 3 (id 262), optional: per column of its `param` (a bitmask), in
+    /// column order, a lower bound on the cost from each entering portal
+    /// edge's source to each leaving portal edge's source, entering × leaving
+    /// in [`Section::PortalEdge`] order, row-major, `f32::INFINITY` for none
+    /// (the stored CCH metric's distances, rounded down). Derived data:
+    /// neither REQUIRED nor IDENTITY. Needs the portal sections.
+    PortalBound,
 }
 
 /// Every section this build knows, of any format; the internal index of
 /// [`Section`] (not its format-3 id, see [`Section::id`]).
-pub const SECTION_COUNT: usize = Section::PortalRef as usize + 1;
+pub const SECTION_COUNT: usize = Section::PortalBound as usize + 1;
 /// The sections a format-2 table lists, in slot order: `Metadata` to
 /// `CchRank`.
 pub const FORMAT2_SECTION_COUNT: usize = Section::CchRank as usize + 1;
@@ -527,6 +534,7 @@ pub const SECTIONS: [Section; SECTION_COUNT] = [
     Section::NodeOwner,
     Section::PortalEdge,
     Section::PortalRef,
+    Section::PortalBound,
 ];
 
 /// Whether a section is in format-3 packages.
@@ -579,6 +587,7 @@ impl Section {
             Self::NodeOwner => 258,
             Self::PortalEdge => 259,
             Self::PortalRef => 260,
+            Self::PortalBound => 262,
             other => other as u32,
         }
     }
@@ -610,6 +619,7 @@ impl Section {
             258 => Some(Self::NodeOwner),
             259 => Some(Self::PortalEdge),
             260 => Some(Self::PortalRef),
+            262 => Some(Self::PortalBound),
             id if (id as usize) < FORMAT2_SECTION_COUNT => Self::from_index(id as usize),
             _ => None,
         }
@@ -667,7 +677,8 @@ impl Section {
             | Self::RegionNeighbours
             | Self::NodeOwner
             | Self::PortalEdge
-            | Self::PortalRef => Presence::Optional,
+            | Self::PortalRef
+            | Self::PortalBound => Presence::Optional,
             _ => Presence::Mandatory,
         }
     }
@@ -699,7 +710,8 @@ impl Section {
             | Self::CchFirstUp
             | Self::CchUpHead
             | Self::CchMetric
-            | Self::RegionNeighbours => 0,
+            | Self::RegionNeighbours
+            | Self::PortalBound => 0,
             Self::NodeOwner | Self::PortalEdge | Self::PortalRef => SECTION_IDENTITY,
             _ => SECTION_REQUIRED | SECTION_IDENTITY,
         }
@@ -875,6 +887,7 @@ pub const SECTION_ELEMENT_BYTES: [usize; SECTION_COUNT] = [
     8, // NodeOwner: u64 stub bits (format 3, optional)
     PORTAL_EDGE_BYTES, // PortalEdge (format 3, optional)
     PORTAL_REF_BYTES, // PortalRef (format 3, optional)
+    4, // PortalBound: f32 bounds (format 3, optional)
 ];
 
 pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
@@ -996,6 +1009,7 @@ pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
     "NodeOwner",
     "PortalEdge",
     "PortalRef",
+    "PortalBound",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1416,6 +1430,8 @@ pub struct PackageFile {
     /// The columns [`Section::CchMetric`] holds, as a bitmask (its param); 0
     /// when the section is absent.
     pub(crate) cch_metric_columns: u32,
+    /// The columns [`Section::PortalBound`] holds, as a bitmask (its param).
+    pub(crate) portal_bound_columns: u32,
     /// In format 3 the costing model, SAR factors and mode mask union come
     /// from [`Section::PackageParams`] (see [`Self::params`]), not the JSON.
     pub(crate) metadata: RoutingPackageMetadata,
@@ -2500,6 +2516,7 @@ impl PackageFile {
             unknown_sections: header.unknown_sections,
             leg_attrs_revision: header.leg_attrs_revision,
             cch_metric_columns: header.cch_metric_columns,
+            portal_bound_columns: header.portal_bound_columns,
             metadata,
             params,
             profiles,
@@ -3083,7 +3100,11 @@ impl PackageFile {
             return invalid("portal sections");
         }
         if !portals {
-            return Ok(());
+            return if self.has_section(Section::PortalBound) {
+                invalid("portal bounds")
+            } else {
+                Ok(())
+            };
         }
         if !self.has_section(Section::NodeOwner) {
             return invalid("portal sections");
@@ -3124,6 +3145,26 @@ impl PackageFile {
                 || neighbour.unmatched_count > neighbour.portal_count
             {
                 return invalid("neighbours");
+            }
+        }
+        if self.has_section(Section::PortalBound) {
+            let columns = self.portal_bound_columns;
+            let entering = (0..count)
+                .filter(|i| view.portal_edge(*i).entering())
+                .count();
+            let size = entering * (count - entering);
+            let stored_columns = u32::try_from(self.counts.column_count)
+                .ok()
+                .filter(|count| *count < 32)
+                .map_or(u32::MAX, |count| (1u32 << count) - 1);
+            if columns & !stored_columns != 0
+                || view.portal_bound.len() != size * columns.count_ones() as usize
+                || view
+                    .portal_bound
+                    .iter()
+                    .any(|bound| bound.is_nan() || *bound < 0.0)
+            {
+                return invalid("portal bounds");
             }
         }
         Ok(())
@@ -3544,6 +3585,8 @@ impl PackageFile {
             node_owner: self.slice(Section::NodeOwner),
             portal_edge: self.section_raw(Section::PortalEdge),
             portal_ref: self.section_raw(Section::PortalRef),
+            portal_bound: self.slice(Section::PortalBound),
+            portal_bound_columns: self.portal_bound_columns,
             node_count: self.counts.node_count,
             edge_count: self.counts.edge_count,
         }
@@ -3583,6 +3626,8 @@ pub struct ParsedHeader {
     leg_attrs_revision: u32,
     /// The [`Section::CchMetric`] entry's `param`, or 0 without one.
     cch_metric_columns: u32,
+    /// The [`Section::PortalBound`] entry's `param`, or 0 without one.
+    portal_bound_columns: u32,
     root_checksum_hex: String,
     identity_hash_hex: String,
 }
@@ -3762,6 +3807,7 @@ fn parse_header_v2(
         unknown_sections: Vec::new(),
         leg_attrs_revision: 0,
         cch_metric_columns: 0,
+        portal_bound_columns: 0,
         identity_hash_hex: root_checksum_hex.clone(),
         root_checksum_hex,
     })
@@ -3823,6 +3869,7 @@ fn parse_header_v3(
     let mut unknown_sections = Vec::new();
     let mut leg_attrs_revision = 0;
     let mut cch_metric_columns = 0;
+    let mut portal_bound_columns = 0;
     let mut identity = blake3::Hasher::new();
     identity.update(IDENTITY_HASH_TAG);
     let mut identity_header = header[..HEADER_FIXED_BYTES].to_vec();
@@ -3875,7 +3922,7 @@ fn parse_header_v3(
                 }
                 let param_ok = match known {
                     Section::AttrClassBytes => param >= 1,
-                    Section::CchMetric => param != 0,
+                    Section::CchMetric | Section::PortalBound => param != 0,
                     _ => param == 0,
                 };
                 if elem as usize != known.element_bytes()
@@ -3898,6 +3945,9 @@ fn parse_header_v3(
                 }
                 if known == Section::CchMetric {
                     cch_metric_columns = param;
+                }
+                if known == Section::PortalBound {
+                    portal_bound_columns = param;
                 }
                 sections[known as usize] = (offset, len);
                 present[known as usize] = true;
@@ -3988,6 +4038,7 @@ fn parse_header_v3(
         unknown_sections,
         leg_attrs_revision,
         cch_metric_columns,
+        portal_bound_columns,
         root_checksum_hex: root.to_hex().to_string(),
         identity_hash_hex: identity.finalize().to_hex().to_string(),
     })
@@ -4114,6 +4165,11 @@ pub struct Sections<'g> {
     /// [`Self::portal_edge`] and [`Self::portal_ref`].
     pub portal_edge: &'g [u8],
     pub portal_ref: &'g [u8],
+    /// The portal bounds ([`Section::PortalBound`]): per column of
+    /// `portal_bound_columns` (a bitmask), in column order, entering ×
+    /// leaving bounds, checked at open. Read through [`Self::portal_bounds`].
+    pub portal_bound: &'g [f32],
+    pub portal_bound_columns: u32,
     pub node_count: usize,
     pub edge_count: usize,
 }
@@ -4683,6 +4739,28 @@ impl<'g> Sections<'g> {
     /// The number of portal edges ([`Section::PortalEdge`]).
     pub fn portal_edge_count(&self) -> usize {
         self.portal_edge.len() / PORTAL_EDGE_BYTES
+    }
+
+    /// The indices of the entering portal edges and of the leaving ones, in
+    /// [`Section::PortalEdge`] order: the rows and columns of
+    /// [`Self::portal_bounds`].
+    pub fn portal_sides(&self) -> (Vec<u32>, Vec<u32>) {
+        (0..self.portal_edge_count() as u32)
+            .partition(|index| self.portal_edge(*index as usize).entering())
+    }
+
+    /// Cost column `column`'s portal bounds, entering × leaving row-major
+    /// (see [`Section::PortalBound`]); `None` when the package stores none
+    /// for the column.
+    pub fn portal_bounds(&self, column: usize) -> Option<&'g [f32]> {
+        let bit = 1u32.checked_shl(column as u32)?;
+        if self.portal_bound_columns & bit == 0 {
+            return None;
+        }
+        let count = self.portal_bound_columns.count_ones() as usize;
+        let size = self.portal_bound.len() / count.max(1);
+        let index = (self.portal_bound_columns & (bit - 1)).count_ones() as usize;
+        self.portal_bound.get(size * index..size * (index + 1))
     }
 
     /// Portal edge `index` (below [`Self::portal_edge_count`]).

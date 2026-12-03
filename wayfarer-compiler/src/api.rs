@@ -195,6 +195,11 @@ impl CompileRequest {
         }
         options.package_format = self.package_format;
         options.stored_potentials = self.stored_potentials.clone();
+        // A container's portal bounds come from its stored metrics: store
+        // every column's unless the request says otherwise.
+        if self.container.is_some() && options.stored_potentials.is_none() {
+            options.stored_potentials = Some(StoredPotentials::all());
+        }
         options.container = self
             .container
             .as_ref()
@@ -266,6 +271,11 @@ impl CompileRequest {
 /// containers of a pair, compiled from their own halo inputs with the same
 /// border (one with the polygon, one with its complement, or two polygons
 /// sharing the line), draw the same cut, so their portal edges match.
+///
+/// The container also stores its portal bounds (`PortalBound`): per column
+/// whose CCH metric it stores, lower bounds on the cost from each entering
+/// portal edge to each leaving one. Unless the request sets
+/// `storedPotentials`, a container compile stores every column's metric.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

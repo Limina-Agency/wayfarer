@@ -151,7 +151,12 @@ pub struct ContainerReport {
     /// and this package's portal edges the frozen package doesn't hold.
     pub frozen_unresolved_count: usize,
     pub unmatched_portal_count: usize,
+    /// The columns whose portal bounds the package stores (every column
+    /// with a stored CCH metric), as a bitmask.
+    pub portal_bound_columns: u32,
     pub cut_ms: u128,
+    /// Computing the portal bounds.
+    pub portal_bounds_ms: u128,
 }
 
 /// The CCH potentials a package stores (`docs/design/stored-potentials.md`),
@@ -2167,18 +2172,23 @@ fn cut_container(
             portal_edges_leaving: seam.portal_edges.len() - entering,
             frozen_unresolved_count: cut_report.frozen_unresolved,
             unmatched_portal_count: seam.neighbours[0].unmatched_count as usize,
-            cut_ms: 0,
+            portal_bound_columns: 0,
+            cut_ms: started.elapsed().as_millis(),
+            portal_bounds_ms: 0,
         };
         (bytes, report)
     };
     let (bytes, mut report) = bytes;
+    let bounds_started = Instant::now();
+    let bytes = wayfarer_package::region::with_portal_bounds(&bytes)?;
+    report.portal_bound_columns = PackageFile::from_bytes(&bytes)?.view().portal_bound_columns;
+    report.portal_bounds_ms = bounds_started.elapsed().as_millis();
     let mut out = std::fs::File::create(cut_temp)?;
     out.write_all(&bytes)?;
     out.sync_all()?;
     drop(out);
     drop(bytes);
     std::fs::rename(cut_temp, temp)?;
-    report.cut_ms = started.elapsed().as_millis();
     Ok(report)
 }
 

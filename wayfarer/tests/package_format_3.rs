@@ -2505,3 +2505,138 @@ fn a_container_compile_keeps_a_frozen_cut_and_checks_its_request() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+#[test]
+fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
+    use wayfarer_package::bundle::{Manifest, Overlay};
+    let (bytes, results) = monaco_containers();
+    let plain = open(&monaco().1).unwrap();
+    let sides = [0, 1].map(|side| open(&bytes[side]).unwrap());
+    let views = [sides[0].view(), sides[1].view()];
+    // Every stored column has bounds, entering × leaving each.
+    for side in [0, 1] {
+        let view = &views[side];
+        assert_eq!(view.portal_bound_columns, view.cch_metric_columns);
+        assert_eq!(
+            view.portal_bound_columns.count_ones(),
+            2,
+            "a container stores every column"
+        );
+        assert_eq!(
+            results[side]
+                .report
+                .container
+                .as_ref()
+                .unwrap()
+                .portal_bound_columns,
+            view.portal_bound_columns
+        );
+        let (entering, leaving) = view.portal_sides();
+        for column in 0..2 {
+            let bounds = view.portal_bounds(column).unwrap();
+            assert_eq!(bounds.len(), entering.len() * leaving.len());
+            assert!(bounds.iter().any(|bound| bound.is_finite()));
+        }
+    }
+    // The overlay of the two matches every leaving portal edge, and its
+    // distances are the plain package's (both containers hold the whole
+    // extract), never more.
+    let column = 0;
+    assert!(plain.view().stored_cch_metric(column).is_some());
+    let (overlay, found) = Overlay::new(&views, column).unwrap();
+    let leaving: usize = views.iter().map(|view| view.portal_sides().1.len()).sum();
+    assert_eq!((found.matched, found.unmatched), (leaving, 0));
+    let plain_view = plain.view();
+    let plain_node = |id: i64| plain_view.nodes_with_osm_id(id).first().copied();
+    let owned = |side: usize| -> Vec<(u32, u32)> {
+        let view = &views[side];
+        (0..view.node_count as u32)
+            .filter(|node| !view.is_stub(*node))
+            .filter_map(|node| Some((node, plain_node(view.osm_node_id(node)?)?)))
+            .step_by(97)
+            .collect()
+    };
+    let nodes = [owned(0), owned(1)];
+    let (mut compared, mut crossing) = (0, 0);
+    for from_side in [0, 1] {
+        for to_side in [0, 1] {
+            let sources: Vec<u32> = nodes[from_side].iter().map(|(_, p)| *p).collect();
+            let targets: Vec<u32> = nodes[to_side].iter().map(|(_, p)| *p).collect();
+            let expected = region::cch_distances(&plain_view, column, &sources, &targets).unwrap();
+            for (i, (from, _)) in nodes[from_side].iter().enumerate() {
+                for (j, (to, _)) in nodes[to_side].iter().enumerate() {
+                    let want = expected[i * targets.len() + j];
+                    let got = overlay.distance(from_side, *from, to_side, *to);
+                    if want.is_finite() {
+                        assert!(
+                            (got - want).abs() <= 1e-4 * want.max(1.0),
+                            "{from_side}:{from} -> {to_side}:{to}: overlay {got}, plain {want}"
+                        );
+                    } else {
+                        assert!(got.is_infinite());
+                    }
+                    compared += 1;
+                    crossing += usize::from(from_side != to_side && want.is_finite());
+                }
+            }
+        }
+    }
+    assert!(compared > 100 && crossing > 50, "{compared} {crossing}");
+    // The manifest names both regions and the overlay's columns.
+    let manifest = Manifest::new(&[
+        ("west.mrt".into(), &sides[0]),
+        ("east.mrt".into(), &sides[1]),
+    ])
+    .unwrap();
+    assert_eq!(manifest.regions.len(), 2);
+    assert_eq!(manifest.regions[0].region_id, CONTAINER_IDS[0]);
+    assert_eq!(manifest.regions[0].neighbours, [CONTAINER_IDS[1]]);
+    assert_eq!(manifest.regions[1].dataset_hash, sides[1].dataset_hash());
+    assert_eq!(manifest.overlay.len(), 2);
+    assert_eq!(manifest.overlay[0].portals.unmatched, 0);
+    assert!(
+        Manifest::new(&[
+            ("west.mrt".into(), &sides[0]),
+            ("again.mrt".into(), &sides[0])
+        ])
+        .is_err()
+    );
+    assert!(Manifest::new(&[("plain.mrt".into(), &plain)]).is_err());
+    // Bounds are derived: not in the identity. A wrong length, a negative
+    // bound, or bounds without portals don't open.
+    let without = {
+        let mut raw = RawPackage::parse(&bytes[0]).unwrap();
+        raw.sections
+            .retain(|section| section.id != Section::PortalBound.id());
+        raw
+    };
+    assert_eq!(
+        open(&without.encode()).unwrap().dataset_hash(),
+        sides[0].dataset_hash()
+    );
+    let edit = |change: &dyn Fn(&mut RawSection)| {
+        let mut raw = RawPackage::parse(&bytes[0]).unwrap();
+        let at = raw.position(Section::PortalBound.id()).unwrap();
+        change(&mut raw.sections[at]);
+        open_error(&raw)
+    };
+    assert!(edit(&|s| s.bytes.truncate(s.bytes.len() - 4)).contains("portal bounds"));
+    assert!(
+        edit(&|s| s.bytes[..4].copy_from_slice(&(-1.0f32).to_le_bytes())).contains("portal bounds")
+    );
+    assert!(edit(&|s| s.param = 0b100).contains("portal bounds"));
+    let mut bare = format_3();
+    let at = RawPackage::parse(&bytes[0]).unwrap();
+    let bound_section = at.sections[at.position(Section::PortalBound.id()).unwrap()].clone();
+    let insert_at = bare
+        .sections
+        .iter()
+        .position(|s| s.id > bound_section.id)
+        .unwrap_or(bare.sections.len());
+    bare.sections.insert(insert_at, bound_section);
+    assert!(
+        open_error(&bare).contains("portal bounds"),
+        "{}",
+        open_error(&bare)
+    );
+}

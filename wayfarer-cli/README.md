@@ -63,8 +63,10 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
   which both containers of a pair draw alike from their own halo inputs.
   `bundleId` (default zero) and `frozenCut` (a package whose portal edges are
   the cut to keep, the neighbour's or this container's previous version) are
-  optional. The result's `report.container` gives the owned, stub and band
-  node counts, the cut and the portal edges.
+  optional. A container compile stores every column's CCH metric unless
+  `--stored-potentials` says otherwise, and the portal bounds of each. The
+  result's `report.container` gives the owned, stub and band node counts,
+  the cut, the portal edges and the bound columns.
 - `--request FILE` (or `-` for stdin): the compile as `CompileRequest` JSON
   instead of paths and flags, the same JSON the C ABI takes:
 
@@ -103,6 +105,14 @@ neighbours under `region`.
 containers' portal edges (compiled with `--container`): it prints how many
 both hold in opposite directions, in the same direction, and in one only, and
 exits with status 1 unless every portal edge matches.
+
+`wayfarer bundle <region.mrt>... -o manifest.json` writes a bundle's manifest:
+each region's path (relative to the manifest), region id, dataset and content
+hashes, border hash, neighbours, portal edge counts and the columns whose
+portal bounds it stores, and per column how the regions' portal edges matched.
+A container compile stores those portal bounds (lower bounds between its
+entering and leaving portal edges) for every column whose CCH metric it
+stores, and `wayfarer info` lists them under `region.portalBoundColumns`.
 
 ## Routing on a package
 
