@@ -1995,8 +1995,11 @@ fn a_virtual_seam_states_stubs_and_portals_and_routes_as_before() {
         let reference = views[0].portal_ref(index);
         assert_eq!(reference, views[1].portal_ref(index));
         assert_eq!(reference, views[0].portal_ref_of_edge(a.edge as usize));
-        if reference.from_node != PORTAL_REF_NO_NODE && reference.to_node != PORTAL_REF_NO_NODE {
-            assert_eq!(views[0].edges_of_portal_ref(reference), [a.edge]);
+        if reference.from_node != PORTAL_REF_NO_NODE || reference.to_node != PORTAL_REF_NO_NODE {
+            assert!(
+                views[0].edges_of_portal_ref(reference).contains(&a.edge),
+                "{reference:?}"
+            );
         }
     }
     // The region info: the owned nodes' extent, ids that name each other,
@@ -2251,4 +2254,254 @@ fn region_sections_are_checked() {
     };
     assert!(open(&raw.encode()).is_ok());
     assert!(verify_error(&raw).contains("is not a portal edge"));
+}
+
+/// Monaco compiled as the containers west and east of 7.42° E (band 300 m,
+/// halo 800 m), both from the whole extract, and their GeoJSON borders.
+fn monaco_containers() -> &'static ([Vec<u8>; 2], [wayfarer_compiler::CompileResult; 2]) {
+    static CONTAINERS: OnceLock<([Vec<u8>; 2], [wayfarer_compiler::CompileResult; 2])> =
+        OnceLock::new();
+    CONTAINERS.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+        let results = [0, 1].map(|side| {
+            let output = dir.path().join(format!("container-{side}.mrt"));
+            let request =
+                CompileRequest::new(&pbf, &output).container(monaco_container(dir.path(), side));
+            compile(&request, &CancelToken::new(), |_| {}).unwrap()
+        });
+        let bytes = [0, 1]
+            .map(|side| std::fs::read(dir.path().join(format!("container-{side}.mrt"))).unwrap());
+        (bytes, results)
+    })
+}
+
+const CONTAINER_IDS: [&str; 2] = [
+    "01000000000000000000000000000000",
+    "02000000000000000000000000000000",
+];
+
+/// Side `side` of Monaco's container pair, its border written to `dir`.
+fn monaco_container(dir: &Path, side: usize) -> wayfarer_compiler::ContainerSpec {
+    let ring = if side == 0 {
+        serde_json::json!([
+            [0.0, 40.0],
+            [7.42, 40.0],
+            [7.42, 47.0],
+            [0.0, 47.0],
+            [0.0, 40.0]
+        ])
+    } else {
+        serde_json::json!([
+            [7.42, 40.0],
+            [10.0, 40.0],
+            [10.0, 47.0],
+            [7.42, 47.0],
+            [7.42, 40.0]
+        ])
+    };
+    let boundary = dir.join(format!("border-{side}.geojson"));
+    let feature = serde_json::json!({
+        "type": "Feature", "properties": {},
+        "geometry": {"type": "Polygon", "coordinates": [ring]},
+    });
+    std::fs::write(&boundary, feature.to_string()).unwrap();
+    let mut spec = wayfarer_compiler::ContainerSpec::new(
+        boundary,
+        CONTAINER_IDS[side],
+        CONTAINER_IDS[1 - side],
+    );
+    spec.band_m = 300;
+    spec.halo_m = 800;
+    spec
+}
+
+#[test]
+fn a_container_compile_cuts_the_band_where_both_sides_agree() {
+    let (bytes, results) = monaco_containers();
+    let plain = open(&monaco().1).unwrap();
+    let sides = [0, 1].map(|side| open(&bytes[side]).unwrap());
+    let views = [sides[0].view(), sides[1].view()];
+    let node_count = plain.counts().node_count;
+    assert_eq!(sides[0].counts().node_count, node_count);
+    // Every node is owned by exactly one side, and deep nodes by their own.
+    let mut owned = [0usize; 2];
+    let osm = |view: &wayfarer_package::format::Sections<'_>, node: u32| view.osm_node_id(node);
+    let by_osm: std::collections::HashMap<i64, u32> = (0..node_count as u32)
+        .filter_map(|node| osm(&views[1], node).map(|id| (id, node)))
+        .collect();
+    for node in 0..node_count as u32 {
+        let stub = views[0].is_stub(node);
+        owned[usize::from(stub)] += 1;
+        let (lat, lng) = views[0].node_lat_lng(node);
+        let metres_east = (lng - 7.42) * 111_320.0 * wayfarer_package::math::cos(lat.to_radians());
+        if metres_east < -310.0 {
+            assert!(!stub, "node {node} is deep west");
+        } else if metres_east > 310.0 {
+            assert!(stub, "node {node} is deep east");
+        }
+        if let Some(other) = osm(&views[0], node).and_then(|id| by_osm.get(&id)) {
+            assert_ne!(views[1].is_stub(*other), stub, "node {node}");
+        }
+    }
+    assert!(owned[0] > 0 && owned[1] > 0);
+    // The reports, the region info and the neighbours.
+    for side in [0, 1] {
+        let report = results[side].report.container.as_ref().unwrap();
+        let view = &views[side];
+        let stubs = (0..node_count as u32).filter(|n| view.is_stub(*n)).count();
+        assert_eq!(report.stub_node_count, stubs);
+        assert_eq!(report.owned_node_count, node_count - stubs);
+        assert_eq!(
+            report.portal_edges_entering + report.portal_edges_leaving,
+            view.portal_edge_count()
+        );
+        assert!(report.band_node_count > 0 && report.cut_pair_count > 0);
+        assert_eq!(
+            (
+                report.frozen_unresolved_count,
+                report.unmatched_portal_count
+            ),
+            (0, 0)
+        );
+        let region = sides[side].region_info().unwrap();
+        assert_eq!(region.flags, REGION_HAS_NODE_OWNER);
+        assert_eq!(
+            (region.cut_rule, region.cut_param, region.halo_m),
+            (cut_rule::BANDED_MIN_CUT, 300, 800)
+        );
+        assert_eq!(region.region_id[0], side as u8 + 1);
+        let neighbours = sides[side].region_neighbours().unwrap();
+        assert_eq!(neighbours.len(), 1);
+        assert_eq!(neighbours[0].region_id[0], 2 - side as u8);
+        assert_eq!(results[side].dataset_hash, sides[side].dataset_hash());
+    }
+    assert_ne!(
+        sides[0].region_info().unwrap().boundary_hash,
+        sides[1].region_info().unwrap().boundary_hash
+    );
+    // Both list the same portal edges, entering one and leaving the other.
+    let found = region::match_portals(&views[0], &views[1]);
+    assert!(found.matched > 0);
+    assert_eq!(
+        (found.same_direction, found.only_first, found.only_second),
+        (0, 0, 0),
+        "{found:?}"
+    );
+    // The whole extract is there, so routes are the plain package's.
+    let engines = [monaco().1.as_slice(), &bytes[0], &bytes[1]].map(|bytes| {
+        RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(bytes).unwrap()))
+    });
+    let points = points();
+    for from in &points {
+        for to in &points {
+            let [a, b, c] = [0, 1, 2].map(|at| {
+                let route = engines[at]
+                    .route(RouteRequest::new(*from, *to, MobilityProfile::Wheeled))
+                    .map(|route| {
+                        let mut value = erased::Json::json(&route);
+                        zero_timings(&mut value);
+                        without_package_hashes(&mut value);
+                        value
+                    });
+                route.map_err(|failure| format!("{:?}", failure.error))
+            });
+            assert_eq!(a, b, "west {from:?} -> {to:?}");
+            assert_eq!(a, c, "east {from:?} -> {to:?}");
+        }
+    }
+}
+
+#[test]
+fn a_container_compile_keeps_a_frozen_cut_and_checks_its_request() {
+    let (bytes, _) = monaco_containers();
+    let dir = tempfile::tempdir().unwrap();
+    let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+    // East again, keeping west's cut: the same package and no unmatched
+    // portal, the neighbour named by its dataset hash.
+    let west = dir.path().join("west.mrt");
+    std::fs::write(&west, &bytes[0]).unwrap();
+    let mut spec = monaco_container(dir.path(), 1);
+    spec.frozen_cut = Some(west.clone());
+    let output = dir.path().join("east.mrt");
+    let result = compile(
+        &CompileRequest::new(&pbf, &output).container(spec.clone()),
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    let report = result.report.container.unwrap();
+    assert_eq!(
+        (
+            report.cut_pair_count,
+            report.frozen_unresolved_count,
+            report.unmatched_portal_count
+        ),
+        (0, 0, 0)
+    );
+    let east = PackageFile::open(&output).unwrap();
+    let fresh = open(&bytes[1]).unwrap();
+    assert_eq!(east.dataset_hash(), fresh.dataset_hash());
+    let neighbour = east.region_neighbours().unwrap()[0];
+    assert_ne!(neighbour.identity_hash, [0; 32]);
+    let found = region::match_portals(&east.view(), &open(&bytes[0]).unwrap().view());
+    assert_eq!(
+        (found.same_direction, found.only_first, found.only_second),
+        (0, 0, 0)
+    );
+    // Requests that can't be compiled fail before the compile starts.
+    let invalid = |edit: &dyn Fn(&mut wayfarer_compiler::ContainerSpec)| {
+        let mut spec = monaco_container(dir.path(), 0);
+        edit(&mut spec);
+        let request = CompileRequest::new(&pbf, dir.path().join("bad.mrt")).container(spec);
+        match compile(&request, &CancelToken::new(), |_| {}) {
+            Err(error) => {
+                assert_eq!(error.code(), "invalid_request", "{error}");
+                error.to_string()
+            }
+            Ok(_) => panic!("compiled"),
+        }
+    };
+    assert!(invalid(&|spec| spec.region_id = "xyz".into()).contains("regionId"));
+    assert!(invalid(&|spec| spec.neighbour_id = spec.region_id.clone()).contains("same id"));
+    assert!(invalid(&|spec| spec.halo_m = spec.band_m).contains("halo"));
+    assert!(invalid(&|spec| spec.band_m = 0).contains("band"));
+    assert!(invalid(&|spec| spec.boundary = dir.path().join("none.geojson")).contains("boundary"));
+    std::fs::write(
+        dir.path().join("point.geojson"),
+        r#"{"type": "Point", "coordinates": [7.4, 43.7]}"#,
+    )
+    .unwrap();
+    assert!(invalid(&|spec| spec.boundary = dir.path().join("point.geojson")).contains("boundary"));
+    let mut request = CompileRequest::new(&pbf, dir.path().join("v2.mrt"))
+        .container(monaco_container(dir.path(), 0));
+    request.package_format = PackageFormat::V2;
+    assert_eq!(
+        compile(&request, &CancelToken::new(), |_| {})
+            .unwrap_err()
+            .code(),
+        "invalid_request"
+    );
+    assert!(!dir.path().join("bad.mrt").exists());
+    // A cut that doesn't separate the sides fails the compile and leaves
+    // nothing behind: the plain package has no portal edges.
+    let plain = dir.path().join("plain.mrt");
+    std::fs::write(&plain, &monaco().1).unwrap();
+    let mut spec = monaco_container(dir.path(), 1);
+    spec.frozen_cut = Some(plain);
+    let output = dir.path().join("unseparated.mrt");
+    let error = compile(
+        &CompileRequest::new(&pbf, &output).container(spec),
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("separate"), "{error}");
+    assert!(!output.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains("unseparated"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }

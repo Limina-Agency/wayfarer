@@ -631,6 +631,29 @@ its portals' or whose unmatched count exceeds it. `verify` also checks that
 every edge between an owned node and a stub is a portal edge and that each
 reference names its edge's way and end nodes.
 
+*As built (container compile).* `wayfarer compile --container` (the
+request's `container`, `wayfarer_package::region::container_seam`) compiles
+one container of a pair from an input clipped to the container and a halo
+around it. The border is a GeoJSON polygon; nodes inside it beyond the band
+(`bandM`, default 5 km) are owned, nodes outside beyond the band are stubs
+of the one neighbour, and the band's nodes are split by the band's minimum
+cut in node pairs, taken from the side of the smaller region id (the band
+nodes that side reaches in the residual graph are its own). A node's
+distance to the border is measured at its own latitude, so two containers
+whose polygons share a stretch of border but not their extent put the same
+nodes in its band. That cut is
+unique, so the two containers of a pair draw it alike from their own halo
+inputs whatever their node numbering, and `wayfarer match-portals` checks
+that their portal edges agree. A frozen cut (`frozenCut`) keeps another
+package's portal edges as the cut: the smaller id's side then owns the band
+nodes its deep nodes reach without crossing them, and the neighbour records
+that package's dataset hash. A portal reference with one end that has no
+OSM node (a node the compiler made) resolves through the other end and the
+way. `RegionInfo` records `BANDED_MIN_CUT`, the band
+in `cut_param`, the halo and the border's hash. The cut is applied to the
+written package before it is moved into place. One neighbour per container;
+several neighbours wait for the container map (R2b).
+
 `CchFirstUp` is u64 because arc counts reach 2^31 between Europe and the
 planet (section 10); the engine's in-memory `UP_BIT` packing is its own business.
 
@@ -933,8 +956,8 @@ count (edges, shared infos, restrictions) and stays u32.
   release at a time after the bump, on reserved ids.
 - **Cliques, bounds, component portals**: not written before 1.0 (the
   regions analysis, section 6.7). Owner bits, portal edges, portal
-  references and neighbours are read, and written by a virtual seam
-  (section 6, as built), ahead of bundles that compile real halos.
+  references and neighbours are read, and written by a virtual seam and
+  by a container compile with one neighbour (section 6, as built).
 - **The OM-10 diet** (durations as a speed index, 16-bit deltas for edge
   targets and twins) and SC-8's correlation boxes. These change core sections,
   so under "one id, one layout" and the 1.x policy (section 13) they ride

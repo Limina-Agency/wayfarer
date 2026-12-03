@@ -12,9 +12,11 @@ use wayfarer_package::{CancelToken, MobilityProfile};
 use wayfarer_road_graph::RoadGraphPackageManifest;
 
 use crate::job::{self, Report};
+use wayfarer_package::boundary::Boundary;
+
 use crate::{
-    CompileStage, PackageBuildOptions, PackageBuildReport, RoadGraphCompileRequest,
-    RouteArchiveCompileRequest, StoredPotentials, compile_route_archive,
+    CompileStage, ContainerOptions, PackageBuildOptions, PackageBuildReport,
+    RoadGraphCompileRequest, RouteArchiveCompileRequest, StoredPotentials, compile_route_archive,
 };
 
 /// What to compile, where to, and how. The JSON form (camelCase, unknown
@@ -92,6 +94,12 @@ pub struct CompileRequest {
     /// `["wheeled"]`, or the topology alone when `wheeled` is not stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_potentials: Option<StoredPotentials>,
+    /// Compile the input as one container of a bundle: the input is the
+    /// container clipped with a halo around it, and the nodes beyond the
+    /// container's border are written as stubs of its neighbour, with the
+    /// portal edges between them. See [`ContainerSpec`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerSpec>,
     /// The package format: format 3 unless set. Format 2 is for engines
     /// older than 0.6, which don't open format 3; it is not part of the JSON
     /// request.
@@ -119,6 +127,7 @@ impl CompileRequest {
             threads: None,
             profiles: None,
             stored_potentials: None,
+            container: None,
             package_format: PackageFormat::V3,
             road_graph_snapshot: None,
         }
@@ -166,9 +175,17 @@ impl CompileRequest {
         self
     }
 
+    /// See [`CompileRequest::container`](#structfield.container).
+    pub fn container(mut self, container: ContainerSpec) -> Self {
+        self.container = Some(container);
+        self
+    }
+
     /// The package build's options: the profiles to store, in slot order
     /// without repeats, so that the same set always gives the same columns.
-    pub(crate) fn package_build_options(&self) -> PackageBuildOptions {
+    /// A container's boundary is read here, so a bad one fails the request
+    /// before the compile starts.
+    pub(crate) fn package_build_options(&self) -> Result<PackageBuildOptions, CompileError> {
         let mut options = PackageBuildOptions::default();
         if let Some(profiles) = &self.profiles {
             let mut profiles = profiles.clone();
@@ -178,7 +195,12 @@ impl CompileRequest {
         }
         options.package_format = self.package_format;
         options.stored_potentials = self.stored_potentials.clone();
-        options
+        options.container = self
+            .container
+            .as_ref()
+            .map(ContainerSpec::options)
+            .transpose()?;
+        Ok(options)
     }
 
     /// The graph id the package records: the request's, or one from the input
@@ -221,7 +243,139 @@ impl CompileRequest {
         if self.profiles.as_ref().is_some_and(Vec::is_empty) {
             return invalid("the profile list is empty");
         }
+        if self.container.is_some() && self.package_format != PackageFormat::V3 {
+            return invalid("a container compile writes format 3");
+        }
         Ok(())
+    }
+}
+
+/// A container compile ([`CompileRequest::container`]): one container of a
+/// bundle and its one neighbour (`docs/design/format-3.md`, section 6).
+///
+/// ```json
+/// {"boundary": "west.geojson", "regionId": "0123456789abcdef0123456789abcdef",
+///  "neighbourId": "fedcba9876543210fedcba9876543210", "bandM": 5000, "haloM": 10000}
+/// ```
+///
+/// The input must hold the container and a halo of `haloM` around its
+/// border (an extract clipped with the border buffered by that much). The
+/// nodes inside the border and farther than `bandM` from it are the
+/// container's, those outside and farther are stubs, and the nodes within
+/// `bandM` go to one side or the other by the band's minimum cut. Both
+/// containers of a pair, compiled from their own halo inputs with the same
+/// border (one with the polygon, one with its complement, or two polygons
+/// sharing the line), draw the same cut, so their portal edges match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ContainerSpec {
+    /// The container's border: a GeoJSON file with a Polygon or
+    /// MultiPolygon (a geometry, a Feature or a FeatureCollection).
+    pub boundary: PathBuf,
+    /// This container's region id, 32 hex digits.
+    pub region_id: String,
+    /// The neighbour's region id, 32 hex digits, different from `regionId`.
+    pub neighbour_id: String,
+    /// The bundle's id, 32 hex digits. Default: zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    /// How far either side of the border the cut may run, in metres.
+    /// Default: 5000.
+    #[serde(default = "default_band_m")]
+    pub band_m: u32,
+    /// The halo the input was clipped with, in metres, more than `bandM`.
+    /// Default: 10000.
+    #[serde(default = "default_halo_m")]
+    pub halo_m: u32,
+    /// Keep the cut of this package (the neighbour's container, or this
+    /// container's previous version) instead of drawing a new one: its
+    /// portal edges are the cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_cut: Option<PathBuf>,
+}
+
+fn default_band_m() -> u32 {
+    5000
+}
+
+fn default_halo_m() -> u32 {
+    10_000
+}
+
+impl ContainerSpec {
+    /// A container with the default band and halo.
+    pub fn new(
+        boundary: impl Into<PathBuf>,
+        region_id: impl Into<String>,
+        neighbour_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            boundary: boundary.into(),
+            region_id: region_id.into(),
+            neighbour_id: neighbour_id.into(),
+            bundle_id: None,
+            band_m: default_band_m(),
+            halo_m: default_halo_m(),
+            frozen_cut: None,
+        }
+    }
+
+    /// The build's container options, with the boundary read and checked.
+    fn options(&self) -> Result<ContainerOptions, CompileError> {
+        let invalid = |message: String| CompileError::InvalidRequest(message);
+        let id = |name: &str, hex: &str| -> Result<[u8; 16], CompileError> {
+            let mut out = [0u8; 16];
+            let valid = hex.len() == 32 && hex.is_ascii();
+            for (at, byte) in out.iter_mut().enumerate() {
+                *byte = valid
+                    .then(|| u8::from_str_radix(&hex[2 * at..2 * at + 2], 16).ok())
+                    .flatten()
+                    .ok_or_else(|| {
+                        invalid(format!("the container's {name} is not 32 hex digits"))
+                    })?;
+            }
+            Ok(out)
+        };
+        let region_id = id("regionId", &self.region_id)?;
+        let neighbour_id = id("neighbourId", &self.neighbour_id)?;
+        let bundle_id = match &self.bundle_id {
+            Some(hex) => id("bundleId", hex)?,
+            None => [0; 16],
+        };
+        if region_id == neighbour_id {
+            return Err(invalid(
+                "the container and its neighbour have the same id".into(),
+            ));
+        }
+        if self.band_m == 0 {
+            return Err(invalid("the container's band is empty".into()));
+        }
+        if self.halo_m <= self.band_m {
+            return Err(invalid(
+                "the container's halo must be wider than its band".into(),
+            ));
+        }
+        let text = std::fs::read_to_string(&self.boundary).map_err(|error| {
+            invalid(format!(
+                "cannot read the container's boundary {:?}: {error}",
+                self.boundary
+            ))
+        })?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|error| invalid(format!("the container's boundary is not JSON: {error}")))?;
+        let boundary = Boundary::from_geojson(&value, f64::from(self.band_m))
+            .map_err(|error| invalid(format!("the container's boundary: {error}")))?;
+        Ok(ContainerOptions {
+            boundary: std::sync::Arc::new(boundary),
+            band_m: self.band_m,
+            halo_m: self.halo_m,
+            region_id,
+            bundle_id,
+            neighbour_id,
+            frozen_cut: self.frozen_cut.clone(),
+        })
     }
 }
 
@@ -423,6 +577,7 @@ pub(crate) fn compile_reporting(
     on_report: &mut (dyn FnMut(&Report) + Send),
 ) -> Result<CompileResult, CompileError> {
     request.validate()?;
+    let package_options = request.package_build_options()?;
     let graph_id = request.resolved_graph_id();
     let scratch_root = match &request.scratch_dir {
         Some(dir) => dir.clone(),
@@ -451,7 +606,7 @@ pub(crate) fn compile_reporting(
         route_archive_path: request.output.clone(),
         road_graph_snapshot: request.road_graph_snapshot.clone(),
         threads: request.threads,
-        package_options: request.package_build_options(),
+        package_options,
     };
     let result = compile_route_archive(&internal, should_cancel, on_report);
     // Deepest first, so a parent goes once its children have.

@@ -1,6 +1,8 @@
 //! `wayfarer info` and `wayfarer verify`: a package's description and its
 //! checksums, as JSON on stdout. `wayfarer virtual-seam`: a package cut into
 //! a region and the stubs of a virtual neighbour along its own dissection.
+//! `wayfarer match-portals`: how two neighbouring containers' portal edges
+//! agree.
 
 use std::path::PathBuf;
 
@@ -46,6 +48,43 @@ pub(crate) struct VirtualSeamArgs {
     /// Which child of the dissection's root the region owns, in rank order.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1))]
     side: u8,
+}
+
+/// Compare two neighbouring containers' portal edges (format 3, compiled
+/// with `--container`): print as JSON how many both hold in opposite
+/// directions (matched), in the same direction (a cut they disagree on), and
+/// how many only one holds. Exits 1 unless every portal edge matches.
+#[derive(Debug, Args)]
+pub(crate) struct MatchPortalsArgs {
+    /// One container.
+    #[arg(value_name = "first.mrt")]
+    first: PathBuf,
+    /// Its neighbour.
+    #[arg(value_name = "second.mrt")]
+    second: PathBuf,
+}
+
+pub(crate) fn match_portals(args: MatchPortalsArgs) -> Result<(), Failure> {
+    let open = |path: &PathBuf| {
+        PackageFile::open(path)
+            .map_err(|error| Failure::new(format!("{}: {error}", path.display())))
+    };
+    let (first, second) = (open(&args.first)?, open(&args.second)?);
+    let (first_view, second_view) = (first.view(), second.view());
+    let found = region::match_portals(&first_view, &second_view);
+    print_json(&json!({
+        "firstPortalEdgeCount": first_view.portal_edge_count(),
+        "secondPortalEdgeCount": second_view.portal_edge_count(),
+        "matched": found.matched,
+        "sameDirection": found.same_direction,
+        "onlyFirst": found.only_first,
+        "onlySecond": found.only_second,
+    }))?;
+    if found.same_direction + found.only_first + found.only_second == 0 {
+        Ok(())
+    } else {
+        Err(Failure::new("the containers' portal edges don't match"))
+    }
 }
 
 pub(crate) fn virtual_seam(args: VirtualSeamArgs) -> Result<(), Failure> {

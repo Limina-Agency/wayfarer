@@ -4,6 +4,17 @@
   "description": "What to compile, where to, and how. The JSON form (camelCase, unknown\nfields rejected) is what the `wayfarer compile --request` command and the\nC ABI take:\n\n```json\n{\"input\": \"monaco.osm.pbf\", \"output\": \"routing.mrt\", \"country\": \"MC\",\n \"memory\": \"low\", \"threads\": 2, \"profiles\": [\"wheeled\", \"on_foot\", \"legged\"]}\n```\n\nOnly `input` and `output` are required. In Rust, start from\n[`CompileRequest::new`] and set the options with its builder methods (or\nthe public fields): the struct is `#[non_exhaustive]`, so options added\nlater don't break callers.",
   "type": "object",
   "properties": {
+    "container": {
+      "description": "Compile the input as one container of a bundle: the input is the\ncontainer clipped with a halo around it, and the nodes beyond the\ncontainer's border are written as stubs of its neighbour, with the\nportal edges between them. See [`ContainerSpec`].",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ContainerSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "country": {
       "description": "The ISO country code recorded in the package (`\"PL\"`), if any.",
       "type": [
@@ -75,6 +86,58 @@
     "output"
   ],
   "$defs": {
+    "ContainerSpec": {
+      "description": "A container compile ([`CompileRequest::container`]): one container of a\nbundle and its one neighbour (`docs/design/format-3.md`, section 6).\n\n```json\n{\"boundary\": \"west.geojson\", \"regionId\": \"0123456789abcdef0123456789abcdef\",\n \"neighbourId\": \"fedcba9876543210fedcba9876543210\", \"bandM\": 5000, \"haloM\": 10000}\n```\n\nThe input must hold the container and a halo of `haloM` around its\nborder (an extract clipped with the border buffered by that much). The\nnodes inside the border and farther than `bandM` from it are the\ncontainer's, those outside and farther are stubs, and the nodes within\n`bandM` go to one side or the other by the band's minimum cut. Both\ncontainers of a pair, compiled from their own halo inputs with the same\nborder (one with the polygon, one with its complement, or two polygons\nsharing the line), draw the same cut, so their portal edges match.",
+      "type": "object",
+      "properties": {
+        "bandM": {
+          "description": "How far either side of the border the cut may run, in metres.\nDefault: 5000.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 5000,
+          "minimum": 0
+        },
+        "boundary": {
+          "description": "The container's border: a GeoJSON file with a Polygon or\nMultiPolygon (a geometry, a Feature or a FeatureCollection).",
+          "type": "string"
+        },
+        "bundleId": {
+          "description": "The bundle's id, 32 hex digits. Default: zero.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "frozenCut": {
+          "description": "Keep the cut of this package (the neighbour's container, or this\ncontainer's previous version) instead of drawing a new one: its\nportal edges are the cut.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "haloM": {
+          "description": "The halo the input was clipped with, in metres, more than `bandM`.\nDefault: 10000.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 10000,
+          "minimum": 0
+        },
+        "neighbourId": {
+          "description": "The neighbour's region id, 32 hex digits, different from `regionId`.",
+          "type": "string"
+        },
+        "regionId": {
+          "description": "This container's region id, 32 hex digits.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "boundary",
+        "regionId",
+        "neighbourId"
+      ]
+    },
     "MemoryProfile": {
       "description": "Memory against speed. It changes how much the ingest holds at once (batch\nand queue sizes) and its default number of decode workers, and so memory\nuse and speed; never the package's bytes.",
       "oneOf": [

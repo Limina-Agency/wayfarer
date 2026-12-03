@@ -40,7 +40,8 @@ use osm_pbf_ingest::{
     run_pass2_with_options,
 };
 pub use package_build::{
-    PackageBuildOptions, PackageBuildReport, StoredPotential, StoredPotentialSet, StoredPotentials,
+    ContainerOptions, ContainerReport, PackageBuildOptions, PackageBuildReport, StoredPotential,
+    StoredPotentialSet, StoredPotentials,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -70,8 +71,8 @@ mod profiling;
 mod route_memberships;
 
 pub use api::{
-    CompileError, CompileProgress, CompileRequest, CompileResult, MemoryProfile, compile,
-    host_protocol,
+    CompileError, CompileProgress, CompileRequest, CompileResult, ContainerSpec, MemoryProfile,
+    compile, host_protocol,
 };
 pub use compile_job::CompileJob;
 pub use wayfarer_package::{CancelToken, MobilityProfile};

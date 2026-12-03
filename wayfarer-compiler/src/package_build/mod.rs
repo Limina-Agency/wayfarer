@@ -57,11 +57,12 @@ use wayfarer_package::format::{
     EDGE_FLAG_BARRIER_AT_TARGET, EDGE_FLAG_COMPLEX_RESTRICTION_FIRST,
     EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_LINK, EDGE_FLAG_SHAPE_REVERSED,
     EDGE_FLAG_SIMPLE_RESTRICTION_FROM, MAX_COST_TUPLES, MAX_COST_TUPLES_3, MAX_SOURCE_NODE_ID,
-    NO_COLUMN, NO_HEADING, NO_TOKEN, NO_TWIN, PROFILE_SLOTS, PackageCounts, PackageFile,
-    PackageFormat, PackageLayout, PackageParams, PackageWriter, REQUEST_GRID_SPACING_TICKS,
-    RegionInfo, RoutingPackageError, RoutingPackageMetadata, SHAPE_START_STRIDE, Section,
-    WAY_ID_WIDE, e7_from_fixed_xyz, edge_id_span_limit, encode_shape, fixed_xyz, is_exact_e7,
-    profile_slot, reverse_heading, split_source_node_id, to_e7, unit_xyz, xyz_from_fixed,
+    NO_COLUMN, NO_HEADING, NO_TOKEN, NO_TWIN, PORTAL_ENTERING, PROFILE_SLOTS, PackageCounts,
+    PackageFile, PackageFormat, PackageLayout, PackageParams, PackageWriter,
+    REQUEST_GRID_SPACING_TICKS, RegionInfo, RoutingPackageError, RoutingPackageMetadata,
+    SHAPE_START_STRIDE, Section, WAY_ID_WIDE, e7_from_fixed_xyz, edge_id_span_limit, encode_shape,
+    fixed_xyz, is_exact_e7, profile_slot, reverse_heading, split_source_node_id, to_e7, unit_xyz,
+    xyz_from_fixed,
 };
 use wayfarer_package::format::{junction, road_type_rank};
 use wayfarer_package::request::derived_opposing;
@@ -92,6 +93,10 @@ pub struct PackageBuildOptions {
     /// `None`: the default, the topology and `wheeled`'s metric, or the
     /// topology alone when `wheeled` has no column.
     pub stored_potentials: Option<StoredPotentials>,
+    /// Cut the package as a container of a bundle (format 3 only): its
+    /// nodes outside the container are stubs owned by the neighbour, and its
+    /// portal edges are stored (`docs/design/format-3.md`, section 6).
+    pub container: Option<ContainerOptions>,
 }
 
 impl Default for PackageBuildOptions {
@@ -101,8 +106,52 @@ impl Default for PackageBuildOptions {
             cch_order: true,
             package_format: PackageFormat::V3,
             stored_potentials: None,
+            container: None,
         }
     }
+}
+
+/// How a container compile cuts its package: the input holds the container
+/// and a halo around it, and the nodes beyond the container's border become
+/// stubs of the one neighbour ([`wayfarer_package::region::ContainerCut`]).
+/// The cut is applied to the written package before it is moved into
+/// place.
+#[derive(Debug, Clone)]
+pub struct ContainerOptions {
+    /// The container's nominal border, with cells at least `band_m` wide.
+    pub boundary: std::sync::Arc<wayfarer_package::boundary::Boundary>,
+    /// The band around the border in which the cut may run, in metres.
+    pub band_m: u32,
+    /// The halo the input was clipped with, in metres.
+    pub halo_m: u32,
+    pub region_id: [u8; 16],
+    pub bundle_id: [u8; 16],
+    pub neighbour_id: [u8; 16],
+    /// A package whose portal edges are the cut to keep (the neighbour's,
+    /// or this container's previous version) instead of a new minimum cut.
+    pub frozen_cut: Option<std::path::PathBuf>,
+}
+
+/// What a container cut made ([`ContainerOptions`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", default)]
+pub struct ContainerReport {
+    /// Nodes the container owns, and stubs (owned by the neighbour).
+    pub owned_node_count: usize,
+    pub stub_node_count: usize,
+    /// Nodes within the band of the border, where the cut runs.
+    pub band_node_count: usize,
+    /// The minimum cut's size in node pairs (0 for a frozen cut).
+    pub cut_pair_count: usize,
+    /// Portal edges from a stub into the container, and out of it.
+    pub portal_edges_entering: usize,
+    pub portal_edges_leaving: usize,
+    /// With a frozen cut: its portal edges this package holds no edge for,
+    /// and this package's portal edges the frozen package doesn't hold.
+    pub frozen_unresolved_count: usize,
+    pub unmatched_portal_count: usize,
+    pub cut_ms: u128,
 }
 
 /// The CCH potentials a package stores (`docs/design/stored-potentials.md`),
@@ -247,6 +296,9 @@ pub struct PackageBuildReport {
     pub stored_potentials_byte_len: usize,
     pub request_ms: u128,
     pub total_ms: u128,
+    /// The container cut, for a container compile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerReport>,
 }
 
 /// The road graph's normalized identity tokens (corridor turn discounts
@@ -1950,8 +2002,9 @@ pub(crate) fn write_package_for_job(
             job,
             spill,
         )?;
+        let mut report = report;
         let mut clock = PhaseClock::new(job);
-        write_file(path, &writer, job)?;
+        report.container = write_file(path, &writer, options.container.as_ref(), job)?;
         clock.time("write");
         Ok(report)
     })();
@@ -1970,11 +2023,14 @@ const WRITE_CHUNK: usize = 4 << 20;
 /// [`PackageFile::move_into_place`], which replaces an open package), reporting
 /// [`CompileStage::WritePackage`] and checking the job between chunks.
 /// On any error or cancel the `.tmp` file is removed and `path` is untouched.
+/// With a `container` the synced package is cut ([`cut_container`]) before
+/// it is moved into place.
 fn write_file(
     path: &std::path::Path,
     writer: &PackageWriter,
+    container: Option<&ContainerOptions>,
     job: &Job<'_>,
-) -> Result<(), RoutingPackageError> {
+) -> Result<Option<ContainerReport>, RoutingPackageError> {
     let total = writer.byte_len();
     job.report(
         CompileStage::WritePackage,
@@ -2004,7 +2060,10 @@ fn write_file(
     let mut temp = path.as_os_str().to_owned();
     temp.push(".tmp");
     let temp = std::path::PathBuf::from(temp);
-    let result = (|| -> Result<(), RoutingPackageError> {
+    let mut cut_temp = temp.clone().into_os_string();
+    cut_temp.push(".cut");
+    let cut_temp = std::path::PathBuf::from(cut_temp);
+    let result = (|| -> Result<Option<ContainerReport>, RoutingPackageError> {
         let mut file = std::fs::File::create(&temp)?;
         let mut out = ProgressFile {
             file: &mut file,
@@ -2018,15 +2077,33 @@ fn write_file(
         buffered.flush()?;
         drop(buffered);
         file.sync_all()?;
+        drop(file);
         if job.cancelled() {
             return Err(cancelled_error());
         }
+        let report = match container {
+            Some(container) => {
+                job.report(
+                    CompileStage::WritePackage,
+                    Some(1.0),
+                    0,
+                    "Cutting the container",
+                );
+                let report = cut_container(&temp, &cut_temp, container)?;
+                if job.cancelled() {
+                    return Err(cancelled_error());
+                }
+                Some(report)
+            }
+            None => None,
+        };
         // Replaces a package that is open, on Windows too.
         PackageFile::move_into_place(&temp, path)?;
-        Ok(())
+        Ok(report)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_file(&cut_temp);
         for dir in &created {
             // Only if empty: something else may have been put there meanwhile.
             let _ = std::fs::remove_dir(dir);
@@ -2035,14 +2112,74 @@ fn write_file(
             return Err(cancelled_error());
         }
     }
-    result?;
+    let report = result?;
     job.report(
         CompileStage::WritePackage,
         Some(1.0),
         total,
         "Routing package written",
     );
-    Ok(())
+    Ok(report)
+}
+
+/// Cuts the package at `temp` as `container` says, through `cut_temp`
+/// (synced, then renamed over `temp`).
+fn cut_container(
+    temp: &std::path::Path,
+    cut_temp: &std::path::Path,
+    container: &ContainerOptions,
+) -> Result<ContainerReport, RoutingPackageError> {
+    use wayfarer_package::region::{ContainerCut, container_package};
+    let started = Instant::now();
+    let frozen = container
+        .frozen_cut
+        .as_deref()
+        .map(PackageFile::open)
+        .transpose()?;
+    let bytes = {
+        let file = PackageFile::open(temp)?;
+        let cut = ContainerCut {
+            boundary: &container.boundary,
+            band_m: f64::from(container.band_m),
+            halo_m: container.halo_m,
+            region_id: container.region_id,
+            bundle_id: container.bundle_id,
+            neighbour_id: container.neighbour_id,
+            frozen: frozen.as_ref(),
+        };
+        let (bytes, seam, cut_report) = container_package(&file, &cut)?;
+        let stubs: usize = seam
+            .node_owner
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum();
+        let entering = seam
+            .portal_edges
+            .iter()
+            .filter(|portal| portal.flags & PORTAL_ENTERING != 0)
+            .count();
+        let report = ContainerReport {
+            owned_node_count: file.view().node_count - stubs,
+            stub_node_count: stubs,
+            band_node_count: cut_report.band_count,
+            cut_pair_count: cut_report.cut_pairs,
+            portal_edges_entering: entering,
+            portal_edges_leaving: seam.portal_edges.len() - entering,
+            frozen_unresolved_count: cut_report.frozen_unresolved,
+            unmatched_portal_count: seam.neighbours[0].unmatched_count as usize,
+            cut_ms: 0,
+        };
+        (bytes, report)
+    };
+    let (bytes, mut report) = bytes;
+    let mut out = std::fs::File::create(cut_temp)?;
+    out.write_all(&bytes)?;
+    out.sync_all()?;
+    drop(out);
+    drop(bytes);
+    std::fs::rename(cut_temp, temp)?;
+    report.cut_ms = started.elapsed().as_millis();
+    Ok(report)
 }
 
 /// The package file being written: hands the file at most [`WRITE_CHUNK`] per

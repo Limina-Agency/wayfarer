@@ -1630,7 +1630,7 @@ impl PortalEdge {
 /// way and the OSM nodes the edge leaves and reaches
 /// ([`PORTAL_REF_NO_NODE`] for an end without one). A negative way id is a
 /// plaza of that OSM way, as in edge references.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PortalRef {
     pub way_id: i64,
     pub from_node: i64,
@@ -4717,26 +4717,58 @@ impl<'g> Sections<'g> {
     }
 
     /// The edges `reference` names: out of the nodes of its from-node, to
-    /// the nodes of its to-node, on its way. Usually one; none when an end
-    /// has no OSM node or the package doesn't hold the edge.
+    /// the nodes of its to-node, on its way. Usually one; none when the
+    /// package doesn't hold the edge. An end without an OSM node
+    /// ([`PORTAL_REF_NO_NODE`]) matches the nodes without one (a from-end
+    /// without one scans every node, so this is meant for the few such
+    /// references); none when both ends lack one.
     pub fn edges_of_portal_ref(&self, reference: PortalRef) -> Vec<u32> {
-        if reference.from_node == PORTAL_REF_NO_NODE || reference.to_node == PORTAL_REF_NO_NODE {
-            return Vec::new();
-        }
-        let targets = self.nodes_with_osm_id(reference.to_node);
-        let mut edges = Vec::new();
-        for source in self.nodes_with_osm_id(reference.from_node) {
-            let source = *source as usize;
-            for edge in self.first_out[source]..self.first_out[source + 1] {
-                let edge = edge as usize;
-                if targets.contains(&self.edge_target[edge])
-                    && self.si_way.get(self.edge_shared_info[edge] as usize) == reference.way_id
-                {
-                    edges.push(edge as u32);
+        let on_way =
+            |edge: usize| self.si_way.get(self.edge_shared_info[edge] as usize) == reference.way_id;
+        match (
+            reference.from_node == PORTAL_REF_NO_NODE,
+            reference.to_node == PORTAL_REF_NO_NODE,
+        ) {
+            (true, true) => Vec::new(),
+            (false, false) => {
+                let targets = self.nodes_with_osm_id(reference.to_node);
+                let mut edges = Vec::new();
+                for source in self.nodes_with_osm_id(reference.from_node) {
+                    let source = *source as usize;
+                    for edge in self.first_out[source]..self.first_out[source + 1] {
+                        let edge = edge as usize;
+                        if targets.contains(&self.edge_target[edge]) && on_way(edge) {
+                            edges.push(edge as u32);
+                        }
+                    }
                 }
+                edges
+            }
+            (from_missing, _) => {
+                let end_matches = |node: u32, osm: i64| match osm {
+                    PORTAL_REF_NO_NODE => self.osm_node_id(node).is_none(),
+                    osm => self.osm_node_id(node) == Some(osm),
+                };
+                let sources: Vec<u32> = if from_missing {
+                    (0..self.node_count as u32)
+                        .filter(|node| self.osm_node_id(*node).is_none())
+                        .collect()
+                } else {
+                    self.nodes_with_osm_id(reference.from_node).to_vec()
+                };
+                let mut edges = Vec::new();
+                for source in sources {
+                    let source = source as usize;
+                    for edge in self.first_out[source]..self.first_out[source + 1] {
+                        let edge = edge as usize;
+                        if end_matches(self.edge_target[edge], reference.to_node) && on_way(edge) {
+                            edges.push(edge as u32);
+                        }
+                    }
+                }
+                edges
             }
         }
-        edges
     }
 
     /// The stored metric of cost column `column`, its up and down weights by

@@ -7,7 +7,7 @@
 //! dissection: one half of the nodes stay the region's, the rest become
 //! stubs of a virtual neighbour. That exercises the region sections, their
 //! checks and portal references on a real graph before any compile writes
-//! a real halo (`analysis/dataset-architecture.md`, R1). The package keeps
+//! a real halo (`docs/design/format-3.md`, section 6). The package keeps
 //! every node and edge, so it routes exactly as before: an engine opened on
 //! one region routes over its stubs, which are real roads.
 
@@ -238,4 +238,433 @@ pub fn with_seam(package: &[u8], seam: &Seam) -> Result<Vec<u8>, RoutingPackageE
         }
     }
     Ok(raw.encode())
+}
+
+/// How a container compile cuts its package (`docs/design/format-3.md`,
+/// section 6): the nodes inside `boundary` and farther than `band_m` from it are
+/// the container's, those outside and farther are its neighbour's (the
+/// halo), and the nodes in the band go to one side or the other by a
+/// minimum cut, or by a frozen one.
+pub struct ContainerCut<'a> {
+    /// The container's nominal border.
+    pub boundary: &'a crate::boundary::Boundary,
+    /// Half the band's width in metres, at most the boundary's cell size.
+    pub band_m: f64,
+    /// The halo the input was clipped with, in metres (recorded only).
+    pub halo_m: u32,
+    pub region_id: [u8; 16],
+    pub bundle_id: [u8; 16],
+    /// The neighbour that owns every stub.
+    pub neighbour_id: [u8; 16],
+    /// A package whose portal edges are the cut to keep (the neighbour's,
+    /// or this container's previous version); `None` cuts the band anew.
+    pub frozen: Option<&'a PackageFile>,
+}
+
+/// What [`container_seam`] found besides the sections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContainerCutReport {
+    /// Nodes inside the border beyond the band, outside beyond it, in it.
+    pub deep_owned_count: usize,
+    pub deep_foreign_count: usize,
+    pub band_count: usize,
+    /// The minimum cut's size in node pairs (0 for a frozen cut).
+    pub cut_pairs: usize,
+    /// Frozen portal references this package holds no edge for.
+    pub frozen_unresolved: usize,
+}
+
+/// The region sections of `file` cut as `cut` says. A new cut is the band's
+/// minimum cut in node pairs (unit capacity per pair of nodes an edge
+/// joins), taken from the side of the smaller of the two region ids: the
+/// band nodes that side reaches in the residual graph are its own. Both
+/// containers of a pair compile the same band from their halos, so they
+/// draw the same cut whatever their node numbering. A frozen cut is every
+/// node pair one of `frozen`'s portal references names: the side of the
+/// smaller id owns the band nodes its deep nodes reach without crossing it,
+/// as for a new cut, and reaching a deep node of the other side is an error.
+pub fn container_seam(
+    file: &PackageFile,
+    cut: &ContainerCut<'_>,
+) -> Result<(Seam, ContainerCutReport), RoutingPackageError> {
+    use rayon::prelude::*;
+    let base = *file.region_info().ok_or_else(|| {
+        RoutingPackageError::Unsupported("a container cut needs a format-3 package".into())
+    })?;
+    if file.has_section(Section::NodeOwner) {
+        return Err(RoutingPackageError::Unsupported(
+            "the package is already a region with stubs".into(),
+        ));
+    }
+    if cut.region_id == cut.neighbour_id {
+        return Err(RoutingPackageError::Unsupported(
+            "a container and its neighbour need different region ids".into(),
+        ));
+    }
+    if !(cut.band_m > 0.0 && cut.band_m <= cut.boundary.cell_m()) {
+        return Err(RoutingPackageError::Unsupported(
+            "the band must be positive and at most the boundary's cell size".into(),
+        ));
+    }
+    let view = file.view();
+    let node_count = view.node_count;
+    // 1 deep own, 2 deep foreign, 0 in the band.
+    let side: Vec<u8> = (0..node_count as u32)
+        .into_par_iter()
+        .map(|node| {
+            let (lat, lng) = view.node_lat_lng(node);
+            if cut.boundary.within(lat, lng, cut.band_m) {
+                0
+            } else if cut.boundary.contains(lat, lng) {
+                1
+            } else {
+                2
+            }
+        })
+        .collect();
+    let mut report = ContainerCutReport::default();
+    for s in &side {
+        match s {
+            1 => report.deep_owned_count += 1,
+            2 => report.deep_foreign_count += 1,
+            _ => report.band_count += 1,
+        }
+    }
+    let graph = crate::cch_order::NodeGraph::new(view.first_out, view.edge_target);
+    // Both rules work from the side of the smaller region id: the band
+    // nodes it reaches are its own, the others (pieces of the band that
+    // reach neither side included) the other side's.
+    let ours_first = cut.region_id < cut.neighbour_id;
+    let (source, sink) = if ours_first { (1, 2) } else { (2, 1) };
+    let reached: Vec<bool> = match cut.frozen {
+        Some(frozen) => {
+            let frozen_view = frozen.view();
+            let mut cut_pairs = rustc_hash::FxHashSet::default();
+            for index in 0..frozen_view.portal_edge_count() {
+                let edges = view.edges_of_portal_ref(frozen_view.portal_ref(index));
+                if edges.is_empty() {
+                    report.frozen_unresolved += 1;
+                }
+                for edge in edges {
+                    let (a, b) = (
+                        view.edge_source(edge as usize),
+                        view.edge_target[edge as usize],
+                    );
+                    cut_pairs.insert((a.min(b), a.max(b)));
+                }
+            }
+            let mut reached = vec![false; node_count];
+            let mut queue: Vec<u32> = (0..node_count as u32)
+                .filter(|node| side[*node as usize] == source)
+                .collect();
+            for node in &queue {
+                reached[*node as usize] = true;
+            }
+            while let Some(node) = queue.pop() {
+                for next in graph.neighbours(node) {
+                    if reached[*next as usize]
+                        || cut_pairs.contains(&(node.min(*next), node.max(*next)))
+                    {
+                        continue;
+                    }
+                    if side[*next as usize] == sink {
+                        return Err(RoutingPackageError::Unsupported(format!(
+                            "the frozen cut doesn't separate the container from its neighbour \
+                             (node {next} is reached)"
+                        )));
+                    }
+                    reached[*next as usize] = true;
+                    queue.push(*next);
+                }
+            }
+            reached
+        }
+        None => {
+            let (reached, pairs) = band_min_cut(&graph, &side, source, sink);
+            report.cut_pairs = pairs;
+            reached
+        }
+    };
+    let owned: Vec<bool> = (0..node_count)
+        .map(|node| match side[node] {
+            1 => true,
+            2 => false,
+            _ => reached[node] == ours_first,
+        })
+        .collect();
+    let mut stubs = vec![0u64; node_count.div_ceil(64)];
+    for node in (0..node_count).filter(|node| !owned[*node]) {
+        stubs[node / 64] |= 1 << (node % 64);
+    }
+    let region = RegionInfo {
+        region_id: cut.region_id,
+        bundle_id: cut.bundle_id,
+        boundary_hash: cut.boundary.hash(),
+        halo_m: cut.halo_m,
+        cut_rule: cut_rule::BANDED_MIN_CUT,
+        cut_param: cut.band_m.round() as u32,
+        ..base
+    };
+    let neighbour = RegionNeighbour {
+        region_id: cut.neighbour_id,
+        ..RegionNeighbour::default()
+    };
+    let mut seam = seam(&view, region, stubs, neighbour);
+    if let Some(frozen) = cut.frozen {
+        let theirs = portal_refs(&frozen.view());
+        let unmatched = seam
+            .portal_refs
+            .iter()
+            .filter(|reference| !theirs.contains(reference))
+            .count();
+        seam.neighbours[0].identity_hash = hash_bytes(frozen.dataset_hash());
+        seam.neighbours[0].unmatched_count = unmatched as u32;
+    }
+    Ok((seam, report))
+}
+
+/// `file` cut as `cut` says: the bytes of the package with the container's
+/// region sections ([`container_seam`], [`with_seam`]).
+pub fn container_package(
+    file: &PackageFile,
+    cut: &ContainerCut<'_>,
+) -> Result<(Vec<u8>, Seam, ContainerCutReport), RoutingPackageError> {
+    let (seam, report) = container_seam(file, cut)?;
+    let bytes = with_seam(file.storage.bytes(), &seam)?;
+    Ok((bytes, seam, report))
+}
+
+/// A 64-digit hex hash as bytes (zero when it isn't one).
+fn hash_bytes(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    if hex.len() == 64 {
+        for (at, byte) in out.iter_mut().enumerate() {
+            match u8::from_str_radix(&hex[2 * at..2 * at + 2], 16) {
+                Ok(value) => *byte = value,
+                Err(_) => return [0; 32],
+            }
+        }
+    }
+    out
+}
+
+/// A view's portal references, as a set.
+fn portal_refs(view: &Sections<'_>) -> rustc_hash::FxHashSet<PortalRef> {
+    (0..view.portal_edge_count())
+        .map(|index| view.portal_ref(index))
+        .collect()
+}
+
+/// How two regions' portal tables agree ([`match_portals`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PortalMatch {
+    /// References both tables hold, entering on one side and leaving on the
+    /// other.
+    pub matched: usize,
+    /// References both hold in the same direction (a cut they disagree on).
+    pub same_direction: usize,
+    /// References only the first, or only the second, holds.
+    pub only_first: usize,
+    pub only_second: usize,
+}
+
+/// How the portal tables of two neighbouring regions agree: a seam both
+/// compiled the same way lists the same references, each entering one
+/// region and leaving the other.
+pub fn match_portals(first: &Sections<'_>, second: &Sections<'_>) -> PortalMatch {
+    let entering = |view: &Sections<'_>| {
+        (0..view.portal_edge_count())
+            .map(|index| (view.portal_ref(index), view.portal_edge(index).entering()))
+            .collect::<rustc_hash::FxHashMap<_, _>>()
+    };
+    let (a, b) = (entering(first), entering(second));
+    let mut result = PortalMatch::default();
+    for (reference, enters) in &a {
+        match b.get(reference) {
+            Some(other) if other != enters => result.matched += 1,
+            Some(_) => result.same_direction += 1,
+            None => result.only_first += 1,
+        }
+    }
+    result.only_second = b
+        .keys()
+        .filter(|reference| !a.contains_key(reference))
+        .count();
+    result
+}
+
+/// The band's minimum cut between the nodes labelled `source` and `sink`
+/// in `side` (band nodes are 0): unit capacity per node pair, Dinic's
+/// algorithm on the band nodes with every source node merged into one and
+/// every sink node into another. Returns, per node, whether the source
+/// reaches it in the residual graph (the cut nearest the source, the same
+/// for every maximum flow), and the cut's size.
+fn band_min_cut(
+    graph: &crate::cch_order::NodeGraph,
+    side: &[u8],
+    source: u8,
+    sink: u8,
+) -> (Vec<bool>, usize) {
+    let node_count = side.len();
+    // Local ids: 0 the source, 1 the sink, then the band nodes.
+    let mut local = vec![u32::MAX; node_count];
+    let mut band = Vec::new();
+    for node in 0..node_count {
+        if side[node] == 0 {
+            local[node] = 2 + band.len() as u32;
+            band.push(node as u32);
+        }
+    }
+    let to_local = |node: u32| match side[node as usize] {
+        0 => local[node as usize],
+        s if s == source => 0,
+        s if s == sink => 1,
+        _ => u32::MAX,
+    };
+    // Arcs: each undirected pair as two arcs of capacity 1, twins.
+    let mut ends: Vec<(u32, u32)> = Vec::new();
+    let mut add_pair = |a: u32, b: u32| {
+        if a != b && a != u32::MAX && b != u32::MAX {
+            ends.push((a, b));
+        }
+    };
+    for &node in &band {
+        let a = local[node as usize];
+        for &next in graph.neighbours(node) {
+            // Band–band pairs once (from the smaller node), band–labelled
+            // pairs from the band side.
+            if side[next as usize] == 0 && next < node {
+                continue;
+            }
+            add_pair(a, to_local(next));
+        }
+    }
+    // Source and sink nodes that touch directly: such a pair is always cut.
+    let mut direct = 0usize;
+    for node in 0..node_count as u32 {
+        if side[node as usize] == source {
+            direct += graph
+                .neighbours(node)
+                .iter()
+                .filter(|next| side[**next as usize] == sink)
+                .count();
+        }
+    }
+    let local_count = 2 + band.len();
+    let mut degree = vec![0u32; local_count + 1];
+    for (a, b) in &ends {
+        degree[*a as usize] += 1;
+        degree[*b as usize] += 1;
+    }
+    let mut first = vec![0u32; local_count + 1];
+    for i in 0..local_count {
+        first[i + 1] = first[i] + degree[i];
+    }
+    let mut fill = first.clone();
+    let arc_count = first[local_count] as usize;
+    let mut head = vec![0u32; arc_count];
+    let mut twin = vec![0u32; arc_count];
+    for (a, b) in &ends {
+        let (x, y) = (fill[*a as usize], fill[*b as usize]);
+        head[x as usize] = *b;
+        head[y as usize] = *a;
+        twin[x as usize] = y;
+        twin[y as usize] = x;
+        fill[*a as usize] += 1;
+        fill[*b as usize] += 1;
+    }
+    drop(ends);
+    // Residual capacity: 1 + flow in the reverse direction.
+    let mut residual = vec![1i32; arc_count];
+    let mut level = vec![u32::MAX; local_count];
+    let mut cursor = vec![0u32; local_count];
+    let mut queue = Vec::with_capacity(local_count);
+    let mut flow = 0usize;
+    loop {
+        level.fill(u32::MAX);
+        level[0] = 0;
+        queue.clear();
+        queue.push(0u32);
+        let mut at = 0;
+        while at < queue.len() {
+            let u = queue[at] as usize;
+            at += 1;
+            for arc in first[u]..first[u + 1] {
+                let v = head[arc as usize] as usize;
+                if residual[arc as usize] > 0 && level[v] == u32::MAX {
+                    level[v] = level[u] + 1;
+                    queue.push(v as u32);
+                }
+            }
+        }
+        if level[1] == u32::MAX {
+            break;
+        }
+        cursor.copy_from_slice(&first[..local_count]);
+        // Blocking flow: unit augmenting paths by iterative depth-first search.
+        let mut path: Vec<u32> = Vec::new();
+        loop {
+            let mut u = 0usize;
+            path.clear();
+            let found = loop {
+                if u == 1 {
+                    break true;
+                }
+                let mut advanced = false;
+                while cursor[u] < first[u + 1] {
+                    let arc = cursor[u] as usize;
+                    let v = head[arc] as usize;
+                    if residual[arc] > 0 && level[v] == level[u] + 1 {
+                        path.push(arc as u32);
+                        u = v;
+                        advanced = true;
+                        break;
+                    }
+                    cursor[u] += 1;
+                }
+                if !advanced {
+                    if u == 0 {
+                        break false;
+                    }
+                    // Dead end: retreat and skip the arc that led here.
+                    level[u] = u32::MAX;
+                    let arc = path.pop().unwrap() as usize;
+                    u = head[twin[arc] as usize] as usize;
+                    cursor[u] += 1;
+                }
+            };
+            if !found {
+                break;
+            }
+            for arc in &path {
+                residual[*arc as usize] -= 1;
+                residual[twin[*arc as usize] as usize] += 1;
+            }
+            flow += 1;
+        }
+    }
+    // The source's side: what it reaches in the residual graph.
+    let mut reach_local = vec![false; local_count];
+    reach_local[0] = true;
+    queue.clear();
+    queue.push(0);
+    let mut at = 0;
+    while at < queue.len() {
+        let u = queue[at] as usize;
+        at += 1;
+        for arc in first[u]..first[u + 1] {
+            let v = head[arc as usize] as usize;
+            if residual[arc as usize] > 0 && !reach_local[v] {
+                reach_local[v] = true;
+                queue.push(v as u32);
+            }
+        }
+    }
+    let reached = (0..node_count)
+        .map(|node| match side[node] {
+            0 => reach_local[local[node] as usize],
+            s => s == source,
+        })
+        .collect();
+    (reached, flow + direct)
 }

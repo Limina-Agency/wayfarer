@@ -72,6 +72,82 @@
     "report"
   ],
   "$defs": {
+    "ContainerReport": {
+      "description": "What a container cut made ([`ContainerOptions`]).",
+      "type": "object",
+      "properties": {
+        "bandNodeCount": {
+          "description": "Nodes within the band of the border, where the cut runs.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "cutMs": {
+          "type": "integer",
+          "format": "uint128",
+          "default": 0,
+          "minimum": 0
+        },
+        "cutPairCount": {
+          "description": "The minimum cut's size in node pairs (0 for a frozen cut).",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "frozenUnresolvedCount": {
+          "description": "With a frozen cut: its portal edges this package holds no edge for,\nand this package's portal edges the frozen package doesn't hold.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "ownedNodeCount": {
+          "description": "Nodes the container owns, and stubs (owned by the neighbour).",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "portalEdgesEntering": {
+          "description": "Portal edges from a stub into the container, and out of it.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "portalEdgesLeaving": {
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "stubNodeCount": {
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "unmatchedPortalCount": {
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "ownedNodeCount",
+        "stubNodeCount",
+        "bandNodeCount",
+        "cutPairCount",
+        "portalEdgesEntering",
+        "portalEdgesLeaving",
+        "frozenUnresolvedCount",
+        "unmatchedPortalCount",
+        "cutMs"
+      ]
+    },
     "MobilityProfile": {
       "oneOf": [
         {
@@ -141,6 +217,17 @@
           "format": "uint",
           "default": 0,
           "minimum": 0
+        },
+        "container": {
+          "description": "The container cut, for a container compile.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContainerReport"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "costTupleCount": {
           "description": "Distinct (cost flags, cost classes, speeds) tuples of the shared infos.",

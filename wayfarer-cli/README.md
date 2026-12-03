@@ -47,6 +47,24 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
   first used, so every profile routes on every package; storing one costs
   about 8 bytes an edge and its customization when the package opens, and
   saves computing and holding it on first use. The order doesn't matter.
+- `--container FILE`: compile one container of a bundle, as the
+  `ContainerSpec` JSON in `FILE` says (the request's `container`):
+
+  ```json
+  {"boundary": "west.geojson", "regionId": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+   "neighbourId": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "bandM": 5000, "haloM": 10000}
+  ```
+
+  The input must hold the container and a halo of `haloM` metres around its
+  border, for example `osmium extract -p` with the border buffered by that
+  much. Nodes inside the border and farther than `bandM` from it are the
+  container's, nodes outside and farther are stubs of the neighbour, and the
+  nodes in the band go to one side or the other by the band's minimum cut,
+  which both containers of a pair draw alike from their own halo inputs.
+  `bundleId` (default zero) and `frozenCut` (a package whose portal edges are
+  the cut to keep, the neighbour's or this container's previous version) are
+  optional. The result's `report.container` gives the owned, stub and band
+  node counts, the cut and the portal edges.
 - `--request FILE` (or `-` for stdin): the compile as `CompileRequest` JSON
   instead of paths and flags, the same JSON the C ABI takes:
 
@@ -80,6 +98,11 @@ edges (`docs/design/format-3.md`, section 6). The package keeps every node and
 edge and routes as before; it is a prototype of the region sections ahead of
 bundles. `wayfarer info` then shows the stub count, portal edges and
 neighbours under `region`.
+
+`wayfarer match-portals <first.mrt> <second.mrt>` compares two neighbouring
+containers' portal edges (compiled with `--container`): it prints how many
+both hold in opposite directions, in the same direction, and in one only, and
+exits with status 1 unless every portal edge matches.
 
 ## Routing on a package
 
