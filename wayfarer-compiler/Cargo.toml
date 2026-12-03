@@ -29,7 +29,6 @@ road-graph-snapshot = ["wayfarer-road-graph/snapshot"]
 
 [dependencies]
 schemars = { workspace = true, optional = true }
-petgraph = { workspace = true }
 rustc-hash = "2"
 rayon = { workspace = true }
 memmap2 = "0.9"
