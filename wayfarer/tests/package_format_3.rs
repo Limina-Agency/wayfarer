@@ -2640,3 +2640,158 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
         open_error(&bare)
     );
 }
+
+/// Monaco's container pair opened as a bundle routes as the plain package:
+/// the same costs and edges (by OSM reference) on random pairs of points
+/// for wheeled and on foot, some crossing between the containers. Both
+/// containers hold the whole extract, so every route is in both; the
+/// Poland gate checks containers clipped to their halos.
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn a_bundle_routes_across_containers_as_the_plain_package() {
+    use wayfarer::SnapRequest;
+    use wayfarer::regions::{Bundle, BundleError, package_route};
+    use wayfarer_package::bundle::Manifest;
+
+    let (bytes, _) = monaco_containers();
+    let containers = bytes
+        .each_ref()
+        .map(|bytes| Arc::new(RoutingPackage::from_bytes(bytes).unwrap()));
+    let bundle = Bundle::new(containers.to_vec()).unwrap();
+    for (region, summary) in bundle.summary().iter().enumerate() {
+        assert_eq!(summary.region_id, CONTAINER_IDS[region]);
+        assert_eq!(summary.matched_leaving, summary.portal_edges_leaving);
+        assert!(summary.owned_node_count < summary.node_count);
+    }
+    let plain = Arc::new(RoutingPackage::from_bytes(&monaco().1).unwrap());
+    let engine = RoutingEngine::from_package(plain.clone());
+    let view = plain.file().view();
+    let point = |node: u32| {
+        let (lat, lng) = view.node_lat_lng(node);
+        GeoPoint::new(lat, lng)
+    };
+    let mut seed = 11u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as u32
+    };
+    let (mut routed, mut crossing, mut same_edges) = (0, 0, 0);
+    for case in 0..120 {
+        let profile = if case % 2 == 0 {
+            MobilityProfile::Wheeled
+        } else {
+            MobilityProfile::OnFoot
+        };
+        let node_count = view.node_count as u32;
+        let (from, to) = (point(next() % node_count), point(next() % node_count));
+        let snap = |point: GeoPoint| engine.snap(SnapRequest::new(point, profile)).candidates;
+        let (origins, destinations) = (snap(from), snap(to));
+        if origins.is_empty() || destinations.is_empty() {
+            continue;
+        }
+        let translate = |locations: &[wayfarer::CorrelatedLocation]| {
+            locations
+                .iter()
+                .map(|location| {
+                    // The same edge in a container: same shape, in the same
+                    // direction (a closed way's two directions share ends).
+                    let found = bundle
+                        .translate(&plain, location)
+                        .expect("a container edge");
+                    let there = bundle.package(found.region).file().view();
+                    let (mut want, mut got) = (Vec::new(), Vec::new());
+                    view.edge_shape(view.edge_for_id(location.edge_id).unwrap(), &mut want);
+                    there.edge_shape(there.edge_for_id(found.location.edge_id).unwrap(), &mut got);
+                    assert_eq!(want, got);
+                    found
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = package_route(&plain, profile, &origins, &destinations).unwrap();
+        let found = bundle
+            .route(profile, &translate(&origins), &translate(&destinations))
+            .unwrap();
+        match (&expected, &found) {
+            (None, None) => {}
+            (Some(expected), Some(found)) => {
+                routed += 1;
+                let window = 1e-6 * expected.total_cost.max(1.0);
+                assert!(
+                    (expected.total_cost - found.total_cost).abs() <= window,
+                    "case {case}: {} in the bundle, {} in the package",
+                    found.total_cost,
+                    expected.total_cost
+                );
+                assert!((expected.distance_m - found.distance_m).abs() <= 1e-3);
+                assert!((expected.duration_s - found.duration_s).abs() <= 1e-3);
+                same_edges += usize::from(expected.edge_refs == found.edge_refs);
+                crossing += usize::from(found.portal_crossings > 0);
+                let stats = found.bundle.as_ref().unwrap();
+                assert_eq!(stats.unmatched_crossing_count, 0);
+                assert_eq!(stats.unresolved_replay_count, 0);
+                for edge in &found.edges {
+                    let view = bundle.package(usize::from(edge.region)).file().view();
+                    let source = view.edge_source(edge.edge as usize);
+                    assert!(!view.is_stub(source), "an edge in its source's container");
+                }
+            }
+            _ => panic!("case {case}: {expected:?} in the package, {found:?} in the bundle"),
+        }
+    }
+    assert!(routed >= 60, "{routed} routes");
+    assert!(
+        crossing >= 10,
+        "{crossing} routes crossed between the containers"
+    );
+    // The rest are ties at the same cost: the search breaks them by edge
+    // ids, which differ between the packages.
+    assert!(
+        same_edges * 10 >= routed * 8,
+        "{same_edges} of {routed} took the same edges"
+    );
+
+    // Snapping in the bundle keeps owned edges only, and routes.
+    let points = (point(0), point(view.node_count as u32 / 2));
+    let snapped = |point: GeoPoint| bundle.snap(&SnapRequest::new(point, MobilityProfile::Wheeled));
+    let (origins, destinations) = (snapped(points.0), snapped(points.1));
+    assert!(!origins.is_empty() && !destinations.is_empty());
+    assert!(
+        bundle
+            .route(MobilityProfile::Wheeled, &origins, &destinations)
+            .unwrap()
+            .is_some()
+    );
+
+    // Opened from a manifest; a changed package or a plain one is refused.
+    let dir = tempfile::tempdir().unwrap();
+    let mut regions = Vec::new();
+    for side in [0, 1] {
+        let name = format!("container-{side}.mrt");
+        std::fs::write(dir.path().join(&name), &bytes[side]).unwrap();
+        regions.push((name, open(&bytes[side]).unwrap()));
+    }
+    let entries = regions
+        .iter()
+        .map(|(name, file)| (name.clone(), file))
+        .collect::<Vec<_>>();
+    let manifest = Manifest::new(&entries).unwrap();
+    let path = dir.path().join("manifest.json");
+    std::fs::write(&path, serde_json::to_string(&manifest).unwrap()).unwrap();
+    let opened = Bundle::open(&path).unwrap();
+    assert_eq!(opened.region_count(), 2);
+    std::fs::write(dir.path().join("container-1.mrt"), &monaco().1).unwrap();
+    assert!(matches!(
+        Bundle::open(&path),
+        Err(BundleError::Manifest(_) | BundleError::Package(_))
+    ));
+    assert!(matches!(
+        Bundle::new(vec![plain.clone()]),
+        Err(BundleError::NotABundle(_))
+    ));
+    assert!(matches!(
+        Bundle::new(vec![containers[0].clone(), containers[0].clone()]),
+        Err(BundleError::NotABundle(_))
+    ));
+}

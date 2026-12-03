@@ -21,8 +21,17 @@
 //! search runs forward only. Results name edges by region
 //! ([`RegionEdge`]), the form a bundle would need; package edge ids are kept
 //! next to them for the comparisons.
+//!
+//! [`Bundle`] is step 2: containers compiled separately with halos
+//! (`wayfarer compile --container`), opened together from a manifest, and
+//! routed across with the same A*, guided by each container's CCH and the
+//! portal bounds it stores (module `bundle`). [`package_route`] runs the
+//! production search on one package with the same plain query, for parity
+//! checks.
 
 mod bounds;
+mod bundle;
+mod bundle_search;
 mod seam;
 mod search;
 #[cfg(test)]
@@ -34,10 +43,14 @@ use std::sync::{Arc, Mutex};
 use rustc_hash::FxHashMap;
 
 pub use bounds::OverlayStats;
+pub use bundle::{
+    Bundle, BundleError, BundleLocation, BundlePath, BundleQueryStats, BundleRegionSummary,
+    package_route,
+};
 pub use seam::SeamSummary;
 
 use crate::package::SearchGraph;
-use crate::package::cch::{PotentialScratch, PotentialStats};
+use crate::package::cch::{CchTopology, PotentialScratch, PotentialStats};
 use crate::package::columns::{ColumnHandle, PotentialBase};
 use crate::package::search::analysis::{override_bounds, resolve_location};
 use crate::package::search::{
@@ -302,89 +315,129 @@ impl SeamRouter {
         destinations: &[CorrelatedLocation],
         work: impl FnOnce(&Prepared<'_>) -> Result<T, SeamError>,
     ) -> Result<T, SeamError> {
-        let graph = &self.package;
-        let options = RouteOptions::default();
-        let handle = graph.request_column_sar(profile, &RouteCostingOptions::default(), true, None);
-        let view = graph
-            .view()
-            .with_transitions(crate::transitions::Transitions::of(
-                &options,
-                profile,
-                graph.profile_bit(profile),
-            ));
-        let topology = &view.cch.ok_or(SeamError::NoPotentials)?.topology;
-        let column = handle.column(&view);
-        let stored = match (&handle, column.potential) {
-            (ColumnHandle::Stored { .. }, Some((PotentialBase::Stored(stored), _))) => Some(stored),
-            _ => None,
-        };
-        let stored = stored.ok_or(SeamError::UnsupportedProfile)?;
-        let resolve = |location: &CorrelatedLocation| {
-            resolve_location(view, location).ok_or(SeamError::MissingEdge(location.edge_id))
-        };
-        let origin_edges = origins.iter().map(resolve).collect::<Result<Vec<_>, _>>()?;
-        let destination_edges = destinations
-            .iter()
-            .map(resolve)
-            .collect::<Result<Vec<_>, _>>()?;
-        let overrides = FxHashMap::default();
-        let plan = potential_plan(view, &column, &overrides, false)
-            .ok_or(SeamError::UnsupportedProfile)?;
-        let bounds = {
-            let cached = self
-                .bounds
-                .lock()
-                .ok()
-                .and_then(|cache| cache.get(&stored).cloned());
-            match cached {
-                Some(bounds) => bounds,
-                None => {
-                    let built = Arc::new(RegionBounds::build(
-                        topology,
-                        &view,
-                        &self.seam,
-                        plan.metric.costs(),
-                    ));
-                    if let Ok(mut cache) = self.bounds.lock() {
-                        cache.entry(stored).or_insert_with(|| built.clone());
+        with_plain_query(&self.package, profile, origins, destinations, |plain| {
+            let bounds = {
+                let cached = self
+                    .bounds
+                    .lock()
+                    .ok()
+                    .and_then(|cache| cache.get(&plain.stored).cloned());
+                match cached {
+                    Some(bounds) => bounds,
+                    None => {
+                        let plan = potential_plan(
+                            plain.view,
+                            &plain.query.column,
+                            plain.query.cost_overrides,
+                            false,
+                        )
+                        .ok_or(SeamError::UnsupportedProfile)?;
+                        let built = Arc::new(RegionBounds::build(
+                            plain.topology,
+                            &plain.view,
+                            &self.seam,
+                            plan.metric.costs(),
+                        ));
+                        if let Ok(mut cache) = self.bounds.lock() {
+                            cache.entry(plain.stored).or_insert_with(|| built.clone());
+                        }
+                        built
                     }
-                    built
                 }
-            }
-        };
-        let limits = override_bounds(view, column, &overrides, &Default::default());
-        let cancellation = RouteCancellation::default();
-        let query = SearchQuery {
-            column,
-            profile_bit: view.profile_bit(profile),
-            heuristic_cost_per_m: limits.heuristic_cost_per_m,
-            origins,
-            destinations,
-            origin_edges: &origin_edges,
-            destination_edges: &destination_edges,
-            cost_overrides: &overrides,
-            max_visited_edge_count: None,
-            cancellation: &cancellation,
-            gates: &limits.gates,
-            bidirectional: true,
-            restriction_penalty: None,
-            pieces: handle.piece_kinds(&view),
-            request_metric: None,
-        };
-        work(&Prepared {
-            view,
-            topology,
-            query,
-            bounds: &bounds,
-            factor: plan.factor,
+            };
+            work(&Prepared {
+                view: plain.view,
+                topology: plain.topology,
+                query: plain.query,
+                bounds: &bounds,
+                factor: plain.factor,
+            })
         })
     }
+}
+
+/// A plain query on one package: a profile's stored column with the default
+/// costing, no overrides, gates or budget (what the prototypes handle).
+pub(crate) struct PlainQuery<'a> {
+    pub(crate) view: SearchGraph<'a>,
+    pub(crate) topology: &'a CchTopology,
+    pub(crate) query: SearchQuery<'a>,
+    /// The stored column the query costs with.
+    pub(crate) stored: usize,
+    /// Scales the column's metric to the query's costs.
+    pub(crate) factor: f64,
+}
+
+/// Runs `work` on the plain query of `profile` on `package` between the
+/// locations (edges of `package`).
+pub(crate) fn with_plain_query<T, E: From<SeamError>>(
+    package: &RoutingPackage,
+    profile: MobilityProfile,
+    origins: &[CorrelatedLocation],
+    destinations: &[CorrelatedLocation],
+    work: impl FnOnce(PlainQuery<'_>) -> Result<T, E>,
+) -> Result<T, E> {
+    let options = RouteOptions::default();
+    let handle = package.request_column_sar(profile, &RouteCostingOptions::default(), true, None);
+    let view = package
+        .view()
+        .with_transitions(crate::transitions::Transitions::of(
+            &options,
+            profile,
+            package.profile_bit(profile),
+        ));
+    let potentials = view.cch.ok_or(SeamError::NoPotentials)?;
+    let topology = &potentials.topology;
+    let column = handle.column(&view);
+    let stored = match (&handle, column.potential) {
+        (ColumnHandle::Stored { .. }, Some((PotentialBase::Stored(stored), _))) => Some(stored),
+        _ => None,
+    };
+    let stored = stored.ok_or(SeamError::UnsupportedProfile)?;
+    let resolve = |location: &CorrelatedLocation| {
+        resolve_location(view, location).ok_or(SeamError::MissingEdge(location.edge_id))
+    };
+    let origin_edges = origins.iter().map(resolve).collect::<Result<Vec<_>, _>>()?;
+    let destination_edges = destinations
+        .iter()
+        .map(resolve)
+        .collect::<Result<Vec<_>, _>>()?;
+    let overrides = FxHashMap::default();
+    let plan =
+        potential_plan(view, &column, &overrides, false).ok_or(SeamError::UnsupportedProfile)?;
+    let factor = plan.factor;
+    let limits = override_bounds(view, column, &overrides, &Default::default());
+    let cancellation = RouteCancellation::default();
+    let query = SearchQuery {
+        column,
+        profile_bit: view.profile_bit(profile),
+        heuristic_cost_per_m: limits.heuristic_cost_per_m,
+        origins,
+        destinations,
+        origin_edges: &origin_edges,
+        destination_edges: &destination_edges,
+        cost_overrides: &overrides,
+        max_visited_edge_count: None,
+        cancellation: &cancellation,
+        gates: &limits.gates,
+        bidirectional: true,
+        restriction_penalty: None,
+        pieces: handle.piece_kinds(&view),
+        request_metric: None,
+    };
+    work(PlainQuery {
+        view,
+        topology,
+        query,
+        stored,
+        factor,
+    })
 }
 
 /// A plain query and what its seam search needs.
 struct Prepared<'a> {
     view: SearchGraph<'a>,
-    topology: &'a crate::package::cch::CchTopology,
+    topology: &'a CchTopology,
     query: SearchQuery<'a>,
     bounds: &'a RegionBounds,
     /// Scales the column's metric to the query's costs.

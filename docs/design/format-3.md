@@ -675,6 +675,25 @@ every shortcut it equals the single package's CCH distance.
 `wayfarer bundle` writes a manifest (`manifest.json`) of the containers, their
 ids and hashes, and how their portals match per column.
 
+*As built (routing across containers).* The engine's `regions::Bundle`
+(feature `experimental-regions`, a prototype) opens a manifest's containers,
+checking each package's dataset and content hashes against it, and routes
+across them. Every node is owned by one container, and a label lives in the
+container that owns the node it reaches; a container expands only its own
+nodes. An edge to a stub is a leaving portal edge, and the label continues
+on the neighbour's copy of it (the entering portal edge with the same
+`PortalRef`) at the same cost, so turns, restrictions and junction delays are
+always taken in the container that owns the junction. A complex restriction
+that spans a crossing is carried over by replaying, on the neighbour's
+copies, the edges since the automaton was last at its root. The search is an
+edge-based A*. Its potential in container `C` is `C`'s CCH potential towards
+its own targets and towards its leaving portals' sources, each offset by a
+Dijkstra backwards over the portal bounds from the targets, so it uses
+nothing beyond what the containers store. Results name each edge by the
+container that owns its source, with its OSM reference. An edge matches
+across packages by its way and its ends' stored positions, which packages of
+one extract share.
+
 `CchFirstUp` is u64 because arc counts reach 2^31 between Europe and the
 planet (section 10); the engine's in-memory `UP_BIT` packing is its own business.
 
