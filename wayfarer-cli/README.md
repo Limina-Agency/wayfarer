@@ -124,14 +124,21 @@ package compiled whole into the containers of a bundle along its own
 dissection (cells of at most `N` edges, default 2,000,000) and writes the
 container map that `--container` compiles each one by. It prints each
 container's id, node and edge counts, extent and neighbours, and the cut's
-size, as JSON.
+size, as JSON. Given an extract instead (`wayfarer partition
+<input.osm.pbf> -o map.json`), it cuts the extract's road skeleton without
+compiling it, for a country or a continent: `--threads N`, `--temp-dir DIR`
+for the road nodes' locations (8 bytes a node, default the map's
+directory), `--nodes-per-pass N` road nodes located per read of the
+extract, and `--part-edges N` (default 40,000,000): a bigger skeleton is
+first cut into parts of about that size, each dissected on its own.
 
 `wayfarer split <input.osm.pbf> --map map.json -o DIR [--halo-m M]` writes
 one input per container of the map (`DIR/c{index}.osm.pbf`): every road way
 with a node within `M` metres (default 2000) of the container's cells,
 whole, with its nodes and relations. `wayfarer compile-bundle <input.osm.pbf>
 --map map.json -o DIR [--halo-m M] [--threads N] [--memory-gib G]
-[--country CC] [--keep-inputs]` splits the extract that way, compiles every
+[--country CC] [--keep-inputs] [--inputs DIR]` splits the extract that way
+(or takes the inputs `wayfarer split` wrote in `DIR`), compiles every
 container by the map (biggest first, as many at once as their predicted peak
 memory fits `G`, default three quarters of the machine's), and writes
 `DIR/c{index}.mrt` and `DIR/manifest.json`; it prints a report of the split

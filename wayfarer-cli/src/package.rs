@@ -87,6 +87,22 @@ pub(crate) struct PartitionArgs {
     /// Threads for an extract (default: all).
     #[arg(long, value_name = "N")]
     threads: Option<std::num::NonZeroUsize>,
+    /// For an extract: a road skeleton of more edges is first cut into
+    /// parts of about this many, each dissected on its own.
+    #[arg(long, value_name = "N", default_value_t = wayfarer_compiler::partition_pbf::DEFAULT_PART_EDGES)]
+    part_edges: u64,
+    /// For an extract: road nodes located per read of its nodes (about 17
+    /// bytes each while read).
+    #[arg(long, value_name = "N", default_value_t = wayfarer_compiler::partition_pbf::DEFAULT_NODES_PER_PASS)]
+    nodes_per_pass: usize,
+    /// For an extract: where the road nodes' locations are kept while it is
+    /// cut, 8 bytes per node (default: the map's directory).
+    #[arg(long, value_name = "DIR")]
+    temp_dir: Option<PathBuf>,
+    /// For an extract: the coarse grid's side for the cut into parts, in
+    /// 1e-7 degrees.
+    #[arg(long, value_name = "E7", default_value_t = wayfarer_compiler::partition_pbf::COARSE_CELL_E7)]
+    coarse_cell_e7: i32,
 }
 
 /// Write a bundle's manifest: its regions (containers compiled with
@@ -186,14 +202,24 @@ pub(crate) fn partition(args: PartitionArgs) -> Result<(), Failure> {
 }
 
 fn partition_extract(args: &PartitionArgs) -> Result<(), Failure> {
-    let threads = args.threads.map_or_else(
-        || std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
-        std::num::NonZeroUsize::get,
-    );
+    let mut options =
+        wayfarer_compiler::partition_pbf::PbfPartitionOptions::new(args.container_edges);
+    if let Some(threads) = args.threads {
+        options.threads = threads.get();
+    }
+    options.part_edges = args.part_edges;
+    options.nodes_per_pass = args.nodes_per_pass;
+    options.coarse_cell_e7 = args.coarse_cell_e7;
+    options.temp_dir = args
+        .temp_dir
+        .clone()
+        .unwrap_or_else(|| match args.output.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        });
     let (map, report) = wayfarer_compiler::partition_pbf::partition_pbf(
         &args.package,
-        args.container_edges,
-        threads,
+        &options,
         &wayfarer_package::CancelToken::new(),
         &|line| eprintln!("{line}"),
     )

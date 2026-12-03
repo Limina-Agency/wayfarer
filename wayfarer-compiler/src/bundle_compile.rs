@@ -42,8 +42,13 @@ pub struct BundleCompile {
     /// to, in bytes; one compile always runs.
     pub memory_budget: u64,
     pub country: Option<String>,
-    /// Keep the split inputs (`inputs/c{index}.osm.pbf`) afterwards.
+    /// Keep the split inputs (`inputs/c{index}.osm.pbf`) afterwards;
+    /// otherwise each goes once its container compiled.
     pub keep_inputs: bool,
+    /// Inputs [`split_by_map`] already wrote for the same map and halo
+    /// (`c{index}.osm.pbf`): compiled as they are and kept, `input` unread.
+    /// A continent's extract can then be removed before the compiles.
+    pub split_inputs: Option<PathBuf>,
 }
 
 /// What [`compile_bundle`] made.
@@ -112,9 +117,16 @@ pub fn compile_bundle(
         .map_err(|error| failed(format!("{}: {error}", job.out_dir.display())))?;
 
     let started = Instant::now();
-    on_event("splitting the input");
-    let inputs = job.out_dir.join("inputs");
-    let split = split_by_map(&job.input, &map, job.halo_m, &inputs, job.threads).map_err(failed)?;
+    let (inputs, split, remove_inputs) = match &job.split_inputs {
+        Some(inputs) => (inputs.clone(), SplitReport::default(), false),
+        None => {
+            on_event("splitting the input");
+            let inputs = job.out_dir.join("inputs");
+            let split =
+                split_by_map(&job.input, &map, job.halo_m, &inputs, job.threads).map_err(failed)?;
+            (inputs, split, !job.keep_inputs)
+        }
+    };
     let split_ms = started.elapsed().as_millis();
     if cancel.is_cancelled() {
         return Err(CompileError::Cancelled);
@@ -186,6 +198,9 @@ pub fn compile_bundle(
                         predicted[at],
                         cancel,
                     );
+                    if remove_inputs && outcome.is_ok() {
+                        let _ = std::fs::remove_file(inputs.join(format!("c{at}.osm.pbf")));
+                    }
                     let mut state = queue.lock().expect("the queue");
                     state.running -= 1;
                     state.running_bytes -= predicted[at];
@@ -236,7 +251,7 @@ pub fn compile_bundle(
         .map_err(|error| failed(format!("Failed to encode the manifest: {error}")))?;
     write_replacing(&manifest_path, (text + "\n").as_bytes())
         .map_err(|error| failed(format!("{}: {error}", manifest_path.display())))?;
-    if !job.keep_inputs {
+    if remove_inputs {
         let _ = std::fs::remove_dir_all(&inputs);
     }
     Ok(BundleCompileReport {

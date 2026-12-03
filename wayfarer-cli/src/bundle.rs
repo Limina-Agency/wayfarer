@@ -44,8 +44,8 @@ pub(crate) struct SplitArgs {
 #[derive(Debug, Args)]
 pub(crate) struct CompileBundleArgs {
     /// The OpenStreetMap extract, holding every container of the map.
-    #[arg(value_name = "input.osm.pbf")]
-    input: PathBuf,
+    #[arg(value_name = "input.osm.pbf", required_unless_present = "inputs")]
+    input: Option<PathBuf>,
     /// The container map (`wayfarer partition`).
     #[arg(long, value_name = "map.json")]
     map: PathBuf,
@@ -65,9 +65,14 @@ pub(crate) struct CompileBundleArgs {
     /// The ISO 3166-1 country code every container is compiled for.
     #[arg(long, value_name = "CC")]
     country: Option<String>,
-    /// Keep the split inputs in `inputs/`.
+    /// Keep the split inputs in `inputs/` (otherwise each goes once its
+    /// container compiled).
     #[arg(long)]
     keep_inputs: bool,
+    /// Compile the inputs `wayfarer split` already wrote in DIR for the
+    /// same map and halo instead of splitting an extract (they are kept).
+    #[arg(long, value_name = "DIR", conflicts_with = "input")]
+    inputs: Option<PathBuf>,
 }
 
 fn threads(requested: Option<NonZeroUsize>) -> usize {
@@ -120,7 +125,7 @@ pub(crate) fn compile_bundle_command(args: CompileBundleArgs) -> Result<(), Fail
         (gib * f64::from(1u32 << 30)) as u64
     });
     let job = BundleCompile {
-        input: args.input,
+        input: args.input.unwrap_or_default(),
         map: args.map,
         out_dir: args.output,
         halo_m: args.halo_m,
@@ -128,6 +133,7 @@ pub(crate) fn compile_bundle_command(args: CompileBundleArgs) -> Result<(), Fail
         memory_budget,
         country: args.country,
         keep_inputs: args.keep_inputs,
+        split_inputs: args.inputs,
     };
     let started = std::time::Instant::now();
     let report = compile_bundle(&job, &CancelToken::new(), &|event| {

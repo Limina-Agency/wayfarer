@@ -33,6 +33,7 @@
 pub mod bundle_compile;
 pub mod package_build;
 pub mod partition_pbf;
+mod road_extract;
 pub mod split;
 
 use osm_pbf_ingest::Tags;

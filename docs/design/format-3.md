@@ -692,8 +692,21 @@ dissection and cut as a package is; two stretches joining one pair (which
 the compiler splits with nodes of its own) keep their ends together. Every
 other road node takes the container of the skeleton node before it on its
 way, so a cut stretch is cut at its last segment. The dataset hash is the
-extract's BLAKE3. Poland: 10.7 M skeleton nodes, 21 containers with 2,161
-cut pairs, 85,736 exceptions (3.0 MB), 100 s and 3.0 GiB on 4 cores.
+extract's BLAKE3. The ways are held packed (varint refs, 2 bytes per road
+node id under a directory of 65,536-id buckets) and the road nodes'
+locations in a temporary file (`--temp-dir`, 8 bytes per node), located
+in passes of `--nodes-per-pass`. A skeleton of more than `--part-edges`
+edges (two per pair, default 40 M, about 1.5 Polands) is first cut into
+parts: its nodes are grouped by a 0.02° grid, the graph of the groups is
+dissected and cut as the skeleton would be, and each boundary between two
+parts is moved to a minimum cut of the skeleton pairs within two grid
+cells of it (a maximum flow, glued pairs never cut). Each part is then
+dissected and cut on its own, so no dissection holds more than about one
+part; containers never span two parts. Poland: 10.7 M skeleton nodes, 21
+containers with 2,161 cut pairs, 85,736 exceptions (3.0 MB), 103 s and
+2.4 GiB on 4 cores; forced into 6 parts, 23 containers with 2,684 cut
+pairs (unrefined: 6,623) and 1.8 GiB. Germany (87 M road nodes, 3 parts):
+47 containers with 8,649 cut pairs, 343 s and 3.4 GiB.
 
 A container compile by the map (`{"map": ..., "container": N, "haloM":
 ...}`, `map_seam`) owns the nodes the map gives the container; the rest
@@ -711,8 +724,14 @@ own road filter) and the nodes they use once, buffers each container's
 cells (its runs and exceptions, on a grid of 0.01° at least) by the halo,
 and writes one PBF per container: every road way with a node in its
 buffered cells, whole, with its nodes (the tagged ones the compile keeps
-with their tags) and every restriction or route relation with one of those
-ways as a member. `wayfarer compile-bundle`
+with their tags), every way through a shared node of a way with a node
+the container owns (so that the next junction past an owned node is one in
+its compile however long the edge, as on a motorway), and every
+restriction or route relation with one of those ways as a member. It holds
+the ways, their tags, the relations and the tagged nodes packed and the
+locations in a temporary file, as the partition does: Poland's inputs are
+byte for byte the earlier split's at 1.8 GiB instead of 3.8.
+`wayfarer compile-bundle`
 (`wayfarer_compiler::bundle_compile`) splits, compiles the containers by
 the map biggest first, as many at once as their predicted peaks (210 bytes
 per edge of the map's count plus 40 % for the halo) fit the memory budget,
@@ -720,7 +739,13 @@ and writes `manifest.json`. Poland from its extract: partition 100 s,
 then 21 containers in 162 s on 4 cores (the single package: 285 s) with a
 peak of 3.8 GiB in the split; every node is owned exactly once, all 4,746
 portal edges match, and 985 of 985 sampled routes equal the single
-package's, edge for edge.
+package's, edge for edge. From the 6-part map: 23 containers, every portal
+edge matched, 986 of 986 routes equal (relative difference at most
+2.7e-9). Germany: 47 containers in 502 s (split 163 s), 6.8 GiB at the
+peak with four compiles at once, every portal edge matched, 9.5 GB of
+packages. Each input goes once its container compiled; `--inputs` compiles
+the inputs `wayfarer split` already wrote, so a continent's extract can be
+removed first.
 
 *As built (portal bounds and the overlay).* A container compile also
 writes `PortalBound`, for every column whose CCH metric it stores (a
