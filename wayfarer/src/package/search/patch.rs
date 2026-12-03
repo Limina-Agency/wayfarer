@@ -791,7 +791,6 @@ struct Bounds<'g> {
 }
 
 impl<'g> Bounds<'g> {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         graph: SearchGraph<'g>,
         arcs: &RunArcs<'_, '_>,
@@ -1813,7 +1812,6 @@ impl PatchRun<'_, '_, '_, '_, '_> {
         next.enters && label.last_edge != NO_NODE && self.automata.forbids(label.state, next.edge)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         arc: u32,
@@ -1892,7 +1890,6 @@ impl PatchRun<'_, '_, '_, '_, '_> {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn push_backward(
         &mut self,
         arc: u32,

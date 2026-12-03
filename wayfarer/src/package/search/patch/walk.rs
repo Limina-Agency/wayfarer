@@ -159,7 +159,6 @@ impl PatchRun<'_, '_, '_, '_, '_> {
     /// entering the next node that is not a marked chain node (or before a
     /// turn dearer than a U-turn), summing costs, durations and junction
     /// delays edge by edge as the per-edge search does.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn walk_forward(
         &mut self,
         pred: u32,

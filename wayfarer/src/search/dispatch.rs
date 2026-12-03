@@ -359,7 +359,6 @@ impl Search<'_> {
 
     /// Routes over the routing package plus an overlay patch (see
     /// `package::search::patch`) and returns the path as overlay steps.
-    #[allow(clippy::too_many_arguments)]
     fn search_package_patch(
         &self,
         graph: &crate::RoutingPackage,

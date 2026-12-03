@@ -256,7 +256,6 @@ impl TerrainPricer {
     }
 
     /// The best portal on one directed edge, if it has any the search reached.
-    #[allow(clippy::too_many_arguments)]
     fn portal_on(
         &self,
         search: &Search,

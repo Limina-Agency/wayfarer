@@ -252,7 +252,6 @@ impl<P: Fn(u32) -> f64> Run<'_, '_, P> {
         best.map(|best| self.reconstruct(&best, &destinations))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         edge: u32,
