@@ -2513,6 +2513,13 @@ impl PackageFile {
         Ok(graph)
     }
 
+    /// A section's bytes, whatever its element size (for sections of
+    /// records decoded one by one).
+    fn section_raw(&self, section: Section) -> &[u8] {
+        let (offset, len) = self.sections[section as usize];
+        &self.storage.bytes()[offset..offset + len]
+    }
+
     pub fn slice<T: Pod>(&self, section: Section) -> &[T] {
         let (offset, len) = self.sections[section as usize];
         debug_assert_eq!(
@@ -3164,7 +3171,7 @@ impl PackageFile {
     /// The region's neighbours ([`Section::RegionNeighbours`]), empty without
     /// the section; `None` when an entry's reserved bytes are not zero.
     pub fn region_neighbours(&self) -> Option<Vec<RegionNeighbour>> {
-        self.slice::<u8>(Section::RegionNeighbours)
+        self.section_raw(Section::RegionNeighbours)
             .as_chunks::<REGION_NEIGHBOUR_BYTES>()
             .0
             .iter()
@@ -3535,8 +3542,8 @@ impl PackageFile {
             cch_metric: self.slice(Section::CchMetric),
             cch_metric_columns: self.cch_metric_columns,
             node_owner: self.slice(Section::NodeOwner),
-            portal_edge: self.slice(Section::PortalEdge),
-            portal_ref: self.slice(Section::PortalRef),
+            portal_edge: self.section_raw(Section::PortalEdge),
+            portal_ref: self.section_raw(Section::PortalRef),
             node_count: self.counts.node_count,
             edge_count: self.counts.edge_count,
         }
