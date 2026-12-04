@@ -128,16 +128,21 @@ char *wayfarer_versions(void);
 
 /* Opens the package at `path` (UTF-8, also on Windows: see "Paths and
  * text"). `options_json` is NULL or {"memoryProfile": "desktop" |
- * "mobile", "warmUp": bool, "validation": "full" | {"trusted": token}}. On
- * success `*package` is the handle and `*out_json` the package info. With
- * "warmUp": true it returns at once and a library thread builds what a first
- * drive needs (about 0.3 s on a regional package); a request that comes
- * earlier waits only for what is left. With {"trusted": token}, the
- * "trustToken" of a wayfarer_verify of the same file, the open skips the
- * checks the verify ran and reads only the header, the section table and the
- * cell directory; a token that no longer matches the file (changed since, or
- * verified by another library version) opens with every check. The info's
- * "validation" says which ran: "full" or "trusted". */
+ * "mobile", "warmUp": bool, "validation": "full" | {"trusted": token},
+ * "memoryBudgetBytes": number}. On success `*package` is the handle and
+ * `*out_json` the package info. With "warmUp": true it returns at once and a
+ * library thread builds what a first drive needs (about 0.3 s on a regional
+ * package); a request that comes earlier waits only for what is left. With
+ * {"trusted": token}, the "trustToken" of a wayfarer_verify of the same file,
+ * the open skips the checks the verify ran and reads only the header, the
+ * section table and the cell directory; a token that no longer matches the
+ * file (changed since, or verified by another library version) opens with
+ * every check. The info's "validation" says which ran: "full" or "trusted".
+ * "memoryBudgetBytes" bounds the dirty memory the package keeps between
+ * requests (pooled search pages, derived cost columns, own metrics, walked
+ * pockets; least recently used dropped first); absent, the memory profile's
+ * default: unbounded on desktop, 64 MiB on mobile. A request that needs more
+ * still runs. */
 int32_t wayfarer_open(const char *path,
                               const char *options_json,
                               WayfarerPackage **package,
@@ -158,8 +163,11 @@ void wayfarer_close(WayfarerPackage *package);
 /* The package's info: format and costing versions, counts, "datasetHash"
  * (what overlay sets and results bind to: the identity hash in format 3,
  * the root checksum in format 2), "contentHash" (the root checksum),
- * "validation" (the checks the open ran: "full" or "trusted"), quality,
- * and "sarCapability" (the SAR relaxations "available" and
+ * "validation" (the checks the open ran: "full" or "trusted"), "memory"
+ * (the dirty memory it holds now, by part: "totalBytes", "budgetedBytes",
+ * "budgetBytes", "searchStateBytes", "derivedColumnBytes", "ownMetricBytes",
+ * "potentialBytes", "pocketBytes"), quality, and "sarCapability" (the SAR
+ * relaxations "available" and
  * "unavailable" on it, and on a package with SAR data the least
  * "legalAccessMinFactor", "wrongWayMinFactor" and
  * "vehicleOnPathsMinFactor" a request may set). */

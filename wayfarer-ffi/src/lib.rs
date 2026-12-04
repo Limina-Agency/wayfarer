@@ -142,6 +142,10 @@ struct OpenOptions {
     memory_profile: RoutePackageMemoryProfile,
     /// Start the background warm-up ([`RoutingPackage::warm_up_in_background`]).
     warm_up: bool,
+    /// The dirty memory kept between requests at most
+    /// ([`RoutingPackage::set_memory_budget`]); absent or null: the memory
+    /// profile's default (unbounded on desktop, 64 MiB on mobile).
+    memory_budget_bytes: Option<u64>,
     /// `"full"` (the default) or `{"trusted": "<token>"}`, a `trustToken`
     /// from `wayfarer_verify` of the same file ([`PackageValidation`]).
     validation: OpenValidation,
@@ -380,6 +384,7 @@ fn package_info(package: &RoutingPackage) -> Value {
         "edgeCount": counts.edge_count,
         "memoryProfile": package.memory_profile(),
         "validation": package.validation(),
+        "memory": package.memory_stats(),
         "quality": {
             "status": metadata.quality.status,
             "reasons": metadata.quality.reasons,
@@ -419,8 +424,9 @@ pub extern "C" fn wayfarer_versions() -> *mut c_char {
 
 /// Opens the routing package at `path` (UTF-8). `options_json` is null or
 /// `{"memoryProfile": "desktop" | "mobile", "warmUp": bool, "validation":
-/// "full" | {"trusted": "<token>"}}`. On success `*package` is the new
-/// handle and `*out_json` (if `out_json` is not null) the package info.
+/// "full" | {"trusted": "<token>"}, "memoryBudgetBytes": number}`. On success
+/// `*package` is the new handle and `*out_json` (if `out_json` is not null)
+/// the package info.
 ///
 /// `"validation": {"trusted": token}` with the `trustToken` of a
 /// `wayfarer_verify` of the same file skips the checks the verify ran: the
@@ -502,6 +508,9 @@ unsafe fn open_package(
     let opened =
         RoutingPackage::open_with(path, options.memory_profile, &options.validation.into())
             .map_err(Failure::package)?;
+    if let Some(budget) = options.memory_budget_bytes {
+        opened.set_memory_budget(Some(usize::try_from(budget).unwrap_or(usize::MAX)));
+    }
     let info = package_info(&opened);
     let opened = Arc::new(opened);
     if options.warm_up {

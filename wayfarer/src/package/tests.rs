@@ -1426,6 +1426,67 @@ fn destination_only_pockets_match_the_reference() {
     }
 }
 
+/// Pockets found by walks are the components a union-find over every
+/// destination-only edge gives, each named by its least edge.
+#[test]
+fn walked_pockets_are_the_destination_only_components() {
+    use wayfarer_costing::EdgeCostFlags;
+    let dir = tempdir().unwrap();
+    let reader = persist(&grid_with_private_block(), &dir.path().join("grid.mrt"));
+    let package = reader.package.clone();
+    let view = package.view();
+    let mut walked_any = false;
+    for profile in ALL_TEST_PROFILES {
+        let bit = view.profile_bit(profile);
+        let holds = |edge: u32| {
+            let tuple = view.cost_tuple(view.edge_shared_info[edge as usize] as usize);
+            view.edge_access.profiles(edge as usize) & bit != 0
+                && EdgeCostFlags(view.si_cost_flags[tuple]).has(EdgeCostFlags::DESTINATION_ONLY)
+        };
+        let mut parent = (0..view.node_count as u32).collect::<Vec<_>>();
+        fn find(parent: &mut [u32], mut node: u32) -> u32 {
+            while parent[node as usize] != node {
+                node = parent[node as usize];
+            }
+            node
+        }
+        let held = (0..view.edge_count as u32)
+            .filter(|edge| holds(*edge))
+            .collect::<Vec<_>>();
+        for edge in &held {
+            let a = find(&mut parent, view.edge_source(*edge as usize));
+            let b = find(&mut parent, view.edge_target[*edge as usize]);
+            parent[a.max(b) as usize] = a.min(b);
+        }
+        let mut components = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+        for edge in &held {
+            let root = find(&mut parent, view.edge_source(*edge as usize));
+            components.entry(root).or_default().push(*edge);
+        }
+        let pockets = package.destination_pockets(profile);
+        assert!(!pockets.is_empty(), "{profile:?}");
+        for edge in 0..view.edge_count as u32 {
+            assert_eq!(
+                pockets.pocket_of(&view, edge).is_some(),
+                holds(edge),
+                "{profile:?} {edge}"
+            );
+        }
+        for members in components.values() {
+            for edge in members {
+                assert_eq!(
+                    pockets.pocket_of(&view, *edge),
+                    Some(members[0]),
+                    "{profile:?}"
+                );
+            }
+            assert_eq!(&*pockets.pocket_edges(members[0]), members.as_slice());
+            walked_any = true;
+        }
+    }
+    assert!(walked_any);
+}
+
 /// The grid with its 2x2 north-west corner ringed by destination-only ways:
 /// a drive between the corner and the rest needs the relaxed pass.
 fn grid_with_private_ring() -> RoadGraph {
@@ -2226,6 +2287,216 @@ fn derived_default_columns_equal_stored_columns() {
         // Same costs, same factor.
         assert_eq!(stored.heuristic_cost_per_m, derived.heuristic_cost_per_m);
     }
+}
+
+/// A column under penalty options (the avoid options, `prefer_paved`,
+/// `prefer_known_route_refs`, `allow_ford`) is not scanned: it is costed a
+/// page at a time as it is read, to the same bits as costing every edge,
+/// and its potential and straight-line factors from the costing algebra
+/// bound every edge it can use, no tighter than a scan's.
+#[test]
+fn penalty_option_columns_are_paged_and_read_as_costed_ones() {
+    let dir = tempdir().unwrap();
+    let reader = persist(&costing_grid_graph(), &dir.path().join("costing.mrt"));
+    let graph = reader.package.clone();
+    let view = graph.view();
+    let defaults = crate::RouteCostingOptions::default();
+    let option_sets = [
+        crate::RouteCostingOptions {
+            avoid_motorways: 1.0,
+            ..defaults
+        },
+        crate::RouteCostingOptions {
+            avoid_tolls: 0.5,
+            avoid_ferries: 1.0,
+            avoid_gates: 0.3,
+            avoid_tracks: 0.7,
+            avoid_paths: 0.2,
+            ..defaults
+        },
+        crate::RouteCostingOptions {
+            prefer_paved: 1.0,
+            avoid_access_restricted: 1.0,
+            ..defaults
+        },
+        crate::RouteCostingOptions {
+            prefer_known_route_refs: 0.2,
+            allow_ford: false,
+            avoid_destination_only: 0.6,
+            ..defaults
+        },
+        // 0.75: below the stored column's useful bound, so its own metric's
+        // potentials bound it, after a scan.
+        crate::RouteCostingOptions {
+            prefer_known_route_refs: 1.0,
+            ..defaults
+        },
+        // A speed option: no algebra, scanned.
+        crate::RouteCostingOptions {
+            top_speed_kph: Some(40.0),
+            ..defaults
+        },
+    ];
+    let mut paged = 0;
+    let mut seen = std::collections::HashSet::new();
+    for profile in ALL_TEST_PROFILES {
+        for (index, costing) in option_sets.iter().enumerate() {
+            for allow_destination_only in [true, false] {
+                let context = format!("{profile:?} options {index} {allow_destination_only}");
+                let columns::ColumnHandle::Derived(derived) =
+                    graph.request_column(profile, costing, allow_destination_only)
+                else {
+                    panic!("{context}: not derived");
+                };
+                let expect_paged = columns::least_cost_ratio(&costing.normalized())
+                    .is_some_and(|ratio| ratio >= 0.9)
+                    && graph.file().column_for(profile).is_some()
+                    && graph.file().column_for(profile)
+                        == graph.file().column_for(columns::bound_profile(profile));
+                assert_eq!(derived.is_paged(), expect_paged, "{context}");
+                let fresh = seen.insert((
+                    format!("{:?}", columns::canonical(profile)),
+                    index,
+                    allow_destination_only,
+                ));
+                if expect_paged && fresh {
+                    // The page table alone: no page of 8 KiB yet.
+                    assert!(derived.value_bytes() < 8 << 10, "{context}: costed before read");
+                }
+                let scanned = columns::derive_column(
+                    &view,
+                    columns::ColumnKey {
+                        profile: columns::canonical(profile),
+                        costing: costing.normalized(),
+                        allow_destination_only,
+                        sar: None,
+                    },
+                    graph.file().column_for(columns::bound_profile(profile)),
+                );
+                let handle = columns::ColumnHandle::Derived(derived.clone());
+                let scanned = columns::ColumnHandle::Derived(Arc::new(scanned));
+                let (column, scanned) = (handle.column(&view), scanned.column(&view));
+                for edge in 0..view.edge_count as u32 {
+                    assert_eq!(
+                        column.cost(edge).to_bits(),
+                        scanned.cost(edge).to_bits(),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        column.duration(edge).to_bits(),
+                        scanned.duration(edge).to_bits(),
+                        "{context}"
+                    );
+                }
+                if !expect_paged {
+                    continue;
+                }
+                paged += 1;
+                let Some((columns::PotentialBase::Stored(stored), factor)) = column.potential
+                else {
+                    panic!("{context}: no stored bound");
+                };
+                let Some((_, scanned_factor)) = scanned.potential else {
+                    panic!("{context}: the scan found no bound");
+                };
+                assert!(
+                    factor <= scanned_factor * (1.0 + 1e-6),
+                    "{context}: {factor} > {scanned_factor}"
+                );
+                for edge in 0..view.edge_count {
+                    let cost = column.cost(edge as u32);
+                    if cost.is_finite() {
+                        let base = view.edge_cost[stored * view.edge_count + edge];
+                        assert!(base.is_finite(), "{context}: opens edge {edge}");
+                        assert!(
+                            f64::from(cost) >= factor * f64::from(base),
+                            "{context}: edge {edge}"
+                        );
+                    }
+                }
+                assert!(
+                    column.heuristic_cost_per_m <= scanned.heuristic_cost_per_m,
+                    "{context}"
+                );
+                assert!(
+                    handle.piece_kinds(&view).is_some()
+                        == view.piece_kinds.column(stored).is_some()
+                );
+            }
+        }
+    }
+    assert!(paged > 10, "{paged}");
+}
+
+/// The memory budget bounds what a package keeps between requests: over
+/// it, a search's end drops pooled search pages, derived columns, own
+/// metrics and walked pockets; requests still route, to the same results.
+#[test]
+fn the_memory_budget_bounds_what_is_kept() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("grid.mrt");
+    persist(&grid_with_private_block(), &path);
+    let open = || {
+        Arc::new(
+            RoutingPackage::open_with_profile(&path, RoutePackageMemoryProfile::Mobile).unwrap(),
+        )
+    };
+    let package = open();
+    assert_eq!(package.memory_budget(), Some(64 << 20));
+    let engine = RoutingEngine::from_package(package.clone());
+    let avoid = |request: &mut LegRequest| request.options.costing.avoid_tolls = 1.0;
+    let routes = |engine: &RoutingEngine| {
+        let mut costs = Vec::new();
+        for origin in grid_points() {
+            for destination in grid_points() {
+                for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+                    costs.push(route(engine, origin, destination, profile, avoid).map(|r| r.cost));
+                    costs.push(route(engine, origin, destination, profile, |_| {}).map(|r| r.cost));
+                }
+            }
+        }
+        costs
+    };
+    let expected = routes(&engine);
+    let kept = package.memory_stats();
+    assert!(kept.derived_column_bytes > 0, "{kept:?}");
+    assert!(kept.search_state_bytes > 0, "{kept:?}");
+    assert_eq!(
+        kept.total_bytes,
+        kept.budgeted_bytes + kept.potential_bytes,
+        "{kept:?}"
+    );
+    assert_eq!(
+        kept.budgeted_bytes,
+        kept.search_state_bytes
+            + kept.derived_column_bytes
+            + kept.own_metric_bytes
+            + kept.pocket_bytes
+    );
+    // Nothing kept: dropped at once, and again at the end of each search.
+    package.set_memory_budget(Some(0));
+    assert_eq!(
+        package.memory_stats().budgeted_bytes,
+        0,
+        "{:?}",
+        package.memory_stats()
+    );
+    assert_eq!(routes(&engine), expected);
+    let after = package.memory_stats();
+    assert_eq!(after.budgeted_bytes, 0, "{after:?}");
+    assert_eq!(after.budget_bytes, Some(0));
+    // Unbounded keeps them again.
+    package.set_memory_budget(None);
+    assert_eq!(routes(&engine), expected);
+    assert!(package.memory_stats().derived_column_bytes > 0);
+    // A fresh package with a budget routes the same.
+    let fresh = open();
+    fresh.set_memory_budget(Some(1 << 10));
+    assert_eq!(
+        routes(&RoutingEngine::from_package(fresh.clone())),
+        expected
+    );
+    assert!(fresh.memory_stats().budgeted_bytes <= 1 << 10);
 }
 
 /// A strict column (destination-only edges unusable) under default options

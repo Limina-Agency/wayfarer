@@ -196,6 +196,41 @@ fn a_warmed_up_open_routes_as_a_plain_one() {
     unsafe { wayfarer_close(package) };
 }
 
+/// The memory budget comes from the memory profile unless the open sets
+/// it, and the info reports it with what the package holds.
+#[test]
+fn the_open_sets_the_memory_budget() {
+    let path = fixture();
+    for (options, budget) in [
+        ("{}", Value::Null),
+        (r#"{"memoryProfile": "mobile"}"#, Value::from(64u64 << 20)),
+        (
+            r#"{"memoryProfile": "mobile", "memoryBudgetBytes": 0}"#,
+            Value::from(0),
+        ),
+        (r#"{"memoryBudgetBytes": 1048576}"#, Value::from(1u64 << 20)),
+    ] {
+        let options_c = CString::new(options).unwrap();
+        let mut package = ptr::null_mut();
+        let mut out = ptr::null_mut();
+        let status =
+            unsafe { wayfarer_open(path.as_ptr(), options_c.as_ptr(), &mut package, &mut out) };
+        let info = take(out);
+        assert_eq!(status, WAYFARER_OK, "{info}");
+        assert_eq!(info["memory"]["budgetBytes"], budget, "{options}");
+        let (status, route) = call(wayfarer_route, package, ROUTE);
+        assert_eq!(status, WAYFARER_OK, "{route}");
+        let mut out = ptr::null_mut();
+        assert_eq!(unsafe { wayfarer_info(package, &mut out) }, WAYFARER_OK);
+        let info = take(out);
+        assert!(info["memory"]["totalBytes"].is_u64(), "{info}");
+        if budget == 0 {
+            assert_eq!(info["memory"]["budgetedBytes"], 0, "{info}");
+        }
+        unsafe { wayfarer_close(package) };
+    }
+}
+
 #[test]
 fn verify_hashes_every_section() {
     let path = fixture();
