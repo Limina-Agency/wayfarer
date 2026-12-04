@@ -1179,7 +1179,6 @@ impl<'q> Run<'_, '_, 'q> {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         edge: u32,
@@ -2077,7 +2076,6 @@ impl<'q> Run<'_, '_, 'q> {
     ///
     /// Both sides stop at the same transitions, so they meet where the
     /// per-edge search would. Labels inside are neither queued nor bounded.
-    #[allow(clippy::too_many_arguments)]
     fn walk_forward(
         &mut self,
         pred: u32,
@@ -2186,7 +2184,6 @@ impl<'q> Run<'_, '_, 'q> {
     /// [`Self::walk_forward`] for the backward search: relaxes `first`
     /// (whose source is of `kind`) before backward label `next_label`,
     /// `cost` from entering `first`, in backward restriction `state`.
-    #[allow(clippy::too_many_arguments)]
     fn walk_backward(
         &mut self,
         next_label: u32,

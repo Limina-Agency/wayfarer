@@ -783,7 +783,6 @@ impl Expansion<'_, '_> {
 
     /// Labels `edge` in restriction `state` if `cost` improves on its
     /// current label there, queued at `priority`; returns whether it did.
-    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         edge: u32,
@@ -801,7 +800,6 @@ impl Expansion<'_, '_> {
 
     /// [`Self::push`], dominated by duration instead of cost when
     /// `by_duration` (fastest-time isochrones).
-    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn push_by(
         &mut self,
@@ -978,7 +976,6 @@ pub(super) fn direct_same_edge(
 /// so the cell agrees with the route between the same two points.
 /// `heuristic_cost_per_m` must already be scaled for the query's overrides
 /// (see [`override_bounds`]).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn matrix_cell(
     graph: SearchGraph<'_>,
     state: &mut SearchState,
@@ -1119,7 +1116,6 @@ pub(crate) fn matrix_row(
 }
 
 /// [`matrix_row`] with the CCH potential scratch taken out of `state`.
-#[allow(clippy::too_many_arguments)]
 fn matrix_row_with(
     graph: SearchGraph<'_>,
     state: &mut SearchState,

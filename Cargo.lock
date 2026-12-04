@@ -1178,7 +1178,6 @@ version = "0.7.0"
 dependencies = [
  "memmap2",
  "osm-pbf-ingest",
- "petgraph",
  "rayon",
  "rustc-hash",
  "schemars",

@@ -37,6 +37,10 @@ cargo fmt --all --check
 
 step "clippy"
 cargo clippy --workspace --all-targets -- -D warnings
+# The feature-gated code too (`reference`, `terrain`, `experimental-regions`,
+# `debug-env`, the harnesses' `benchmark-profiling`, ...): default builds never
+# compile it.
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy -p wayfarer-ffi --features compiler --all-targets -- -D warnings
 cargo clippy -p wayfarer-ffi --features sar --all-targets -- -D warnings
 
