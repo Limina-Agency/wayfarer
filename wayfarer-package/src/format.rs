@@ -1,8 +1,10 @@
 //! The routing package format: header, section table, sections, the
 //! section view queries read, the shape codec and the writer.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -380,11 +382,16 @@ pub enum Section {
     /// the entry's `param` sets, in column order; per column the weights
     /// lower → higher rank of every arc, then higher → lower (f32).
     CchMetric,
+    /// Format 3 (id 321), optional: the package's cells at two levels
+    /// ([`crate::cell_directory`]), one 64-byte
+    /// [`crate::cell_directory::CellEntry`] each. Derived data: neither
+    /// REQUIRED nor IDENTITY. Needs nodes numbered by rank.
+    CellDirectory,
 }
 
 /// Every section this build knows, of any format; the internal index of
 /// [`Section`] (not its format-3 id, see [`Section::id`]).
-pub const SECTION_COUNT: usize = Section::CchMetric as usize + 1;
+pub const SECTION_COUNT: usize = Section::CellDirectory as usize + 1;
 /// The sections a format-2 table lists, in slot order: `Metadata` to
 /// `CchRank`.
 pub const FORMAT2_SECTION_COUNT: usize = Section::CchRank as usize + 1;
@@ -505,6 +512,7 @@ pub const SECTIONS: [Section; SECTION_COUNT] = [
     Section::CchFirstUp,
     Section::CchUpHead,
     Section::CchMetric,
+    Section::CellDirectory,
 ];
 
 /// Whether a section is in format-3 packages.
@@ -553,6 +561,7 @@ impl Section {
             Self::CchFirstUp => 322,
             Self::CchUpHead => 323,
             Self::CchMetric => 324,
+            Self::CellDirectory => 321,
             other => other as u32,
         }
     }
@@ -580,6 +589,7 @@ impl Section {
             322 => Some(Self::CchFirstUp),
             323 => Some(Self::CchUpHead),
             324 => Some(Self::CchMetric),
+            321 => Some(Self::CellDirectory),
             id if (id as usize) < FORMAT2_SECTION_COUNT => Self::from_index(id as usize),
             _ => None,
         }
@@ -631,7 +641,9 @@ impl Section {
             | Self::GridCellStart
             | Self::SharedInfoCostTuple => Presence::Retired,
             Self::NodeLatE7 | Self::NodeLngE7 | Self::CchCellTree => Presence::Conditional,
-            Self::CchFirstUp | Self::CchUpHead | Self::CchMetric => Presence::Optional,
+            Self::CchFirstUp | Self::CchUpHead | Self::CchMetric | Self::CellDirectory => {
+                Presence::Optional
+            }
             _ => Presence::Mandatory,
         }
     }
@@ -655,7 +667,11 @@ impl Section {
     pub fn format_3_flags(self) -> u32 {
         match self {
             Self::Metadata => SECTION_REQUIRED,
-            Self::CchCellTree | Self::CchFirstUp | Self::CchUpHead | Self::CchMetric => 0,
+            Self::CchCellTree
+            | Self::CchFirstUp
+            | Self::CchUpHead
+            | Self::CchMetric
+            | Self::CellDirectory => 0,
             _ => SECTION_REQUIRED | SECTION_IDENTITY,
         }
     }
@@ -826,6 +842,7 @@ pub const SECTION_ELEMENT_BYTES: [usize; SECTION_COUNT] = [
     8, // CchFirstUp (format 3, optional)
     4, // CchUpHead (format 3, optional)
     4, // CchMetric: f32 weights (format 3, optional)
+    crate::cell_directory::CELL_ENTRY_BYTES, // CellDirectory: one CellEntry per cell (format 3, optional)
 ];
 
 pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
@@ -943,6 +960,7 @@ pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
     "CchFirstUp",
     "CchUpHead",
     "CchMetric",
+    "CellDirectory",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1396,6 +1414,8 @@ pub struct PackageFile {
     /// The nodes with an OSM id, sorted by it (then by node), built on first
     /// use (see [`Sections::nodes_with_osm_id`]).
     pub(crate) osm_node_lookup: OnceLock<Vec<u32>>,
+    /// Which checks the open ran.
+    pub(crate) validation: ValidationMode,
 }
 
 impl std::fmt::Debug for PackageFile {
@@ -2062,6 +2082,68 @@ pub struct RoutingPackageVerification {
     pub byte_len: u64,
     /// In file order.
     pub sections: Vec<RoutingPackageSection>,
+    /// The token that lets [`PackageFile::open_with`] skip the checks this
+    /// verify ran, until the file changes ([`PackageValidation::Trusted`]).
+    /// `None` when the file changed during the verify or its modification
+    /// time can't be read.
+    pub trust_token: Option<String>,
+}
+
+/// The checks an open runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PackageValidation {
+    /// Every check of [`PackageFile::open`].
+    #[default]
+    Full,
+    /// A [`RoutingPackageVerification::trust_token`] of the file: when it
+    /// matches the file (its root checksum, length and modification time)
+    /// and this build's version, the open checks the header, the section
+    /// table, the cell tree, the cell directory and the cells of the
+    /// coarsest level's top runs, and nothing else; `verify` checked the
+    /// rest. Any other token opens with every check.
+    Trusted(String),
+}
+
+/// The checks an open ran ([`PackageFile::validation`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ValidationMode {
+    /// Every check of [`PackageFile::open`].
+    #[default]
+    Full,
+    /// The checks of [`PackageValidation::Trusted`], on a token that matched.
+    Trusted,
+}
+
+/// What a trust token binds: the root checksum (`content_hash`), the file's
+/// length and modification time (`stamp`), and the version of the build
+/// whose checks passed. `None` without a modification time.
+fn trust_token(content_hash: &str, stamp: &std::fs::Metadata) -> Option<String> {
+    let modified = stamp
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!(
+        "wft1:{content_hash}:{}:{modified}:{}",
+        stamp.len(),
+        env!("CARGO_PKG_VERSION")
+    ))
+}
+
+/// Maps the package file at `path`, with its metadata as the open handle
+/// sees it.
+fn map_package(path: &Path) -> Result<(Mmap, std::fs::Metadata), RoutingPackageError> {
+    let file = File::open(path)?;
+    let stamp = file.metadata()?;
+    // SAFETY: packages are written atomically (temp file + rename, see
+    // `move_into_place`) and never modified in place; the mapping is
+    // validated before any use. `File::open` shares delete access on
+    // Windows, which lets a newer package be moved into place while this
+    // one stays mapped.
+    let map = unsafe { Mmap::map(&file)? };
+    Ok((map, stamp))
 }
 
 impl PackageFile {
@@ -2076,18 +2158,83 @@ impl PackageFile {
     /// are not hashed (see [`Self::verify`]). An older package format is
     /// `Outdated`.
     pub fn open(path: &Path) -> Result<Self, RoutingPackageError> {
-        let file = File::open(path)?;
-        // SAFETY: packages are written atomically (temp file + rename, see
-        // `move_into_place`) and never modified in place; the mapping is
-        // validated before any use. `File::open` shares delete access on
-        // Windows, which lets a newer package be moved into place while this
-        // one stays mapped.
-        let map = unsafe { Mmap::map(&file)? };
-        Self::from_storage(Storage::Mapped(map))
+        Self::from_storage(Storage::Mapped(map_package(path)?.0), true)
+    }
+
+    /// Opens a package with the checks `validation` names. A trust token
+    /// that doesn't match the file (it changed since the verify, or another
+    /// build verified it) opens with every check, as [`Self::open`];
+    /// [`Self::validation`] says which ran. On a token that matches, the
+    /// open reads the header, the section table, the cell tree and
+    /// directory and the top cells: O(cells), not O(file).
+    pub fn open_with(
+        path: &Path,
+        validation: &PackageValidation,
+    ) -> Result<Self, RoutingPackageError> {
+        let PackageValidation::Trusted(token) = validation else {
+            return Self::open(path);
+        };
+        let (map, stamp) = map_package(path)?;
+        let mut graph = Self::from_storage(Storage::Mapped(map), false)?;
+        if trust_token(&graph.content_hash, &stamp).as_deref() == Some(token.as_str())
+            && graph.check_trusted().is_ok()
+        {
+            graph.validation = ValidationMode::Trusted;
+            return Ok(graph);
+        }
+        graph.validate()?;
+        graph.validate_request_sections()?;
+        Ok(graph)
+    }
+
+    /// The checks the open ran.
+    pub fn validation(&self) -> ValidationMode {
+        self.validation
+    }
+
+    /// What a trusted open checks besides the header and table, which
+    /// parsing them checks: the cell tree, the cell directory's structure
+    /// and the cells of the coarsest level's top runs (the separators no
+    /// cell holds, which a route's search reaches first).
+    fn check_trusted(&self) -> Result<(), RoutingPackageError> {
+        if self.layout.nodes_by_rank
+            && !crate::cch_order::is_cell_tree(&self.cell_tree(), self.counts.node_count)
+        {
+            return Err(RoutingPackageError::Invalid(
+                "the cell tree is invalid".into(),
+            ));
+        }
+        self.check_cell_directory()?;
+        let Some(directory) = self.cell_directory() else {
+            return Ok(());
+        };
+        let Some(top) = directory.level_count().checked_sub(1) else {
+            return Ok(());
+        };
+        for (index, entry) in directory.level(top).iter().enumerate() {
+            if !entry.is_cell() {
+                self.check_cell(&directory, top, index)?;
+            }
+        }
+        Ok(())
     }
 
     /// Opens a package held in memory.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, RoutingPackageError> {
+        Self::from_storage(Self::owned(bytes), true)
+    }
+
+    /// A package held in memory with its header and table parsed but none
+    /// of `open`'s checks of the sections run, for tests of the range
+    /// checks ([`Self::check_cell`]) and fuzzing. Nothing may route on it:
+    /// the searches index by the sections unchecked.
+    #[doc(hidden)]
+    pub fn from_bytes_unvalidated(bytes: &[u8]) -> Result<Self, RoutingPackageError> {
+        Self::from_storage(Self::owned(bytes), false)
+    }
+
+    /// 8-byte aligned storage holding a copy of `bytes`.
+    fn owned(bytes: &[u8]) -> Storage {
         let mut words = vec![0u64; bytes.len().div_ceil(8)];
         // SAFETY: `words` holds at least `bytes.len()` bytes.
         unsafe {
@@ -2097,7 +2244,7 @@ impl PackageFile {
                 bytes.len(),
             );
         }
-        Self::from_storage(Storage::Owned(words, bytes.len()))
+        Storage::Owned(words, bytes.len())
     }
 
     /// Checks a package file end to end: the header, the root checksum, every
@@ -2107,7 +2254,8 @@ impl PackageFile {
     pub fn verify(path: &Path) -> Result<RoutingPackageVerification, RoutingPackageError> {
         use std::io::{Seek, SeekFrom};
         let mut file = File::open(path)?;
-        let byte_len = file.metadata()?.len();
+        let stamp = file.metadata()?;
+        let byte_len = stamp.len();
         let file_len = usize::try_from(byte_len)
             .map_err(|_| RoutingPackageError::Invalid("file exceeds the address space".into()))?;
         let mut prefix = vec![0u8; HEADER_FIXED_BYTES.min(file_len)];
@@ -2175,11 +2323,19 @@ impl PackageFile {
         // Structure (bounds, monotone offsets, index ranges) on the hashed bytes.
         let graph = Self::open(path)?;
         graph.check_stored_potentials_exact()?;
+        graph.check_cell_directory_exact()?;
+        // The file `open` mapped is the one hashed if the path still names a
+        // file of the same length and modification time.
+        let unchanged = std::fs::metadata(path).is_ok_and(|now| {
+            now.len() == stamp.len() && now.modified().ok() == stamp.modified().ok()
+        });
+        let trust_token = trust_token(&graph.content_hash, &stamp).filter(|_| unchanged);
         Ok(RoutingPackageVerification {
             dataset_hash: graph.dataset_hash,
             content_hash: graph.content_hash,
             byte_len,
             sections,
+            trust_token,
         })
     }
 
@@ -2253,7 +2409,7 @@ impl PackageFile {
         }
     }
 
-    fn from_storage(storage: Storage) -> Result<Self, RoutingPackageError> {
+    fn from_storage(storage: Storage, validate: bool) -> Result<Self, RoutingPackageError> {
         let bytes = storage.bytes();
         if !(bytes.as_ptr() as usize).is_multiple_of(8) {
             return Err(RoutingPackageError::Invalid(
@@ -2361,13 +2517,16 @@ impl PackageFile {
             edge_id_lookup: OnceLock::new(),
             region,
             osm_node_lookup: OnceLock::new(),
+            validation: ValidationMode::Full,
         };
-        graph.validate()?;
-        graph.validate_request_sections()?;
-        if graph.params.time_zone.is_some() && graph.time_zone().is_none() {
-            return Err(RoutingPackageError::Invalid(
-                "the package's time zone is not a POSIX TZ rule".into(),
-            ));
+        if validate {
+            graph.validate()?;
+            graph.validate_request_sections()?;
+            if graph.params.time_zone.is_some() && graph.time_zone().is_none() {
+                return Err(RoutingPackageError::Invalid(
+                    "the package's time zone is not a POSIX TZ rule".into(),
+                ));
+            }
         }
         Ok(graph)
     }
@@ -2535,11 +2694,7 @@ impl PackageFile {
         } else {
             MAX_COST_TUPLES
         };
-        let rows_ok = match self.cost_tuples() {
-            CostTuples::Narrow(rows) => all_of(rows, |row| usize::from(*row) < tuples),
-            CostTuples::Wide(rows) => all_of(rows, |row| (*row as usize) < tuples),
-        };
-        if tuples > max_tuples || (c.shared_info_count > 0 && tuples == 0) || !rows_ok {
+        if tuples > max_tuples || (c.shared_info_count > 0 && tuples == 0) {
             return invalid("costing tuples are invalid");
         }
         let wide_shared = self.slice::<u32>(Section::SharedInfoWayWideShared);
@@ -2553,11 +2708,6 @@ impl PackageFile {
         }
         if !self.metadata.sar.is_valid() {
             return invalid("sar minimum factors are invalid");
-        }
-        if !all_of(self.slice::<u8>(Section::SharedInfoLegalReason), |reason| {
-            crate::sar::LegalReason(*reason).is_valid()
-        }) {
-            return invalid("legal reasons are invalid");
         }
         let barrier_nodes = self.slice::<u32>(Section::BarrierNode);
         let barrier_classes = self.slice::<u8>(Section::BarrierClass);
@@ -2578,26 +2728,9 @@ impl PackageFile {
         {
             return invalid("barrier nodes are invalid");
         }
-        if self
-            .slice::<u16>(Section::NodeSourceIdHigh)
-            .iter()
-            .zip(self.slice::<u32>(Section::NodeSourceIdLow))
-            .any(|(high, low)| *high == NO_SOURCE_NODE_HIGH && *low != 0)
-        {
-            return invalid("node source ids are invalid");
-        }
-        if !all_of(self.slice::<u8>(Section::EdgeJunction), |byte| {
-            byte & !(junction::CONTROL_MASK | junction::MINOR_APPROACH) == 0
-                && byte & junction::CONTROL_MASK <= TrafficControl::MAX_CODE
-        }) {
-            return invalid("edge junction section is malformed");
-        }
-        // Headings are whole degrees below 360 (costing folds their
-        // differences into 0..=180 and would overflow past it), or none.
-        let heading_ok = |heading: &u16| *heading < 360 || *heading == NO_HEADING;
-        if !all_of(self.slice::<u16>(Section::EdgeHeadingStart), heading_ok)
-            || !all_of(self.slice::<u16>(Section::LoneHeadingEnd), heading_ok)
-        {
+        // Headings are whole degrees below 360, or none (see
+        // `check_ranges` for the out-edges').
+        if !all_of(self.slice::<u16>(Section::LoneHeadingEnd), heading_is_valid) {
             return invalid("edge headings out of range");
         }
         if c.node_count >= u32::MAX as usize || c.edge_count >= u32::MAX as usize {
@@ -2610,32 +2743,18 @@ impl PackageFile {
         {
             return invalid("profile column out of range");
         }
+        // The ends of the adjacency offsets (`check_ranges` checks that
+        // they ascend).
         let first_out = self.slice::<u32>(Section::NodeFirstOut);
         if first_out.first() != Some(&0)
             || first_out.last().map(|last| *last as usize) != Some(c.edge_count)
-            || !ascending(first_out)
         {
             return invalid("node adjacency offsets are not monotonic");
         }
         let n = c.node_count as u32;
         let e = c.edge_count as u32;
         let s = c.shared_info_count as u32;
-        if !all_of(self.slice::<u32>(Section::EdgeTarget), |v| *v < n)
-            || !all_of(self.slice::<u32>(Section::EdgeSharedInfo), |v| *v < s)
-        {
-            return invalid("edge reference out of range");
-        }
-        // The searches need non-negative arc costs: a negative or NaN one
-        // breaks the label order (a path's predecessors can then form a
-        // cycle). Infinity marks an edge a column can't use.
-        let non_negative = |section: Section| all_of(self.slice::<f32>(section), |v| *v >= 0.0);
-        let finite =
-            |section: Section| all_of(self.slice::<f32>(section), |v| v.is_finite() && *v >= 0.0);
-        if !non_negative(Section::EdgeCost)
-            || !non_negative(Section::EdgeDuration)
-            || !finite(Section::EdgeLength)
-            || !self.profiles.heuristic_costs().iter().all(|v| *v >= 0.0)
-        {
+        if !self.profiles.heuristic_costs().iter().all(|v| *v >= 0.0) {
             return invalid("edge costs, durations, lengths or bound factors are invalid");
         }
         // The lookup is built on first use: the ids must be distinct, and
@@ -2653,8 +2772,11 @@ impl PackageFile {
         if !distinct_below(self.slice::<u32>(Section::EdgeId), span_limit) {
             return invalid("edge ids are not distinct or span too many values");
         }
-        self.check_twins()?;
+        // Everything per node, edge and shared info, over the whole package.
+        let lone = self.check_ranges(0..c.node_count, 0..c.edge_count, 0..c.shared_info_count)?;
+        self.check_twins(lone)?;
         self.check_stored_potentials()?;
+        self.check_cell_directory()?;
         let pool_len = self.slice::<u32>(Section::SharedInfoRouteRefPool).len();
         let starts = self.slice::<u32>(Section::SharedInfoRouteRefStart);
         if starts.first().is_some_and(|first| *first != 0)
@@ -2696,11 +2818,6 @@ impl PackageFile {
                 .is_some_and(|last| *last as usize != prefix_pool.len())
         {
             return invalid("complex restrictions are invalid");
-        }
-        if !all_of(self.slice::<u8>(Section::EdgeRoadRank), |rank| {
-            road_type_from_rank(*rank).is_some()
-        }) {
-            return invalid("edge road rank out of range");
         }
         let conditional = self.slice::<u32>(Section::ConditionalEdges);
         if conditional.windows(2).any(|pair| pair[0] >= pair[1])
@@ -2826,9 +2943,15 @@ impl PackageFile {
                 lone_in_edge: view.lone_in_edge,
                 lone_in_present: view.lone_in_present,
             };
+            // The global part of `check_stored_arcs`, then its per-node
+            // part by range.
             if !self.layout.nodes_by_rank
                 || first_up.len() != self.counts.node_count + 1
-                || !crate::cch::check_stored_arcs(first_up, up_head)
+                || first_up[0] != 0
+                || first_up[self.counts.node_count] != up_head.len() as u64
+                || up_head.len() >= crate::cch::UP_BIT as usize
+                || self.counts.node_count >= crate::cch::NO_NODE as usize
+                || !self.check_arc_topology()
                 || !crate::cch::arcs_cover_edges(&graph, first_up, up_head)
             {
                 return invalid("topology");
@@ -2849,11 +2972,155 @@ impl PackageFile {
             || columns == 0
             || columns & !stored_columns != 0
             || expected != Some(metric.len())
-            || !all_of(metric, |weight| *weight >= 0.0)
+            || !self.check_arc_metric()
         {
             return invalid("metric");
         }
         Ok(())
+    }
+
+    /// [`Self::check_arc_range`]'s topology part over every node, by blocks
+    /// in parallel.
+    fn check_arc_topology(&self) -> bool {
+        use rayon::prelude::*;
+        let first_up = self.slice::<u64>(Section::CchFirstUp);
+        let up_head = self.slice::<u32>(Section::CchUpHead);
+        let n = self.counts.node_count;
+        ascending(first_up)
+            && (0..n.div_ceil(CHECK_NODES)).into_par_iter().all(|chunk| {
+                let start = chunk * CHECK_NODES;
+                crate::cch::check_arcs_range(first_up, up_head, start..(start + CHECK_NODES).min(n))
+            })
+    }
+
+    /// No stored weight is negative or NaN (whole-package form of
+    /// [`Self::check_arc_range`]'s metric part).
+    fn check_arc_metric(&self) -> bool {
+        all_of(self.slice::<f32>(Section::CchMetric), |weight| {
+            *weight >= 0.0
+        })
+    }
+
+    /// The cell directory's structure, when the package has one (see
+    /// [`Self::cell_directory`]).
+    fn check_cell_directory(&self) -> Result<(), RoutingPackageError> {
+        if !self.has_section(Section::CellDirectory) {
+            return Ok(());
+        }
+        if !self.layout.nodes_by_rank || self.cell_directory().is_none() {
+            return Err(RoutingPackageError::Invalid(
+                "the cell directory is invalid".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The cell directory ([`Section::CellDirectory`]), when the package
+    /// has a valid one: its entries tile the package level by level and fit
+    /// the cell tree and the adjacency
+    /// ([`crate::cell_directory::check_entries`]). `open` refuses a package
+    /// whose directory doesn't.
+    pub fn cell_directory(&self) -> Option<crate::cell_directory::CellDirectory> {
+        use crate::cell_directory::{CELL_ENTRY_BYTES, CellEntry};
+        if !self.has_section(Section::CellDirectory) {
+            return None;
+        }
+        let (offset, len) = self.sections[Section::CellDirectory as usize];
+        let entries = self.storage.bytes()[offset..offset + len]
+            .as_chunks::<CELL_ENTRY_BYTES>()
+            .0
+            .iter()
+            .map(CellEntry::from_bytes)
+            .collect::<Option<Vec<_>>>()?;
+        crate::cell_directory::check_entries(
+            entries,
+            self.cell_totals(),
+            &self.cell_tree(),
+            self.slice::<u32>(Section::NodeFirstOut),
+        )
+    }
+
+    /// Where a cell directory's levels end: the package's totals.
+    fn cell_totals(&self) -> crate::cell_directory::CellTotals {
+        crate::cell_directory::CellTotals {
+            node_count: self.counts.node_count as u64,
+            edge_count: self.counts.edge_count as u64,
+            shared_count: self.counts.shared_info_count as u64,
+            shape_len: self.sections[Section::ShapeBytes as usize].1 as u64,
+        }
+    }
+
+    /// Whether the cell directory is the one the package's sections give,
+    /// bit for bit ([`crate::cell_directory::build`] at the directory's own
+    /// levels' node bounds is not recoverable from the entries, so it is
+    /// rebuilt at [`crate::cell_directory::CELL_LEVEL_NODES`], the bounds a
+    /// compile writes). Derived data, outside the identity hash.
+    fn check_cell_directory_exact(&self) -> Result<(), RoutingPackageError> {
+        use crate::cell_directory::CELL_LEVEL_NODES;
+        if !self.has_section(Section::CellDirectory) {
+            return Ok(());
+        }
+        let invalid = || {
+            RoutingPackageError::Invalid(
+                "the cell directory is not the one the package's sections give".into(),
+            )
+        };
+        let built = self
+            .build_cell_directory(&CELL_LEVEL_NODES)?
+            .ok_or_else(invalid)?;
+        let (offset, len) = self.sections[Section::CellDirectory as usize];
+        if built.to_bytes() != self.storage.bytes()[offset..offset + len] {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// The cell directory of the package's sections at `levels` (node
+    /// bounds per level), as a compile writes it
+    /// ([`crate::cell_directory::build`]); `None` without the rank layout,
+    /// or when shared infos don't follow their first edge. `verify` compares
+    /// the stored one with this at [`crate::cell_directory::CELL_LEVEL_NODES`].
+    pub fn build_cell_directory(
+        &self,
+        levels: &[u32],
+    ) -> Result<Option<crate::cell_directory::CellDirectory>, RoutingPackageError> {
+        use crate::cell_directory::DirectoryInputs;
+        if !self.layout.nodes_by_rank || levels.is_empty() {
+            return Ok(None);
+        }
+        let invalid = || RoutingPackageError::Invalid("a shape start is out of bounds".to_string());
+        let tree = self.cell_tree();
+        let inputs = DirectoryInputs {
+            tree: &tree,
+            totals: self.cell_totals(),
+            first_out: self.slice::<u32>(Section::NodeFirstOut),
+            edge_shared_info: self.slice::<u32>(Section::EdgeSharedInfo),
+            first_up: self.slice::<u64>(Section::CchFirstUp),
+        };
+        let shape_start = self.slice::<u64>(Section::ShapeStart64);
+        let shape_bytes = self.slice::<u8>(Section::ShapeBytes);
+        let shape_of = |shared: u64| -> Result<u64, RoutingPackageError> {
+            let block = shared as usize / SHAPE_START_STRIDE;
+            let start = *shape_start.get(block).ok_or_else(invalid)?;
+            let mut at = start as usize;
+            for _ in 0..shared as usize % SHAPE_START_STRIDE {
+                at = skip_shape(shape_bytes, at).ok_or_else(invalid)?;
+            }
+            Ok(at as u64)
+        };
+        let bytes = self.storage.bytes();
+        crate::cell_directory::build(
+            &inputs,
+            levels,
+            shape_of,
+            |section| self.sections[section as usize].1,
+            |section, range| {
+                let (offset, _) = self.sections[section as usize];
+                Ok(Cow::Borrowed(
+                    &bytes[offset + range.start..offset + range.end],
+                ))
+            },
+        )
     }
 
     /// Whether the stored CCH sections are the ones the package's graph
@@ -2904,23 +3171,130 @@ impl PackageFile {
         Ok(())
     }
 
-    /// Twins pair edges
-    /// of one shared info between the same two nodes in opposite directions
-    /// (an involution without fixed points), and `LoneInEdge` lists exactly
-    /// the edges without a twin, by (target, edge), with their targets'
-    /// bits in `LoneInPresent`. Then the twins of a node's out-edges and its
-    /// lone in-edges are exactly the edges into it.
-    fn check_twins(&self) -> Result<(), RoutingPackageError> {
+    /// The checks of `open` that read one node's, edge's or shared info's
+    /// own entries (and, for twins, its twin's): over `nodes`, their
+    /// out-edges `edges` and the shared infos `shared` (`docs/design/
+    /// paged-package.md`, PG-2). `open` runs them over the whole package;
+    /// a cell's are its entry's ranges ([`Self::check_cell`]). They need
+    /// the global checks done (section lengths, the adjacency's ends), and
+    /// `edges` to be `nodes`' out-edges. Returns how many of `nodes`'
+    /// out-edges have no twin.
+    ///
+    /// Nodes: the adjacency offsets ascend and stay within the edges; a
+    /// node without an OSM id has no low bits. Edges: targets and shared
+    /// infos in range, junction codes, headings, road ranks, costs and
+    /// durations not negative or NaN, lengths finite; a twin is an edge of
+    /// the same shared info back to the node, whose twin is the edge.
+    /// Shared infos: legal reasons and costing tuples.
+    pub fn check_ranges(
+        &self,
+        nodes: Range<usize>,
+        edges: Range<usize>,
+        shared: Range<usize>,
+    ) -> Result<usize, RoutingPackageError> {
         use rayon::prelude::*;
+        let invalid = |message: &str| Err(RoutingPackageError::Invalid(message.to_string()));
         let c = self.counts;
-        let invalid = || RoutingPackageError::Invalid("edge twins are invalid".into());
+        if nodes.start > nodes.end
+            || nodes.end > c.node_count
+            || edges.start > edges.end
+            || edges.end > c.edge_count
+            || shared.start > shared.end
+            || shared.end > c.shared_info_count
+        {
+            return invalid("a checked range is out of bounds");
+        }
+        let first_out = &self.slice::<u32>(Section::NodeFirstOut)[nodes.start..=nodes.end];
+        if !ascending(first_out)
+            || first_out
+                .last()
+                .is_some_and(|last| *last as usize > c.edge_count)
+        {
+            return invalid("node adjacency offsets are not monotonic");
+        }
+        let high = self.slice::<u16>(Section::NodeSourceIdHigh);
+        let low = self.slice::<u32>(Section::NodeSourceIdLow);
+        if !high.is_empty()
+            && high[nodes.clone()]
+                .iter()
+                .zip(&low[nodes.clone()])
+                .any(|(high, low)| *high == NO_SOURCE_NODE_HIGH && *low != 0)
+        {
+            return invalid("node source ids are invalid");
+        }
+        let (n, s) = (c.node_count as u32, c.shared_info_count as u32);
+        if !all_of(
+            &self.slice::<u32>(Section::EdgeTarget)[edges.clone()],
+            |v| *v < n,
+        ) || !all_of(
+            &self.slice::<u32>(Section::EdgeSharedInfo)[edges.clone()],
+            |v| *v < s,
+        ) {
+            return invalid("edge reference out of range");
+        }
+        if !all_of(
+            &self.slice::<u8>(Section::EdgeJunction)[edges.clone()],
+            |byte| {
+                byte & !(junction::CONTROL_MASK | junction::MINOR_APPROACH) == 0
+                    && byte & junction::CONTROL_MASK <= TrafficControl::MAX_CODE
+            },
+        ) {
+            return invalid("edge junction section is malformed");
+        }
+        if !all_of(
+            &self.slice::<u16>(Section::EdgeHeadingStart)[edges.clone()],
+            heading_is_valid,
+        ) {
+            return invalid("edge headings out of range");
+        }
+        if !all_of(
+            &self.slice::<u8>(Section::EdgeRoadRank)[edges.clone()],
+            |rank| road_type_from_rank(*rank).is_some(),
+        ) {
+            return invalid("edge road rank out of range");
+        }
+        // The searches need non-negative arc costs: a negative or NaN one
+        // breaks the label order (a path's predecessors can then form a
+        // cycle). Infinity marks an edge a column can't use.
+        let columns_ok = |section: Section| {
+            let values = self.slice::<f32>(section);
+            (0..c.column_count).all(|column| {
+                let base = column * c.edge_count;
+                all_of(&values[base + edges.start..base + edges.end], |v| *v >= 0.0)
+            })
+        };
+        if !columns_ok(Section::EdgeCost)
+            || !columns_ok(Section::EdgeDuration)
+            || !all_of(
+                &self.slice::<f32>(Section::EdgeLength)[edges.clone()],
+                |v| v.is_finite() && *v >= 0.0,
+            )
+        {
+            return invalid("edge costs, durations, lengths or bound factors are invalid");
+        }
+        if !all_of(
+            &self.slice::<u8>(Section::SharedInfoLegalReason)[shared.clone()],
+            |reason| crate::sar::LegalReason(*reason).is_valid(),
+        ) {
+            return invalid("legal reasons are invalid");
+        }
+        let tuples = self.slice::<u8>(Section::SharedInfoCostFlags).len();
+        let rows_ok = match self.cost_tuples() {
+            CostTuples::Narrow(rows) => {
+                all_of(&rows[shared.clone()], |row| usize::from(*row) < tuples)
+            }
+            CostTuples::Wide(rows) => all_of(&rows[shared.clone()], |row| (*row as usize) < tuples),
+        };
+        if !rows_ok {
+            return invalid("costing tuples are invalid");
+        }
+        // Twins, by blocks of nodes in parallel: the edges without a twin,
+        // or `None` at a bad twin.
         let first_out = self.slice::<u32>(Section::NodeFirstOut);
         let targets = self.slice::<u32>(Section::EdgeTarget);
-        let shared = self.slice::<u32>(Section::EdgeSharedInfo);
+        let edge_shared = self.slice::<u32>(Section::EdgeSharedInfo);
         let twins = self.slice::<u32>(Section::EdgeTwin);
-        // By blocks of nodes in parallel: the edges without a twin, or
-        // `None` at a bad twin.
-        let lone = (0..c.node_count)
+        nodes
             .into_par_iter()
             .with_min_len(CHECK_NODES)
             .try_fold(
@@ -2937,7 +3311,7 @@ impl PackageFile {
                             || twin == edge
                             || twins[at] != edge
                             || targets[at] as usize != node
-                            || shared[at] != shared[edge as usize]
+                            || edge_shared[at] != edge_shared[edge as usize]
                         {
                             return None;
                         }
@@ -2946,7 +3320,86 @@ impl PackageFile {
                 },
             )
             .try_reduce(|| 0, |a, b| Some(a + b))
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| RoutingPackageError::Invalid("edge twins are invalid".into()))
+    }
+
+    /// The stored CCH topology's and metric's checks over `nodes`: the
+    /// first up-arcs ascend over them, each node's heads are above it and
+    /// below the node count, strictly ascending, and its parent's (but the
+    /// parent), and the stored weights of their arcs are not negative or
+    /// NaN. True without a stored topology. A head's parent may be in
+    /// another range: its list is read, so the check of a cell assumes its
+    /// ancestors' lists are checked (they are the separators above it).
+    fn check_arc_range(&self, nodes: Range<usize>) -> bool {
+        let first_up = self.slice::<u64>(Section::CchFirstUp);
+        let up_head = self.slice::<u32>(Section::CchUpHead);
+        if first_up.is_empty() {
+            return true;
+        }
+        let Some(bounds) = first_up.get(nodes.start..=nodes.end) else {
+            return false;
+        };
+        if !ascending(bounds)
+            || bounds
+                .last()
+                .is_some_and(|last| *last > up_head.len() as u64)
+            || !crate::cch::check_arcs_range(first_up, up_head, nodes.clone())
+        {
+            return false;
+        }
+        let arcs = bounds[0] as usize..bounds[bounds.len() - 1] as usize;
+        let metric = self.slice::<f32>(Section::CchMetric);
+        let arc_count = up_head.len();
+        if arc_count == 0 {
+            return true;
+        }
+        (0..metric.len() / arc_count).all(|block| {
+            let base = block * arc_count;
+            all_of(&metric[base + arcs.start..base + arcs.end], |weight| {
+                *weight >= 0.0
+            })
+        })
+    }
+
+    /// [`Self::check_ranges`] and the stored arcs' checks over entry
+    /// `index` of `level` of the package's cell directory: what `open`
+    /// checks of the cell's own bytes. A package `open` accepted passes
+    /// every entry (with the cell's ancestors checked first, the top runs
+    /// of higher ranks, for the stored arcs).
+    pub fn check_cell(
+        &self,
+        directory: &crate::cell_directory::CellDirectory,
+        level: usize,
+        index: usize,
+    ) -> Result<(), RoutingPackageError> {
+        let ranges = directory.ranges(level, index);
+        let range = |r: Range<u64>| r.start as usize..r.end as usize;
+        self.check_ranges(
+            range(ranges.nodes.clone()),
+            range(ranges.edges),
+            range(ranges.shared),
+        )?;
+        if !self.check_arc_range(range(ranges.nodes)) {
+            return Err(RoutingPackageError::Invalid(
+                "the stored CCH topology is invalid".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Twins pair edges
+    /// of one shared info between the same two nodes in opposite directions
+    /// (an involution without fixed points), and `LoneInEdge` lists exactly
+    /// the edges without a twin, by (target, edge), with their targets'
+    /// bits in `LoneInPresent`. Then the twins of a node's out-edges and its
+    /// lone in-edges are exactly the edges into it.
+    /// `lone` is the count of edges without a twin, from the per-node part
+    /// of the check ([`Self::check_ranges`]).
+    fn check_twins(&self, lone: usize) -> Result<(), RoutingPackageError> {
+        let c = self.counts;
+        let invalid = || RoutingPackageError::Invalid("edge twins are invalid".into());
+        let targets = self.slice::<u32>(Section::EdgeTarget);
+        let twins = self.slice::<u32>(Section::EdgeTwin);
         let rank = self.slice::<u32>(Section::CchRank);
         // n distinct ranks below n: a permutation.
         if !rank.is_empty() && (rank.len() != c.node_count || !distinct_below(rank, c.node_count)) {
@@ -4158,6 +4611,12 @@ const CHECK_NODES: usize = 1 << 13;
 
 /// Whether `ok` holds for every value; checked in parallel by chunks, as
 /// any section the size of the graph faults its pages in.
+/// Headings are whole degrees below 360 (costing folds their differences
+/// into 0..=180 and would overflow past it), or none.
+fn heading_is_valid(heading: &u16) -> bool {
+    *heading < 360 || *heading == NO_HEADING
+}
+
 pub(crate) fn all_of<T: Sync>(values: &[T], ok: impl Fn(&T) -> bool + Sync) -> bool {
     use rayon::prelude::*;
     values
@@ -4912,6 +5371,8 @@ pub struct PackageWriter {
     /// [`Section::CchMetric`]'s columns (its `param`), set by
     /// [`Self::put_cch_metric`].
     cch_metric_columns: u32,
+    /// The header's counts, set by [`Self::set_header`].
+    counts: Option<PackageCounts>,
     /// The spill file and its length so far.
     spill: Option<(File, u64)>,
     /// The first failed spill write, reported by [`Self::write_to`].
@@ -4978,6 +5439,7 @@ impl PackageWriter {
             nodes_by_rank: false,
             sections: (0..SECTION_COUNT).map(|_| None).collect(),
             cch_metric_columns: 0,
+            counts: None,
             spill: spill.map(|file| (file, 0)),
             spill_error: None,
             sealed: OnceLock::new(),
@@ -5060,6 +5522,7 @@ impl PackageWriter {
         }
         self.node_e7_derived = layout.node_e7_derived;
         self.nodes_by_rank = layout.nodes_by_rank;
+        self.counts = Some(counts);
         if self.format == PackageFormat::V2 {
             let words = counts.column_count * counts.node_count.div_ceil(64);
             for section in RESERVED_ZERO_SECTIONS {
@@ -5246,6 +5709,107 @@ impl PackageWriter {
         }
         self.cch_metric_columns = columns;
         self.put(Section::CchMetric, weights);
+    }
+
+    /// Puts [`Section::CellDirectory`], built from the sections put so far
+    /// ([`crate::cell_directory::build`] with `levels`), so it is put last,
+    /// after every section its hashes cover. Only a format-3 package with
+    /// nodes numbered by rank and a header holds one; one whose shared
+    /// infos don't follow their first edge gets none. Returns whether it
+    /// was put.
+    pub fn put_cell_directory(&mut self, levels: &[u32]) -> std::io::Result<bool> {
+        use crate::cell_directory::{CellTotals, DirectoryInputs};
+        let Some(counts) = self.counts else {
+            return Ok(false);
+        };
+        if self.format != PackageFormat::V3 || !self.nodes_by_rank || levels.is_empty() {
+            return Ok(false);
+        }
+        let tree = self
+            .read_all(Section::CchCellTree)?
+            .as_chunks::<{ crate::cch_order::CELL_TREE_ENTRY_BYTES }>()
+            .0
+            .iter()
+            .map(crate::cch_order::CellTreeEntry::from_bytes)
+            .collect::<Vec<_>>();
+        let first_out = u32s(&self.read_all(Section::NodeFirstOut)?);
+        let edge_shared_info = u32s(&self.read_all(Section::EdgeSharedInfo)?);
+        let first_up = self
+            .read_all(Section::CchFirstUp)?
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|bytes| u64::from_le_bytes(*bytes))
+            .collect::<Vec<_>>();
+        let shape_start = u64s(&self.read_all(Section::ShapeStart64)?);
+        let inputs = DirectoryInputs {
+            tree: &tree,
+            totals: CellTotals {
+                node_count: counts.node_count as u64,
+                edge_count: counts.edge_count as u64,
+                shared_count: counts.shared_info_count as u64,
+                shape_len: self.section_len(Section::ShapeBytes as usize) as u64,
+            },
+            first_out: &first_out,
+            edge_shared_info: &edge_shared_info,
+            first_up: &first_up,
+        };
+        let shape_of = |shared: u64| -> std::io::Result<u64> {
+            let invalid = || std::io::Error::other("a shape start is out of bounds");
+            let block = shared as usize / SHAPE_START_STRIDE;
+            let (start, end) = (
+                *shape_start.get(block).ok_or_else(invalid)?,
+                *shape_start.get(block + 1).ok_or_else(invalid)?,
+            );
+            let bytes = self.read_range(Section::ShapeBytes, start as usize..end as usize)?;
+            let mut at = 0;
+            for _ in 0..shared as usize % SHAPE_START_STRIDE {
+                at = skip_shape(&bytes, at).ok_or_else(invalid)?;
+            }
+            Ok(start + at as u64)
+        };
+        let directory = crate::cell_directory::build(
+            &inputs,
+            levels,
+            shape_of,
+            |section| self.section_len(section as usize),
+            |section, range| self.read_range(section, range),
+        )?;
+        drop((tree, first_out, edge_shared_info, first_up, shape_start));
+        let Some(directory) = directory else {
+            return Ok(false);
+        };
+        self.put(Section::CellDirectory, directory.to_bytes());
+        Ok(true)
+    }
+
+    /// A section's bytes `range`: borrowed when it is in memory, read from
+    /// the spill file when it was spilled (empty when it was not put).
+    fn read_range(&self, section: Section, range: Range<usize>) -> std::io::Result<Cow<'_, [u8]>> {
+        match (&self.sections[section as usize], &self.spill) {
+            (Some(SectionData::Spilled { offset, len, .. }), Some((file, _))) => {
+                use std::io::{Read, Seek, SeekFrom};
+                if range.start > range.end || range.end > *len {
+                    return Err(std::io::Error::other("a section range is out of bounds"));
+                }
+                let mut file = file;
+                file.seek(SeekFrom::Start(offset + range.start as u64))?;
+                let mut bytes = vec![0u8; range.len()];
+                file.read_exact(&mut bytes)?;
+                Ok(Cow::Owned(bytes))
+            }
+            _ => self
+                .section_bytes(section as usize)
+                .unwrap_or_default()
+                .get(range)
+                .map(Cow::Borrowed)
+                .ok_or_else(|| std::io::Error::other("a section range is out of bounds")),
+        }
+    }
+
+    /// A section's bytes (see [`Self::read_range`]).
+    fn read_all(&self, section: Section) -> std::io::Result<Cow<'_, [u8]>> {
+        self.read_range(section, 0..self.section_len(section as usize))
     }
 
     /// The `param` of a format-3 table entry of `section`.
@@ -5454,6 +6018,26 @@ impl PackageWriter {
             .expect("writing to a Vec cannot fail");
         out
     }
+}
+
+/// Little-endian u32s of `bytes` (a trailing partial value is dropped).
+fn u32s(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_le_bytes(*bytes))
+        .collect()
+}
+
+/// Little-endian u64s of `bytes` (likewise).
+fn u64s(bytes: &[u8]) -> Vec<u64> {
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|bytes| u64::from_le_bytes(*bytes))
+        .collect()
 }
 
 /// A section's checksum: BLAKE3 over its bytes.

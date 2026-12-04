@@ -56,10 +56,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wayfarer::{
     CancelToken, MapMatchRequest, NavigationPositionSample, NearestRequest, PackageQualityStatus,
-    PreparedNavigationRoute, ProjectRequest, RouteAreaIsochroneRequest, RouteCancellation,
-    RouteError, RouteIsochroneRequest, RouteMatrixRequest, RouteNavigationInput,
-    RouteNavigationProgress, RouteNavigationProgressOptions, RoutePackageMemoryProfile,
-    RouteResult, RoutingEngine, RoutingPackage, RoutingPackageError, SnapRequest, limits,
+    PackageValidation, PreparedNavigationRoute, ProjectRequest, RouteAreaIsochroneRequest,
+    RouteCancellation, RouteError, RouteIsochroneRequest, RouteMatrixRequest,
+    RouteNavigationInput, RouteNavigationProgress, RouteNavigationProgressOptions,
+    RoutePackageMemoryProfile, RouteResult, RoutingEngine, RoutingPackage, RoutingPackageError,
+    SnapRequest, limits,
 };
 use wayfarer_service::{
     RouteWorkflowError, RouteWorkflowRequest, RouteWorkflowSourceContext, RoutingSourceId,
@@ -141,6 +142,26 @@ struct OpenOptions {
     memory_profile: RoutePackageMemoryProfile,
     /// Start the background warm-up ([`RoutingPackage::warm_up_in_background`]).
     warm_up: bool,
+    /// `"full"` (the default) or `{"trusted": "<token>"}`, a `trustToken`
+    /// from `wayfarer_verify` of the same file ([`PackageValidation`]).
+    validation: OpenValidation,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+enum OpenValidation {
+    #[default]
+    Full,
+    Trusted(String),
+}
+
+impl From<OpenValidation> for PackageValidation {
+    fn from(validation: OpenValidation) -> Self {
+        match validation {
+            OpenValidation::Full => Self::Full,
+            OpenValidation::Trusted(token) => Self::Trusted(token),
+        }
+    }
 }
 
 struct Failure {
@@ -358,6 +379,7 @@ fn package_info(package: &RoutingPackage) -> Value {
         "nodeCount": counts.node_count,
         "edgeCount": counts.edge_count,
         "memoryProfile": package.memory_profile(),
+        "validation": package.validation(),
         "quality": {
             "status": metadata.quality.status,
             "reasons": metadata.quality.reasons,
@@ -396,9 +418,16 @@ pub extern "C" fn wayfarer_versions() -> *mut c_char {
 }
 
 /// Opens the routing package at `path` (UTF-8). `options_json` is null or
-/// `{"memoryProfile": "desktop" | "mobile", "warmUp": bool}`. On success
-/// `*package` is the new handle and `*out_json` (if `out_json` is not null)
-/// the package info.
+/// `{"memoryProfile": "desktop" | "mobile", "warmUp": bool, "validation":
+/// "full" | {"trusted": "<token>"}}`. On success `*package` is the new
+/// handle and `*out_json` (if `out_json` is not null) the package info.
+///
+/// `"validation": {"trusted": token}` with the `trustToken` of a
+/// `wayfarer_verify` of the same file skips the checks the verify ran: the
+/// open reads the header, the section table and the cell directory, not the
+/// whole file. A token that no longer matches (the file changed, or another
+/// library version verified it) opens with every check. The info's
+/// `"validation"` says which checks ran: `"full"` or `"trusted"`.
 ///
 /// With `"warmUp": true` the call returns at once and a thread of the
 /// library's builds what a first drive needs (the CCH potentials, the drive
@@ -470,8 +499,9 @@ unsafe fn open_package(
     } else {
         unsafe { read_json(options_json, "options") }?
     };
-    let opened = RoutingPackage::open_with_profile(path, options.memory_profile)
-        .map_err(Failure::package)?;
+    let opened =
+        RoutingPackage::open_with(path, options.memory_profile, &options.validation.into())
+            .map_err(Failure::package)?;
     let info = package_info(&opened);
     let opened = Arc::new(opened);
     if options.warm_up {
@@ -513,7 +543,9 @@ pub unsafe extern "C" fn wayfarer_info(
 }
 
 /// Checks a package file end to end (every section against its checksum).
-/// On success `*out_json` holds the dataset hash, length and sections.
+/// On success `*out_json` holds the dataset hash, length and sections, and
+/// the `trustToken` for `wayfarer_open`'s `"validation"` option (null when
+/// the file changed during the check).
 /// `path` is UTF-8, as for [`wayfarer_open`].
 ///
 /// # Safety
@@ -552,6 +584,7 @@ fn verify_package(path: &Path) -> Result<Value, Failure> {
         "datasetHash": verification.dataset_hash,
         "contentHash": verification.content_hash,
         "byteLen": verification.byte_len,
+        "trustToken": verification.trust_token,
         "sections": verification.sections.iter().map(|section| json!({
             "name": section.name,
             "byteLen": section.byte_len,

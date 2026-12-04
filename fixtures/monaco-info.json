@@ -1,9 +1,27 @@
 {
-  "byteLen": 872768,
-  "contentHash": "11c803ab5231c4258fc6a352f6d77456fd1a428260244147d1edda43843f2078",
+  "byteLen": 873024,
+  "cellDirectory": {
+    "levels": [
+      {
+        "cellNodes": 3131,
+        "cells": 1,
+        "largestCellNodes": 3131,
+        "level": 0,
+        "topRuns": 1
+      },
+      {
+        "cellNodes": 3131,
+        "cells": 1,
+        "largestCellNodes": 3131,
+        "level": 1,
+        "topRuns": 1
+      }
+    ]
+  },
+  "contentHash": "19d52597c324038f254941aa9cee2ee16653f5dc95cbdf159c913e19a0537642",
   "costingModelVersion": 1,
   "countryCode": "MC",
-  "datasetHash": "c41785145411a30aa59c31145021eea17d71bffa815396d5b7c28ee81a0e4f3d",
+  "datasetHash": "3cf80c8be60b0234d7fee0f986c386364b1b38f660e614b392093f5b0939077a",
   "edgeCount": 8550,
   "formatVersion": 3,
   "graphId": "monaco",
@@ -39,6 +57,5 @@
     "regionId": "00000000000000000000000000000000"
   },
   "sharedInfoCount": 4307,
-  "timeZone": "CET-1CEST,M3.5.0,M10.5.0/3",
   "unknownSections": []
 }

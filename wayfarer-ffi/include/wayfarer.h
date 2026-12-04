@@ -128,10 +128,16 @@ char *wayfarer_versions(void);
 
 /* Opens the package at `path` (UTF-8, also on Windows: see "Paths and
  * text"). `options_json` is NULL or {"memoryProfile": "desktop" |
- * "mobile", "warmUp": bool}. On success `*package` is the handle and
- * `*out_json` the package info. With "warmUp": true it returns at once and a
- * library thread builds what a first drive needs (about 0.3 s on a regional
- * package); a request that comes earlier waits only for what is left. */
+ * "mobile", "warmUp": bool, "validation": "full" | {"trusted": token}}. On
+ * success `*package` is the handle and `*out_json` the package info. With
+ * "warmUp": true it returns at once and a library thread builds what a first
+ * drive needs (about 0.3 s on a regional package); a request that comes
+ * earlier waits only for what is left. With {"trusted": token}, the
+ * "trustToken" of a wayfarer_verify of the same file, the open skips the
+ * checks the verify ran and reads only the header, the section table and the
+ * cell directory; a token that no longer matches the file (changed since, or
+ * verified by another library version) opens with every check. The info's
+ * "validation" says which ran: "full" or "trusted". */
 int32_t wayfarer_open(const char *path,
                               const char *options_json,
                               WayfarerPackage **package,
@@ -152,15 +158,17 @@ void wayfarer_close(WayfarerPackage *package);
 /* The package's info: format and costing versions, counts, "datasetHash"
  * (what overlay sets and results bind to: the identity hash in format 3,
  * the root checksum in format 2), "contentHash" (the root checksum),
- * quality, and "sarCapability" (the SAR relaxations "available" and
+ * "validation" (the checks the open ran: "full" or "trusted"), quality,
+ * and "sarCapability" (the SAR relaxations "available" and
  * "unavailable" on it, and on a package with SAR data the least
  * "legalAccessMinFactor", "wrongWayMinFactor" and
  * "vehicleOnPathsMinFactor" a request may set). */
 int32_t wayfarer_info(const WayfarerPackage *package, char **out_json);
 
 /* Checks a package file end to end (every section against its checksum):
- * "datasetHash", "contentHash", "byteLen" and the sections. `path` is
- * UTF-8. */
+ * "datasetHash", "contentHash", "byteLen", the sections, and "trustToken"
+ * for wayfarer_open's "validation" (null if the file changed during the
+ * check). `path` is UTF-8. */
 int32_t wayfarer_verify(const char *path, char **out_json);
 
 #ifdef _WIN32

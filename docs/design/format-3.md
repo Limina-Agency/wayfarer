@@ -587,7 +587,7 @@ meets fewer of them (1,724,113 entries against 1,776,124).
 | retired | 6, 22, 24, 27, 28–31, 34, 47–49, 51, 52, 56, 58, 66, 70, 71, 73, 79–85, 93 | never reused |
 | 128–191 | Layout changes of the bump: 128 `ProfileSlots`, 129 `PackageParams`, 130 `EdgeAccess` (u16), 131 `SimpleMask` (u16), 132 `ComplexMask` (u16), 133 `BarrierAccess` (u32), 134 `NodeReachSaturated` (u16), 135 `ShapeStart` (u64), 136 `AttrClassStart` (u64), 137 `StringStart` (u64), 138 `GridBlocks`, 139 `GridBlockCellStart` (block-relative u32), 140/141 `NodeSourceId`, 142 `SharedInfoCostTuple` (u32) | mandatory |
 | 256–319 | Regions: 256 `RegionInfo` (mandatory); reserved: 257 `RegionNeighbours`, 258 `NodeOwner`, 259 `PortalEdge`, 260 `PortalRef`, 261 `PortalClique` (param = column), 262 `PortalBound` (param = column), 263 `ComponentPortal` | optional |
-| 320–383 | Cells and stored potentials: 320 `CchCellTree` (written from format 3 on); 322 `CchFirstUp`, 323 `CchUpHead`, 324 `CchMetric` (param = its columns, a bitmask; written by default, `docs/design/stored-potentials.md`); reserved: 321 `CellDirectory`, 325 `InEdgeIndex` (SC-4) | optional |
+| 320–383 | Cells and stored potentials: 320 `CchCellTree` (written from format 3 on); 321 `CellDirectory` (written by default from 0.8, `docs/design/paged-package.md`); 322 `CchFirstUp`, 323 `CchUpHead`, 324 `CchMetric` (param = its columns, a bitmask; written by default, `docs/design/stored-potentials.md`); reserved: 325 `InEdgeIndex` (SC-4) | optional |
 | 512–639 | Feature content: reserved 517 `DirectionalDestinations` (G4b), 518 `ConditionalTurnRestrictions` (W4), 519 `SharedInfoLimits` (P2); 512–516 and 520 are terrain, kept out of format 3 (`format-4.md`) | optional |
 | `0x8000_0000`+ | Experimental | never REQUIRED |
 
@@ -619,6 +619,41 @@ the two slices it customizes into, and a potential, which reads one
 direction, reads half the bytes per arc. The three sections are written only
 with nodes numbered by rank, are neither REQUIRED nor IDENTITY, and come
 last in the file, so a package without them is the same bytes up to them.
+
+`CellDirectory` as written (`wayfarer_package::cell_directory`,
+`docs/design/paged-package.md` section 4.2) keeps the reserved 64-byte
+entry and fixes what it means:
+
+- **Levels.** The entries are level 0's, then level 1's (a compile writes
+  two: cells of at most 2^15 and 2^18 nodes). Each level tiles the ranks
+  `0..node_count` in order, so an entry's ranges end where the next entry
+  of its level starts, or at the package's totals (node, edge and shared-info
+  counts, the length of `ShapeBytes`) for the level's last entry.
+- **Cells and top runs.** A cell (flag bit 0) is a maximal dissection
+  subtree of at most the level's node count, or a run of consecutive
+  sibling subtrees merged while they fit (flag bit 1); its tree node is
+  the first subtree's index in `CchCellTree`. A top run (no flags, tree
+  node `u32::MAX`) holds the ranks between cells: the chain nodes no cell
+  owns, the chains and separators of bigger subtrees, nodes no edge uses.
+  Two top runs are never adjacent. Other flag bits are refused.
+- **Ranges.** Nodes are rank ranges; edges are the out-edges of those
+  nodes (`NodeFirstOut`); shared infos are those whose first edge is in the
+  entry (shared infos are numbered by their first edge, so these are a
+  range); shape bytes are those shared infos' shapes.
+- **Hash.** BLAKE3, truncated to 16 bytes, over the entry's slice of every
+  dense per-node, per-edge and per-shared-info section, `ShapeBytes`, and
+  the stored arcs (`CchUpHead` and each `CchMetric` block over the arcs of
+  the entry's nodes), in file order, each cost column after the other
+  (`cell_directory::HASHED_SECTIONS`). Sparse lists, bitmaps and pools are
+  covered only by their section hashes.
+- **Checks.** `open` checks the structure: levels in order, each starting
+  at zero with ascending starts within the totals, known flags, a cell's
+  subtree starting where it starts and it (or, merged, a sibling) ending
+  where it ends, and each entry's edges starting at its first node's.
+  `verify` rebuilds the directory from the package and compares the bytes.
+- Optional, neither REQUIRED nor IDENTITY, `param` 0, with nodes numbered
+  by rank only. Being derived data, it changes the content hash and not the
+  dataset hash.
 
 ## 7. Profile slots and masks: what the engine changes
 

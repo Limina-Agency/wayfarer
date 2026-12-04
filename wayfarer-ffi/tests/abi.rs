@@ -3,7 +3,7 @@
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use wayfarer_ffi::*;
 
 fn fixture() -> CString {
@@ -204,6 +204,52 @@ fn verify_hashes_every_section() {
     let verification = take(out);
     assert_eq!(status, WAYFARER_OK, "{verification}");
     assert!(verification["sections"].as_array().unwrap().len() > 50);
+}
+
+/// A verify's trust token opens the same file with a trusted open; a token
+/// that doesn't match opens with every check, and a malformed option is an
+/// invalid argument.
+#[test]
+fn a_verified_package_opens_trusted() {
+    let path = fixture();
+    let mut out = ptr::null_mut();
+    let status = unsafe { wayfarer_verify(path.as_ptr(), &mut out) };
+    let verification = take(out);
+    assert_eq!(status, WAYFARER_OK, "{verification}");
+    let token = verification["trustToken"].as_str().unwrap().to_string();
+    let open_with = |options: Value| {
+        let options = CString::new(options.to_string()).unwrap();
+        let mut package = ptr::null_mut();
+        let mut out = ptr::null_mut();
+        let status =
+            unsafe { wayfarer_open(path.as_ptr(), options.as_ptr(), &mut package, &mut out) };
+        let info = take(out);
+        if status == WAYFARER_OK {
+            unsafe { wayfarer_close(package) };
+        }
+        (status, info)
+    };
+    for (options, validation) in [
+        (json!({}), "full"),
+        (json!({"validation": "full"}), "full"),
+        (json!({"validation": {"trusted": token}}), "trusted"),
+        (
+            json!({"validation": {"trusted": format!("{token}0")}}),
+            "full",
+        ),
+    ] {
+        let (status, info) = open_with(options.clone());
+        assert_eq!(status, WAYFARER_OK, "{info}");
+        assert_eq!(info["validation"], validation, "{options}");
+    }
+    for options in [
+        json!({"validation": "trusted"}),
+        json!({"validation": {"trusted": 7}}),
+        json!({"validation": {"partial": token}}),
+    ] {
+        let (status, error) = open_with(options.clone());
+        assert_eq!(status, WAYFARER_INVALID_ARGUMENT, "{options}: {error}");
+    }
 }
 
 /// A package under a path that is not ASCII opens and verifies from its
