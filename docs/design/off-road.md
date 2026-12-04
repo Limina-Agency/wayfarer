@@ -248,7 +248,7 @@ is unchanged.
 
 ## 6. Oracle and tests
 
-`reference.rs` has the access formula written out (`access_of`), its own
+`reference/mod.rs` has the access formula written out (`access_of`), its own
 approach costs, and adds the stretch in its own path building for routes,
 matrices (`PlainPath::matrix_path`, `OverlayPath`) and isochrone seeds. It
 shares the correlator, which is acceptable because correlation is not what the

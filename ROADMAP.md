@@ -1114,14 +1114,14 @@ functions. One thread per lane, one PR in flight per lane.
 
 | Thread lane | Owns | First packages | Release |
 |---|---|---|---|
-| Request safety | `limits.rs`, `queries.rs`, `correlator.rs`, request validation in `trip.rs`, `matrix.rs` and `isochrone.rs` | QA-9 request limits; isochrone origin fixes; two-phase snapping | 0.3, 0.4 |
+| Request safety | `limits.rs`, `queries.rs`, `correlator.rs`, `trip/validate.rs`, request validation in `matrix.rs` and `isochrone/` | QA-9 request limits; isochrone origin fixes; two-phase snapping | 0.3, 0.4 |
 | Profiles, access, time | road-graph tags, types and restriction resolution, `wayfarer-costing`, restriction masks in the compiler and `graph_access.rs` | FEAT-P0c, then P0b and the parser fixes; P0a/P0d; W0 | 0.3, 0.4 |
-| Legs, guidance, output | `guidance.rs`, `route_leg.rs`, `navigation.rs`, result assembly in `trip.rs`, polyline code | FEAT-G3 and multi-leg maneuvers; PERF-13; FFI-6 with `include`; G0 and G4a | 0.3, 0.4 |
-| Search core and memory | `package/search.rs`, `search/patch.rs`, `package/cch.rs`, `package/mod.rs` open path, `reference.rs` | REG-12; PERF-14 to PERF-16; approach offsets; FEAT-X1 | 0.4, 0.6 |
+| Legs, guidance, output | `guidance.rs`, `route_leg.rs`, `navigation.rs`, `trip/assemble.rs`, polyline code | FEAT-G3 and multi-leg maneuvers; PERF-13; FFI-6 with `include`; G0 and G4a | 0.3, 0.4 |
+| Search core and memory | `package/search.rs`, `search/patch.rs`, `package/cch.rs`, `package/mod.rs` open path, `reference/` | REG-12; PERF-14 to PERF-16; approach offsets; FEAT-X1 | 0.4, 0.6 |
 | First route | the CCH topology build, open-time checks, warm-up, stored potentials | parallel topology (#98) and checks (#102); background warm-up; stored topology and metrics in format 3 | 0.6, 0.7 |
 | Terrain (exploration) | `exp/terrain-*` branches, sidecar terrain files, experiment notes | DEM and land-cover readers, pace calibration, cost surfaces, switching rules, the ML layer contract | until format 4 |
 | Search and rescue planning | `wayfarer-sar` | reach prediction, team plans, coverage, CLI and C entry points | 0.6 (#111) |
-| Analysis tools | `isochrone.rs`, `types/analysis.rs`, new trip and polygon modules | FEAT-A4, A9, A11, A7; A2; A10, A1, A3, A8, A5 | 0.4 – 0.8 |
+| Analysis tools | `isochrone/`, `types/analysis.rs`, new trip and polygon modules | FEAT-A4, A9, A11, A7; A2; A10, A1, A3, A8, A5 | 0.4 – 0.8 |
 | Compiler options and data | compiler way collection, `CompileRequest`, CLI compile | input fixes; `#[non_exhaustive]` and baked profiles; D2; D3 | 0.4 – 0.7 |
 | Regions and scale | new `regions` module behind `experimental-regions`, `cch_order.rs`, design docs | EXP-5b step 1; REG-2; the format-3 design; EXP-5b step 2 | 0.5 – 0.11 |
 | CI, gates, docs | workflows, gate scripts, READMEs | macOS and MSRV jobs; API diffs; nightly Małopolskie gate and scheduled fuzzing; DOC-1 | 0.3, 0.4 |
