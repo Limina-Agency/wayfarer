@@ -990,11 +990,11 @@ Design in 6.7. Hooks before 1.0; bundles, cells and the server in 1.x.
 | REG-6 | Rebuild one region and refresh the bundle index | P2 (1.x) | REG-5a |
 | REG-7 | Multi-level cells from a continent build, one overlay per level | P2 (1.x) | REG-5a |
 | REG-8 | `wayfarer-server`: JSON API over bundles with a cell cache, and an immutable cell endpoint | P2 (1.x) | REG-5a, EXP-4 |
-| REG-9 | Device cell cache: fetch by area or corridor, check by hash, byte budget, route over the cells held; the cells are REG-13's byte ranges as hash-named blobs | P2 (1.x) | REG-7, REG-8, REG-13 |
+| REG-9 | Device cell cache: fetch by area or corridor, check by hash, byte budget, route over the cells held; the cells are REG-13's byte ranges as hash-named blobs. Staged as presence and sparse packages with `region_missing` (PG-7, REG-9a), streamable global sections (PG-8), then area downloads (PG-9, REG-9b); corridors wait for the portal overlay (REG-5b) | P2 (1.x) | REG-7, REG-8, REG-13 |
 | REG-10 | Stored potentials: CCH topology and stored-column metrics as optional mapped sections, derived arrays built per cell (open without the 8 s preparation on Poland) | P1 (1.x) | REG-3 |
 | REG-11 | One global lattice for the DEM grid and rasters (FEAT-T4, X3a, X7 to X9). Designed (#69) | P1 | before format 3 |
 | REG-12 | Search state sized by what a search touches: paged edge labels, node bounds and potential slots; floor-scaled stored metrics instead of own metrics on the mobile profile. No format change; removes 0.9 GiB of Poland's 2.5 GiB first-route heap. **Done in 0.3** (#44) | P1 | — |
-| REG-13 | Paged package: cell-major numbering in the format-3 compiler (hook), then `CellDirectory` with per-cell hashes, lazy per-cell validation and `memoryBudgetBytes` (1.x). Target: Poland on a phone with tens of MB resident | P1 | REG-3, REG-10 |
+| REG-13 | Paged package (`docs/design/paged-package.md`): cell-major numbering in the format-3 compiler (hook, done), then `CellDirectory` with per-cell hashes (PG-1), range-local validation (PG-2), verify once at install and trusted open (PG-3), cell-local first use of derived columns and destination pockets (PG-4), `memoryBudgetBytes` (PG-5) and a paged probe with a CI gate (PG-6). Search on dissection cells, not lat/lng tiles. Target: Poland on a phone with tens of MB resident | P1 | REG-3, REG-10 |
 
 ### 7.9 Lane: Quality and safety (`QA`)
 
