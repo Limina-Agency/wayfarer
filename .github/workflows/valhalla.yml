@@ -1,0 +1,102 @@
+name: Valhalla continent tiles
+
+# Valhalla's own tile build (valhalla_build_tiles, the official image) of a
+# continent's extract on the same GitHub-hosted runner as the continent
+# bundle workflow (4 cores, 16 GB), for comparison: wall time, peak memory
+# (anonymous and file-backed apart, sampled every 2 s) and tile size in the
+# job summary. By hand (Actions > Valhalla continent tiles > Run workflow)
+# or on a push to ci/valhalla-europe (Europe).
+
+on:
+  workflow_dispatch:
+    inputs:
+      extract:
+        description: The extract's URL
+        default: https://download.openstreetmap.fr/extracts/europe-latest.osm.pbf
+      image:
+        description: The Valhalla image
+        default: ghcr.io/valhalla/valhalla:latest
+  push:
+    branches: [ci/valhalla-europe]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tiles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      EXTRACT: ${{ inputs.extract || 'https://download.openstreetmap.fr/extracts/europe-latest.osm.pbf' }}
+      IMAGE: ${{ inputs.image || 'ghcr.io/valhalla/valhalla:latest' }}
+      WORK: /mnt/work
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/local/.ghcup /usr/share/swift
+          sudo docker image prune --all --force >/dev/null || true
+          sudo mkdir -p "$WORK/valhalla" && sudo chown -R "$USER" "$WORK" && chmod 777 "$WORK/valhalla"
+          df -h /
+          free -g
+      - name: Pull the image
+        run: |
+          docker pull "$IMAGE"
+          docker image inspect "$IMAGE" --format '{{index .RepoDigests 0}} {{.Created}}' | tee "$WORK/image.txt"
+      - name: Download the extract
+        run: |
+          start=$(date +%s)
+          curl -fsSL --retry 5 --retry-delay 30 -o "$WORK/valhalla/extract.osm.pbf" "$EXTRACT"
+          echo "download_s=$(( $(date +%s) - start ))" >> "$WORK/steps.env"
+          ls -l "$WORK/valhalla/extract.osm.pbf"
+      - name: Build the tiles
+        run: |
+          docker run --rm -v "$WORK/valhalla:/data" --entrypoint valhalla_build_config "$IMAGE" \
+            --mjolnir-tile-dir /data/tiles --mjolnir-tile-extract /data/tiles.tar \
+            --mjolnir-timezone /data/timezones.sqlite --mjolnir-admin /data/admins.sqlite \
+            --mjolnir-concurrency "$(nproc)" > "$WORK/valhalla/valhalla.json"
+          bash scripts/peak-sample.sh "$WORK/tiles.peak" valhalla_build_ &
+          sampler=$!
+          start=$(date +%s)
+          docker run --rm -v "$WORK/valhalla:/data" --entrypoint valhalla_build_tiles "$IMAGE" \
+            -c /data/valhalla.json /data/extract.osm.pbf 2>&1 | tee "$WORK/tiles.log" | grep -E "\[INFO\] (Finished|Running|Parsing|Creating|Hierarchy|Shortcuts|Enhancing|Validat|Building)" || true
+          code=${PIPESTATUS[0]}
+          echo "tiles_s=$(( $(date +%s) - start )) tiles_exit=$code" >> "$WORK/steps.env"
+          kill $sampler
+          cat "$WORK/tiles.peak"
+          du -sh "$WORK/valhalla/tiles"
+          echo "tiles_bytes=$(du -sb "$WORK/valhalla/tiles" | cut -f1)" >> "$WORK/steps.env"
+          df -h /
+          exit "$code"
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Valhalla continent tiles"
+            echo
+            echo "Image: \`$(cat "$WORK/image.txt" 2>/dev/null)\`"
+            echo
+            echo '```'
+            cat "$WORK/steps.env" "$WORK/tiles.peak" 2>/dev/null
+            echo '```'
+            echo
+            echo '```'
+            grep -E "\[INFO\]" "$WORK/tiles.log" 2>/dev/null | tail -n 60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: valhalla-tiles
+          retention-days: 90
+          path: |
+            /mnt/work/steps.env
+            /mnt/work/tiles.peak
+            /mnt/work/tiles.log
+            /mnt/work/image.txt
+            /mnt/work/valhalla/valhalla.json
