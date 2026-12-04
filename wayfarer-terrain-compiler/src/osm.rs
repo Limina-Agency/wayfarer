@@ -863,7 +863,6 @@ impl Osm {
 /// Marks the cells a segment touches, on a grid of `ncol × nrow` cells of `cs` units whose
 /// cell (0, 0) starts at (`x0`, `y0`). Crossings are compared exactly in `i128`; through a
 /// corner it steps along x first.
-#[allow(clippy::too_many_arguments)]
 fn walk(
     a: (i64, i64),
     b: (i64, i64),
