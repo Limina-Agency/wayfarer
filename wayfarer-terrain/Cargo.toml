@@ -17,9 +17,7 @@ workspace = true
 
 [dependencies]
 blake3 = { workspace = true }
-flate2 = { workspace = true }
 libm = { workspace = true }
 rayon = { workspace = true }
-thiserror = { workspace = true }
 wayfarer-costing = { workspace = true }
 wayfarer-layer = { workspace = true }

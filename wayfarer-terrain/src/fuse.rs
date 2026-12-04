@@ -779,7 +779,6 @@ pub fn fuse(
 /// [`fuse`], handing each fused block to `f` (with the block's terrain index and the layers
 /// applied) as soon as it is made, so only the blocks in flight hold fusion state. Returns
 /// `f`'s results in terrain order.
-#[allow(clippy::too_many_arguments)]
 pub fn fuse_with<T: Send>(
     ter: &Terrain,
     prior: &Prior,

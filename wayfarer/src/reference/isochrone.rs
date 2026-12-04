@@ -7,11 +7,11 @@ use super::records::Records;
 use super::{NONE, access_of, approach_costs};
 use crate::graph_view::GraphViewEdge;
 use crate::isochrone::{IsochroneBoundaryCandidate, boundary_fragments_for_contour};
-use crate::spatial::directed_geometry;
 use crate::types::{
     GeoPoint, RouteIsochroneBucket, RouteIsochroneMetric, RouteIsochroneRequest,
     RouteIsochroneResult,
 };
+use wayfarer_package::directed_geometry;
 
 #[derive(Clone, Copy)]
 struct IsochroneLabel {

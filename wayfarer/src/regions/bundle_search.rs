@@ -305,7 +305,6 @@ impl<P: Fn(usize, u32) -> f64> Run<'_, '_, '_, P> {
 
     /// Pushes a label for `edge` of `region` (whose source `region` owns),
     /// in `state` after it, in the neighbour when the edge leads to a stub.
-    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         region: usize,

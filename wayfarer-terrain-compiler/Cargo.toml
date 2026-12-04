@@ -24,5 +24,4 @@ wayfarer-package = { workspace = true }
 wayfarer-terrain = { workspace = true }
 
 [dev-dependencies]
-blake3 = { workspace = true }
 tempfile = "3"

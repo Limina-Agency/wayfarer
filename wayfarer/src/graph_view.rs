@@ -5,8 +5,8 @@ pub use wayfarer_package::GraphViewEdge;
 use wayfarer_package::RoadNode;
 
 use crate::package::RoutingPackage;
-use crate::spatial::lat_lng_envelope_for_radius;
 use crate::types::{CorrelatedLocation, GeoPoint, MobilityProfile};
+use wayfarer_package::lat_lng_envelope_for_radius;
 
 /// The road network as the router reads it from a routing package: every
 /// record, correlation candidate, junction count and restriction comes from
@@ -30,7 +30,7 @@ impl PackageGraphView {
         &self.graph
     }
 
-    pub(crate) fn request(&self) -> crate::package::request::RequestView<'_> {
+    pub(crate) fn request(&self) -> wayfarer_package::request::RequestView<'_> {
         self.graph
             .file()
             .request_view()
@@ -55,7 +55,7 @@ impl PackageGraphView {
         let node = self.node_for_id(node_id)? as usize;
         let view = self.graph.view();
         let request = self.request();
-        let mut classes = crate::package::request::LegClassCache::default();
+        let mut classes = wayfarer_package::request::LegClassCache::default();
         let edges: Vec<u32> = if outgoing {
             (view.first_out[node]..view.first_out[node + 1]).collect()
         } else {
@@ -127,7 +127,7 @@ impl PackageGraphView {
         // usually share a street's class).
         let request = self.request();
         let view = self.graph.view();
-        let mut classes = crate::package::request::LegClassCache::default();
+        let mut classes = wayfarer_package::request::LegClassCache::default();
         edge_ids
             .iter()
             .enumerate()
@@ -233,7 +233,7 @@ impl PackageGraphView {
     /// by the caller (leg building calls it once per edge).
     pub(crate) fn junction_shared_info_counts_in(
         &self,
-        request: &crate::package::request::RequestView<'_>,
+        request: &wayfarer_package::request::RequestView<'_>,
         raw_edge_index: Option<usize>,
         source_node_id: i64,
         outgoing_excluded_shared_info_ids: &[u64],
@@ -326,7 +326,7 @@ impl PackageGraphView {
         max_lng: f64,
     ) -> Vec<GraphViewEdge> {
         let request = self.request();
-        let mut classes = crate::package::request::LegClassCache::default();
+        let mut classes = wayfarer_package::request::LegClassCache::default();
         request
             .correlation_edges_in_envelope(
                 min_lat,
@@ -388,7 +388,7 @@ impl PackageGraphView {
         max_edge_count: usize,
     ) -> Option<usize> {
         let node = self.node_for_id(node_id)?;
-        crate::package::request::ReachCounter::new(self.graph.file(), profile, max_edge_count)
+        wayfarer_package::request::ReachCounter::new(self.graph.file(), profile, max_edge_count)
             .count_from_node(node, true)
     }
 
@@ -399,7 +399,7 @@ impl PackageGraphView {
         max_edge_count: usize,
     ) -> Option<usize> {
         let node = self.node_for_id(node_id)?;
-        crate::package::request::ReachCounter::new(self.graph.file(), profile, max_edge_count)
+        wayfarer_package::request::ReachCounter::new(self.graph.file(), profile, max_edge_count)
             .count_from_node(node, false)
     }
 

@@ -28,6 +28,8 @@ use serde::ser::{self, Serialize};
 use std::fmt;
 use std::io::Write;
 
+use crate::format::{unzigzag, zigzag};
+
 /// An encoding or decoding failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(String);
@@ -114,14 +116,6 @@ pub fn take_struct_prefix<'de, T: de::Deserialize<'de>>(
 const U16_MARKER: u8 = 251;
 const U32_MARKER: u8 = 252;
 const U64_MARKER: u8 = 253;
-
-fn zigzag(value: i64) -> u64 {
-    ((value << 1) ^ (value >> 63)) as u64
-}
-
-fn unzigzag(value: u64) -> i64 {
-    ((value >> 1) as i64) ^ -((value & 1) as i64)
-}
 
 struct Serializer<W> {
     out: W,

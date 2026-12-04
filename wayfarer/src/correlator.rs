@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use wayfarer_package::{RoadType, SharedEdgeInfo};
 
 use crate::graph_view::PackageGraphView;
-use crate::package::request::{CorrelationEdge, ReachCounter};
 use crate::types::{
     CorrelatedLocation, CorrelationMode, CorrelationPolicy, CorrelationRejectReason,
     CorrelationScoreBreakdown, CorrelationSide, GeoPoint, MobilityProfile, PreferredRoadSide,
     RejectedCorrelationCandidate, RouteEndpointOptions, RouteError,
 };
+use wayfarer_package::request::{CorrelationEdge, ReachCounter};
 
 const MAX_CONFIDENCE: f64 = 1.0;
 const MIN_CONFIDENCE: f64 = 0.0;
@@ -81,7 +81,7 @@ impl<'a> Correlator<'a> {
         // the window covers the radius around the point, so it holds every
         // barrier a stretch to a candidate within the radius could cross.
         let barriers = if access_barriers {
-            let mut classes = crate::package::request::AccessBarrierClasses::default();
+            let mut classes = wayfarer_package::request::AccessBarrierClasses::default();
             crate::access::AccessBarriers::new(
                 point,
                 edges

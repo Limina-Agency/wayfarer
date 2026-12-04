@@ -488,7 +488,6 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
 
     /// Pushes a forward label for `edge` of `region` (whose source `region`
     /// owns), in the neighbour when the edge leads to a stub.
-    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         region: usize,
@@ -562,7 +561,6 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
     /// Pushes a backward label for `edge` of `region` (whose target `region`
     /// owns), in the neighbour when the edge comes from a stub; not when it
     /// is `skip` there.
-    #[allow(clippy::too_many_arguments)]
     fn push_backward(
         &mut self,
         region: usize,

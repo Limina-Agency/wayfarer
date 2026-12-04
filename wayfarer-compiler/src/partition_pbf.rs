@@ -592,7 +592,6 @@ impl MapNodes for Nodes<'_> {
 /// Cuts the skeleton into parts of at most about `part_edges` edges, by the
 /// graph of its nodes' coarse grid cells (see the module docs), and marks
 /// each node's part in `label`: the part count and the cells.
-#[allow(clippy::too_many_arguments)]
 fn cut_into_parts(
     ways: &PackedWays,
     ids: &NodeIds,
@@ -733,7 +732,6 @@ const REFINE_DEPTH: usize = 2;
 /// other by a maximum flow from the nodes next to the first part's other
 /// nodes to those next to the second's, every pair one unit (a repeated
 /// pair, glued, never cut).
-#[allow(clippy::too_many_arguments)]
 fn refine_parts(
     ways: &PackedWays,
     ids: &NodeIds,

@@ -1142,7 +1142,6 @@ pub(crate) struct GatedPotential<'a> {
 }
 
 impl<'a> GatedPotential<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         topology: &'a CchTopology,
         metric: &'a CchMetric,
@@ -1553,7 +1552,6 @@ pub(crate) struct ViaTrees {
 /// plateau cannot catch (both trees may leave a short branch at its ends),
 /// [`via_singles`] lists single edges from the returned trees, which are
 /// `None` when the target cannot be reached.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn via_plateaus(
     g: &Sections<'_>,
     topology: &CchTopology,
@@ -1805,7 +1803,6 @@ impl CchTopology {
 /// The plateaus of [`via_plateaus`] followed by every candidate of
 /// [`via_singles`].
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn via_candidates_reference(
     g: &Sections<'_>,
     topology: &CchTopology,

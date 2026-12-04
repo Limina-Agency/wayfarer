@@ -356,7 +356,6 @@ impl RoutingEngine {
     /// `stop.after` of its targets have their final path (see
     /// [`matrix_row`]). The cells of the targets a row left open keep what
     /// `cells` held; their lower bounds go to `stop.bounds`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn matrix_cells(
         &self,
         request: &RouteMatrixRequest,
