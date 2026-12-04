@@ -129,7 +129,8 @@ size, as JSON. Given an extract instead (`wayfarer partition
 compiling it, for a country or a continent: `--threads N`, `--temp-dir DIR`
 for the road nodes' locations (8 bytes a node, default the map's
 directory), `--nodes-per-pass N` road nodes located per read of the
-extract, and `--part-edges N` (default 40,000,000): a bigger skeleton is
+extract (default: as many as six tenths of the available memory holds, about
+20 bytes a node), and `--part-edges N` (default 40,000,000): a bigger skeleton is
 first cut into parts of about that size, each dissected on its own.
 
 `wayfarer split <input.osm.pbf> --map map.json -o DIR [--halo-m M]` writes

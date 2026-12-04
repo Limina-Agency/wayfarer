@@ -48,8 +48,6 @@ pub const COARSE_CELL_E7: i32 = 200_000;
 /// The default [`PbfPartitionOptions::part_edges`]: a skeleton about one and
 /// a half times Poland's.
 pub const DEFAULT_PART_EDGES: u64 = 40_000_000;
-/// The default [`PbfPartitionOptions::nodes_per_pass`].
-pub const DEFAULT_NODES_PER_PASS: usize = 128 << 20;
 
 /// Marks a skeleton node's part in the label array until its part is cut.
 const PART_BIT: u32 = 1 << 31;
@@ -63,9 +61,10 @@ pub struct PbfPartitionOptions {
     /// A skeleton of more edges (twice its node pairs) is first cut into
     /// parts of at most about this many (see the module docs).
     pub part_edges: u64,
-    /// Road nodes located per read of the extract's nodes: each takes
-    /// about 17 bytes while it is read.
-    pub nodes_per_pass: usize,
+    /// Road nodes located per read of the extract's nodes (each takes
+    /// about 17 bytes while it is read); `None`: as many as six tenths of
+    /// the memory available holds.
+    pub nodes_per_pass: Option<usize>,
     /// Where the road nodes' locations are kept while the extract is cut.
     pub temp_dir: PathBuf,
     /// The coarse grid's side for the cut into parts, in 1e-7 degrees.
@@ -78,7 +77,7 @@ impl PbfPartitionOptions {
             container_edges,
             threads: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
             part_edges: DEFAULT_PART_EDGES,
-            nodes_per_pass: DEFAULT_NODES_PER_PASS,
+            nodes_per_pass: None,
             temp_dir: std::env::temp_dir(),
             coarse_cell_e7: COARSE_CELL_E7,
         }

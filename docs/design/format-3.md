@@ -695,7 +695,8 @@ way, so a cut stretch is cut at its last segment. The dataset hash is the
 extract's BLAKE3. The ways are held packed (varint refs, 2 bytes per road
 node id under a directory of 65,536-id buckets) and the road nodes'
 locations in a temporary file (`--temp-dir`, 8 bytes per node), located
-in passes of `--nodes-per-pass`. A skeleton of more than `--part-edges`
+in passes of `--nodes-per-pass` (by default as many nodes as six tenths of
+the memory available holds, about 20 bytes a node while a pass reads). A skeleton of more than `--part-edges`
 edges (two per pair, default 40 M, about 1.5 Polands) is first cut into
 parts: its nodes are grouped by a 0.02° grid, the graph of the groups is
 dissected and cut as the skeleton would be, and each boundary between two

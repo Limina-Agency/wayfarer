@@ -19,6 +19,9 @@ use osm_pbf_ingest::{
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+/// Road nodes located per pass when the memory available is unknown.
+pub(crate) const DEFAULT_NODES_PER_PASS: usize = 128 << 20;
+
 /// Ways per block of [`PackedWays`], the unit of parallel decoding.
 const WAYS_PER_BLOCK: usize = 1024;
 /// Refs sorted at once while [`NodeIds`] is built, at most about.
@@ -500,24 +503,51 @@ impl Drop for NodeCoords {
     }
 }
 
-/// Locates the road nodes `ids` in `input`, at most `nodes_per_pass` at
-/// once (each pass reads the extract's node blocks), into a temporary file
-/// in `dir`, and the tagged nodes `keep_nodes` accepts among them.
+/// Bytes a road node takes while a pass locates it, about (its id, its
+/// location and the lookup's share), with a margin.
+const LOCATE_BYTES_PER_NODE: u64 = 20;
+/// Road nodes a pass sized by the memory available locates at least.
+const MIN_NODES_PER_PASS: usize = 16 << 20;
+
+/// The road nodes a pass can locate in the memory the system has
+/// available (Linux `MemAvailable`, which counts the page cache the system
+/// can reclaim, such as the locations file's): six tenths of it.
+fn nodes_per_pass_available() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib: u64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    let nodes = kib * 1024 / 10 * 6 / LOCATE_BYTES_PER_NODE;
+    Some((nodes as usize).max(MIN_NODES_PER_PASS))
+}
+
+/// Locates the road nodes `ids` in `input` into a temporary file in `dir`,
+/// and the tagged nodes `keep_nodes` accepts among them. Each pass reads
+/// the extract's node blocks and locates at most `nodes_per_pass` nodes, or
+/// when that is `None`, as many as the memory available then holds.
 pub(crate) fn locate_road_nodes(
     input: &Path,
     ids: &NodeIds,
     threads: usize,
     dir: &Path,
-    nodes_per_pass: usize,
+    nodes_per_pass: Option<usize>,
     keep_nodes: Option<fn(&TagsRef<'_>) -> bool>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(NodeCoords, TaggedNodes), String> {
     let mut coords = NodeCoords::new(ids.len(), dir)?;
     let mut tagged = TaggedNodes::default();
-    let nodes_per_pass = nodes_per_pass.max(1);
     let mut start = 0;
     while start < ids.len() {
-        let end = (start + nodes_per_pass).min(ids.len());
+        let per_pass = nodes_per_pass
+            .or_else(nodes_per_pass_available)
+            .unwrap_or(DEFAULT_NODES_PER_PASS)
+            .max(1);
+        let end = (start + per_pass).min(ids.len());
         let mut options = LocateOptions::new().worker_threads(threads);
         if let Some(keep_nodes) = keep_nodes {
             options = options.keep_nodes(keep_nodes);

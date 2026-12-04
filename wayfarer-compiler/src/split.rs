@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use wayfarer_package::container_map::ContainerMap;
 
 use crate::is_kept_node;
-use crate::partition_pbf::DEFAULT_NODES_PER_PASS;
 use crate::road_extract::{
     NodeCoords, NodeIds, PackedRelations, PackedWays, Relation, TaggedNodes, fold_ways,
     locate_road_nodes, read_road_ways, road_node_ids,
@@ -244,7 +243,7 @@ fn split_in_pool(
         &ids,
         threads,
         out_dir,
-        DEFAULT_NODES_PER_PASS,
+        None,
         Some(|tags| is_kept_node(tags)),
         &|| false,
     )?;

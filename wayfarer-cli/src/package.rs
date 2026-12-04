@@ -91,10 +91,11 @@ pub(crate) struct PartitionArgs {
     /// parts of about this many, each dissected on its own.
     #[arg(long, value_name = "N", default_value_t = wayfarer_compiler::partition_pbf::DEFAULT_PART_EDGES)]
     part_edges: u64,
-    /// For an extract: road nodes located per read of its nodes (about 17
-    /// bytes each while read).
-    #[arg(long, value_name = "N", default_value_t = wayfarer_compiler::partition_pbf::DEFAULT_NODES_PER_PASS)]
-    nodes_per_pass: usize,
+    /// For an extract: road nodes located per read of its nodes (about 20
+    /// bytes each while read; default: as many as six tenths of the memory
+    /// available holds).
+    #[arg(long, value_name = "N")]
+    nodes_per_pass: Option<usize>,
     /// For an extract: where the road nodes' locations are kept while it is
     /// cut, 8 bytes per node (default: the map's directory).
     #[arg(long, value_name = "DIR")]
