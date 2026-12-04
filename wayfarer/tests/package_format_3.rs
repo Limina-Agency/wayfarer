@@ -3749,6 +3749,8 @@ fn a_bundle_routes_across_containers_as_the_plain_package() {
     std::fs::write(&path, serde_json::to_string(&manifest).unwrap()).unwrap();
     let opened = Bundle::open(&path).unwrap();
     assert_eq!(opened.region_count(), 2);
+    // Windows refuses to overwrite a file while a mapping of it is open.
+    drop(opened);
     std::fs::write(dir.path().join("container-1.mrt"), &monaco().1).unwrap();
     assert!(matches!(
         Bundle::open(&path),
