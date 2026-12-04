@@ -2,7 +2,8 @@ name: Continent bundle
 
 # A continent's extract cut into containers, split and compiled as a bundle
 # on a GitHub-hosted runner (4 cores, 16 GB), with each step's wall time and
-# peak memory in the job summary: the R5 gate of the dataset architecture
+# peak memory in the job summary (resident anonymous and file-backed memory
+# apart, the file-backed being the node locations' temporary file): the R5 gate of the dataset architecture
 # plan. By hand (Actions > Continent bundle > Run workflow) with a choice of
 # extract, or on a push to ci/continent-bundle (Europe). The extract and the
 # packages stay on the runner; the map and the reports are kept as a 90-day
@@ -61,12 +62,16 @@ jobs:
           df -h /mnt
       - name: Partition
         run: |
+          bash scripts/peak-sample.sh "$WORK/partition.peak" wayfarer &
+          trap "kill $!" EXIT
           /usr/bin/time -v -o "$WORK/partition.time" target/release/wayfarer partition \
             "$WORK/extract.osm.pbf" -o "$WORK/map.json" --container-edges "$CONTAINER_EDGES" \
             --temp-dir "$WORK" > "$WORK/partition.json"
           tail -n 25 "$WORK/partition.time"
       - name: Split
         run: |
+          bash scripts/peak-sample.sh "$WORK/split.peak" wayfarer &
+          trap "kill $!" EXIT
           /usr/bin/time -v -o "$WORK/split.time" target/release/wayfarer split \
             "$WORK/extract.osm.pbf" --map "$WORK/map.json" -o "$WORK/inputs" > "$WORK/split.json"
           tail -n 25 "$WORK/split.time"
@@ -80,6 +85,8 @@ jobs:
           free_kib() { df --output=avail -k "$1" | tail -n 1; }
           if [ "$(free_kib /)" -gt "$(free_kib /mnt)" ]; then bundle="$HOME/bundle"; else bundle="$WORK/bundle"; fi
           echo "bundle=$bundle" >> "$WORK/steps.env"
+          bash scripts/peak-sample.sh "$WORK/compile.peak" wayfarer &
+          trap "kill $!" EXIT
           /usr/bin/time -v -o "$WORK/compile.time" target/release/wayfarer compile-bundle \
             --inputs "$WORK/inputs" --map "$WORK/map.json" -o "$bundle" > "$WORK/compile.json"
           tail -n 25 "$WORK/compile.time"
@@ -97,4 +104,5 @@ jobs:
           path: |
             /mnt/work/*.json
             /mnt/work/*.time
+            /mnt/work/*.peak
             /mnt/work/steps.env

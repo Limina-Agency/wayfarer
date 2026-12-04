@@ -28,6 +28,17 @@ def timing(step):
     return wall, peak_kib / 1048576, code
 
 
+def peaks(step):
+    """The sampler's peaks (scripts/peak-sample.sh), in GiB: anonymous,
+    file-backed, total."""
+    path = work / f"{step}.peak"
+    try:
+        found = dict(item.split("=") for item in path.read_text().split())
+    except (OSError, ValueError):
+        return None
+    return tuple(int(found[key]) / 1048576 for key in ["peak_anon_kib", "peak_file_kib", "peak_total_kib"])
+
+
 def load(name):
     path = work / name
     try:
@@ -40,13 +51,15 @@ print("## Continent bundle\n")
 env = work / "steps.env"
 if env.exists():
     print(f"`{env.read_text().strip()}`\n")
-print("| step | wall | peak RSS (GiB) | exit |")
-print("|---|---|---|---|")
+print("| step | wall | peak RSS (GiB) | peak anonymous | peak file-backed | exit |")
+print("|---|---|---|---|---|---|")
 for step in ["partition", "split", "compile"]:
     found = timing(step)
     if found:
         wall, peak, code = found
-        print(f"| {step} | {wall} | {peak:.2f} | {code} |")
+        sampled = peaks(step)
+        anon, file = (f"{sampled[0]:.2f}", f"{sampled[1]:.2f}") if sampled else ("?", "?")
+        print(f"| {step} | {wall} | {peak:.2f} | {anon} | {file} | {code} |")
 partition = load("partition.json")
 if partition:
     report = partition["report"]
@@ -73,6 +86,14 @@ if compiled:
     print(f"- compile: {compiled['compileMs'] / 1e3:.0f} s, manifest {compiled['manifestMs'] / 1e3:.0f} s")
     slowest = max(containers, key=lambda c: c["ms"])
     print(f"- slowest container: {slowest['ms'] / 1e3:.0f} s, {slowest['edgeCount']} edges")
+    unmatched = compiled.get("unmatchedPortals", [])
+    print(f"- unmatched portal edges listed: {len(unmatched)}")
+    if unmatched:
+        keys = list(unmatched[0].keys())
+        print("\n| " + " | ".join(keys) + " |")
+        print("|" + "---|" * len(keys))
+        for portal in unmatched[:50]:
+            print("| " + " | ".join(str(portal[key]) for key in keys) + " |")
 manifest = load("manifest.json")
 if manifest:
     print(f"\nManifest: {len(manifest['regions'])} regions; portals matched per column:\n")
