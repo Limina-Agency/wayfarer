@@ -664,10 +664,15 @@ so a node the map was not cut from still has an owner, and a point beyond
 every run goes to the nearest one. Each cell's owner is the container with
 most of its nodes; the others are exceptions, so the map keeps a cut made on
 a graph exactly. The map names only positions (E7, as OSM stores them):
-no package or OSM ids. Nodes the compiler makes (no OSM node: plaza rings
-and crossings) are not in any dataset the map is cut from, so a compile
-gives each group of them the owner of the OSM node next to it with the
-smallest id, which every compile that holds the group agrees on.
+no package or OSM ids. Nodes the compiler makes (no OSM node: plaza
+centres and repaired crossings) are not in any dataset the map is cut from,
+so a compile gives each of them the owner of the OSM node next to it with
+the smallest id, which every compile that holds it and its edges agrees on,
+and one with no OSM node next to it the owner of its position. A chain of
+them is not followed: two compiles can hold different stretches of one (a
+proposed motorway in Turkey crosses some thirty roads without junctions)
+and would name different owners for it. A portal edge names such an end by
+its position.
 
 `wayfarer partition` (`wayfarer_package::container_map::partition`) cuts a
 compiled package into containers along its own nested dissection: a cell
