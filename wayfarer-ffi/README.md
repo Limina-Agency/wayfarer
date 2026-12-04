@@ -111,6 +111,51 @@ and a handle is closed only after every call on it has returned.
 `wayfarer_versions` returns the library, ABI, readable package formats
 and costing model as JSON.
 
+## On iOS and Android
+
+Each `wayfarer-v` release attaches the library packaged for apps, in two
+builds like the other archives (routing only, and `-compiler` with the
+`wayfarer_compile_*` calls):
+
+- **Apple: `WayfarerFFI-<version>.xcframework.zip`.** A static
+  XCFramework with iOS (arm64), iOS simulator (arm64, x86_64) and macOS
+  (arm64, x86_64) slices, from iOS 13 and macOS 11. The header comes with a
+  module map, so Swift can `import WayfarerFFI`; C and Objective-C include
+  `<WayfarerFFI/wayfarer.h>`. In SwiftPM:
+
+  ```swift
+  .binaryTarget(
+      name: "WayfarerFFI",
+      url: "https://github.com/Limina-Agency/wayfarer/releases/download/wayfarer-v<version>/WayfarerFFI-<version>.xcframework.zip",
+      checksum: "<the zip's SHA-256, from the release's SHA256SUMS.txt>"
+  )
+  ```
+
+  In Xcode, add the unzipped `WayfarerFFI.xcframework` to the target's
+  frameworks. The library links CoreFoundation, which the module map names.
+  A universal macOS archive (`-universal-apple-darwin.tar.gz`, static and
+  dynamic) is attached too.
+- **Android: `wayfarer-ffi-<version>.aar`.** The shared library for
+  arm64-v8a, armeabi-v7a and x86_64, from API level 21, with 64-bit
+  libraries aligned for 16 KB pages. Gradle packages it into the app
+  (`implementation(files("libs/wayfarer-ffi-<version>.aar"))`); native code
+  in the app links it through Prefab:
+
+  ```cmake
+  find_package(wayfarer_ffi REQUIRED CONFIG)
+  target_link_libraries(app wayfarer_ffi::wayfarer_ffi)
+  ```
+
+  with `buildFeatures { prefab = true }` in the app's Gradle file. There is
+  no Kotlin API yet: call the C ABI from the app's JNI code, or with JNA
+  (`Native.load("wayfarer_ffi", ...)`).
+
+`scripts/apple-xcframework.sh` and `scripts/android-aar.sh` build the same
+files from a checkout (on macOS with Xcode, and with the Android NDK and
+`cargo-ndk`). CI builds the library for iOS and Android on every pull
+request; each night a Monaco route runs in an iOS simulator, from Swift
+through the XCFramework, and in an Android emulator.
+
 ## Status
 
 Version 0.x for the crate; the C interface is versioned on its own.

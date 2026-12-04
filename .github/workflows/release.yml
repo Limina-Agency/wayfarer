@@ -1,9 +1,12 @@
 name: Release
 
 # `wayfarer-compiler-v*` attaches `wayfarer` binaries; `wayfarer-v*` attaches the C
-# library in two builds (routing only, and with the compiler) and its header.
-# Each archive carries the JSON Schemas (schema/), LICENSE, NOTICE, README and
-# THIRD_PARTY_LICENSES.txt.
+# library in two builds (routing only, and with the compiler) and its header:
+# archives per target, a universal macOS archive, an XCFramework for iOS, the
+# iOS simulator and macOS (scripts/apple-xcframework.sh) and an AAR for
+# Android (scripts/android-aar.sh). Each archive carries the JSON Schemas
+# (schema/), LICENSE, NOTICE, README and THIRD_PARTY_LICENSES.txt.
+# SHA256SUMS.txt lists the SHA-256 of every file the release has.
 
 on:
   push:
@@ -96,3 +99,67 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: "*.tar.gz"
+
+  apple:
+    # The XCFramework (WayfarerFFI[-compiler]-<version>.xcframework.zip, the
+    # file a SwiftPM binary target points at) and the universal macOS
+    # archive, for both builds of the library.
+    if: startsWith(github.ref_name, 'wayfarer-v')
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios \
+            aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo install cargo-about --version 0.9.3 --locked --features cli
+      - name: Build the XCFrameworks and the macOS archives
+        run: |
+          version="${GITHUB_REF_NAME#wayfarer-}"
+          for variant in routing compiler; do
+            scripts/apple-xcframework.sh "$version" dist "$variant"
+          done
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+
+  android:
+    # The AAR (wayfarer-ffi[-compiler]-<version>.aar): arm64-v8a,
+    # armeabi-v7a and x86_64, for both builds of the library.
+    if: startsWith(github.ref_name, 'wayfarer-v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - run: |
+          cargo install cargo-ndk --version 4.1.2 --locked
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+      - name: Build the AARs
+        run: |
+          version="${GITHUB_REF_NAME#wayfarer-}"
+          for variant in routing compiler; do
+            scripts/android-aar.sh "$version" dist "$variant"
+          done
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+
+  checksums:
+    # Once every build has attached its files (the apple and android jobs
+    # are skipped on compiler tags).
+    needs: [build, apple, android]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Attach SHA256SUMS.txt
+        run: |
+          mkdir dist
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern '*.tar.gz' --pattern '*.zip' --pattern '*.aar'
+          (cd dist && sha256sum -- * >../SHA256SUMS.txt)
+          cat SHA256SUMS.txt
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
