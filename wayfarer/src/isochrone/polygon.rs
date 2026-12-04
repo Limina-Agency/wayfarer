@@ -327,9 +327,10 @@ impl Grid {
                 }
                 along.push(total);
             }
-            // The walk-in reach left at fraction `at` of the edge.
+            // The walk-in reach left at fraction `at` of the edge. A reverse
+            // isochrone's fragment runs against the edge (`to < from`).
             let reach = |at: f64| {
-                let metric = if to - from > f64::EPSILON {
+                let metric = if (to - from).abs() > f64::EPSILON {
                     fragment.start_metric
                         + (fragment.end_metric - fragment.start_metric) * (at - from) / (to - from)
                 } else {
@@ -340,11 +341,22 @@ impl Grid {
             line.clear();
             line.push((self.to_xy(fragment.start), reach(from)));
             if total > 0.0 {
-                for (point, length) in points.iter().zip(&along) {
-                    let at = length / total;
-                    if from < at && at < to {
-                        line.push((*point, reach(at)));
-                    }
+                let (low, high) = (from.min(to), from.max(to));
+                let inner = points
+                    .iter()
+                    .zip(&along)
+                    .map(|(point, length)| (*point, length / total))
+                    .filter(|(_, at)| low < *at && *at < high);
+                if from <= to {
+                    line.extend(inner.map(|(point, at)| (point, reach(at))));
+                } else {
+                    let inner = inner.collect::<Vec<_>>();
+                    line.extend(
+                        inner
+                            .into_iter()
+                            .rev()
+                            .map(|(point, at)| (point, reach(at))),
+                    );
                 }
             }
             line.push((self.to_xy(fragment.end), reach(to)));

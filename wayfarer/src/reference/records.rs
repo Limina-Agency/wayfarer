@@ -61,6 +61,20 @@ pub(super) struct Records<'a> {
     /// Every non-empty start of a required prefix of the profile's complex
     /// restrictions, read on first use.
     prefix_starts: std::cell::OnceCell<rustc_hash::FxHashSet<Vec<u64>>>,
+    /// The profile's whole forbidden sequences by first edge, and every end
+    /// of one (the whole sequence included), read on first use by searches
+    /// that grow chains backwards.
+    sequences: std::cell::OnceCell<Sequences>,
+    /// The routing package's compact edge of an edge id, by which in-edges
+    /// are ordered as the package lists them (`None`: road graph order).
+    pub(super) package_order: Option<crate::package::SearchGraph<'a>>,
+}
+
+/// Whole forbidden sequences, for chains grown backwards.
+#[derive(Default)]
+struct Sequences {
+    by_first: FxHashMap<u64, Vec<Vec<u64>>>,
+    tails: rustc_hash::FxHashSet<Vec<u64>>,
 }
 
 impl<'a> Records<'a> {
@@ -87,7 +101,92 @@ impl<'a> Records<'a> {
             ),
             edges: RefCell::default(),
             prefix_starts: std::cell::OnceCell::new(),
+            sequences: std::cell::OnceCell::new(),
+            package_order: None,
         }
+    }
+
+    fn sequences(&self) -> &Sequences {
+        self.sequences.get_or_init(|| {
+            let mut sequences = Sequences::default();
+            for sequence in self.access.complex_restriction_sequences(self.profile) {
+                for start in 0..sequence.len() {
+                    sequences.tails.insert(sequence[start..].to_vec());
+                }
+                sequences
+                    .by_first
+                    .entry(sequence[0])
+                    .or_default()
+                    .push(sequence);
+            }
+            sequences
+        })
+    }
+
+    /// The restriction context of a chain grown backwards (edge ids in
+    /// path order) whose context was `next` and which then had `edge_id`
+    /// prepended: the longest start of the chain that is an end of some
+    /// forbidden sequence, the whole sequence included (empty if none), as
+    /// the backward automaton keys labels. It fixes which edges may be
+    /// prepended now and after any further prepending.
+    pub(super) fn backward_context(&self, edge_id: u64, next: &[u64]) -> Vec<u64> {
+        let tails = &self.sequences().tails;
+        let mut chain = Vec::with_capacity(next.len() + 1);
+        chain.push(edge_id);
+        chain.extend_from_slice(next);
+        (1..=chain.len())
+            .rev()
+            .map(|end| &chain[..end])
+            .find(|start| tails.contains(*start))
+            .map(<[u64]>::to_vec)
+            .unwrap_or_default()
+    }
+
+    /// The restriction cost of prepending `previous` to a chain that starts
+    /// with `next` (`chain`: its edge ids in path order, `next` first):
+    /// `None` when a restriction bans it, else the SAR penalty for each
+    /// restriction it completes (the simple one from `previous` to `next`,
+    /// and each forbidden sequence the longer chain now starts with).
+    pub(super) fn prepend_penalty(
+        &self,
+        previous: &Edge,
+        next: &Edge,
+        chain: impl FnOnce() -> Vec<u64>,
+    ) -> Option<f64> {
+        let simple = self.simple_restricted(previous, next);
+        let starting = self.sequences().by_first.get(&previous.id());
+        let complex = match starting {
+            None => 0,
+            Some(sequences) => {
+                let chain = chain();
+                sequences
+                    .iter()
+                    .filter(|sequence| chain.starts_with(&sequence[1..]))
+                    .count()
+            }
+        };
+        match self.restriction_penalty {
+            None => (!simple && complex == 0).then_some(0.0),
+            Some(penalty) => Some(penalty * (usize::from(simple) + complex) as f64),
+        }
+    }
+
+    /// The edges into `node`, in the package's order when it is known (a
+    /// search that expands them breaks equal-key ties as the package's does).
+    pub(super) fn in_edges(&self, node: usize) -> Vec<usize> {
+        let mut edges = self
+            .access
+            .incoming_raw_edge_indexes_to_raw_node_index(node)
+            .map(<[usize]>::to_vec)
+            .unwrap_or_default();
+        if let Some(graph) = self.package_order {
+            edges.sort_by_cached_key(|raw| {
+                self.edge(*raw)
+                    .and_then(|edge| graph.edge_for_id(edge.id()))
+                    .unwrap_or(u32::MAX)
+            });
+        }
+        edges
     }
 
     /// The restriction context of a path whose previous context was

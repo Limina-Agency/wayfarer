@@ -1853,22 +1853,36 @@ impl PatchRun<'_, '_, '_, '_, '_> {
     /// Queues `label` unless its slot holds one at least as good; whether it
     /// was queued.
     fn push_label_by(&mut self, label: Label, priority: f64, by_duration: bool) -> bool {
+        let (cost, duration_s) = (label.cost, label.duration_s);
+        self.push_label_unless(label, priority, |existing| {
+            if by_duration {
+                super::analysis::faster_or_tied_cheaper(
+                    (existing.duration_s, existing.cost),
+                    (duration_s, cost),
+                )
+            } else {
+                existing.cost <= cost
+            }
+        })
+    }
+
+    /// Queues `label` unless `dominated` holds for the label in its slot;
+    /// whether it was queued.
+    #[inline]
+    fn push_label_unless(
+        &mut self,
+        label: Label,
+        priority: f64,
+        dominated: impl FnOnce(&Label) -> bool,
+    ) -> bool {
         let (arc, state) = (label.arc, label.state);
         // The lower bound proves the destination unreachable from here.
         if !priority.is_finite() {
             return false;
         }
         let slot = self.slot(arc, state);
-        if slot != NO_LABEL {
-            let existing = &self.labels[slot as usize];
-            let dominated = if by_duration {
-                existing.duration_s <= label.duration_s
-            } else {
-                existing.cost <= label.cost
-            };
-            if dominated {
-                return false;
-            }
+        if slot != NO_LABEL && dominated(&self.labels[slot as usize]) {
+            return false;
         }
         let entry = label;
         let label = self.labels.len() as u32;
@@ -2665,6 +2679,17 @@ impl PatchGraph<'_> {
             .collect()
     }
 
+    /// Whether an arc starting at `start` on `edge` covers its usable range
+    /// back to its start (the edge's start, or the start of a split range).
+    fn starts_range(&self, edge: u32, start: f64) -> bool {
+        match self.split.get(&edge) {
+            Some(ranges) => ranges
+                .iter()
+                .any(|(begin, _)| (begin - start).abs() <= 1e-9),
+            None => start <= FRACTION_EPSILON,
+        }
+    }
+
     /// Whether an arc ending at `end` on `edge` completes its usable range
     /// (the edge's end, or the end of a split range).
     fn completes_range(&self, edge: u32, end: f64) -> bool {
@@ -2942,6 +2967,9 @@ pub(crate) fn isochrone(
     contours: &[super::analysis::AnalysisContour],
     seeding: super::analysis::IsochroneSeeding<'_>,
 ) -> super::analysis::IsochroneOutcome {
+    if seeding.reverse {
+        return reverse_isochrone(graph, state, patch, query, contours, seeding);
+    }
     use super::analysis::{BoundaryCrossing, IsochroneOutcome, ReachedEdge};
     // A label's origin (its seed's candidate's); the overlay's endpoint
     // connectors belong to routes and seed none here.
@@ -3294,6 +3322,378 @@ pub(crate) fn isochrone(
             .take_while(|other| other.contour == crossing.contour && other.edge == crossing.edge)
             .any(|other| {
                 other.start_fraction < crossing.start_fraction
+                    && (other.end_fraction - crossing.end_fraction).abs() <= 1e-6
+            });
+        if !duplicate {
+            outcome.crossings.push(*crossing);
+        }
+    }
+    outcome
+}
+
+/// [`isochrone`] towards the origins, which `query` holds as its
+/// destinations (`destination_edges`, `destination_targets`): the patch's
+/// finish arcs into them seed it, and labels grow by prepending the arcs
+/// into their arc's start node (real in-edges, fragments, connectors), with
+/// turn costs and restrictions where an arc enters its edge at the edge's
+/// start node and the backward restriction state of the chain since its
+/// first connector. A label's cost runs from its arc's start to an origin;
+/// an edge is reached in full once an arc covers its usable range back to
+/// the range's start.
+pub(crate) fn reverse_isochrone(
+    graph: SearchGraph<'_>,
+    state: &mut SearchState,
+    patch: &PatchGraph<'_>,
+    query: &PatchQuery<'_>,
+    contours: &[super::analysis::AnalysisContour],
+    seeding: super::analysis::IsochroneSeeding<'_>,
+) -> super::analysis::IsochroneOutcome {
+    use super::analysis::{BoundaryCrossing, IsochroneOutcome, ReachedEdge};
+    let mut arcs = RunArcs::new(patch);
+    let (_, destination_approach) = query.approaches();
+    let first_finish = arcs.len() as u32;
+    patch.finishes(
+        graph,
+        &query.costs,
+        query.destinations,
+        query.destination_edges,
+        &destination_approach,
+        &mut arcs,
+    );
+    let finishes = (first_finish..arcs.len() as u32)
+        .filter_map(|arc| match arcs.arc(arc).kind {
+            ArcKind::Finish { destination, .. } => Some((arc, destination)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let contour_reach = super::analysis::ContourReach::of(contours);
+    let within = |cost: f64, duration_s: f64, distance_m: f64| {
+        contour_reach.within(cost, duration_s, distance_m)
+    };
+    type Spans = ((f64, f64), (f64, f64), (f64, f64));
+    let crosses = |(costs, durations, distances): Spans| {
+        contours.iter().any(|contour| {
+            let (start, end) = contour.metric.of(costs, durations, distances);
+            start < contour.limit && contour.limit < end && end - start > f64::EPSILON
+        })
+    };
+    // An arc covered from `from` (at the first value of each pair) back to
+    // `to` (at the second).
+    let cross = |crossings: &mut Vec<BoundaryCrossing>,
+                 edge: u32,
+                 (from, to): (f64, f64),
+                 (costs, durations, distances): Spans,
+                 origin: u16| {
+        for (index, contour) in contours.iter().enumerate() {
+            let (start, end) = contour.metric.of(costs, durations, distances);
+            if !(start < contour.limit && contour.limit < end) || end - start <= f64::EPSILON {
+                continue;
+            }
+            let ratio = ((contour.limit - start) / (end - start)).clamp(0.0, 1.0);
+            crossings.push(BoundaryCrossing {
+                contour: index,
+                edge,
+                start_fraction: from,
+                end_fraction: from + (to - from) * ratio,
+                start_metric: start,
+                origin,
+            });
+        }
+    };
+    let mut outcome = IsochroneOutcome::default();
+    let mut reached_slot = FxHashMap::<u32, usize>::default();
+    let reach = |reached: &mut Vec<ReachedEdge>,
+                 reached_slot: &mut FxHashMap<u32, usize>,
+                 edge: u32,
+                 metrics: (f64, f64, f64),
+                 origin: u16| match reached_slot.get(&edge) {
+        Some(slot) => reached[*slot].merge(metrics, origin),
+        None => {
+            reached_slot.insert(edge, reached.len());
+            reached.push(ReachedEdge {
+                edge,
+                cost: metrics.0,
+                duration_s: metrics.1,
+                distance_m: metrics.2,
+                origins: [origin; 3],
+            });
+        }
+    };
+    // As forward, mirrored: the least key (and cost at it) each edge was
+    // covered back to its range's start at, in the root restriction state.
+    let mut root_completed = FxHashMap::<u32, (f64, f64)>::default();
+    let complete_in_root =
+        |completed: &mut FxHashMap<u32, (f64, f64)>, edge: u32, key: f64, cost: f64| {
+            let entry = completed
+                .entry(edge)
+                .or_insert((f64::INFINITY, f64::INFINITY));
+            if (key, cost) < *entry {
+                *entry = (key, cost);
+            }
+        };
+    let span = |arc: &Arc| match arc.kind {
+        ArcKind::Fragment { start, end, .. } | ArcKind::Finish { start, end, .. } => (start, end),
+        _ => (0.0, 1.0),
+    };
+
+    // Ordered by time, paths that tie on time keep the cheaper one (as
+    // `analysis::reverse_isochrone` does).
+    let by_duration = seeding.by_duration;
+    let dominates = |cost: f64, duration_s: f64| {
+        move |existing: &Label| {
+            if !by_duration {
+                return existing.cost <= cost;
+            }
+            super::analysis::faster_or_tied_cheaper(
+                (existing.duration_s, existing.cost),
+                (duration_s, cost),
+            )
+        }
+    };
+    let mut counters = PatchCounters::default();
+    let mut search = PatchRun {
+        g: graph,
+        automata: graph.complex_automata(query.profile_bit),
+        arcs: &arcs,
+        state,
+        counters: &mut counters,
+        query,
+        labels: Vec::new(),
+        patch_slots: vec![NO_LABEL; arcs.len()],
+        b_labels: Vec::new(),
+        b_patch_slots: Vec::new(),
+        seq: 0,
+        origin_approach: Vec::new(),
+        destination_approach: destination_approach.clone(),
+        walk: None,
+    };
+    let base = search.edge_count();
+    for (arc, destination) in &finishes {
+        let id = base + arc;
+        let info = search.info(id);
+        if !info.cost.is_finite() {
+            continue;
+        }
+        // The approach is in the finish arc's cost; the access stretch is
+        // the last travel of the trip, and the start offset time still to
+        // come after arriving.
+        let approach = destination_approach
+            .get(*destination)
+            .copied()
+            .unwrap_or(0.0);
+        let access = query
+            .destinations
+            .get(*destination)
+            .map(crate::access::AccessTotals::of)
+            .unwrap_or_default();
+        let start_s = seeding.offset_s(*destination) + access.duration_s;
+        let duration_s = start_s + info.duration_s;
+        let start_m = access.distance_m;
+        let distance_m = start_m + info.distance_m;
+        let (start, end) = span(arcs.arc(*arc));
+        let origin = seeding.origin(*destination);
+        cross(
+            &mut outcome.crossings,
+            info.edge,
+            (end, start),
+            (
+                (approach, info.cost),
+                (start_s, duration_s),
+                (start_m, distance_m),
+            ),
+            origin,
+        );
+        // A one-edge chain never holds a whole forbidden sequence.
+        let seed_state = search.automata.backward_step(&graph, ROOT, info.edge).0;
+        let key = seeding.key(info.cost, duration_s);
+        let completes = patch.starts_range(info.edge, start);
+        let pushed = search.push_label_unless(
+            Label {
+                arc: id,
+                pred: NO_LABEL,
+                cost: info.cost,
+                duration_s,
+                distance_m,
+                last_edge: info.edge,
+                traversed: true,
+                origin: *destination as u32,
+                state: seed_state,
+                via: NO_LABEL,
+                back: false,
+            },
+            key,
+            dominates(info.cost, duration_s),
+        );
+        if pushed && seed_state == ROOT && completes {
+            complete_in_root(&mut root_completed, info.edge, key, info.cost);
+        }
+        if within(info.cost, duration_s, distance_m) && completes {
+            reach(
+                &mut outcome.reached,
+                &mut reached_slot,
+                info.edge,
+                (info.cost, duration_s, distance_m),
+                origin,
+            );
+        }
+    }
+
+    let mut into = Vec::new();
+    'search: while let Some(entry) = search.state.heap.pop() {
+        let label = search.labels[entry.label as usize];
+        if search.slot(label.arc, label.state) != entry.label {
+            continue;
+        }
+        search.counters.settled_edge_count += 1;
+        // As forward: an arrival dominated by one that already covered the
+        // edge whole is never expanded.
+        if label.state == ROOT
+            && label.last_edge != NO_NODE
+            && root_completed
+                .get(&label.last_edge)
+                .is_some_and(|(key, cost)| {
+                    let own = seeding.key(label.cost, label.duration_s);
+                    *key < own - tie_window(own)
+                        || (seeding.by_duration
+                            && *key <= own + tie_window(own)
+                            && *cost < label.cost - tie_window(label.cost))
+                })
+        {
+            continue;
+        }
+        let after = search.info(label.arc);
+        if after.tail == NO_NODE {
+            continue;
+        }
+        search.for_in_arcs(after.tail, &mut into);
+        for previous in into.iter().copied() {
+            search.counters.visited_edge_count += 1;
+            if query
+                .max_visited_edge_count
+                .is_some_and(|max| search.counters.visited_edge_count > max)
+                || query
+                    .cancellation
+                    .interrupted_at(search.counters.visited_edge_count)
+            {
+                outcome.truncated = true;
+                break 'search;
+            }
+            let info = search.info(previous);
+            if !info.cost.is_finite() || info.tail == NO_NODE {
+                continue;
+            }
+            // Turn and simple restriction where `after` enters its edge from
+            // `previous`'s edge.
+            let Some((turn, delay)) = search.transition(info.edge, info.traversed, &after) else {
+                continue;
+            };
+            // The chain's backward state: a connector starts a new context,
+            // and consecutive arcs along one edge count as that edge once.
+            let (chain_state, complex) = if info.edge == NO_NODE {
+                (ROOT, 0)
+            } else if after.edge == info.edge {
+                (label.state, 0)
+            } else {
+                search
+                    .automata
+                    .backward_step(&graph, label.state, info.edge)
+            };
+            let penalty = match query.restriction_penalty {
+                None => {
+                    if complex > 0 {
+                        continue;
+                    }
+                    0.0
+                }
+                Some(penalty) => {
+                    let simple = after.enters
+                        && info.edge != NO_NODE
+                        && info.traversed
+                        && graph.simple_restricted(info.edge, after.edge, query.profile_bit);
+                    penalty * f64::from(u32::from(simple) + complex)
+                }
+            };
+            let turn = turn + penalty;
+            let cost = label.cost + turn + info.cost;
+            let duration_s = label.duration_s + delay + info.duration_s;
+            let distance_m = label.distance_m + info.distance_m;
+            let mut completes = false;
+            if info.edge != NO_NODE {
+                let (start, end) = if previous < base {
+                    (0.0, 1.0)
+                } else {
+                    span(arcs.arc(previous - base))
+                };
+                let metrics = (
+                    (label.cost + turn, cost),
+                    (label.duration_s + delay, duration_s),
+                    (label.distance_m, distance_m),
+                );
+                if crosses(metrics) && search.path_contains_edge(entry.label, info.edge) {
+                    continue;
+                }
+                let origin = seeding.origin(label.origin as usize);
+                cross(
+                    &mut outcome.crossings,
+                    info.edge,
+                    (end, start),
+                    metrics,
+                    origin,
+                );
+                completes = previous < base || patch.starts_range(info.edge, start);
+                if within(cost, duration_s, distance_m) && completes {
+                    reach(
+                        &mut outcome.reached,
+                        &mut reached_slot,
+                        info.edge,
+                        (cost, duration_s, distance_m),
+                        origin,
+                    );
+                }
+            }
+            if !within(cost, duration_s, distance_m) {
+                continue;
+            }
+            let key = seeding.key(cost, duration_s);
+            let pushed = search.push_label_unless(
+                Label {
+                    arc: previous,
+                    pred: entry.label,
+                    cost,
+                    duration_s,
+                    distance_m,
+                    last_edge: info.edge,
+                    traversed: info.traversed,
+                    origin: label.origin,
+                    state: chain_state,
+                    via: NO_LABEL,
+                    back: false,
+                },
+                key,
+                dominates(cost, duration_s),
+            );
+            if pushed && completes && chain_state == ROOT {
+                complete_in_root(&mut root_completed, info.edge, key, cost);
+            }
+        }
+    }
+    outcome.counters.visited_edge_count = counters.visited_edge_count;
+    outcome.counters.settled_edge_count = counters.settled_edge_count;
+    // As forward, mirrored: a crossing that an arc covering more of the edge
+    // towards the origin already reports is the same boundary.
+    let mut crossings = std::mem::take(&mut outcome.crossings);
+    crossings.sort_by(|a, b| {
+        (a.contour, a.edge)
+            .cmp(&(b.contour, b.edge))
+            .then(b.start_fraction.total_cmp(&a.start_fraction))
+    });
+    for (index, crossing) in crossings.iter().enumerate() {
+        let duplicate = crossings[..index]
+            .iter()
+            .rev()
+            .take_while(|other| other.contour == crossing.contour && other.edge == crossing.edge)
+            .any(|other| {
+                other.start_fraction >= crossing.start_fraction - 1e-9
                     && (other.end_fraction - crossing.end_fraction).abs() <= 1e-6
             });
         if !duplicate {

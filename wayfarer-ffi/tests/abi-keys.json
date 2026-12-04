@@ -1,4 +1,15 @@
 {
+  "area isochrone": [
+    "areaEdgeCount",
+    "buckets",
+    "buckets[].boundaryFragments",
+    "buckets[].contour",
+    "buckets[].edgeIds",
+    "buckets[].metric",
+    "settledNodeCount",
+    "truncated",
+    "visitedEdgeCount"
+  ],
   "isochrone": [
     "buckets",
     "buckets[].boundaryFragments",

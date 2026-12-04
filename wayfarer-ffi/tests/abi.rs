@@ -81,6 +81,17 @@ fn routes_matrices_and_isochrones_round_trip_as_json() {
     );
     assert_eq!(status, WAYFARER_OK, "{isochrone}");
 
+    let (status, area) = call(wayfarer_area_isochrone, package, AREA_ISOCHRONE);
+    assert_eq!(status, WAYFARER_OK, "{area}");
+    assert_eq!(area["areaEdgeCount"], 2, "{area}");
+    let (status, error) = call(
+        wayfarer_area_isochrone,
+        package,
+        r#"{"area": [{"lat": 52.001, "lng": 21.0005}, {"lat": 52.001, "lng": 21.001}, {"lat": 52.0015, "lng": 21.001}], "profile": "wheeled", "contours": [{"contour": 60.0, "metric": "time_seconds"}]}"#,
+    );
+    assert_eq!(status, WAYFARER_ROUTE_ERROR, "{error}");
+    assert_eq!(error["code"], "no_candidate", "{error}");
+
     let mut out = ptr::null_mut();
     assert_eq!(unsafe { wayfarer_info(package, &mut out) }, WAYFARER_OK);
     assert_eq!(take(out)["edgeCount"], 2);
@@ -244,6 +255,7 @@ fn packages_open_from_non_ascii_paths() {
 const ROUTE: &str = r#"{"locations": [{"point": {"lat": 52.0, "lng": 21.0002}}, {"point": {"lat": 52.0, "lng": 21.0018}}], "profile": "wheeled"}"#;
 const MATRIX: &str = r#"{"sources": [{"lat": 52.0, "lng": 21.0002}], "targets": [{"lat": 52.0, "lng": 21.0018}], "profile": "wheeled"}"#;
 const ISOCHRONE: &str = r#"{"origin": {"lat": 52.0, "lng": 21.0002}, "profile": "wheeled", "contours": [{"contour": 60.0, "metric": "time_seconds"}]}"#;
+const AREA_ISOCHRONE: &str = r#"{"area": [{"lat": 51.9995, "lng": 21.0005}, {"lat": 51.9995, "lng": 21.001}, {"lat": 52.0005, "lng": 21.001}, {"lat": 52.0005, "lng": 21.0005}], "profile": "wheeled", "direction": "reverse", "contours": [{"contour": 60.0, "metric": "time_seconds"}]}"#;
 const WORKFLOW: &str = r#"{"locations": [{"point": {"lat": 52.0, "lng": 21.0002}}, {"point": {"lat": 52.00004, "lng": 21.0006}}, {"point": {"lat": 52.0, "lng": 21.0018}}], "legs": ["routed", "routed"], "profile": "wheeled", "options": {"maxCorrelationDistanceM": 25}}"#;
 const MAP_MATCH: &str = r#"{"samples": [{"position": {"lat": 52.0, "lng": 21.0003}}, {"position": {"lat": 52.0, "lng": 21.0009}}, {"position": {"lat": 52.0, "lng": 21.0015}}], "profile": "wheeled"}"#;
 
@@ -268,10 +280,15 @@ fn call_with_cancel(
 
 const NEAREST: &str = r#"{"source": {"lat": 52.0, "lng": 21.0002}, "targets": [{"lat": 52.0, "lng": 21.0018}, {"lat": 52.0, "lng": 21.0009}], "k": 1, "profile": "wheeled"}"#;
 
-const CANCELLABLE: [(&str, CancellableCall, &str); 6] = [
+const CANCELLABLE: [(&str, CancellableCall, &str); 7] = [
     ("route", wayfarer_route_with_cancel, ROUTE),
     ("matrix", wayfarer_matrix_with_cancel, MATRIX),
     ("isochrone", wayfarer_isochrone_with_cancel, ISOCHRONE),
+    (
+        "area isochrone",
+        wayfarer_area_isochrone_with_cancel,
+        AREA_ISOCHRONE,
+    ),
     ("workflow", wayfarer_route_with_cancel, WORKFLOW),
     ("map match", wayfarer_map_match, MAP_MATCH),
     ("nearest", wayfarer_nearest, NEAREST),

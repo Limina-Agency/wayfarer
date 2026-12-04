@@ -10,6 +10,7 @@ result types from them (Swift, Kotlin, TypeScript, …).
 | `route-request.json`, `route-result.json` | `wayfarer_route` |
 | `matrix-request.json`, `matrix-result.json` | `wayfarer_matrix` |
 | `isochrone-request.json`, `isochrone-result.json` | `wayfarer_isochrone` |
+| `area-isochrone-request.json`, `area-isochrone-result.json` | `wayfarer_area_isochrone` |
 | `map-match-request.json`, `map-match-result.json` | `wayfarer_map_match` |
 | `nearest-request.json`, `nearest-result.json` | `wayfarer_nearest` |
 | `snap-request.json`, `snap-result.json` | `wayfarer_snap` |

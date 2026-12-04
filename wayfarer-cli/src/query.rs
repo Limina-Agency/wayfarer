@@ -11,8 +11,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use wayfarer::{
     GeoPoint, GeometryFormat, MapMatchRequest, MobilityProfile, NearestDirection, NearestRequest,
-    RouteIsochroneContour, RouteIsochroneMetric, RouteIsochroneRequest, RouteMatrixRequest,
-    RouteRequest, RoutingEngine, SnapRequest,
+    RouteAreaIsochroneRequest, RouteIsochroneContour, RouteIsochroneDirection,
+    RouteIsochroneMetric, RouteIsochroneRequest, RouteMatrixRequest, RouteRequest, RoutingEngine,
+    SnapRequest,
 };
 use wayfarer_service::geojson::route_feature_collection;
 use wayfarer_service::{
@@ -96,8 +97,13 @@ pub(crate) struct RouteArgs {
     #[command(flatten)]
     common: Common,
     /// The origin, `lat,lng`.
-    #[arg(long, value_parser = parse_point, required_unless_present = "request", allow_hyphen_values = true)]
+    #[arg(long, value_parser = parse_point, required_unless_present_any = ["request", "area"], allow_hyphen_values = true)]
     from: Option<GeoPoint>,
+    /// A vertex of an area to start from instead of `--from`, `lat,lng`
+    /// (repeat for each, at least 3): every road inside the area starts at
+    /// zero. With `--reverse`, how soon one reaches the area from anywhere.
+    #[arg(long, value_parser = parse_point, conflicts_with_all = ["from", "request"], allow_hyphen_values = true)]
+    area: Vec<GeoPoint>,
     /// A waypoint, `lat,lng` (repeatable, in order).
     #[arg(long, value_parser = parse_point, allow_hyphen_values = true)]
     via: Vec<GeoPoint>,
@@ -257,8 +263,13 @@ pub(crate) struct IsochroneArgs {
     #[command(flatten)]
     common: Common,
     /// The origin, `lat,lng`.
-    #[arg(long, value_parser = parse_point, required_unless_present = "request", allow_hyphen_values = true)]
+    #[arg(long, value_parser = parse_point, required_unless_present_any = ["request", "area"], allow_hyphen_values = true)]
     from: Option<GeoPoint>,
+    /// A vertex of an area to start from instead of `--from`, `lat,lng`
+    /// (repeat for each, at least 3): every road inside the area starts at
+    /// zero. With `--reverse`, how soon one reaches the area from anywhere.
+    #[arg(long, value_parser = parse_point, conflicts_with_all = ["from", "request"], allow_hyphen_values = true)]
+    area: Vec<GeoPoint>,
     /// A travel-time contour in minutes (repeatable).
     #[arg(long, required_unless_present_any = ["request", "distance_m"])]
     minutes: Vec<f64>,
@@ -266,6 +277,10 @@ pub(crate) struct IsochroneArgs {
     /// be combined with `--minutes`).
     #[arg(long, value_name = "METRES")]
     distance_m: Vec<f64>,
+    /// Measure travel to `--from` (or the area) instead of from it (where
+    /// could someone have come from).
+    #[arg(long)]
+    reverse: bool,
 }
 
 impl IsochroneArgs {
@@ -286,13 +301,30 @@ impl IsochroneArgs {
 
 pub(crate) fn isochrone(args: IsochroneArgs) -> Result<(), Failure> {
     let engine = args.common.engine()?;
+    if !args.area.is_empty() {
+        let mut request =
+            RouteAreaIsochroneRequest::new(args.area.clone(), args.common.profile, args.contours());
+        if args.reverse {
+            request.direction = RouteIsochroneDirection::Reverse;
+        }
+        let result = engine
+            .area_isochrone(request)
+            .map_err(|error| Failure::new(error.to_string()))?;
+        return print_json(&result);
+    }
     let request = match args.common.request::<RouteIsochroneRequest>()? {
         Some(request) => request,
-        None => RouteIsochroneRequest::new(
-            args.from.expect("required without --request"),
-            args.common.profile,
-            args.contours(),
-        ),
+        None => {
+            let mut request = RouteIsochroneRequest::new(
+                args.from.expect("required without --request"),
+                args.common.profile,
+                args.contours(),
+            );
+            if args.reverse {
+                request.direction = RouteIsochroneDirection::Reverse;
+            }
+            request
+        }
     };
     let result = engine
         .isochrone(request)
@@ -377,6 +409,26 @@ mod tests {
     }
 
     #[test]
+    fn isochrone_areas_come_from_repeated_vertices() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: IsochroneArgs,
+        }
+        let parse = |extra: &[&str]| {
+            let base = ["isochrone", "a.mrt", "--minutes", "5"];
+            Wrapper::try_parse_from(base.iter().chain(extra)).map(|wrapper| wrapper.args)
+        };
+        let args = parse(&["--area", "1,1", "--area", "1,2", "--area", "-2,2"]).unwrap();
+        assert_eq!(args.area.len(), 3);
+        assert_eq!(args.area[2], GeoPoint::new(-2.0, 2.0));
+        assert!(args.from.is_none());
+        assert!(parse(&["--area", "1,1", "--from", "1,1"]).is_err());
+        assert!(parse(&[]).is_err());
+    }
+
+    #[test]
     fn isochrone_flags_give_time_then_distance_contours() {
         use clap::Parser;
         #[derive(Parser)]
@@ -395,8 +447,11 @@ mod tests {
             "5",
             "--distance-m",
             "400",
+            "--reverse",
         ])
         .unwrap();
+        assert!(args.reverse);
+        assert!(args.area.is_empty());
         let contours: Vec<_> = args
             .contours()
             .into_iter()
