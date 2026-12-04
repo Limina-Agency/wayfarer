@@ -16,10 +16,11 @@ use crate::trip::{
 };
 use crate::types::{
     CorrelatedLocation, CorrelationPolicy, GeoPoint, RouteError, RouteIsochroneBoundaryFragment,
-    RouteIsochroneBucket, RouteIsochroneContour, RouteIsochroneMetric, RouteIsochroneOrder,
-    RouteIsochroneRequest, RouteIsochroneResult,
+    RouteIsochroneBucket, RouteIsochroneContour, RouteIsochroneDirection, RouteIsochroneMetric,
+    RouteIsochroneOrder, RouteIsochroneRequest, RouteIsochroneResult,
 };
 
+pub(crate) mod area;
 pub(crate) mod polygon;
 
 impl RoutingEngine {
@@ -28,18 +29,7 @@ impl RoutingEngine {
         mut request: RouteIsochroneRequest,
     ) -> Result<RouteIsochroneResult, RouteError> {
         validate_request(&request)?;
-        if !self.route_graph_view().is_ready() {
-            return Err(RouteError::GraphNotReady);
-        }
-        if !self
-            .route_graph_view()
-            .has_route_edges_for_profile(request.profile)
-        {
-            return Err(RouteError::ImpossibleMobilityProfile {
-                profile: request.profile,
-            });
-        }
-
+        self.ready_for(&request)?;
         self.validate_sar(&request.options, request.profile)?;
         apply_query_overlays(
             self,
@@ -72,6 +62,23 @@ impl RoutingEngine {
         Ok(result)
     }
 
+    /// `GraphNotReady` before the graph is, and `ImpossibleMobilityProfile`
+    /// when no road admits the request's profile.
+    pub(crate) fn ready_for(&self, request: &RouteIsochroneRequest) -> Result<(), RouteError> {
+        if !self.route_graph_view().is_ready() {
+            return Err(RouteError::GraphNotReady);
+        }
+        if !self
+            .route_graph_view()
+            .has_route_edges_for_profile(request.profile)
+        {
+            return Err(RouteError::ImpossibleMobilityProfile {
+                profile: request.profile,
+            });
+        }
+        Ok(())
+    }
+
     /// The isochrone of a validated request with its overlays applied.
     fn isochrone_from(
         &self,
@@ -87,28 +94,38 @@ impl RoutingEngine {
                 .search_expanding(
                     point,
                     request.profile,
-                    crate::access::AccessRole::Origin,
+                    access_role(request),
                     &policy,
                     &Default::default(),
                 )
                 .candidates
         })?;
+        self.isochrone_of(request, &origins)
+    }
+
+    /// The isochrone of a validated request with its overlays applied, from
+    /// its snapped origins.
+    pub(crate) fn isochrone_of(
+        &self,
+        request: &RouteIsochroneRequest,
+        origins: &OriginCandidates,
+    ) -> Result<RouteIsochroneResult, RouteError> {
         if !self
             .package()
             .confines_destination_only(&request.options, request.profile)
         {
-            return self.isochrone_search(request, &origins, true);
+            return self.isochrone_search(request, origins, true);
         }
         if origins.snapped.len() > 1 {
-            return self.multi_origin_isochrone(request, &origins);
+            return self.multi_origin_isochrone(request, origins);
         }
-        let strict = self.isochrone_search(request, &origins, false)?;
+        let strict = self.isochrone_search(request, origins, false)?;
         if !trapped(&strict) {
             return Ok(strict);
         }
         // An origin that cannot leave without crossing a destination-only
         // road gets the relaxed search, as routes do.
-        let relaxed = self.isochrone_search(request, &origins, true)?;
+        let relaxed = self.isochrone_search(request, origins, true)?;
         Ok(pick_relaxed(strict, relaxed))
     }
 
@@ -310,6 +327,15 @@ fn analysis_contours(request: &RouteIsochroneRequest) -> Vec<AnalysisContour> {
         .collect()
 }
 
+/// How an isochrone's origins snap: as route origins, or as route
+/// destinations when the isochrone measures travel to them.
+pub(crate) fn access_role(request: &RouteIsochroneRequest) -> crate::access::AccessRole {
+    match request.direction {
+        RouteIsochroneDirection::Forward => crate::access::AccessRole::Origin,
+        RouteIsochroneDirection::Reverse => crate::access::AccessRole::Destination,
+    }
+}
+
 /// The candidates of every origin of an isochrone request, in order.
 pub(crate) struct OriginCandidates {
     /// Every origin's candidates, origin by origin.
@@ -437,7 +463,7 @@ fn metric_index(metric: RouteIsochroneMetric) -> usize {
 /// [`MAX_ISOCHRONE_CONTOURS`] contours, each positive, finite and not repeated
 /// on its metric, polygon options in range, and the overlays and options a
 /// route accepts.
-fn validate_request(request: &RouteIsochroneRequest) -> Result<(), RouteError> {
+pub(crate) fn validate_request(request: &RouteIsochroneRequest) -> Result<(), RouteError> {
     if 1 + request.origins.len() > MAX_ISOCHRONE_ORIGINS {
         return Err(RouteError::RequestTooLarge {
             what: "isochrone origins",
@@ -668,12 +694,34 @@ impl RoutingEngine {
             by_duration: request.order == RouteIsochroneOrder::Time,
             origin_of: &origin_candidates.targets,
             offsets_s: &offsets_s,
+            reverse: request.direction == RouteIsochroneDirection::Reverse,
         };
         let started = std::time::Instant::now();
         let mut state = graph.take_state();
         let outcome = match &patch {
             Some(patch) => {
                 let origin_edges = origins.iter().map(|point| point.edge).collect::<Vec<_>>();
+                // A reverse isochrone's origins are where its paths end: the
+                // patch search takes them as destinations.
+                let (sources, targets) = if seeding.reverse {
+                    (
+                        (&[][..], &[][..], &[][..]),
+                        (
+                            &candidates[..],
+                            &origin_edges[..],
+                            &origin_candidates.targets[..],
+                        ),
+                    )
+                } else {
+                    (
+                        (
+                            &candidates[..],
+                            &origin_edges[..],
+                            &origin_candidates.targets[..],
+                        ),
+                        (&[][..], &[][..], &[][..]),
+                    )
+                };
                 let patch_query = PatchQuery {
                     costs: PatchCosts {
                         column,
@@ -683,12 +731,12 @@ impl RoutingEngine {
                     potentials: false,
                     gates: &[],
                     profile_bit: view.profile_bit(request.profile),
-                    origins: candidates,
-                    destinations: &[],
-                    origin_edges: &origin_edges,
-                    destination_edges: &[],
-                    origin_targets: &origin_candidates.targets,
-                    destination_targets: &[],
+                    origins: sources.0,
+                    destinations: targets.0,
+                    origin_edges: sources.1,
+                    destination_edges: targets.1,
+                    origin_targets: sources.2,
+                    destination_targets: targets.2,
                     max_visited_edge_count: budget,
                     cancellation: &request.options.cancellation,
                     heuristic_cost_per_m: 0.0,
@@ -1548,5 +1596,65 @@ mod tests {
                 reason: "isochrone polygon options"
             }
         );
+    }
+
+    /// A reverse isochrone's fragments run against their edge; its polygon
+    /// still covers each fragment's bends and every road it reaches, and
+    /// matches the reference's.
+    #[test]
+    fn reverse_polygons_follow_fragments_that_run_against_the_edge() {
+        // A zig-zag street of about 600 m, its bends 100 m apart, and a
+        // short spur at its east end where the origin lies.
+        let bends = (0..7)
+            .map(|index| {
+                (
+                    52.0 + if index % 2 == 0 { 0.0 } else { 0.0004 },
+                    21.0 + index as f64 * 0.0013,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut zigzag = street(1, bends[0], bends[6], (1, 2));
+        zigzag.points = bends.clone();
+        zigzag.source_node_ids = std::iter::once(Some(1))
+            .chain(std::iter::repeat_n(None, 5))
+            .chain(std::iter::once(Some(2)))
+            .collect();
+        let spur = street(2, bends[6], (52.0, 21.0095), (2, 3));
+        let graph = graph(vec![zigzag, spur]);
+        let engine = crate::test_support::engine(&graph);
+        let mut request = with_polygons(minutes(GeoPoint::new(52.0, 21.0093), 4.0));
+        request.direction = crate::RouteIsochroneDirection::Reverse;
+        let result = engine.isochrone(request.clone()).unwrap();
+        let bucket = &result.buckets[0];
+        let polygon = bucket.polygon.as_ref().expect("drawn");
+        let fragment = bucket
+            .boundary_fragments
+            .iter()
+            .find(|fragment| fragment.end_fraction < fragment.start_fraction - 0.2)
+            .expect("a long fragment on the zig-zag, against its direction");
+        assert!(covers(polygon, fragment.start), "{fragment:?}");
+        // The bends the fragment passes, all well inside the contour's walk.
+        let view = engine.route_graph_view().routing_package().view();
+        let edge =
+            crate::package::search::analysis::resolve_edge_id(view, fragment.edge_id).unwrap();
+        let mut shape = Vec::new();
+        view.edge_shape(edge, &mut shape);
+        let total = shape
+            .windows(2)
+            .map(|pair| pair[0].distance_to(pair[1]))
+            .sum::<f64>();
+        let mut along = 0.0;
+        let mut passed = 0;
+        for pair in shape.windows(2) {
+            along += pair[0].distance_to(pair[1]);
+            let at = along / total;
+            if fragment.end_fraction + 0.05 < at && at < fragment.start_fraction - 0.05 {
+                assert!(covers(polygon, pair[1]), "bend at {at}");
+                passed += 1;
+            }
+        }
+        assert!(passed > 0, "the fragment passes no bend");
+        let expected = reference(&graph).isochrone(request).unwrap();
+        assert_eq!(expected.buckets[0].polygon, bucket.polygon);
     }
 }

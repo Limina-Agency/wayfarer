@@ -22,6 +22,9 @@ use crate::test_support::PackageBuildOptions;
 use crate::types::MobilityProfile;
 use crate::{GeoPoint, LegRequest, LegResult, RoutingEngine};
 
+mod area_isochrone;
+mod reverse_isochrone;
+
 fn way(
     osm_way_id: i64,
     a: (f64, f64),
@@ -1076,8 +1079,17 @@ fn assert_isochrone_parity(
     actual: &crate::RouteIsochroneResult,
     context: &str,
 ) {
-    assert_eq!(expected.buckets.len(), actual.buckets.len());
-    for (expected, actual) in expected.buckets.iter().zip(&actual.buckets) {
+    assert_bucket_parity(&expected.buckets, &actual.buckets, context);
+}
+
+/// [`assert_isochrone_parity`] on buckets alone.
+fn assert_bucket_parity(
+    expected: &[crate::RouteIsochroneBucket],
+    actual: &[crate::RouteIsochroneBucket],
+    context: &str,
+) {
+    assert_eq!(expected.len(), actual.len());
+    for (expected, actual) in expected.iter().zip(actual) {
         let bucket = format!("{context} {:?} {}", expected.metric, expected.contour);
         assert_eq!(expected.edge_ids, actual.edge_ids, "{bucket}");
         // Two equal-cost predecessors can make either engine report the same

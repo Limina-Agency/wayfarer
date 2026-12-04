@@ -56,10 +56,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wayfarer::{
     CancelToken, MapMatchRequest, NavigationPositionSample, NearestRequest, PackageQualityStatus,
-    PreparedNavigationRoute, ProjectRequest, RouteCancellation, RouteError, RouteIsochroneRequest,
-    RouteMatrixRequest, RouteNavigationInput, RouteNavigationProgress,
-    RouteNavigationProgressOptions, RoutePackageMemoryProfile, RouteResult, RoutingEngine,
-    RoutingPackage, RoutingPackageError, SnapRequest, limits,
+    PreparedNavigationRoute, ProjectRequest, RouteAreaIsochroneRequest, RouteCancellation,
+    RouteError, RouteIsochroneRequest, RouteMatrixRequest, RouteNavigationInput,
+    RouteNavigationProgress, RouteNavigationProgressOptions, RoutePackageMemoryProfile,
+    RouteResult, RoutingEngine, RoutingPackage, RoutingPackageError, SnapRequest, limits,
 };
 use wayfarer_service::{
     RouteWorkflowError, RouteWorkflowRequest, RouteWorkflowSourceContext, RoutingSourceId,
@@ -691,6 +691,45 @@ pub unsafe extern "C" fn wayfarer_isochrone_with_cancel(
             request.options.cancellation = cancellation(cancel);
             engine
                 .isochrone(request)
+                .map_err(|error| Failure::route(&error))
+        })
+    }
+}
+
+/// Answers `request_json` (a `RouteAreaIsochroneRequest`: an isochrone whose
+/// origin is a polygon) with a `RouteAreaIsochroneResult`. An area no road
+/// of the profile enters fails with code `no_candidate`.
+///
+/// # Safety
+/// As for [`wayfarer_route`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_area_isochrone(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe { wayfarer_area_isochrone_with_cancel(package, request_json, ptr::null(), out_json) }
+}
+
+/// [`wayfarer_area_isochrone`], stopped by `cancel` (null: never) with
+/// [`WAYFARER_CANCELLED`].
+///
+/// # Safety
+/// As for [`wayfarer_route`]; `cancel` is null or a live token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_area_isochrone_with_cancel(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    cancel: *const WayfarerCancelToken,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        respond(out_json, || {
+            let engine = engine(package)?;
+            let mut request: RouteAreaIsochroneRequest = read_json(request_json, "request")?;
+            request.options.cancellation = cancellation(cancel);
+            engine
+                .area_isochrone(request)
                 .map_err(|error| Failure::route(&error))
         })
     }

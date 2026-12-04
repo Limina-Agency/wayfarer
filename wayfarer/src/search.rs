@@ -1101,7 +1101,7 @@ impl RoutingEngine {
 
 /// A location at `fraction` along a package edge, as a search endpoint (a
 /// via edge's middle).
-fn via_location(record: &GraphViewEdge, fraction: f64) -> CorrelatedLocation {
+pub(crate) fn via_location(record: &GraphViewEdge, fraction: f64) -> CorrelatedLocation {
     let (a, b) = (
         GeoPoint::new(record.source.lat, record.source.lng),
         GeoPoint::new(record.target.lat, record.target.lng),

@@ -30,7 +30,10 @@
 //! - isochrones as one bounded expansion that records reach per relaxation
 //!   (a U-turn onto the opposing edge pays its turn cost, as on routes) and
 //!   reports boundary crossings per contour. Isochrone overlays are limited
-//!   to full blocks.
+//!   to full blocks. A reverse isochrone grows chains backwards over the
+//!   in-edges (in the package's order), with restriction contexts of chains
+//!   (`Records::backward_context`), and by time keeps the cheaper
+//!   of two labels that tie on time, as the package expansion does.
 //!
 //! Budgets (`max_visited_edge_count`) are ignored by routes and matrices: the
 //! oracle always searches to completion. Isochrones honour
@@ -53,8 +56,8 @@ use crate::route_leg::build_route_result;
 use crate::search::{SearchRoute, components_are_disconnected, relaxed_correlation_retry};
 use crate::types::{
     CorrelatedLocation, CorrelationPolicy, GeoPoint, LegRequest, LegResult, MobilityProfile,
-    RouteError, RouteIsochroneRequest, RouteIsochroneResult, RouteMatrixCell, RouteMatrixRequest,
-    RouteMatrixResult, RouteOptions,
+    RouteAreaIsochroneRequest, RouteAreaIsochroneResult, RouteError, RouteIsochroneRequest,
+    RouteIsochroneResult, RouteMatrixCell, RouteMatrixRequest, RouteMatrixResult, RouteOptions,
 };
 
 mod isochrone;
@@ -279,6 +282,7 @@ impl<'a> ReferenceEngine<'a> {
         endpoints: impl IntoIterator<Item = u64>,
     ) -> Records<'r> {
         let mut records = Records::new(&self.access, profile, options, allow_destination_only);
+        records.package_order = Some(self.view.routing_package().view());
         if !allow_destination_only {
             let pockets = self.destination_pockets(profile);
             let unblocked = endpoints
@@ -801,12 +805,47 @@ impl<'a> ReferenceEngine<'a> {
                 .search_expanding(
                     point,
                     request.profile,
-                    crate::access::AccessRole::Origin,
+                    crate::isochrone::access_role(request),
                     &policy,
                     &Default::default(),
                 )
                 .candidates
         })?;
+        self.isochrone_of(request, &origins)
+    }
+
+    /// Reachability of an area, as the engine's `area_isochrone` runs it:
+    /// the area's roads seed one origin (`crate::isochrone::area`), and the
+    /// oracle's isochrone of those candidates follows.
+    pub fn area_isochrone(
+        &self,
+        request: RouteAreaIsochroneRequest,
+    ) -> Result<RouteAreaIsochroneResult, RouteError> {
+        let point = crate::isochrone::area::point_request(&request)?;
+        crate::isochrone::area::validate_area(&request.area)?;
+        crate::isochrone::validate_request(&point)?;
+        self.ready(point.profile)?;
+        let origins = crate::isochrone::area::area_candidates(
+            &self.view,
+            &request.area,
+            point.profile,
+            point.direction,
+        )?;
+        let mut result = self.isochrone_of(&point, &origins)?;
+        crate::isochrone::polygon::draw(self.view.routing_package().view(), &point, &mut result);
+        Ok(crate::isochrone::area::area_result(
+            &point,
+            origins.candidates.len(),
+            result,
+        ))
+    }
+
+    /// The oracle's isochrone of snapped origins, without polygons.
+    fn isochrone_of(
+        &self,
+        request: &RouteIsochroneRequest,
+        origins: &crate::isochrone::OriginCandidates,
+    ) -> Result<RouteIsochroneResult, RouteError> {
         let context = self.path_context > 0;
         let pass = |allow_destination_only: bool| {
             let records = self.records(
@@ -815,13 +854,13 @@ impl<'a> ReferenceEngine<'a> {
                 allow_destination_only,
                 origins.candidates.iter().map(|location| location.edge_id),
             );
-            isochrone(&records, request, &origins, context)
+            isochrone(&records, request, origins, context)
         };
         if !strict_destination_only(&request.options, request.profile) {
             return Ok(pass(true));
         }
         if origins.snapped.len() > 1 {
-            return Ok(self.multi_origin_isochrone(request, &origins, context));
+            return Ok(self.multi_origin_isochrone(request, origins, context));
         }
         let strict = pass(false);
         if !crate::isochrone::trapped(&strict) {

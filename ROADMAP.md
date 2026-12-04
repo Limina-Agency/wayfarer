@@ -940,12 +940,12 @@ Format 4 freezes the layouts X14 writes.
 |---|---|---|---|
 | FEAT-A1 | Isochrone polygons as GeoJSON (marching squares on a scalar grid); after A2 so multi-origin polygons ship once | P1 | — |
 | FEAT-A2 | Multi-origin isochrones (team coverage): core S, offsets and attribution M. Core on `main` (#85) | P1 | — |
-| FEAT-A3 | Reverse isochrones (arrive-at) | P1 | — |
+| FEAT-A3 | Reverse isochrones (arrive-at). Built on `feat/reverse-isochrones`: `direction: reverse` on isochrone requests, package and overlay searches, polygons, CLI `--reverse` | P1 | — |
 | FEAT-A4 | Nearest-k targets by travel time. **Done in 0.4** (#74); CLI command on `main` (#84) | P1 | — |
 | FEAT-A5 | Trip optimization, exact for small N (Held-Karp to 13 stops) | P1 | — |
 | FEAT-A6 | Trip optimization, heuristic for larger N | P2 | FEAT-A5, PERF-15 |
 | FEAT-A7 | Map matching attributes per sample. **Done in 0.4** (#73) | P2 | — |
-| FEAT-A8 | Polygon reachability (time to reach an area, coverage of an area) | P1 | FEAT-A2, FEAT-A4 |
+| FEAT-A8 | Polygon reachability (time to reach an area, coverage of an area). Time to reach an area built on `feat/reverse-isochrones`: `area_isochrone` (C ABI `wayfarer_area_isochrone`, CLI `--area`), forward and reverse; coverage of an area open | P1 | FEAT-A2, FEAT-A4 |
 | FEAT-A9 | Distance contours. **Done in 0.4** (#77); CLI flag on `main` (#84) | P1 | — |
 | FEAT-A10 | Fastest-time (duration-ordered) isochrones as an option. On `main` (#91) | P1 | FEAT-A2 |
 | FEAT-A11 | Overlays on matrix and isochrone requests. **Done in 0.4** (#77) | P1 | — |

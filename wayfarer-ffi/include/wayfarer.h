@@ -197,6 +197,14 @@ int32_t wayfarer_isochrone(const WayfarerPackage *package,
                                    const char *request_json,
                                    char **out_json);
 
+/* Answers a RouteAreaIsochroneRequest (an isochrone whose origin is a
+ * polygon: how far one gets from the area, or with "direction": "reverse"
+ * how soon one reaches it) with a RouteAreaIsochroneResult; "code":
+ * "no_candidate" when no road of the profile enters the area. */
+int32_t wayfarer_area_isochrone(const WayfarerPackage *package,
+                                        const char *request_json,
+                                        char **out_json);
+
 /* Frees a string the library returned. NULL is ignored. */
 void wayfarer_string_free(char *text);
 
@@ -214,8 +222,8 @@ void wayfarer_cancel_token_cancel(const WayfarerCancelToken *cancel);
 /* Frees a token once no call using it is in flight. NULL is ignored. */
 void wayfarer_cancel_token_free(WayfarerCancelToken *cancel);
 
-/* wayfarer_route, wayfarer_matrix and
- * wayfarer_isochrone, stopped by `cancel` (may be NULL). A cancelled
+/* wayfarer_route, wayfarer_matrix, wayfarer_isochrone and
+ * wayfarer_area_isochrone, stopped by `cancel` (may be NULL). A cancelled
  * matrix is an error, not a result of failed cells. */
 int32_t wayfarer_route_with_cancel(const WayfarerPackage *package,
                                            const char *request_json,
@@ -229,6 +237,10 @@ int32_t wayfarer_isochrone_with_cancel(const WayfarerPackage *package,
                                                const char *request_json,
                                                const WayfarerCancelToken *cancel,
                                                char **out_json);
+int32_t wayfarer_area_isochrone_with_cancel(const WayfarerPackage *package,
+                                                    const char *request_json,
+                                                    const WayfarerCancelToken *cancel,
+                                                    char **out_json);
 
 /* Matches a GPS trace, {"samples": [NavigationPositionSample], "profile",
  * "options": MapMatchOptions (optional)}, to the road network with a
