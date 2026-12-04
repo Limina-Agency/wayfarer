@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, ci/mobile-builds-test]
   pull_request:
 
 jobs:

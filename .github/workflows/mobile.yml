@@ -11,6 +11,8 @@ name: Mobile
 # The packages are kept as a 14-day artifact of each run.
 
 on:
+  push:
+    branches: [ci/mobile-builds-test]
   workflow_call:
   workflow_dispatch:
 
