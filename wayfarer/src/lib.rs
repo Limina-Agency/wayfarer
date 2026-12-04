@@ -91,7 +91,6 @@ pub mod regions;
 mod route_leg;
 pub mod sar;
 mod search;
-mod spatial;
 #[cfg(test)]
 mod test_support;
 mod time;

@@ -5,11 +5,11 @@
 //! unchanged.
 
 use crate::graph_view::PackageGraphView;
-use crate::spatial::directed_geometry;
 use crate::types::{
     GeoPoint, MobilityProfile, RouteAreaIsochroneRequest, RouteAreaIsochroneResult, RouteError,
     RouteIsochroneDirection, RouteIsochroneRequest,
 };
+use wayfarer_package::directed_geometry;
 
 use super::OriginCandidates;
 

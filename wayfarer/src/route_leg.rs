@@ -168,7 +168,7 @@ pub(crate) fn build_route_result(
 
 /// The package views leg building reads per edge, built once per leg.
 struct LegViews<'a> {
-    request: crate::package::request::RequestView<'a>,
+    request: wayfarer_package::request::RequestView<'a>,
     sections: wayfarer_package::format::Sections<'a>,
 }
 
@@ -1355,7 +1355,7 @@ fn clipped_directed_geometry(
     end_fraction: f64,
 ) -> ClippedGeometry {
     let directed =
-        crate::spatial::directed_geometry(&record.shared_info, record.edge.traversal_direction);
+        wayfarer_package::directed_geometry(&record.shared_info, record.edge.traversal_direction);
     if directed.len() < 2 {
         return ClippedGeometry {
             points: directed,

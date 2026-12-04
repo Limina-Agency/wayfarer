@@ -10,9 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph_view::{GraphViewEdge, PackageGraphView};
-use crate::spatial::directed_geometry;
 use crate::types::{GeoPoint, RouteEdgeRange};
 use serde::Serialize;
+use wayfarer_package::directed_geometry;
 
 /// Counters describing what the overlay pass did to a route, surfaced on the
 /// computed route's diagnostics. Populated by whoever applies the projections.

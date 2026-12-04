@@ -13,9 +13,9 @@ use wayfarer_package::{
 };
 use wayfarer_road_graph::{ResolvedEdgeRestriction, RoadGraph};
 
-#[cfg(test)]
-use crate::spatial::{directed_geometry, lat_lng_envelope_for_radius};
 use crate::types::{GeoPoint, MobilityProfile};
+#[cfg(test)]
+use wayfarer_package::{directed_geometry, lat_lng_envelope_for_radius};
 
 #[derive(Debug, Clone, Copy)]
 pub struct EdgeRecord<'a> {

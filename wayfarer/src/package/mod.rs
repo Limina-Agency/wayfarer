@@ -36,7 +36,6 @@ pub(crate) mod cch;
 pub(crate) mod columns;
 pub(crate) mod destination;
 pub(crate) mod paged;
-pub(crate) mod request;
 pub(crate) mod restrictions;
 pub(crate) mod search;
 #[cfg(test)]

@@ -1329,7 +1329,7 @@ fn package_correlation_inputs_match_road_graph() {
                             assert_eq!(edge.level, record.shared_info.level, "{context}");
                             assert_eq!(
                                 edge.geometry,
-                                crate::spatial::directed_geometry(
+                                wayfarer_package::directed_geometry(
                                     record.shared_info,
                                     record.edge.traversal_direction
                                 ),
@@ -1341,7 +1341,7 @@ fn package_correlation_inputs_match_road_graph() {
                         // filter and may offer more edges, but every edge
                         // within reach must be selected.
                         for record in &offered {
-                            let geometry = crate::spatial::directed_geometry(
+                            let geometry = wayfarer_package::directed_geometry(
                                 record.shared_info,
                                 record.edge.traversal_direction,
                             );
@@ -1364,7 +1364,8 @@ fn package_correlation_inputs_match_road_graph() {
         }
         assert!(found > 0, "{name}: no point was within reach of a road");
         for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
-            let mut reach = request::ReachCounter::new(package.file(), profile, 64);
+            let mut reach =
+                wayfarer_package::request::ReachCounter::new(package.file(), profile, 64);
             for edge in graph.graph.edge_weights() {
                 let raw = view.raw_edge_index_for_edge_id(edge.edge_id).unwrap();
                 let record = access.edge_by_id(edge.edge_id).unwrap();
@@ -1397,7 +1398,8 @@ fn reach_counter_matches_reach_edge_count() {
     let graph = reader.package.clone();
     for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
         for cap in [0, 1, 5, 64] {
-            let mut counter = request::ReachCounter::new(graph.file(), profile, cap);
+            let mut counter =
+                wayfarer_package::request::ReachCounter::new(graph.file(), profile, cap);
             for raw in 0..graph.counts().edge_count {
                 for outgoing in [true, false] {
                     assert_eq!(
