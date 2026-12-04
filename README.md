@@ -89,12 +89,12 @@ overlap 0.97.
 |---|---|
 | `wayfarer-package` | The package format: open and verify `routing.mrt` files, read their sections, write them |
 | `wayfarer-costing` | The edge-cost model packages are built and queried with |
-| `wayfarer` | The engine: routes with alternatives, matrices, isochrones, map matching, turn-by-turn guidance, dynamic overlays |
+| `wayfarer` | The engine: routes with alternatives, matrices, trip optimisation, isochrones, map matching, turn-by-turn guidance, dynamic overlays |
 | `wayfarer-service` | Routing sources, readiness checks and route workflows (waypoints, direct legs) over the engine |
 | `wayfarer-sar` | Search and rescue planning over the engine: reach prediction (probability of area), likely routes, team assignment and track coverage |
 | `wayfarer-ffi` | The C ABI (`include/wayfarer.h`): JSON requests and results |
 | `wayfarer-compiler` | The compiler library: `compile` a `CompileRequest`, with progress and cancellation, or poll a `CompileJob` |
-| `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `isochrone`, `match`, `snap` |
+| `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap` |
 | `wayfarer-road-graph`, `wayfarer-line-network` | The compiler's road graph and line network |
 
 The compiler reads PBF through [`osm-pbf-ingest`](https://github.com/Limina-Agency/osm-pbf-ingest),
@@ -144,7 +144,7 @@ cc wayfarer-ffi/examples/route.c -Iwayfarer-ffi/include \
 
 Open a package, then send requests as JSON and get JSON back: routes through
 two or more locations with closures and other overlays (as geometry or package
-edges), matrices, isochrones, map matching, snapping a point to the road and
+edges), matrices, trip optimisation, isochrones, map matching, snapping a point to the road and
 projecting geometry onto package edges. Errors are `{"code", "message"}` with a
 status code. Every JSON key is camelCase and every enum value snake_case;
 `schema/` has a JSON Schema for each request and result, to generate host types
@@ -196,7 +196,7 @@ scripts/check.sh
 
 runs what CI runs: formatting, clippy (warnings are errors), tests, the Monaco
 package built, verified and described with the release CLI (checked against
-`fixtures/monaco-info.json`), a route, matrix, nearest and isochrone through
+`fixtures/monaco-info.json`), a route, matrix, nearest, trip and isochrone through
 the CLI, a route and cancelled routes through the C ABI
 (`wayfarer-ffi/examples/route.c` and `cancel.c`), and the Kraków centre regression gate. CI runs it on Linux
 and macOS (Apple silicon), runs the tests and the Monaco package check on

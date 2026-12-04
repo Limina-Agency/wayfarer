@@ -203,6 +203,22 @@
     "sarCapability.vehicleOnPathsMinFactor",
     "sarCapability.wrongWayMinFactor"
   ],
+  "optimize trip": [
+    "cost",
+    "distanceM",
+    "durationS",
+    "legs",
+    "legs[].cost",
+    "legs[].distanceM",
+    "legs[].durationS",
+    "legs[].edgeIds",
+    "legs[].fromIndex",
+    "legs[].toIndex",
+    "order",
+    "rowCount",
+    "stopCount",
+    "visitedEdgeCount"
+  ],
   "route": [
     "alternatives",
     "cacheHit",

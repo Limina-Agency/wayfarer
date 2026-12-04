@@ -255,6 +255,23 @@ int32_t wayfarer_nearest(const WayfarerPackage *package,
                                  const WayfarerCancelToken *cancel,
                                  char **out_json);
 
+/* The order to visit up to 12 stops in that costs least: {"stops",
+ * "profile", "start": "first" (default) | "any", "end": "last" (default) |
+ * "any" | "return_to_start", "metric": "cost" (default) | "time_seconds" |
+ * "distance_m", "options": RouteOptions, "overlays", "departureAtMs",
+ * "includeEdgeIds" (all optional)} gives an OptimizeTripResult,
+ * {"stopCount", "order", "legs": [{"fromIndex", "toIndex", "cost",
+ * "distanceM", "durationS", "edgeIds"}], "cost", "distanceM", "durationS",
+ * ...}: exact over the matrix between the stops, ties to the smallest order.
+ * More than 12 stops is "request_too_large"; fewer than 2, or invalid
+ * coordinates or options, "invalid_request"; a stop off the network
+ * "no_candidate"; no order whose every leg is reachable "disconnected" or
+ * "no_path". `cancel` (may be NULL) stops it with WAYFARER_CANCELLED. */
+int32_t wayfarer_optimize_trip(const WayfarerPackage *package,
+                                       const char *request_json,
+                                       const WayfarerCancelToken *cancel,
+                                       char **out_json);
+
 /* Snaps a point onto the roads a profile may use: {"point", "profile",
  * "maxDistanceM" (optional), "candidateLimit" (optional), "options":
  * RouteEndpointOptions (optional)} gives a SnapResult, {"candidates",

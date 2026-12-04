@@ -39,6 +39,10 @@ pub const MAX_ISOCHRONE_ORIGINS: usize = 64;
 pub const MAX_ISOCHRONE_POLYGON_GRID_NODES: usize = 4_000_000;
 /// The most targets one nearest-targets request may carry.
 pub const MAX_NEAREST_TARGETS: usize = 10_000;
+/// The most stops one trip optimisation may order. It is solved exactly,
+/// in time and memory that double with each stop (`2^n · n` states): 12
+/// stops take well under a millisecond, after the 144-cell matrix.
+pub const MAX_TRIP_STOPS: usize = 12;
 
 #[cfg(test)]
 mod tests {

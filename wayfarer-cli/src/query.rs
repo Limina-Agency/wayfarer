@@ -1,4 +1,4 @@
-//! `wayfarer route | matrix | nearest | isochrone | match | snap`: requests on a
+//! `wayfarer route | matrix | nearest | trip | isochrone | match | snap`: requests on a
 //! routing package, from flags or from the request JSON the C ABI takes
 //! (`--request`), with the result as JSON (or GeoJSON) on stdout.
 
@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use wayfarer::{
     GeoPoint, GeometryFormat, MapMatchRequest, MobilityProfile, NearestDirection, NearestRequest,
-    RouteIsochroneContour, RouteIsochroneMetric, RouteIsochroneRequest, RouteMatrixRequest,
-    RouteRequest, RoutingEngine, SnapRequest,
+    OptimizeTripRequest, RouteIsochroneContour, RouteIsochroneMetric, RouteIsochroneRequest,
+    RouteMatrixRequest, RouteRequest, RoutingEngine, SnapRequest, TripEnd, TripMetric, TripStart,
 };
 use wayfarer_service::geojson::route_feature_collection;
 use wayfarer_service::{
@@ -250,6 +250,62 @@ pub(crate) fn nearest(args: NearestArgs) -> Result<(), Failure> {
     print_json(&result)
 }
 
+/// The order to visit the `--stop`s in that costs least (up to 12 stops,
+/// solved exactly over the matrix between them).
+#[derive(Debug, Args)]
+pub(crate) struct TripArgs {
+    #[command(flatten)]
+    common: Common,
+    /// A stop, `lat,lng` (repeatable, 2 to 12; the order names stops by
+    /// their index in this order, from 0).
+    #[arg(long = "stop", value_parser = parse_point, required_unless_present = "request", allow_hyphen_values = true)]
+    stops: Vec<GeoPoint>,
+    /// Where the trip starts: first (the first stop) or any.
+    #[arg(long, default_value = "first", value_parser = parse_trip_start)]
+    start: TripStart,
+    /// Where the trip ends: last (the last stop), any, or return_to_start.
+    #[arg(long, default_value = "last", value_parser = parse_trip_end)]
+    end: TripEnd,
+    /// What the order minimises: cost, time_seconds or distance_m.
+    #[arg(long, default_value = "cost", value_parser = parse_trip_metric)]
+    metric: TripMetric,
+}
+
+/// A JSON enum value by its name, or `error` listing the names.
+fn parse_name<T: DeserializeOwned>(text: &str, what: &str, names: &str) -> Result<T, String> {
+    serde_json::from_value(Value::String(text.to_string()))
+        .map_err(|_| format!("unknown {what} `{text}` ({names})"))
+}
+
+fn parse_trip_start(text: &str) -> Result<TripStart, String> {
+    parse_name(text, "start", "first, any")
+}
+
+fn parse_trip_end(text: &str) -> Result<TripEnd, String> {
+    parse_name(text, "end", "last, any, return_to_start")
+}
+
+fn parse_trip_metric(text: &str) -> Result<TripMetric, String> {
+    parse_name(text, "metric", "cost, time_seconds, distance_m")
+}
+
+pub(crate) fn trip(args: TripArgs) -> Result<(), Failure> {
+    let engine = args.common.engine()?;
+    let request = match args.common.request::<OptimizeTripRequest>()? {
+        Some(request) => request,
+        None => OptimizeTripRequest {
+            start: args.start,
+            end: args.end,
+            metric: args.metric,
+            ..OptimizeTripRequest::new(args.stops, args.common.profile)
+        },
+    };
+    let result = engine
+        .optimize_trip(request)
+        .map_err(|error| Failure::new(error.to_string()))?;
+    print_json(&result)
+}
+
 /// What is reachable from `--from` within `--minutes` or `--distance-m` (or a
 /// request).
 #[derive(Debug, Args)]
@@ -374,6 +430,16 @@ mod tests {
             NearestDirection::ToSource
         );
         assert!(parse_direction("towards").is_err());
+        assert_eq!(
+            parse_trip_end("return_to_start").unwrap(),
+            TripEnd::ReturnToStart
+        );
+        assert_eq!(parse_trip_start("any").unwrap(), TripStart::Any);
+        assert_eq!(
+            parse_trip_metric("time_seconds").unwrap(),
+            TripMetric::TimeSeconds
+        );
+        assert!(parse_trip_end("first").is_err());
     }
 
     #[test]
