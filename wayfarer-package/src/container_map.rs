@@ -974,50 +974,32 @@ pub fn map_seam(
     Ok((seam_with_owners(&view, region, &owner, neighbours), report))
 }
 
-/// `label` with each group of joined nodes the compiler made (no OSM node)
-/// given to the owner of the OSM node next to it with the smallest id: the
-/// map can't name them, and every compile that holds a group whole makes
-/// it alike, so that every compile agrees on their owners. A group with no
-/// OSM node next to it keeps the owners of its positions.
-fn synthetic_owners(view: &crate::format::Sections<'_>, mut label: Vec<u32>) -> Vec<u32> {
-    let node_count = view.node_count;
-    let synthetic = |node: u32| view.osm_node_id(node).is_none();
+/// `label` with each node the compiler made (no OSM node) given to the
+/// owner of the OSM node next to it with the smallest id: the map can't name
+/// it, and every compile that holds it and its edges finds the same OSM
+/// nodes next to it. A node with no OSM node next to it keeps the owner of
+/// its position. Only the nodes next to it count, not a chain of such nodes:
+/// two compiles may hold different stretches of a chain (a proposed
+/// motorway crossing thirty roads without junctions) and would name
+/// different owners for it.
+fn synthetic_owners(view: &crate::format::Sections<'_>, label: Vec<u32>) -> Vec<u32> {
     let graph = NodeGraph::new(view.first_out, view.edge_target);
-    let mut seen = vec![false; node_count];
-    let mut group = Vec::new();
-    for start in 0..node_count as u32 {
-        if seen[start as usize] || !synthetic(start) {
-            continue;
-        }
-        seen[start as usize] = true;
-        group.clear();
-        group.push(start);
-        let mut best: Option<(i64, u32)> = None;
-        let mut at = 0;
-        while let Some(node) = group.get(at).copied() {
-            at += 1;
-            for next in graph.neighbours(node) {
-                match view.osm_node_id(*next) {
-                    Some(osm) => {
-                        if best.is_none_or(|(smallest, _)| osm < smallest) {
-                            best = Some((osm, label[*next as usize]));
-                        }
-                    }
-                    None if !seen[*next as usize] => {
-                        seen[*next as usize] = true;
-                        group.push(*next);
-                    }
-                    None => {}
-                }
+    (0..view.node_count as u32)
+        .map(|node| {
+            if view.osm_node_id(node).is_some() {
+                return label[node as usize];
             }
-        }
-        if let Some((_, owner)) = best {
-            for node in &group {
-                label[*node as usize] = owner;
-            }
-        }
-    }
-    label
+            graph
+                .neighbours(node)
+                .iter()
+                .filter_map(|next| {
+                    view.osm_node_id(*next)
+                        .map(|osm| (osm, label[*next as usize]))
+                })
+                .min()
+                .map_or(label[node as usize], |(_, owner)| owner)
+        })
+        .collect()
 }
 
 /// `file` cut as container `container` of `map`: the bytes of the package
