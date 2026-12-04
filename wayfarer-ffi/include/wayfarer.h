@@ -128,10 +128,21 @@ char *wayfarer_versions(void);
 
 /* Opens the package at `path` (UTF-8, also on Windows: see "Paths and
  * text"). `options_json` is NULL or {"memoryProfile": "desktop" |
- * "mobile", "warmUp": bool}. On success `*package` is the handle and
+ * "mobile", "warmUp": bool, "validation": "full" | {"trusted": token},
+ * "memoryBudgetBytes": number}. On success `*package` is the handle and
  * `*out_json` the package info. With "warmUp": true it returns at once and a
  * library thread builds what a first drive needs (about 0.3 s on a regional
- * package); a request that comes earlier waits only for what is left. */
+ * package); a request that comes earlier waits only for what is left. With
+ * {"trusted": token}, the "trustToken" of a wayfarer_verify of the same file,
+ * the open skips the checks the verify ran and reads only the header, the
+ * section table and the cell directory; a token that no longer matches the
+ * file (changed since, or verified by another library version) opens with
+ * every check. The info's "validation" says which ran: "full" or "trusted".
+ * "memoryBudgetBytes" bounds the dirty memory the package keeps between
+ * requests (pooled search pages, derived cost columns, own metrics, walked
+ * pockets; least recently used dropped first); absent, the memory profile's
+ * default: unbounded on desktop, 64 MiB on mobile. A request that needs more
+ * still runs. */
 int32_t wayfarer_open(const char *path,
                               const char *options_json,
                               WayfarerPackage **package,
@@ -152,15 +163,20 @@ void wayfarer_close(WayfarerPackage *package);
 /* The package's info: format and costing versions, counts, "datasetHash"
  * (what overlay sets and results bind to: the identity hash in format 3,
  * the root checksum in format 2), "contentHash" (the root checksum),
- * quality, and "sarCapability" (the SAR relaxations "available" and
+ * "validation" (the checks the open ran: "full" or "trusted"), "memory"
+ * (the dirty memory it holds now, by part: "totalBytes", "budgetedBytes",
+ * "budgetBytes", "searchStateBytes", "derivedColumnBytes", "ownMetricBytes",
+ * "potentialBytes", "pocketBytes"), quality, and "sarCapability" (the SAR
+ * relaxations "available" and
  * "unavailable" on it, and on a package with SAR data the least
  * "legalAccessMinFactor", "wrongWayMinFactor" and
  * "vehicleOnPathsMinFactor" a request may set). */
 int32_t wayfarer_info(const WayfarerPackage *package, char **out_json);
 
 /* Checks a package file end to end (every section against its checksum):
- * "datasetHash", "contentHash", "byteLen" and the sections. `path` is
- * UTF-8. */
+ * "datasetHash", "contentHash", "byteLen", the sections, and "trustToken"
+ * for wayfarer_open's "validation" (null if the file changed during the
+ * check). `path` is UTF-8. */
 int32_t wayfarer_verify(const char *path, char **out_json);
 
 #ifdef _WIN32
@@ -197,6 +213,14 @@ int32_t wayfarer_isochrone(const WayfarerPackage *package,
                                    const char *request_json,
                                    char **out_json);
 
+/* Answers a RouteAreaIsochroneRequest (an isochrone whose origin is a
+ * polygon: how far one gets from the area, or with "direction": "reverse"
+ * how soon one reaches it) with a RouteAreaIsochroneResult; "code":
+ * "no_candidate" when no road of the profile enters the area. */
+int32_t wayfarer_area_isochrone(const WayfarerPackage *package,
+                                        const char *request_json,
+                                        char **out_json);
+
 /* Frees a string the library returned. NULL is ignored. */
 void wayfarer_string_free(char *text);
 
@@ -214,8 +238,8 @@ void wayfarer_cancel_token_cancel(const WayfarerCancelToken *cancel);
 /* Frees a token once no call using it is in flight. NULL is ignored. */
 void wayfarer_cancel_token_free(WayfarerCancelToken *cancel);
 
-/* wayfarer_route, wayfarer_matrix and
- * wayfarer_isochrone, stopped by `cancel` (may be NULL). A cancelled
+/* wayfarer_route, wayfarer_matrix, wayfarer_isochrone and
+ * wayfarer_area_isochrone, stopped by `cancel` (may be NULL). A cancelled
  * matrix is an error, not a result of failed cells. */
 int32_t wayfarer_route_with_cancel(const WayfarerPackage *package,
                                            const char *request_json,
@@ -229,6 +253,10 @@ int32_t wayfarer_isochrone_with_cancel(const WayfarerPackage *package,
                                                const char *request_json,
                                                const WayfarerCancelToken *cancel,
                                                char **out_json);
+int32_t wayfarer_area_isochrone_with_cancel(const WayfarerPackage *package,
+                                                    const char *request_json,
+                                                    const WayfarerCancelToken *cancel,
+                                                    char **out_json);
 
 /* Matches a GPS trace, {"samples": [NavigationPositionSample], "profile",
  * "options": MapMatchOptions (optional)}, to the road network with a
@@ -254,6 +282,23 @@ int32_t wayfarer_nearest(const WayfarerPackage *package,
                                  const char *request_json,
                                  const WayfarerCancelToken *cancel,
                                  char **out_json);
+
+/* The order to visit up to 12 stops in that costs least: {"stops",
+ * "profile", "start": "first" (default) | "any", "end": "last" (default) |
+ * "any" | "return_to_start", "metric": "cost" (default) | "time_seconds" |
+ * "distance_m", "options": RouteOptions, "overlays", "departureAtMs",
+ * "includeEdgeIds" (all optional)} gives an OptimizeTripResult,
+ * {"stopCount", "order", "legs": [{"fromIndex", "toIndex", "cost",
+ * "distanceM", "durationS", "edgeIds"}], "cost", "distanceM", "durationS",
+ * ...}: exact over the matrix between the stops, ties to the smallest order.
+ * More than 12 stops is "request_too_large"; fewer than 2, or invalid
+ * coordinates or options, "invalid_request"; a stop off the network
+ * "no_candidate"; no order whose every leg is reachable "disconnected" or
+ * "no_path". `cancel` (may be NULL) stops it with WAYFARER_CANCELLED. */
+int32_t wayfarer_optimize_trip(const WayfarerPackage *package,
+                                       const char *request_json,
+                                       const WayfarerCancelToken *cancel,
+                                       char **out_json);
 
 /* Snaps a point onto the roads a profile may use: {"point", "profile",
  * "maxDistanceM" (optional), "candidateLimit" (optional), "options":

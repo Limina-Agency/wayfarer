@@ -175,7 +175,6 @@ fn plaza_interior_point(ring: &[(f64, f64)]) -> Option<(f64, f64)> {
 /// The plaza perimeter ring stays in the graph exactly as ingested; this adds
 /// foot-only spokes from each real entry/exit anchor to a virtual centre node so
 /// pedestrian routes can cross the open space instead of circling it.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn synthesize_pedestrian_plazas(
     graph: &mut RoadGraph,
     node_map: &FxHashMap<(i32, i32), NodeIndex>,

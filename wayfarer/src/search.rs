@@ -160,8 +160,10 @@ impl RoutingEngine {
     /// One leg between two points: the search [`RoutingEngine::route`] runs
     /// for each routed leg of a request. A failure carries the search's
     /// diagnostics.
-    pub fn route_leg(&self, request: LegRequest) -> Result<LegResult, RouteFailure> {
+    pub fn route_leg(&self, mut request: LegRequest) -> Result<LegResult, RouteFailure> {
         let total_started = Instant::now();
+        // Conditional tags are read in the package's local time.
+        crate::time::set_utc_offset(self, &mut request.options);
         let cancellation = &request.options.cancellation;
         cancellation
             .check()
@@ -1101,7 +1103,7 @@ impl RoutingEngine {
 
 /// A location at `fraction` along a package edge, as a search endpoint (a
 /// via edge's middle).
-fn via_location(record: &GraphViewEdge, fraction: f64) -> CorrelatedLocation {
+pub(crate) fn via_location(record: &GraphViewEdge, fraction: f64) -> CorrelatedLocation {
     let (a, b) = (
         GeoPoint::new(record.source.lat, record.source.lng),
         GeoPoint::new(record.target.lat, record.target.lng),

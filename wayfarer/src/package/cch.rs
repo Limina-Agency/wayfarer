@@ -271,6 +271,30 @@ impl CchPotentials {
 }
 
 impl CchPotentials {
+    /// Bytes held by the own metrics kept: their costs and customized
+    /// weights.
+    pub(crate) fn own_metric_bytes(&self) -> usize {
+        self.own.lock().map_or(0, |own| {
+            own.iter()
+                .map(|(_, own)| {
+                    own.costs.len() * 4 + own.metric.up.heap_bytes() + own.metric.down.heap_bytes()
+                })
+                .sum()
+        })
+    }
+
+    /// Drops the least recently used own metric; false when none is kept.
+    /// A search still using it keeps it until it ends.
+    pub(crate) fn evict_own_metric(&self) -> bool {
+        self.own.lock().is_ok_and(|mut own| {
+            let any = !own.is_empty();
+            if any {
+                own.remove(0);
+            }
+            any
+        })
+    }
+
     /// The metric of `key`, customized from `costs()` on a miss.
     pub(crate) fn own_metric(
         &self,
@@ -326,6 +350,11 @@ impl CchCache {
             ready: OnceLock::new(),
             keep_customization,
         }
+    }
+
+    /// The potentials if they have been built (never builds them).
+    pub(crate) fn built(&self) -> Option<&Arc<CchPotentials>> {
+        self.ready.get().and_then(Option::as_ref)
     }
 
     /// Builds the topology on the first call; later calls return it. Each

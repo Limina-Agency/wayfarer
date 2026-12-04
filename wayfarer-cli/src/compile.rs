@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 use wayfarer_compiler::{
-    CancelToken, CompileError, CompileProgress, CompileRequest, CompileStage, MemoryProfile,
-    MobilityProfile, StoredPotential, StoredPotentialSet, StoredPotentials, compile,
+    AttributeGroups, CancelToken, CompileError, CompileProgress, CompileRequest, CompileStage,
+    MemoryProfile, MobilityProfile, StoredPotential, StoredPotentialSet, StoredPotentials, compile,
 };
 
 use crate::query::parse_profile;
@@ -30,8 +30,8 @@ pub(crate) const CANCELLED_STATUS: i32 = 130;
 /// status 130.
 ///
 /// Instead of paths and flags, `--request` takes the compile as JSON
-/// ({"input", "output", "scratchDir", "graphId", "country", "memory":
-/// "standard"|"low", "threads", "profiles", "storedPotentials"}), the same
+/// ({"input", "output", "scratchDir", "graphId", "country", "timeZone", "memory":
+/// "standard"|"low", "threads", "profiles", "storedPotentials", "container"}), the same
 /// JSON the C ABI takes.
 /// With `--protocol` the command speaks the host protocol (version 1): JSON
 /// events on stdout, for applications that run the compiler as a child
@@ -57,6 +57,11 @@ pub(crate) struct CompileArgs {
     /// The ISO country code recorded in the package.
     #[arg(long, value_name = "CC", conflicts_with = "request")]
     country: Option<String>,
+    /// The package's time zone, the local time of its conditional
+    /// restrictions: an IANA zone (Europe/Warsaw) or a POSIX TZ rule
+    /// [default: the country's zone when it has one rule, else UTC].
+    #[arg(long, value_name = "ZONE", conflicts_with = "request")]
+    time_zone: Option<String>,
     /// The package's graph id [default: the input's name without .osm.pbf].
     #[arg(long, value_name = "ID", conflicts_with = "request")]
     graph_id: Option<String>,
@@ -97,6 +102,23 @@ pub(crate) struct CompileArgs {
         conflicts_with = "request"
     )]
     stored_potentials: Option<StoredPotentials>,
+    /// The optional attribute groups the package stores for future
+    /// bicycle, truck and lane-level features: all, none, or any of bicycle,
+    /// truck, road-flags and lane-connectivity, comma-separated. All four
+    /// add about 0.4 % to a package. `elevation` (not part of all) stores
+    /// climb, descent and grades per road segment from `--terrain`, about
+    /// 3.3 % [default: none].
+    #[arg(
+        long,
+        value_name = "GROUP,...",
+        value_parser = parse_attribute_groups,
+        conflicts_with = "request"
+    )]
+    attributes: Option<AttributeGroups>,
+    /// The terrain file (`wayfarer terrain compile`) the elevation group
+    /// samples heights from.
+    #[arg(long, value_name = "FILE", conflicts_with = "request")]
+    terrain: Option<PathBuf>,
     /// The package format to write: 3 (the default), or 2 for engines
     /// older than 0.6.
     #[arg(
@@ -107,6 +129,15 @@ pub(crate) struct CompileArgs {
         conflicts_with = "request"
     )]
     package_format: Option<PackageFormat>,
+    /// Compile one container of a bundle, as the JSON in FILE says (the
+    /// request's "container"): {"map": "map.json", "container": N, "haloM"}
+    /// for a container of a map from `wayfarer partition`, or
+    /// {"boundary": "west.geojson", "regionId", "neighbourId", "bundleId",
+    /// "bandM", "haloM", "frozenCut"} for a band cut along a border. The
+    /// input must hold the container whole with a halo; nodes beyond it
+    /// become stubs of their containers.
+    #[arg(long, value_name = "FILE", conflicts_with = "request")]
+    container: Option<PathBuf>,
     /// Take the compile as JSON from FILE, or from stdin with `-`.
     #[arg(long, value_name = "FILE")]
     request: Option<PathBuf>,
@@ -120,12 +151,13 @@ pub(crate) struct CompileArgs {
 
 impl CompileArgs {
     /// The request the paths and flags describe (`None` with `--request`).
-    pub(crate) fn request_from_flags(&self) -> Option<CompileRequest> {
+    pub(crate) fn request_from_flags(&self) -> Option<Result<CompileRequest, String>> {
         let (input, output) = (self.input.clone()?, self.output.clone()?);
         let mut request = CompileRequest::new(input, output);
         request.scratch_dir = self.scratch_dir.clone();
         request.graph_id = self.graph_id.clone();
         request.country = self.country.clone();
+        request.time_zone = self.time_zone.clone();
         request.memory = if self.low_memory {
             MemoryProfile::Low
         } else {
@@ -134,9 +166,38 @@ impl CompileArgs {
         request.threads = self.threads.map(NonZeroUsize::get);
         request.profiles = self.profiles.clone();
         request.stored_potentials = self.stored_potentials.clone();
+        request.attribute_groups = self.attributes.unwrap_or_default();
+        request.terrain = self.terrain.clone();
         request.package_format = self.package_format.unwrap_or_default();
-        Some(request)
+        if let Some(path) = &self.container {
+            let spec = std::fs::read_to_string(path)
+                .map_err(|error| format!("{}: {error}", path.display()))
+                .and_then(|text| {
+                    serde_json::from_str(&text)
+                        .map_err(|error| format!("{}: {error}", path.display()))
+                });
+            match spec {
+                Ok(spec) => request.container = Some(spec),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        Some(Ok(request))
     }
+}
+
+fn parse_attribute_groups(value: &str) -> Result<AttributeGroups, String> {
+    value
+        .split(',')
+        .try_fold(AttributeGroups::NONE, |groups, name| {
+            AttributeGroups::from_name(name)
+                .map(|group| groups.union(group))
+                .ok_or_else(|| {
+                    format!(
+                        "unknown attribute group `{name}` (all, none, or bicycle, truck, \
+                     road-flags, lane-connectivity and elevation, comma-separated)"
+                    )
+                })
+        })
 }
 
 fn parse_stored_potentials(value: &str) -> Result<StoredPotentials, String> {
@@ -178,7 +239,7 @@ pub(crate) fn run(args: CompileArgs) -> Result<(), Failure> {
         return protocol::run(source, args.parent_stdin, &cancel);
     }
     let request = match (args.request_from_flags(), &args.request) {
-        (Some(request), _) => request,
+        (Some(request), _) => request?,
         (None, Some(source)) => read_request(source)?,
         (None, None) => return Err(Failure::new("compile needs an input and -o, or --request")),
     };

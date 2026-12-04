@@ -47,6 +47,39 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
   first used, so every profile routes on every package; storing one costs
   about 8 bytes an edge and its customization when the package opens, and
   saves computing and holding it on first use. The order doesn't matter.
+- `--container FILE`: compile one container of a bundle, as the
+  `ContainerSpec` JSON in `FILE` says (the request's `container`). A
+  container of a map from `wayfarer partition`:
+
+  ```json
+  {"map": "poland.map.json", "container": 3, "haloM": 2000}
+  ```
+
+  The input must hold the container whole and reach past its cut, for
+  example `osmium extract -b` with the container's extent (in the map)
+  buffered by `haloM`. Its nodes are the ones the map's cut pairs and
+  anchors of the container reach without crossing the cut; every other node
+  is a stub of the container that owns it, so a container has as many
+  neighbours as it touches. Region and bundle ids come from the map. A
+  container cut by a band along a border, with one neighbour:
+
+  ```json
+  {"boundary": "west.geojson", "regionId": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+   "neighbourId": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "bandM": 5000, "haloM": 10000}
+  ```
+
+  For a band cut the input must hold the container and a halo of `haloM`
+  metres around its border, for example `osmium extract -p` with the border
+  buffered by that much. Nodes inside the border and farther than `bandM` from it are the
+  container's, nodes outside and farther are stubs of the neighbour, and the
+  nodes in the band go to one side or the other by the band's minimum cut,
+  which both containers of a pair draw alike from their own halo inputs.
+  `bundleId` (default zero) and `frozenCut` (a package whose portal edges are
+  the cut to keep, the neighbour's or this container's previous version) are
+  optional. A container compile stores every column's CCH metric unless
+  `--stored-potentials` says otherwise, and the portal bounds of each. The
+  result's `report.container` gives the owned, stub and band node counts,
+  the neighbours, the cut, the portal edges and the bound columns.
 - `--request FILE` (or `-` for stdin): the compile as `CompileRequest` JSON
   instead of paths and flags, the same JSON the C ABI takes:
 
@@ -72,6 +105,54 @@ length, counts and quality as JSON. `wayfarer verify <routing.mrt>` checks
 every section against its checksum and prints the sections (name, byte length,
 BLAKE3) as JSON.
 
+`wayfarer virtual-seam <routing.mrt> -o <region.mrt> [--side 0|1]` writes the
+package as one region of a virtual seam along the top cut of its own
+dissection: side 0 owns the cut's first child, side 1 every other node, and
+each side's other nodes become stubs, with the edges between them as portal
+edges (`docs/design/format-3.md`, section 6). The package keeps every node and
+edge and routes as before; it is a prototype of the region sections ahead of
+bundles. `wayfarer info` then shows the stub count, portal edges and
+neighbours under `region`.
+
+`wayfarer match-portals <first.mrt> <second.mrt>` compares two neighbouring
+containers' portal edges (compiled with `--container`): it prints how many
+both hold in opposite directions, in the same direction, and in one only, and
+exits with status 1 unless every portal edge matches.
+
+`wayfarer partition <routing.mrt> -o map.json [--container-edges N]` cuts a
+package compiled whole into the containers of a bundle along its own
+dissection (cells of at most `N` edges, default 2,000,000) and writes the
+container map that `--container` compiles each one by. It prints each
+container's id, node and edge counts, extent and neighbours, and the cut's
+size, as JSON. Given an extract instead (`wayfarer partition
+<input.osm.pbf> -o map.json`), it cuts the extract's road skeleton without
+compiling it, for a country or a continent: `--threads N`, `--temp-dir DIR`
+for the road nodes' locations (8 bytes a node, default the map's
+directory), `--nodes-per-pass N` road nodes located per read of the
+extract (default: as many as six tenths of the available memory holds, about
+20 bytes a node), and `--part-edges N` (default 40,000,000): a bigger skeleton is
+first cut into parts of about that size, each dissected on its own.
+
+`wayfarer split <input.osm.pbf> --map map.json -o DIR [--halo-m M]` writes
+one input per container of the map (`DIR/c{index}.osm.pbf`): every road way
+with a node within `M` metres (default 2000) of the container's cells,
+whole, with its nodes and relations. `wayfarer compile-bundle <input.osm.pbf>
+--map map.json -o DIR [--halo-m M] [--threads N] [--memory-gib G]
+[--country CC] [--keep-inputs] [--inputs DIR]` splits the extract that way
+(or takes the inputs `wayfarer split` wrote in `DIR`), compiles every
+container by the map (biggest first, as many at once as their predicted peak
+memory fits `G`, default three quarters of the machine's), and writes
+`DIR/c{index}.mrt` and `DIR/manifest.json`; it prints a report of the split
+and each compile as JSON.
+
+`wayfarer bundle <region.mrt>... -o manifest.json` writes a bundle's manifest:
+each region's path (relative to the manifest), region id, dataset and content
+hashes, border hash, neighbours, portal edge counts and the columns whose
+portal bounds it stores, and per column how the regions' portal edges matched.
+A container compile stores those portal bounds (lower bounds between its
+entering and leaving portal edges) for every column whose CCH metric it
+stores, and `wayfarer info` lists them under `region.portalBoundColumns`.
+
 ## Routing on a package
 
 ```sh
@@ -80,8 +161,11 @@ wayfarer route <routing.mrt> --from LAT,LNG [--via LAT,LNG ...] --to LAT,LNG
 wayfarer matrix <routing.mrt> --source LAT,LNG ... --target LAT,LNG ... [--profile P]
 wayfarer nearest <routing.mrt> --source LAT,LNG --target LAT,LNG ... [-k N]
                  [--direction from_source|to_source] [--profile P]
-wayfarer isochrone <routing.mrt> --from LAT,LNG [--minutes N ...] [--distance-m M ...]
-                   [--profile P]
+wayfarer trip <routing.mrt> --stop LAT,LNG --stop LAT,LNG ... [--start first|any]
+              [--end last|any|return_to_start] [--metric cost|time_seconds|distance_m]
+              [--profile P]
+wayfarer isochrone <routing.mrt> (--from LAT,LNG | --area LAT,LNG --area LAT,LNG --area LAT,LNG ...)
+                   [--minutes N ...] [--distance-m M ...] [--reverse] [--profile P]
 wayfarer snap <routing.mrt> --at LAT,LNG [--max-distance-m M] [--profile P]
 wayfarer match <routing.mrt> --request <trace.json | ->
 ```
@@ -92,9 +176,16 @@ instead: the route's line and where each location snapped, ready for QGIS or
 geojson.io. `nearest` returns the `k` targets (1 by default) cheapest to reach
 from the source by route cost, cheapest first, each named by its index among
 the `--target`s; with `--direction to_source`, the targets that reach the
-source soonest. `isochrone` takes travel-time contours (`--minutes`), distance
+source soonest. `trip` returns the order to visit 2 to 12 stops in that costs
+least (exact over the matrix between them), each stop named by its index among
+the `--stop`s, with every leg; by default it starts at the first stop and ends
+at the last. `isochrone` takes travel-time contours (`--minutes`), distance
 contours in metres along the cheapest path (`--distance-m`), or both, and
-returns one bucket per contour. Every command except `match` also takes `--request <file | ->`
+returns one bucket per contour; with `--reverse` it measures travel to
+`--from` instead of from it (where could someone have come from). With
+`--area` (one vertex each, at least 3) in place of `--from`, every road inside
+the polygon starts at zero; with `--reverse` too, the buckets say how soon one
+reaches the area from anywhere (how fast any team can reach a search area). Every command except `match` also takes `--request <file | ->`
 with the request JSON the C ABI takes (`schema/` in the repository describes
 each), which reaches what the flags don't: closures and other overlays,
 overlay sets, costing options, alternatives. For example, a route around a

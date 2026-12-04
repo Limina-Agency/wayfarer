@@ -30,7 +30,11 @@
 //! costing model. The compiler writes the same bytes for the same input on
 //! every platform, build profile, memory profile and thread count.
 
+pub mod bundle_compile;
 pub mod package_build;
+pub mod partition_pbf;
+mod road_extract;
+pub mod split;
 
 use osm_pbf_ingest::Tags;
 use osm_pbf_ingest::{
@@ -40,7 +44,8 @@ use osm_pbf_ingest::{
     run_pass2_with_options,
 };
 pub use package_build::{
-    PackageBuildOptions, PackageBuildReport, StoredPotential, StoredPotentialSet, StoredPotentials,
+    ContainerOptions, ContainerReport, ContainerRule, PackageBuildOptions, PackageBuildReport,
+    StoredPotential, StoredPotentialSet, StoredPotentials,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -54,13 +59,13 @@ use wayfarer_line_network::{
 };
 use wayfarer_package::{codec, math};
 use wayfarer_road_graph::{
-    DirectionalAccess, EnhanceOptions, NodeBarrierTags, ROAD_GRAPH_SNAPSHOT_VERSION,
+    DirectionalAccess, EnhanceOptions, Hazmat, NodeBarrierTags, ROAD_GRAPH_SNAPSHOT_VERSION,
     RelationMemberRefType, RoadGraph, RoadGraphBuilder, RoadGraphInputReport,
     RoadGraphPackageManifest, RoadGraphQualityManifest, RoadGraphTopologyRepairReport,
     RoadTurnRestriction, RoadType, RoadWayFacts, RoutableWay, SharedInfoIndex, TagInterner,
     TemplateWay, TrafficControl, TrafficControlDirection, TrafficControlPoint, WayTemplate,
     enhance_road_graph_with, evaluate_road_graph_quality, resolve_turn_restrictions_with_report,
-    vehicle_access_is_destination_only,
+    toll_is_cash_only, vehicle_access_is_destination_only,
 };
 
 mod api;
@@ -68,13 +73,14 @@ mod compile_job;
 mod job;
 mod profiling;
 mod route_memberships;
+mod time_zones;
 
 pub use api::{
-    CompileError, CompileProgress, CompileRequest, CompileResult, MemoryProfile, compile,
-    host_protocol,
+    CompileError, CompileProgress, CompileRequest, CompileResult, ContainerSpec, MemoryProfile,
+    compile, host_protocol,
 };
 pub use compile_job::CompileJob;
-pub use wayfarer_package::{CancelToken, MobilityProfile};
+pub use wayfarer_package::{AttributeGroups, CancelToken, MobilityProfile};
 
 use job::{Job, ProgressFn};
 use profiling::Phase;
@@ -1382,7 +1388,8 @@ fn build_road_graph(
     // facts' classes are built. Only road routes' memberships reach the
     // graph; all of them count.
     let graph_way_ids = graph_way_ids(&road_graph);
-    let (route_membership_count, route_memberships) = route_memberships.finish(&graph_way_ids);
+    let (route_membership_count, route_memberships, way_relations) =
+        route_memberships.finish(&graph_way_ids);
     let turn_restrictions = filtered_turn_restrictions(turn_restrictions, &graph_way_ids);
     drop(graph_way_ids);
     way_facts.restore().map_err(CompileError::Failed)?;
@@ -1394,7 +1401,8 @@ fn build_road_graph(
     report_finalize_checkpoint(job, "after_load_route_memberships", rows_written)?;
     road_graph.set_turn_restrictions(turn_restrictions);
     report_finalize_checkpoint(job, "after_load_turn_restrictions", rows_written)?;
-    road_graph.refresh_route_membership_metadata();
+    road_graph.refresh_route_membership_metadata_with(&way_relations);
+    drop(way_relations);
     let raw_turn_restriction_count = road_graph.turn_restrictions.len();
     report_finalize_checkpoint(job, "after_refresh_shared_edge_metadata", rows_written)?;
     drop(phase);
@@ -1679,7 +1687,7 @@ fn is_barrier_node(tags: &(impl PbfTagLookup + ?Sized)) -> bool {
 
 /// The nodes the ingest keeps: barriers, traffic controls and numbered
 /// motorway junctions.
-fn is_kept_node(tags: &(impl PbfTagLookup + ?Sized)) -> bool {
+pub(crate) fn is_kept_node(tags: &(impl PbfTagLookup + ?Sized)) -> bool {
     is_barrier_node(tags)
         || traffic_control_from_tags(tags).is_some()
         || junction_exit_from_tags(tags).is_some()
@@ -1741,7 +1749,7 @@ fn traffic_control_point(node: &osm_pbf_ingest::NormalizedNode) -> Option<Traffi
 
 /// The ways `collect_way` reads: every other way yields neither facts nor a
 /// routable line.
-fn is_road_way(tags: &(impl PbfTagLookup + ?Sized)) -> bool {
+pub(crate) fn is_road_way(tags: &(impl PbfTagLookup + ?Sized)) -> bool {
     tags.has_tag("highway") || is_ferry_line(tags)
 }
 
@@ -1848,6 +1856,23 @@ fn road_way_facts_from_tags(way_id: i64, tags: &Tags) -> RoadWayFacts {
             tags.get("access"),
             Some("private" | "no" | "permit" | "customers" | "military")
         ),
+        cycleway: tag_owned(tags, "cycleway"),
+        cycleway_both: tag_owned(tags, "cycleway:both"),
+        cycleway_left: tag_owned(tags, "cycleway:left"),
+        cycleway_right: tag_owned(tags, "cycleway:right"),
+        cycleway_left_oneway: tag_owned(tags, "cycleway:left:oneway"),
+        cycleway_right_oneway: tag_owned(tags, "cycleway:right:oneway"),
+        shoulder: tag_owned(tags, "shoulder"),
+        maxlength: tag_owned(tags, "maxlength"),
+        hgv: tag_owned(tags, "hgv"),
+        hov: tag_owned(tags, "hov"),
+        indoor: tag_owned(tags, "indoor"),
+        hazmat_denied: Hazmat::from_tags(|key| tags.get(key)),
+        is_toll_cash_only: tag_is_present(tags, "toll")
+            && toll_is_cash_only(
+                tags.iter()
+                    .filter_map(|(key, value)| Some((key.strip_prefix("payment:")?, value))),
+            ),
     }
 }
 
@@ -3678,6 +3703,36 @@ mod tests {
                 "motor_vehicle:conditional=destination @ (Sa,Su)",
             ]
         );
+    }
+
+    #[test]
+    fn way_facts_collect_truck_and_toll_attributes() {
+        let mut tags = Tags::new();
+        for (key, value) in [
+            ("highway", "primary"),
+            ("hazmat", "no"),
+            ("hazmat:water", "no"),
+            ("hazmat:C", "no"),
+            ("toll", "yes"),
+            ("payment:cash", "yes"),
+            ("payment:credit_cards", "no"),
+            ("maxlength", "18.75"),
+            ("hgv", "designated"),
+            ("cycleway:right", "lane"),
+        ] {
+            tags.insert(key, value);
+        }
+        let facts = road_way_facts_from_tags(7, &tags);
+        assert_eq!(
+            facts.hazmat_denied,
+            Hazmat::ALL | Hazmat::WATER | Hazmat::ADR_C
+        );
+        assert!(facts.is_toll_cash_only);
+        assert_eq!(facts.maxlength.as_deref(), Some("18.75"));
+        assert_eq!(facts.hgv.as_deref(), Some("designated"));
+        assert_eq!(facts.cycleway_right.as_deref(), Some("lane"));
+        tags.insert("payment:telepass", "yes");
+        assert!(!road_way_facts_from_tags(7, &tags).is_toll_cash_only);
     }
 
     #[test]

@@ -556,11 +556,66 @@ pub struct LegAttrs {
     pub is_ferry: bool,
     pub has_gate: bool,
     pub is_access_restricted: bool,
+    // Revision 2.
+    /// The optional attribute groups' fields ([`crate::AttributeGroups`]):
+    /// `None` (one byte) for a class with none of them, which most classes
+    /// are, so a package pays seven bytes only where a group has a value.
+    pub groups: Option<LegGroupAttrs>,
+}
+
+/// The fields of the optional attribute groups, as revision 2's
+/// [`LegAttrs::groups`] stores them. Frozen with revision 2: a later
+/// revision adds a new [`LegAttrs`] field instead of a field here.
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LegGroupAttrs {
+    pub bicycle_network: u8,
+    /// The cycle lanes and the groups' booleans as [`LegFlags`] bits.
+    pub flags: u32,
+    pub max_length_cm: Option<u16>,
+    pub hgv: Option<u32>,
+    pub hazmat_denied: u16,
+    pub hov: Option<u32>,
+    pub lane_connectivity: Vec<LegLaneConnectivity>,
+}
+
+/// Bits of [`LegGroupAttrs::flags`]. A reader ignores bits it doesn't know,
+/// and reads an unknown cycle lane code as none.
+pub struct LegFlags;
+
+impl LegFlags {
+    /// [`crate::CycleLane`] code along the way, in bits 0 to 2.
+    pub const CYCLE_LANE_FORWARD_SHIFT: u32 = 0;
+    /// [`crate::CycleLane`] code against the way, in bits 3 to 5.
+    pub const CYCLE_LANE_BACKWARD_SHIFT: u32 = 3;
+    pub const CYCLE_LANE_MASK: u32 = 0b111;
+    pub const SHOULDER_FORWARD: u32 = 1 << 6;
+    pub const SHOULDER_BACKWARD: u32 = 1 << 7;
+    pub const BICYCLE_USE_SIDEPATH: u32 = 1 << 8;
+    pub const BICYCLE_DISMOUNT: u32 = 1 << 9;
+    pub const INDOOR: u32 = 1 << 10;
+    pub const TOLL_CASH_ONLY: u32 = 1 << 11;
+
+    fn cycle_lane(flags: u32, shift: u32) -> crate::CycleLane {
+        crate::CycleLane::from_code(((flags >> shift) & Self::CYCLE_LANE_MASK) as u8)
+    }
+}
+
+/// A [`crate::LaneConnectivity`] as a class stores it, its value a string
+/// id. Its fields are frozen with revision 2: a later revision adds a new
+/// [`LegAttrs`] field instead of a field here.
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LegLaneConnectivity {
+    pub to_way_id: i64,
+    pub via_node_id: Option<i64>,
+    pub via_way_ids: Vec<i64>,
+    pub connectivity: u32,
 }
 
 /// How many fields each [`LegAttrs`] revision has, indexed by revision
 /// (revision 0 doesn't exist). The last entry is [`LEG_ATTRS_REVISION`]'s.
-pub const LEG_ATTRS_FIELDS: [usize; LEG_ATTRS_REVISION as usize + 1] = [0, 62];
+pub const LEG_ATTRS_FIELDS: [usize; LEG_ATTRS_REVISION as usize + 1] = [0, 62, 63];
 
 /// Decodes an attribute class's leg part written at `revision`
 /// ([`crate::format::Section::AttrClassBytes`]'s table `param`; 0 for a
@@ -694,6 +749,20 @@ impl LegAttrs {
             is_access_restricted,
             // Stored per shared info in its own section.
             legal_reason: _,
+            bicycle_network,
+            cycle_lane_forward,
+            cycle_lane_backward,
+            has_shoulder_forward,
+            has_shoulder_backward,
+            bicycle_use_sidepath,
+            bicycle_dismount,
+            max_length_cm,
+            hgv,
+            hazmat_denied,
+            hov,
+            is_indoor,
+            is_toll_cash_only,
+            lane_connectivity,
         } = info;
         let mut text = |value: Option<Arc<str>>| value.map(|value| intern(&value));
         let highway = text(highway);
@@ -722,6 +791,40 @@ impl LegAttrs {
         let destination_ref = text(destination_ref);
         let destination_street = text(destination_street);
         let junction_ref = text(junction_ref);
+        let hgv = text(hgv);
+        let hov = text(hov);
+        let mut flags = (u32::from(cycle_lane_forward as u8) << LegFlags::CYCLE_LANE_FORWARD_SHIFT)
+            | (u32::from(cycle_lane_backward as u8) << LegFlags::CYCLE_LANE_BACKWARD_SHIFT);
+        for (set, bit) in [
+            (has_shoulder_forward, LegFlags::SHOULDER_FORWARD),
+            (has_shoulder_backward, LegFlags::SHOULDER_BACKWARD),
+            (bicycle_use_sidepath, LegFlags::BICYCLE_USE_SIDEPATH),
+            (bicycle_dismount, LegFlags::BICYCLE_DISMOUNT),
+            (is_indoor, LegFlags::INDOOR),
+            (is_toll_cash_only, LegFlags::TOLL_CASH_ONLY),
+        ] {
+            if set {
+                flags |= bit;
+            }
+        }
+        let groups = LegGroupAttrs {
+            bicycle_network,
+            flags,
+            max_length_cm,
+            hgv,
+            hazmat_denied,
+            hov,
+            lane_connectivity: lane_connectivity
+                .into_iter()
+                .map(|entry| LegLaneConnectivity {
+                    to_way_id: entry.to_way_id,
+                    via_node_id: entry.via_node_id,
+                    via_way_ids: entry.via_way_ids,
+                    connectivity: intern(&entry.connectivity),
+                })
+                .collect(),
+        };
+        let groups = (groups != LegGroupAttrs::default()).then_some(groups);
         Self {
             road_type,
             directional_access,
@@ -788,6 +891,7 @@ impl LegAttrs {
             is_ferry,
             has_gate,
             is_access_restricted,
+            groups,
         }
     }
 
@@ -805,6 +909,7 @@ impl LegAttrs {
                 .map(|id| string(id).map(|value| value.to_string()))
                 .collect()
         };
+        let groups = self.groups.unwrap_or_default();
         Some(SharedEdgeInfo {
             shared_edge_info_id: 0,
             osm_way_id: 0,
@@ -872,6 +977,37 @@ impl LegAttrs {
             has_gate: self.has_gate,
             is_access_restricted: self.is_access_restricted,
             legal_reason: 0,
+            bicycle_network: groups.bicycle_network,
+            cycle_lane_forward: LegFlags::cycle_lane(
+                groups.flags,
+                LegFlags::CYCLE_LANE_FORWARD_SHIFT,
+            ),
+            cycle_lane_backward: LegFlags::cycle_lane(
+                groups.flags,
+                LegFlags::CYCLE_LANE_BACKWARD_SHIFT,
+            ),
+            has_shoulder_forward: groups.flags & LegFlags::SHOULDER_FORWARD != 0,
+            has_shoulder_backward: groups.flags & LegFlags::SHOULDER_BACKWARD != 0,
+            bicycle_use_sidepath: groups.flags & LegFlags::BICYCLE_USE_SIDEPATH != 0,
+            bicycle_dismount: groups.flags & LegFlags::BICYCLE_DISMOUNT != 0,
+            max_length_cm: groups.max_length_cm,
+            hgv: text(groups.hgv)?,
+            hazmat_denied: groups.hazmat_denied,
+            hov: text(groups.hov)?,
+            is_indoor: groups.flags & LegFlags::INDOOR != 0,
+            is_toll_cash_only: groups.flags & LegFlags::TOLL_CASH_ONLY != 0,
+            lane_connectivity: groups
+                .lane_connectivity
+                .into_iter()
+                .map(|entry| {
+                    Some(crate::LaneConnectivity {
+                        to_way_id: entry.to_way_id,
+                        via_node_id: entry.via_node_id,
+                        via_way_ids: entry.via_way_ids,
+                        connectivity: string(entry.connectivity)?,
+                    })
+                })
+                .collect::<Option<_>>()?,
         })
     }
 }
@@ -932,6 +1068,9 @@ pub struct StringsAndClasses {
     /// Byte offsets into `string_bytes`, likewise.
     pub string_start: Vec<u64>,
     pub string_bytes: Vec<u8>,
+    /// The [`LegAttrs`] revision the class records are written at; `None`
+    /// for [`LEG_ATTRS_REVISION`]. Format 2 holds revision 1 records.
+    pub leg_revision: Option<u32>,
 }
 
 impl StringsAndClasses {
@@ -985,7 +1124,15 @@ impl StringsAndClasses {
             .ok()
             .and_then(|info| {
                 let attrs = LegAttrs::from_info(info, &mut |value| self.string(value));
-                crate::codec::to_vec(&attrs).ok()
+                let mut bytes = crate::codec::to_vec(&attrs).ok()?;
+                if let Some(revision) = self.leg_revision {
+                    // An older revision's record is a prefix of this one's.
+                    let fields = *LEG_ATTRS_FIELDS.get(revision as usize)?;
+                    let (_, rest) =
+                        crate::codec::take_struct_prefix::<LegAttrs>(&bytes, fields).ok()?;
+                    bytes.truncate(bytes.len() - rest.len());
+                }
+                Some(bytes)
             })
             .ok_or_else(|| {
                 RoutingPackageError::Unsupported(
@@ -1002,6 +1149,11 @@ impl StringsAndClasses {
 /// Attribute classes decoded for leg records, by class id.
 #[derive(Default)]
 pub struct LegClassCache(FxHashMap<u32, SharedEdgeInfo>);
+
+/// Whether each attribute class is an access barrier
+/// ([`RequestView::is_access_barrier`]), by class id.
+#[derive(Default)]
+pub struct AccessBarrierClasses(FxHashMap<u32, bool>);
 
 /// One correlation candidate: what the correlator's first checks read
 /// (access, component, layer, level, polyline in travel direction).
@@ -1614,6 +1766,38 @@ impl RequestView<'_> {
         Some((layer, level))
     }
 
+    /// Whether a straight line across open ground may not cross `edge`
+    /// (FEAT-X2a): a motorway or motorway link, or a trunk road tagged
+    /// `motorroad=yes`, at ground level (neither a bridge nor a tunnel). Read
+    /// from the attribute class, each class decoded once across calls sharing
+    /// `classes`; only motorway-class roads (motorways and trunks) are decoded.
+    pub fn is_access_barrier(&self, edge: u32, classes: &mut AccessBarrierClasses) -> bool {
+        let Some(&shared) = self.graph.edge_shared_info.get(edge as usize) else {
+            return false;
+        };
+        let shared = shared as usize;
+        let Some(&class) = self.shared_attr_class.get(shared) else {
+            return false;
+        };
+        if let Some(&barrier) = classes.0.get(&class) {
+            return barrier;
+        }
+        let motorway_class = self
+            .class_parts(shared)
+            .and_then(|(correlation, _)| correlation.first().copied())
+            .is_some_and(|code| road_type_from_code(code) == RoadType::Motorway);
+        let barrier = motorway_class
+            && self.leg_shared_info(shared).is_some_and(|info| {
+                let motorway = info
+                    .highway
+                    .as_deref()
+                    .is_some_and(|highway| highway.starts_with("motorway"));
+                (motorway || info.is_motorroad) && !info.is_bridge && !info.is_tunnel
+            });
+        classes.0.insert(class, barrier);
+        barrier
+    }
+
     /// The road graph's edge record of `edge` as a route leg reads it: the
     /// edge's own fields, its nodes, and the full shared info with its
     /// polyline. Fields no leg, costing or guidance code reads keep their
@@ -2132,13 +2316,92 @@ mod tests {
             assert!(LEG_ATTRS_FIELDS.windows(2).all(|pair| pair[0] < pair[1]));
         }
 
+        /// Revision 2's field at its default (no group values) is one byte.
+        const REVISION_2_DEFAULT_BYTES: usize = 1;
+
+        /// `attrs` as revision 1 wrote it: without revision 2's fields,
+        /// which must be at their defaults.
+        fn revision_1_record(attrs: &LegAttrs) -> Vec<u8> {
+            let mut bytes = encode(attrs);
+            let cut = bytes.len() - REVISION_2_DEFAULT_BYTES;
+            assert!(bytes[cut..].iter().all(|byte| *byte == 0));
+            bytes.truncate(cut);
+            bytes
+        }
+
         #[test]
         fn every_revision_reads_its_own_records_and_a_format_2_record() {
             let bytes = encode(&sample());
+            let back = decode_leg_attrs(&bytes, LEG_ATTRS_REVISION).unwrap();
+            assert_eq!(encode(&back), bytes);
+            // A revision-1 or format-2 record reads with revision 2's fields
+            // at their defaults.
+            let old = revision_1_record(&sample());
             for revision in [0, 1] {
-                let back = decode_leg_attrs(&bytes, revision).unwrap();
+                let back = decode_leg_attrs(&old, revision).unwrap();
                 assert_eq!(encode(&back), bytes);
+                // A revision-2 record isn't a revision-1 one.
+                assert!(decode_leg_attrs(&bytes, revision).is_none());
             }
+        }
+
+        /// Revision 2's fields survive the trip through a class record and
+        /// back to a shared info.
+        #[test]
+        fn revision_2_fields_read_back() {
+            use crate::{CycleLane, LaneConnectivity};
+            let info = SharedEdgeInfo {
+                bicycle_network: crate::BicycleNetwork::REGIONAL | crate::BicycleNetwork::MOUNTAIN,
+                cycle_lane_forward: CycleLane::Track,
+                cycle_lane_backward: CycleLane::Separate,
+                has_shoulder_forward: true,
+                has_shoulder_backward: false,
+                bicycle_use_sidepath: true,
+                bicycle_dismount: true,
+                max_length_cm: Some(1200),
+                hgv: Some("designated".into()),
+                hazmat_denied: crate::Hazmat::WATER | crate::Hazmat::ADR_E,
+                hov: Some("designated".into()),
+                is_indoor: true,
+                is_toll_cash_only: true,
+                lane_connectivity: vec![LaneConnectivity {
+                    to_way_id: 42,
+                    via_node_id: Some(7),
+                    via_way_ids: Vec::new(),
+                    connectivity: "1:1|2:2,3".into(),
+                }],
+                ..SharedEdgeInfo::default()
+            };
+            let mut strings = Vec::<std::sync::Arc<str>>::new();
+            let attrs = LegAttrs::from_info(info.clone(), &mut |value| {
+                strings.push(value.into());
+                strings.len() as u32 - 1
+            });
+            let back = decode_leg_attrs(&encode(&attrs), LEG_ATTRS_REVISION).unwrap();
+            let back = back
+                .into_info(&|id| strings.get(id as usize).cloned())
+                .unwrap();
+            assert_eq!(back, info);
+        }
+
+        /// A cycle lane code a newer compiler added reads as none, and flag
+        /// bits this build doesn't know are ignored.
+        #[test]
+        fn unknown_flags_read_as_none() {
+            let attrs = LegAttrs {
+                groups: Some(super::super::LegGroupAttrs {
+                    flags: 0b111 | (5 << 3) | (1 << 31),
+                    ..Default::default()
+                }),
+                ..sample()
+            };
+            let back = decode_leg_attrs(&encode(&attrs), LEG_ATTRS_REVISION)
+                .unwrap()
+                .into_info(&|_| Some("x".into()))
+                .unwrap();
+            assert_eq!(back.cycle_lane_forward, crate::CycleLane::None);
+            assert_eq!(back.cycle_lane_backward, crate::CycleLane::None);
+            assert!(!back.has_shoulder_forward && !back.is_toll_cash_only);
         }
 
         /// Every variant of the enum fields reads back as itself: the
@@ -2173,7 +2436,7 @@ mod tests {
                     road_type,
                     ..sample()
                 };
-                let back = decode_leg_attrs(&encode(&attrs), 1).unwrap();
+                let back = decode_leg_attrs(&encode(&attrs), LEG_ATTRS_REVISION).unwrap();
                 assert_eq!(back.road_type, road_type);
             }
             for directional_access in access {
@@ -2181,7 +2444,7 @@ mod tests {
                     directional_access,
                     ..sample()
                 };
-                let back = decode_leg_attrs(&encode(&attrs), 1).unwrap();
+                let back = decode_leg_attrs(&encode(&attrs), LEG_ATTRS_REVISION).unwrap();
                 assert_eq!(back.directional_access, directional_access);
             }
             for hierarchy_tier in tiers {
@@ -2189,7 +2452,7 @@ mod tests {
                     hierarchy_tier,
                     ..sample()
                 };
-                let back = decode_leg_attrs(&encode(&attrs), 1).unwrap();
+                let back = decode_leg_attrs(&encode(&attrs), LEG_ATTRS_REVISION).unwrap();
                 assert_eq!(back.hierarchy_tier, hierarchy_tier);
             }
         }
@@ -2212,7 +2475,7 @@ mod tests {
                 .find(|at| bytes[*at] != highway[*at] && *at > 1)
                 .unwrap();
             bytes[tier_at] = 77;
-            let back = decode_leg_attrs(&bytes, 1).unwrap();
+            let back = decode_leg_attrs(&bytes, LEG_ATTRS_REVISION).unwrap();
             assert_eq!(back.road_type, RoadType::Other);
             assert_eq!(back.directional_access, DirectionalAccess::Both);
             assert_eq!(back.hierarchy_tier, None);
@@ -2240,7 +2503,15 @@ mod tests {
         /// the revision.
         #[test]
         fn a_short_record_is_invalid() {
-            let bytes = encode(&sample());
+            // With group values, so that no cut is a whole revision-1 record.
+            let bytes = encode(&LegAttrs {
+                groups: Some(super::super::LegGroupAttrs {
+                    bicycle_network: 1,
+                    hazmat_denied: 300,
+                    ..Default::default()
+                }),
+                ..sample()
+            });
             for cut in [1, 2, bytes.len() / 2, bytes.len() - 1] {
                 for revision in [0, 1, 2] {
                     assert!(

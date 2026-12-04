@@ -1136,6 +1136,7 @@ version = "0.7.0"
 dependencies = [
  "blake3",
  "chrono",
+ "libc",
  "petgraph",
  "rayon",
  "rstar 0.13.0",
@@ -1176,9 +1177,11 @@ dependencies = [
 name = "wayfarer-compiler"
 version = "0.7.0"
 dependencies = [
+ "blake3",
+ "flate2",
+ "libm",
  "memmap2",
  "osm-pbf-ingest",
- "petgraph",
  "rayon",
  "rustc-hash",
  "schemars",
@@ -1191,6 +1194,7 @@ dependencies = [
  "wayfarer-line-network",
  "wayfarer-package",
  "wayfarer-road-graph",
+ "wayfarer-terrain",
 ]
 
 [[package]]

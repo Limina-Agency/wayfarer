@@ -53,9 +53,9 @@ use wayfarer_package::sar::{
 };
 
 pub use wayfarer_package::{
-    DirectionalAccess, MobilityMode, ModeMask, OsmMode, RoadEdge, RoadGraphNamedCount,
-    RoadHierarchyTier, RoadJunctionKind, RoadNode, RoadType, SharedEdgeInfo, TrafficControl,
-    TraversalDirection,
+    BicycleNetwork, CycleLane, DirectionalAccess, Hazmat, LaneConnectivity, MobilityMode, ModeMask,
+    OsmMode, RoadEdge, RoadGraphNamedCount, RoadHierarchyTier, RoadJunctionKind, RoadNode,
+    RoadType, SharedEdgeInfo, TrafficControl, TraversalDirection,
 };
 
 mod builder;

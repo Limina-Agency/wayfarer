@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "departureAtMs": {
-      "description": "When the trip departs (UTC ms): the time overlay windows are\nevaluated at, unless the costing options set\n`conditional_restriction_eval_at_ms`; absent both, the time of the\nrequest.",
+      "description": "When the trip departs (UTC ms): the time overlay windows and\nconditional restrictions (`no @ (Mo-Fr 07:00-09:00)`, read in the\npackage's local time) are evaluated at, unless the costing options\nset `conditional_restriction_eval_at_ms`. Absent both, no conditional\nrestriction applies and an overlay with a time window is refused:\nthe engine doesn't read the clock, so pass the current time for\n\"now\".",
       "type": [
         "integer",
         "null"
@@ -299,6 +299,7 @@
           "default": 0.0
         },
         "conditionalRestrictionEvalAtMs": {
+          "description": "When `*:conditional` tags are evaluated (UTC ms); `None`: never, so\nnone applies. The engine sets it from the request's\n`departure_at_ms` when it is absent.",
           "type": [
             "integer",
             "null"

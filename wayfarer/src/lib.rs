@@ -1,8 +1,8 @@
 //! An offline routing engine over routing packages (`routing.mrt`): routes with
-//! alternatives and maneuvers, matrices, isochrones, map matching and
-//! navigation progress, on a memory-mapped search graph. Requests can carry
-//! dynamic overlays (blocks, avoidances, cost multipliers, connectors) that are
-//! costed per request. This crate is library-only: the route compiler writes
+//! alternatives and maneuvers, matrices, trip optimisation, isochrones, map
+//! matching and navigation progress, on a memory-mapped search graph. Requests
+//! can carry dynamic overlays (blocks, avoidances, cost multipliers,
+//! connectors) that are costed per request. This crate is library-only: the route compiler writes
 //! packages, and the C ABI and service crates build on this one.
 //!
 //! ```no_run
@@ -73,6 +73,7 @@ mod map_matching;
 mod matrix;
 mod navigation;
 mod nearest;
+mod optimize_trip;
 mod overlay;
 pub mod pace_calibration;
 mod package;
@@ -93,6 +94,7 @@ mod search;
 mod spatial;
 #[cfg(test)]
 mod test_support;
+mod time;
 mod transitions;
 mod trip;
 mod types;
@@ -125,9 +127,10 @@ pub mod internals {
 }
 pub use package::cch::PotentialStats;
 pub use package::{
-    PackageCounts, PackageQuality, PackageQualityStatus, ROUTING_PACKAGE_FORMAT_VERSION,
-    RoutePackageMemoryProfile, RoutingPackage, RoutingPackageError, RoutingPackageMetadata,
-    RoutingPackageSection, RoutingPackageVerification, WarmUp,
+    PackageCounts, PackageQuality, PackageQualityStatus, PackageValidation,
+    ROUTING_PACKAGE_FORMAT_VERSION, RoutePackageMemoryProfile, RoutePackageMemoryStats,
+    RoutingPackage, RoutingPackageError, RoutingPackageMetadata, RoutingPackageSection,
+    RoutingPackageVerification, ValidationMode, WarmUp,
 };
 
 pub use cancellation::{CancelToken, RouteCancellation};
@@ -145,6 +148,9 @@ pub use navigation::{
     RouteNavigationProgress, RouteNavigationProgressOptions, RouteNavigationSnapCandidate,
     RouteNavigationSnapCandidateReason, RouteNavigationSnapCandidateStatus,
     RouteNavigationSnapDiagnostics, RouteNavigationStatus, evaluate_route_navigation_progress,
+};
+pub use optimize_trip::{
+    OptimizeTripRequest, OptimizeTripResult, TripEnd, TripLeg, TripMetric, TripStart,
 };
 pub use overlay::{
     RouteOverlayDiagnostics, RouteOverlayGeometryKind, RouteOverlayGeometryProjection,
@@ -169,17 +175,18 @@ pub use types::{
     CorrelationRejectReason, CorrelationRoadClassPreference, CorrelationScoreBreakdown,
     CorrelationSide, GeoPoint, LegRequest, LegResult, MobilityProfile, NearestDirection,
     NearestHit, NearestRequest, NearestResult, PreferredRoadSide, RejectedCorrelationCandidate,
-    RouteAlternative, RouteAlternativeLabel, RouteAlternativePolicy, RouteCostBreakdown,
-    RouteCostDriverKind, RouteCostDriverSummary, RouteCostSummary, RouteCostingOptions,
-    RouteDiagnostics, RouteDynamicEndpointKind, RouteDynamicOverlay,
-    RouteDynamicOverlayDiagnostics, RouteDynamicSplitEdgeRange, RouteDynamicVirtualEdge,
-    RouteDynamicVirtualEdgeKind, RouteEdgeAttribution, RouteEdgeAvoidanceRange,
-    RouteEdgeCostMultiplierRange, RouteEdgeRange, RouteEdgeSpeedOverrideRange,
-    RouteEndpointOptions, RouteError, RouteFailure, RouteGuidanceQualityFlag,
-    RouteIsochroneBoundaryFragment, RouteIsochroneBucket, RouteIsochroneContour,
-    RouteIsochroneMetric, RouteIsochroneOrder, RouteIsochroneOrigin, RouteIsochronePolygonOptions,
-    RouteIsochroneRequest, RouteIsochroneResult, RouteLane, RouteLaneIndication, RouteLeg,
-    RouteManeuver, RouteManeuverKind, RouteMatrixCell, RouteMatrixCellStatus, RouteMatrixRequest,
+    RouteAlternative, RouteAlternativeLabel, RouteAlternativePolicy, RouteAreaIsochroneRequest,
+    RouteAreaIsochroneResult, RouteCostBreakdown, RouteCostDriverKind, RouteCostDriverSummary,
+    RouteCostSummary, RouteCostingOptions, RouteDiagnostics, RouteDynamicEndpointKind,
+    RouteDynamicOverlay, RouteDynamicOverlayDiagnostics, RouteDynamicSplitEdgeRange,
+    RouteDynamicVirtualEdge, RouteDynamicVirtualEdgeKind, RouteEdgeAttribution,
+    RouteEdgeAvoidanceRange, RouteEdgeCostMultiplierRange, RouteEdgeRange,
+    RouteEdgeSpeedOverrideRange, RouteEndpointOptions, RouteError, RouteFailure,
+    RouteGuidanceQualityFlag, RouteIsochroneBoundaryFragment, RouteIsochroneBucket,
+    RouteIsochroneContour, RouteIsochroneDirection, RouteIsochroneMetric, RouteIsochroneOrder,
+    RouteIsochroneOrigin, RouteIsochronePolygonOptions, RouteIsochroneRequest,
+    RouteIsochroneResult, RouteLane, RouteLaneIndication, RouteLeg, RouteManeuver,
+    RouteManeuverKind, RouteMatrixCell, RouteMatrixCellStatus, RouteMatrixRequest,
     RouteMatrixResult, RouteOptions, RoutePolicySummary, RouteRecostSummary,
     RouteShapeDynamicOverlay, RouteShapeDynamicOverlayKind, RouteShapeQualityFlag,
     RouteShapeSegment, RouteSpeedPreference, RouteSpeedSource, RouteStatus,

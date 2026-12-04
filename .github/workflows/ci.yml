@@ -94,6 +94,69 @@ jobs:
           "$wayfarer" route "$RUNNER_TEMP/monaco.mrt" --from 43.7397,7.4275 \
             --to 43.7290,7.4160 >/dev/null
 
+  ios:
+    # The C library for iPhone and the iOS simulator, with every optional
+    # call, and the C examples linked against each build: a symbol the
+    # library needs that iOS lacks fails the link here. The XCFramework and
+    # a Monaco route in the simulator run nightly (mobile.yml).
+    runs-on: macos-15
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install && rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - name: Build the library and link the C examples
+        run: |
+          for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+            cargo build --locked -p wayfarer-ffi --features compiler,sar --target "$target"
+            case "$target" in
+              *-sim) sdk=iphonesimulator clang_target="arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET-simulator" ;;
+              *) sdk=iphoneos clang_target="arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET" ;;
+            esac
+            for example in route cancel; do
+              xcrun --sdk "$sdk" clang -target "$clang_target" -std=c11 -Wall -Wextra -Werror \
+                "wayfarer-ffi/examples/$example.c" -Iwayfarer-ffi/include \
+                "target/$target/debug/libwayfarer_ffi.a" -framework CoreFoundation \
+                -o "$RUNNER_TEMP/$example-$target"
+            done
+          done
+
+  android:
+    # The C library for Android's three ABIs (arm64-v8a, armeabi-v7a,
+    # x86_64) at API level 21, with every optional call, and the C examples
+    # linked against each shared library: lld fails the link on a libc
+    # symbol that API 21 doesn't have. The AAR and a Monaco route in the
+    # emulator run nightly (mobile.yml).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - run: cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build the library and link the C examples
+        run: |
+          echo "NDK: $ANDROID_NDK_HOME ($(sed -n 's/^Pkg.Revision *= *//p' "$ANDROID_NDK_HOME/source.properties"))"
+          cargo ndk --platform 21 -t arm64-v8a -t armeabi-v7a -t x86_64 \
+            build --locked -p wayfarer-ffi --features compiler,sar
+          bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for pair in aarch64-linux-android:aarch64-linux-android21 \
+            armv7-linux-androideabi:armv7a-linux-androideabi21 \
+            x86_64-linux-android:x86_64-linux-android21; do
+            target="${pair%%:*}"
+            for example in route cancel; do
+              "$bin/${pair#*:}-clang" -std=c11 -Wall -Wextra -Werror \
+                "wayfarer-ffi/examples/$example.c" -Iwayfarer-ffi/include \
+                -L"target/$target/debug" -lwayfarer_ffi -o "$RUNNER_TEMP/$example-$target"
+            done
+          done
+
   i686:
     # A 32-bit target: packages are the same bytes on every platform, and a
     # 32-bit engine must open them (usize is 32 bits there).

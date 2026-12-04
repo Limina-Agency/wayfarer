@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OptimizeTripResult",
+  "type": "object",
+  "properties": {
+    "cost": {
+      "description": "The legs' route cost, summed.",
+      "type": "number",
+      "format": "double"
+    },
+    "distanceM": {
+      "description": "The legs' distance, summed.",
+      "type": "number",
+      "format": "double"
+    },
+    "durationS": {
+      "description": "The legs' travel time, summed.",
+      "type": "number",
+      "format": "double"
+    },
+    "legs": {
+      "description": "One per pair of consecutive stops in `order`, and on a round trip\none more back to the first.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TripLeg"
+      }
+    },
+    "order": {
+      "description": "Every stop's index once, in visiting order. A round trip's return to\nthe first is its last leg, not repeated here.",
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "format": "uint",
+        "minimum": 0
+      }
+    },
+    "rowCount": {
+      "description": "Matrix rows searched.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
+    },
+    "stopCount": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
+    },
+    "visitedEdgeCount": {
+      "description": "Out-edges examined, summed over every search.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "stopCount",
+    "order",
+    "legs",
+    "cost",
+    "distanceM",
+    "durationS",
+    "rowCount",
+    "visitedEdgeCount"
+  ],
+  "$defs": {
+    "TripLeg": {
+      "description": "One leg of an optimised trip: the matrix cell between two consecutive\nstops.",
+      "type": "object",
+      "properties": {
+        "cost": {
+          "type": "number",
+          "format": "double"
+        },
+        "distanceM": {
+          "type": "number",
+          "format": "double"
+        },
+        "durationS": {
+          "type": "number",
+          "format": "double"
+        },
+        "edgeIds": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "fromIndex": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "toIndex": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "fromIndex",
+        "toIndex",
+        "cost",
+        "distanceM",
+        "durationS",
+        "edgeIds"
+      ]
+    }
+  }
+}

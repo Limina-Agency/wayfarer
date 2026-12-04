@@ -12,6 +12,7 @@
 //! every order and id in the package, follow from the graph itself rather
 //! than from the order the compiler built it in.
 
+mod elevation;
 mod order;
 mod pieces;
 mod request;
@@ -40,7 +41,7 @@ use serde::{Deserialize, Serialize};
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use wayfarer_package::{RoadEdge, SharedEdgeInfo, TraversalDirection};
+use wayfarer_package::{AttributeGroups, RoadEdge, SharedEdgeInfo, TraversalDirection};
 use wayfarer_road_graph::{
     EdgeColumn, NodeColumn, ResolvedEdgeRestriction, RoadGraph, RoadGraphPackageManifest,
     RoadGraphQualityManifest, RoadNetwork, SharedInfoIndex, opposing_edge_indices_of,
@@ -53,15 +54,17 @@ use wayfarer_costing::{
 use wayfarer_package::MobilityProfile;
 use wayfarer_package::cch::{CchArcs, CchGraph, CustomizationArrays};
 use wayfarer_package::cch_order::CellTreeEntry;
+use wayfarer_package::cell_directory::CELL_LEVEL_NODES;
 use wayfarer_package::format::{
     EDGE_FLAG_BARRIER_AT_TARGET, EDGE_FLAG_COMPLEX_RESTRICTION_FIRST,
     EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_LINK, EDGE_FLAG_SHAPE_REVERSED,
     EDGE_FLAG_SIMPLE_RESTRICTION_FROM, MAX_COST_TUPLES, MAX_COST_TUPLES_3, MAX_SOURCE_NODE_ID,
-    NO_COLUMN, NO_HEADING, NO_TOKEN, NO_TWIN, PROFILE_SLOTS, PackageCounts, PackageFile,
-    PackageFormat, PackageLayout, PackageParams, PackageWriter, REQUEST_GRID_SPACING_TICKS,
-    RegionInfo, RoutingPackageError, RoutingPackageMetadata, SHAPE_START_STRIDE, Section,
-    WAY_ID_WIDE, e7_from_fixed_xyz, edge_id_span_limit, encode_shape, fixed_xyz, is_exact_e7,
-    profile_slot, reverse_heading, split_source_node_id, to_e7, unit_xyz, xyz_from_fixed,
+    NO_COLUMN, NO_HEADING, NO_TOKEN, NO_TWIN, PORTAL_ENTERING, PROFILE_SLOTS, PackageCounts,
+    PackageFile, PackageFormat, PackageLayout, PackageParams, PackageWriter,
+    REQUEST_GRID_SPACING_TICKS, RegionInfo, RoutingPackageError, RoutingPackageMetadata,
+    SHAPE_START_STRIDE, Section, WAY_ID_WIDE, e7_from_fixed_xyz, edge_id_span_limit, encode_shape,
+    fixed_xyz, is_exact_e7, profile_slot, reverse_heading, split_source_node_id, to_e7, unit_xyz,
+    xyz_from_fixed,
 };
 use wayfarer_package::format::{junction, road_type_rank};
 use wayfarer_package::request::derived_opposing;
@@ -92,6 +95,25 @@ pub struct PackageBuildOptions {
     /// `None`: the default, the topology and `wheeled`'s metric, or the
     /// topology alone when `wheeled` has no column.
     pub stored_potentials: Option<StoredPotentials>,
+    /// The package's time zone, a POSIX TZ rule (format 3 only): the local
+    /// time of its conditional restrictions. `None`: UTC.
+    pub time_zone: Option<String>,
+    /// Write the cell directory (format 3 with `cch_order`;
+    /// `docs/design/paged-package.md` section 4.2), the default. Derived
+    /// data: a package without it routes the same.
+    pub cell_directory: bool,
+    /// The optional attribute groups the attribute classes store (format 3
+    /// only: format 2's records have no fields for them). None writes leg
+    /// attribute revision 1, the bytes of a build without them.
+    /// [`AttributeGroups::ELEVATION`] samples [`Self::terrain`] into
+    /// `Section::SegmentElevation` (`elevation`).
+    pub attribute_groups: AttributeGroups,
+    /// The terrain file the `elevation` group samples.
+    pub terrain: Option<std::path::PathBuf>,
+    /// Cut the package as a container of a bundle (format 3 only): its
+    /// nodes outside the container are stubs owned by the neighbour, and its
+    /// portal edges are stored (`docs/design/format-3.md`, section 6).
+    pub container: Option<ContainerOptions>,
 }
 
 impl Default for PackageBuildOptions {
@@ -101,8 +123,85 @@ impl Default for PackageBuildOptions {
             cch_order: true,
             package_format: PackageFormat::V3,
             stored_potentials: None,
+            time_zone: None,
+            cell_directory: true,
+            attribute_groups: AttributeGroups::NONE,
+            terrain: None,
+            container: None,
         }
     }
+}
+
+/// How a container compile cuts its package. The cut is applied to the
+/// written package before it is moved into place.
+#[derive(Debug, Clone)]
+pub struct ContainerOptions {
+    /// The halo the input was clipped with, in metres (recorded).
+    pub halo_m: u32,
+    pub rule: ContainerRule,
+}
+
+/// Where a container's border runs.
+#[derive(Debug, Clone)]
+pub enum ContainerRule {
+    /// Container `container` of a container map
+    /// ([`wayfarer_package::container_map::map_seam`]): any number of
+    /// neighbours.
+    Map {
+        map: std::sync::Arc<wayfarer_package::container_map::ContainerMap>,
+        container: u32,
+    },
+    /// The input holds the container and a halo around it, and the nodes
+    /// beyond the container's border become stubs of the one neighbour
+    /// ([`wayfarer_package::region::ContainerCut`]).
+    Band {
+        /// The container's nominal border, with cells at least `band_m`
+        /// wide.
+        boundary: std::sync::Arc<wayfarer_package::boundary::Boundary>,
+        /// The band around the border in which the cut may run, in metres.
+        band_m: u32,
+        region_id: [u8; 16],
+        bundle_id: [u8; 16],
+        neighbour_id: [u8; 16],
+        /// A package whose portal edges are the cut to keep (the
+        /// neighbour's, or this container's previous version) instead of a
+        /// new minimum cut.
+        frozen_cut: Option<std::path::PathBuf>,
+    },
+}
+
+/// What a container cut made ([`ContainerOptions`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", default)]
+pub struct ContainerReport {
+    /// Nodes the container owns, and stubs (owned by its neighbours).
+    pub owned_node_count: usize,
+    pub stub_node_count: usize,
+    /// The neighbours that own stubs at the end of a portal edge.
+    pub neighbour_count: usize,
+    /// Nodes within the band of the border, where the cut runs (a band
+    /// cut).
+    pub band_node_count: usize,
+    /// The minimum cut's size in node pairs (0 for a frozen cut or a map).
+    pub cut_pair_count: usize,
+    /// With a map: nodes its exceptions name, and nodes beyond its grid's
+    /// runs (owned by the nearest run).
+    pub exception_node_count: usize,
+    pub nearest_node_count: usize,
+    /// Portal edges from a stub into the container, and out of it.
+    pub portal_edges_entering: usize,
+    pub portal_edges_leaving: usize,
+    /// With a frozen cut: its portal edges this package holds no edge for,
+    /// and this package's portal edges the frozen package doesn't hold.
+    pub frozen_unresolved_count: usize,
+    pub unmatched_portal_count: usize,
+    /// The columns whose portal bounds the package stores (every column
+    /// with a stored CCH metric), as a bitmask.
+    pub portal_bound_columns: u32,
+    pub cut_ms: u128,
+    /// Computing the portal bounds.
+    pub portal_bounds_ms: u128,
 }
 
 /// The CCH potentials a package stores (`docs/design/stored-potentials.md`),
@@ -247,6 +346,70 @@ pub struct PackageBuildReport {
     pub stored_potentials_byte_len: usize,
     pub request_ms: u128,
     pub total_ms: u128,
+    /// The container cut, for a container compile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerReport>,
+    /// The `elevation` group, when it was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<ElevationReport>,
+}
+
+/// What the `elevation` group stored.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", default)]
+pub struct ElevationReport {
+    /// Bytes of `Section::SegmentElevation`.
+    pub byte_len: usize,
+    /// Shared infos with a sample outside the terrain (no elevation stored).
+    pub unknown_count: usize,
+    /// Climb summed over every shared info along its shape, in metres.
+    pub total_climb_m: u64,
+    /// Height samples taken (30 m steps and shape points).
+    pub sample_count: u64,
+    /// Terrain blocks the shapes touch (16 KiB of heights each in memory).
+    pub terrain_block_count: usize,
+    /// The terrain file's hash, in hex.
+    pub terrain_hash: String,
+    /// Wall time of reading the terrain and sampling, in milliseconds.
+    pub ms: u128,
+}
+
+/// The package's shared infos as the elevation sampler reads them: shapes as
+/// stored (E7), in package order.
+struct PackageSegments<'s, F> {
+    count: usize,
+    nodes: &'s [(u32, u32)],
+    info_of: &'s F,
+}
+
+impl<'g, F> elevation::Segments for PackageSegments<'_, F>
+where
+    F: Fn(u32) -> wayfarer_road_graph::SharedInfoRef<'g> + Sync,
+{
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn facts(&self, shared: usize) -> elevation::SegmentFacts {
+        let info = (self.info_of)(shared as u32);
+        elevation::SegmentFacts {
+            way: info.osm_way_id,
+            nodes: self.nodes[shared],
+            road_type: info.attrs.road_type,
+            level: info.attrs.is_bridge || info.attrs.is_tunnel || info.attrs.is_ferry,
+        }
+    }
+
+    fn shape(&self, shared: usize, out: &mut Vec<(i32, i32)>) {
+        out.clear();
+        out.extend(
+            (self.info_of)(shared as u32)
+                .geometry
+                .iter()
+                .map(|(lat, lng)| (to_e7(lat), to_e7(lng))),
+        );
+    }
 }
 
 /// The road graph's normalized identity tokens (corridor turn discounts
@@ -427,6 +590,7 @@ pub fn package_metadata(
             quality: manifest.quality.clone(),
             costing_model_version: COSTING_MODEL_VERSION,
             sar: SarPackageInfo::default(),
+            elevation: None,
         },
         None => RoutingPackageMetadata {
             graph_id: graph.graph_id.clone(),
@@ -440,6 +604,7 @@ pub fn package_metadata(
             quality: Default::default(),
             costing_model_version: COSTING_MODEL_VERSION,
             sar: SarPackageInfo::default(),
+            elevation: None,
         },
     }
 }
@@ -1344,6 +1509,57 @@ fn build_package_from(
     writer.put(Section::ExactShapePoints, exact_shape_points);
     clock.lap("shapes")?;
 
+    // The `elevation` group (format 3): heights per shared info from the
+    // terrain file, and where they came from in the metadata.
+    if implied_ids
+        && options
+            .attribute_groups
+            .contains(AttributeGroups::ELEVATION)
+    {
+        let started = Instant::now();
+        let path = options.terrain.as_deref().ok_or_else(|| {
+            RoutingPackageError::Unsupported("the elevation group needs a terrain file".into())
+        })?;
+        let segments = PackageSegments {
+            count: shared_count,
+            nodes: &si_nodes,
+            info_of: &info_of,
+        };
+        let bytes = std::fs::read(path).map_err(|error| {
+            RoutingPackageError::Unsupported(format!("terrain file {}: {error}", path.display()))
+        })?;
+        let terrain =
+            elevation::read_terrain(&bytes, &segments).map_err(RoutingPackageError::Unsupported)?;
+        drop(bytes);
+        let output = elevation::sample_elevation(&terrain, &segments);
+        drop(terrain);
+        let words = output
+            .records
+            .iter()
+            .flat_map(|record| record.to_words())
+            .collect::<Vec<u16>>();
+        let terrain_hash = wayfarer_terrain::hex(&output.hash);
+        report.elevation = Some(ElevationReport {
+            byte_len: words.len() * 2,
+            unknown_count: output.unknown_count,
+            total_climb_m: output.climb_dm / 10,
+            sample_count: output.sample_count,
+            terrain_block_count: output.terrain_blocks_kept,
+            terrain_hash: terrain_hash.clone(),
+            ms: started.elapsed().as_millis(),
+        });
+        writer.put(Section::SegmentElevation, words);
+        let mut metadata = metadata.clone();
+        metadata.elevation = Some(wayfarer_package::format::ElevationSource {
+            terrain_hash_hex: terrain_hash,
+            spacing_ticks: output.spacing_ticks,
+            sources: output.sources,
+            sampler_version: elevation::ELEVATION_SAMPLER_VERSION,
+        });
+        writer.put_metadata(&metadata);
+        clock.lap("elevation")?;
+    }
+
     // Node positions: unit vectors in fixed point, and E7 / exact positions
     // only when they cannot be recomputed from them. A node whose position
     // is not an E7 value reads its E7 position from its exact one, so only
@@ -1576,7 +1792,13 @@ fn build_package_from(
     writer.put(Section::LoneInPresent, lone_in_present);
     writer.put(Section::LoneInEdge, lone_in_edge);
 
-    // Request sections (correlation, legs).
+    // Request sections (correlation, legs). Format 2 stores no attribute
+    // group.
+    let stored_attribute_groups = if implied_ids {
+        options.attribute_groups
+    } else {
+        AttributeGroups::NONE
+    };
     let request_started = Instant::now();
     let request_sections = request::build_request_sections(&request::RequestBuildInput {
         network: &network,
@@ -1593,6 +1815,8 @@ fn build_package_from(
         edge_profile_access: &edge_profile_access,
         shared_raw: &shared_raw,
         implied_ids,
+        time_zone: options.time_zone.as_deref(),
+        attribute_groups: stored_attribute_groups,
     })?;
     report.request_byte_len = request_sections.byte_len();
     report.request_opposing_exception_count = request_sections.opposing_exception_count();
@@ -1653,9 +1877,16 @@ fn build_package_from(
             default_component: request_sections.default_component(),
             reach_cap: wayfarer_package::request::SATURATION_CAP as u64,
             request_grid_spacing: Some([REQUEST_GRID_SPACING_TICKS; 2]),
+            time_zone: request_sections.time_zone(),
+            attribute_groups: stored_attribute_groups,
         }
         .to_section(),
     );
+    writer.set_leg_attrs_revision(if stored_attribute_groups.leg_groups().is_empty() {
+        1
+    } else {
+        wayfarer_package::format::LEG_ATTRS_REVISION
+    });
     request_sections.put(&mut writer)?;
     clock.lap("request sections")?;
 
@@ -1717,6 +1948,12 @@ fn build_package_from(
             .collect::<Vec<u8>>(),
     );
     writer.put(Section::EdgeTarget, edge_target);
+
+    // The cell directory, last: its hashes cover the sections above.
+    if nodes_by_rank && options.cell_directory {
+        writer.put_cell_directory(&CELL_LEVEL_NODES)?;
+        clock.lap("cell directory")?;
+    }
 
     report.node_count = node_count;
     report.edge_count = edge_count;
@@ -1950,8 +2187,9 @@ pub(crate) fn write_package_for_job(
             job,
             spill,
         )?;
+        let mut report = report;
         let mut clock = PhaseClock::new(job);
-        write_file(path, &writer, job)?;
+        report.container = write_file(path, &writer, options.container.as_ref(), job)?;
         clock.time("write");
         Ok(report)
     })();
@@ -1970,11 +2208,14 @@ const WRITE_CHUNK: usize = 4 << 20;
 /// [`PackageFile::move_into_place`], which replaces an open package), reporting
 /// [`CompileStage::WritePackage`] and checking the job between chunks.
 /// On any error or cancel the `.tmp` file is removed and `path` is untouched.
+/// With a `container` the synced package is cut ([`cut_container`]) before
+/// it is moved into place.
 fn write_file(
     path: &std::path::Path,
     writer: &PackageWriter,
+    container: Option<&ContainerOptions>,
     job: &Job<'_>,
-) -> Result<(), RoutingPackageError> {
+) -> Result<Option<ContainerReport>, RoutingPackageError> {
     let total = writer.byte_len();
     job.report(
         CompileStage::WritePackage,
@@ -2004,7 +2245,10 @@ fn write_file(
     let mut temp = path.as_os_str().to_owned();
     temp.push(".tmp");
     let temp = std::path::PathBuf::from(temp);
-    let result = (|| -> Result<(), RoutingPackageError> {
+    let mut cut_temp = temp.clone().into_os_string();
+    cut_temp.push(".cut");
+    let cut_temp = std::path::PathBuf::from(cut_temp);
+    let result = (|| -> Result<Option<ContainerReport>, RoutingPackageError> {
         let mut file = std::fs::File::create(&temp)?;
         let mut out = ProgressFile {
             file: &mut file,
@@ -2018,15 +2262,33 @@ fn write_file(
         buffered.flush()?;
         drop(buffered);
         file.sync_all()?;
+        drop(file);
         if job.cancelled() {
             return Err(cancelled_error());
         }
+        let report = match container {
+            Some(container) => {
+                job.report(
+                    CompileStage::WritePackage,
+                    Some(1.0),
+                    0,
+                    "Cutting the container",
+                );
+                let report = cut_container(&temp, &cut_temp, container)?;
+                if job.cancelled() {
+                    return Err(cancelled_error());
+                }
+                Some(report)
+            }
+            None => None,
+        };
         // Replaces a package that is open, on Windows too.
         PackageFile::move_into_place(&temp, path)?;
-        Ok(())
+        Ok(report)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_file(&cut_temp);
         for dir in &created {
             // Only if empty: something else may have been put there meanwhile.
             let _ = std::fs::remove_dir(dir);
@@ -2035,14 +2297,101 @@ fn write_file(
             return Err(cancelled_error());
         }
     }
-    result?;
+    let report = result?;
     job.report(
         CompileStage::WritePackage,
         Some(1.0),
         total,
         "Routing package written",
     );
-    Ok(())
+    Ok(report)
+}
+
+/// Cuts the package at `temp` as `container` says, through `cut_temp`
+/// (synced, then renamed over `temp`).
+fn cut_container(
+    temp: &std::path::Path,
+    cut_temp: &std::path::Path,
+    container: &ContainerOptions,
+) -> Result<ContainerReport, RoutingPackageError> {
+    use wayfarer_package::region::{ContainerCut, container_package};
+    let started = Instant::now();
+    let file = PackageFile::open(temp)?;
+    let (bytes, seam, mut report) = match &container.rule {
+        ContainerRule::Map {
+            map,
+            container: index,
+        } => {
+            let (bytes, seam, cut) = wayfarer_package::container_map::map_package(
+                &file,
+                map,
+                *index as usize,
+                container.halo_m,
+            )?;
+            let report = ContainerReport {
+                exception_node_count: cut.exception_nodes,
+                nearest_node_count: cut.nearest_nodes,
+                ..ContainerReport::default()
+            };
+            (bytes, seam, report)
+        }
+        ContainerRule::Band {
+            boundary,
+            band_m,
+            region_id,
+            bundle_id,
+            neighbour_id,
+            frozen_cut,
+        } => {
+            let frozen = frozen_cut.as_deref().map(PackageFile::open).transpose()?;
+            let cut = ContainerCut {
+                boundary,
+                band_m: f64::from(*band_m),
+                halo_m: container.halo_m,
+                region_id: *region_id,
+                bundle_id: *bundle_id,
+                neighbour_id: *neighbour_id,
+                frozen: frozen.as_ref(),
+            };
+            let (bytes, seam, cut) = container_package(&file, &cut)?;
+            let report = ContainerReport {
+                band_node_count: cut.band_count,
+                cut_pair_count: cut.cut_pairs,
+                frozen_unresolved_count: cut.frozen_unresolved,
+                unmatched_portal_count: seam.neighbours[0].unmatched_count as usize,
+                ..ContainerReport::default()
+            };
+            (bytes, seam, report)
+        }
+    };
+    let stubs: usize = seam
+        .node_owner
+        .iter()
+        .map(|word| word.count_ones() as usize)
+        .sum();
+    let entering = seam
+        .portal_edges
+        .iter()
+        .filter(|portal| portal.flags & PORTAL_ENTERING != 0)
+        .count();
+    report.owned_node_count = file.view().node_count - stubs;
+    report.stub_node_count = stubs;
+    report.neighbour_count = seam.neighbours.len();
+    report.portal_edges_entering = entering;
+    report.portal_edges_leaving = seam.portal_edges.len() - entering;
+    report.cut_ms = started.elapsed().as_millis();
+    drop(file);
+    let bounds_started = Instant::now();
+    let bytes = wayfarer_package::region::with_portal_bounds(&bytes)?;
+    report.portal_bound_columns = PackageFile::from_bytes(&bytes)?.view().portal_bound_columns;
+    report.portal_bounds_ms = bounds_started.elapsed().as_millis();
+    let mut out = std::fs::File::create(cut_temp)?;
+    out.write_all(&bytes)?;
+    out.sync_all()?;
+    drop(out);
+    drop(bytes);
+    std::fs::rename(cut_temp, temp)?;
+    Ok(report)
 }
 
 /// The package file being written: hands the file at most [`WRITE_CHUNK`] per

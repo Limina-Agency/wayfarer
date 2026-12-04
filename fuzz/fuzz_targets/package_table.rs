@@ -6,9 +6,10 @@
 //! layout (offsets that overlap or leave gaps). Each edit is 8 bytes: kind,
 //! two small operands, a byte and a u32.
 //!
-//! Whatever opens must route without panicking, and must keep its identity
-//! hash when its unknown non-IDENTITY sections are stripped and its table
-//! moved to the other end of the file.
+//! Whatever opens must route without panicking, pass the per-cell checks
+//! in every cell of its directory, and keep its identity hash when its
+//! unknown non-IDENTITY sections are stripped and its table moved to the
+//! other end of the file.
 
 #![no_main]
 
@@ -130,6 +131,17 @@ fuzz_target!(|data: &[u8]| {
     let reopened = PackageFile::from_bytes(&bytes).expect("a package that opened reopens");
     assert_eq!(package.dataset_hash(), reopened.dataset_hash());
     assert_eq!(package.content_hash(), reopened.content_hash());
+    // The range checks are `open`'s, split: every cell of a package that
+    // opened passes them (PG-2).
+    if let Some(directory) = package.cell_directory() {
+        for level in 0..directory.level_count() {
+            for index in 0..directory.level(level).len() {
+                package
+                    .check_cell(&directory, level, index)
+                    .expect("every cell of a package that opened passes its checks");
+            }
+        }
+    }
     if patches.is_empty() {
         // The identity hash covers the header and the IDENTITY entries only.
         let mut stripped = raw.clone();

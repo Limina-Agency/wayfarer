@@ -285,7 +285,7 @@ impl SeamPotential<'_> {
 
 /// An f64 ordered by `total_cmp`, for the overlay's heap.
 #[derive(Clone, Copy, PartialEq)]
-struct Ordered(f64);
+pub(super) struct Ordered(pub(super) f64);
 impl Eq for Ordered {}
 impl PartialOrd for Ordered {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {

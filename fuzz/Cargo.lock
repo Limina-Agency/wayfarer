@@ -861,7 +861,6 @@ version = "0.7.0"
 dependencies = [
  "memmap2",
  "osm-pbf-ingest",
- "petgraph",
  "rayon",
  "rustc-hash",
  "serde",
@@ -900,7 +899,6 @@ dependencies = [
 name = "wayfarer-fuzz"
 version = "0.0.0"
 dependencies = [
- "blake3",
  "libfuzzer-sys",
  "serde_json",
  "tempfile",

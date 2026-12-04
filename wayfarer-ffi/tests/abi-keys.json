@@ -1,4 +1,15 @@
 {
+  "area isochrone": [
+    "areaEdgeCount",
+    "buckets",
+    "buckets[].boundaryFragments",
+    "buckets[].contour",
+    "buckets[].edgeIds",
+    "buckets[].metric",
+    "settledNodeCount",
+    "truncated",
+    "visitedEdgeCount"
+  ],
   "isochrone": [
     "buckets",
     "buckets[].boundaryFragments",
@@ -190,6 +201,15 @@
     "edgeCount",
     "formatVersion",
     "graphId",
+    "memory",
+    "memory.budgetBytes",
+    "memory.budgetedBytes",
+    "memory.derivedColumnBytes",
+    "memory.ownMetricBytes",
+    "memory.pocketBytes",
+    "memory.potentialBytes",
+    "memory.searchStateBytes",
+    "memory.totalBytes",
     "memoryProfile",
     "nodeCount",
     "quality",
@@ -201,7 +221,24 @@
     "sarCapability.legalAccessMinFactor",
     "sarCapability.unavailable",
     "sarCapability.vehicleOnPathsMinFactor",
-    "sarCapability.wrongWayMinFactor"
+    "sarCapability.wrongWayMinFactor",
+    "validation"
+  ],
+  "optimize trip": [
+    "cost",
+    "distanceM",
+    "durationS",
+    "legs",
+    "legs[].cost",
+    "legs[].distanceM",
+    "legs[].durationS",
+    "legs[].edgeIds",
+    "legs[].fromIndex",
+    "legs[].toIndex",
+    "order",
+    "rowCount",
+    "stopCount",
+    "visitedEdgeCount"
   ],
   "route": [
     "alternatives",
@@ -899,7 +936,8 @@
     "sections",
     "sections[].blake3",
     "sections[].byteLen",
-    "sections[].name"
+    "sections[].name",
+    "trustToken"
   ],
   "versions": [
     "abi",

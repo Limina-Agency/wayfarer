@@ -37,6 +37,10 @@ cargo fmt --all --check
 
 step "clippy"
 cargo clippy --workspace --all-targets -- -D warnings
+# The feature-gated code too (`reference`, `terrain`, `experimental-regions`,
+# `debug-env`, the harnesses' `benchmark-profiling`, ...): default builds never
+# compile it.
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy -p wayfarer-ffi --features compiler --all-targets -- -D warnings
 cargo clippy -p wayfarer-ffi --features sar --all-targets -- -D warnings
 
@@ -71,12 +75,14 @@ if ! diff -u fixtures/monaco-info.json "$work/info.json"; then
   exit 1
 fi
 
-step "route, matrix, nearest and isochrone through the CLI"
+step "route, matrix, nearest, trip and isochrone through the CLI"
 "$wayfarer" route "$work/monaco.mrt" --from 43.7397,7.4275 --via 43.7350,7.4210 \
   --to 43.7290,7.4160 --geojson >/dev/null
 "$wayfarer" matrix "$work/monaco.mrt" --source 43.7397,7.4275 --target 43.7290,7.4160 >/dev/null
 "$wayfarer" nearest "$work/monaco.mrt" --source 43.7397,7.4275 --target 43.7290,7.4160 \
   --target 43.7350,7.4210 -k 1 >/dev/null
+"$wayfarer" trip "$work/monaco.mrt" --stop 43.7397,7.4275 --stop 43.7290,7.4160 \
+  --stop 43.7350,7.4210 --end return_to_start >/dev/null
 "$wayfarer" isochrone "$work/monaco.mrt" --from 43.7397,7.4275 --minutes 5 \
   --distance-m 1000 >/dev/null
 

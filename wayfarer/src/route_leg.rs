@@ -435,7 +435,6 @@ fn build_route_result_from_steps(
 /// a graph edge. `previous` is the graph edge the route arrived on, when it
 /// came through a junction (not across an overlay connector): it sets the
 /// turn penalty and the junction counts.
-#[allow(clippy::too_many_arguments)]
 fn edge_attribution(
     access: &PackageGraphView,
     ctx: &LegViews<'_>,

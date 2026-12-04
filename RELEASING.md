@@ -30,7 +30,17 @@ the costing model releases both.
    attaches them to the GitHub release, with the package hash of the Monaco
    fixture each `wayfarer` binary writes, for Linux (x86_64,
    aarch64), Windows and macOS (Apple silicon). There are no Intel macOS
-   archives: build from source or `cargo install`.
+   `wayfarer` binaries: build from source or `cargo install`. A
+   `wayfarer-v` tag also attaches, for both builds of the C library, a
+   universal macOS archive (arm64 and x86_64), an XCFramework for iOS, the
+   iOS simulator and macOS (`WayfarerFFI-<version>.xcframework.zip`,
+   `scripts/apple-xcframework.sh`) and an AAR for Android
+   (`wayfarer-ffi-<version>.aar`, `scripts/android-aar.sh`). Every release
+   gets a `SHA256SUMS.txt` of its files; a SwiftPM binary target's checksum
+   is the XCFramework zip's SHA-256 from it. The nightly workflow builds the
+   same XCFramework and AAR and routes on Monaco with them in an iOS
+   simulator and an Android emulator (`mobile.yml`): check its last run
+   before tagging.
 5. **Publish** the crates to crates.io in dependency order:
    `wayfarer-package`, `wayfarer-costing`, `wayfarer-layer`,
    `wayfarer-terrain`, `wayfarer-terrain-compiler`, `wayfarer-road-graph`,

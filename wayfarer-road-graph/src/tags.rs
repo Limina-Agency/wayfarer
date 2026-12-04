@@ -925,6 +925,143 @@ pub(crate) fn promoted_hierarchy_tier(
     }
 }
 
+/// ISO 3166-1 alpha-2 codes of the countries and territories that drive on
+/// the left.
+const LEFT_HAND_TRAFFIC: &[&str] = &[
+    "ag", "ai", "au", "bb", "bd", "bm", "bn", "bs", "bt", "bw", "cc", "ck", "cx", "cy", "dm", "fj",
+    "fk", "gb", "gd", "gg", "gy", "hk", "id", "ie", "im", "in", "je", "jm", "jp", "ke", "ki", "kn",
+    "ky", "lc", "lk", "ls", "mo", "ms", "mt", "mu", "mv", "mw", "my", "mz", "na", "nf", "np", "nr",
+    "nu", "nz", "pg", "pk", "pn", "sb", "sc", "sg", "sh", "sr", "sz", "tc", "th", "tk", "tl", "to",
+    "tt", "tv", "tz", "ug", "vc", "vg", "vi", "ws", "za", "zm", "zw",
+];
+
+/// Whether traffic keeps to the left in the build region's country.
+pub fn drives_on_left(country_code: Option<&str>) -> bool {
+    country_code.is_some_and(|code| {
+        let code = code.trim().to_ascii_lowercase();
+        LEFT_HAND_TRAFFIC.contains(&code.as_str())
+    })
+}
+
+/// Which directions of a way (along its digitisation, against it) a
+/// feature on one side serves: on a two-way road the side traffic keeps
+/// to, on a one-way road the one-way direction. `side_oneway` is the
+/// side's own `*:oneway` tag, which wins.
+fn side_directions(
+    right_side: bool,
+    access: DirectionalAccess,
+    left_hand: bool,
+    side_oneway: Option<&str>,
+) -> (bool, bool) {
+    match side_oneway.map(str::trim) {
+        Some("yes" | "1" | "true") => return (true, false),
+        Some("-1" | "reverse") => return (false, true),
+        Some("no" | "0" | "false") => return (true, true),
+        _ => {}
+    }
+    match access {
+        DirectionalAccess::Forward => (true, false),
+        DirectionalAccess::Backward => (false, true),
+        DirectionalAccess::Both | DirectionalAccess::Closed => {
+            let forward = right_side != left_hand;
+            (forward, !forward)
+        }
+    }
+}
+
+/// The cycle lane along the way's digitisation direction and against it,
+/// from its `cycleway*` tags. `cycleway` and `cycleway:both` describe both
+/// sides, `cycleway:left` and `cycleway:right` override one. An `opposite*`
+/// value is a contraflow lane on a one-way road. Where both sides serve a
+/// direction, the more separated lane wins.
+pub fn directional_cycle_lanes(facts: &RoadWayFacts, left_hand: bool) -> (CycleLane, CycleLane) {
+    let parse = |value: Option<&str>| value.and_then(CycleLane::from_value);
+    let both = parse(facts.cycleway_both.as_deref()).or(parse(facts.cycleway.as_deref()));
+    let access = facts.directional_access;
+    let contraflow = match access {
+        DirectionalAccess::Forward => (false, true),
+        DirectionalAccess::Backward => (true, false),
+        _ => (true, true),
+    };
+    let mut forward = CycleLane::None;
+    let mut backward = CycleLane::None;
+    for (right_side, value, oneway) in [
+        (
+            false,
+            facts.cycleway_left.as_deref(),
+            facts.cycleway_left_oneway.as_deref(),
+        ),
+        (
+            true,
+            facts.cycleway_right.as_deref(),
+            facts.cycleway_right_oneway.as_deref(),
+        ),
+    ] {
+        // A side's own tag replaces the both-sides one, `no` included.
+        let lane = match value {
+            Some(value) => CycleLane::from_value(value),
+            None => both,
+        };
+        let Some((lane, opposite)) = lane else {
+            continue;
+        };
+        let (serves_forward, serves_backward) = if opposite && oneway.is_none() {
+            contraflow
+        } else {
+            side_directions(right_side, access, left_hand, oneway)
+        };
+        if serves_forward {
+            forward = forward.max(lane);
+        }
+        if serves_backward {
+            backward = backward.max(lane);
+        }
+    }
+    (forward, backward)
+}
+
+/// Whether a shoulder runs along the way's digitisation direction and
+/// against it, from `shoulder=yes|both|left|right|no`.
+pub fn directional_shoulders(
+    shoulder: Option<&str>,
+    access: DirectionalAccess,
+    left_hand: bool,
+) -> (bool, bool) {
+    let (left, right) = match shoulder.map(str::trim) {
+        Some("yes" | "both") => (true, true),
+        Some("left") => (true, false),
+        Some("right") => (false, true),
+        _ => (false, false),
+    };
+    let mut forward = false;
+    let mut backward = false;
+    for (right_side, present) in [(false, left), (true, right)] {
+        if present {
+            let (f, b) = side_directions(right_side, access, left_hand, None);
+            forward |= f;
+            backward |= b;
+        }
+    }
+    (forward, backward)
+}
+
+/// Whether a toll way takes only cash: a cash `payment:*` key is `yes`
+/// and no other one is. `payments` holds every `payment:*` key without the
+/// prefix, with its value.
+pub fn toll_is_cash_only<'a>(payments: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+    let mut cash = false;
+    for (method, value) in payments {
+        if value.trim() != "yes" {
+            continue;
+        }
+        match method {
+            "cash" | "coins" | "notes" => cash = true,
+            _ => return false,
+        }
+    }
+    cash
+}
+
 /// Copies a way's facts onto its shared edge info.
 pub(crate) fn apply_way_facts(
     info: &mut SharedEdgeInfo,
@@ -997,6 +1134,25 @@ pub(crate) fn apply_way_facts(
     info.is_ferry = facts.is_ferry;
     info.has_gate = facts.has_gate;
     info.is_access_restricted = facts.is_access_restricted;
+    let left_hand = drives_on_left(country_code);
+    (info.cycle_lane_forward, info.cycle_lane_backward) = directional_cycle_lanes(facts, left_hand);
+    (info.has_shoulder_forward, info.has_shoulder_backward) = directional_shoulders(
+        facts.shoulder.as_deref(),
+        facts.directional_access,
+        left_hand,
+    );
+    let bicycle = facts.bicycle.as_deref().map(str::trim);
+    info.bicycle_use_sidepath = bicycle == Some("use_sidepath");
+    info.bicycle_dismount = bicycle == Some("dismount");
+    info.max_length_cm = parse_length_cm(facts.maxlength.as_deref());
+    info.hgv = interner.intern_opt(facts.hgv.as_deref());
+    info.hazmat_denied = facts.hazmat_denied;
+    info.hov = interner.intern_opt(facts.hov.as_deref());
+    info.is_indoor = facts
+        .indoor
+        .as_deref()
+        .is_some_and(|value| !matches!(value.trim(), "no" | ""));
+    info.is_toll_cash_only = facts.is_toll && facts.is_toll_cash_only;
     info.is_link = facts.is_link;
     info.is_roundabout = facts.is_roundabout;
     info.is_bridge = facts.has_bridge;

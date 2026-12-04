@@ -219,8 +219,10 @@ shared infos, shapes, costs, restrictions, the request (snapping) sections,
 the attribute classes, `ProfileSlots`, `PackageParams`, `RegionInfo`,
 `NodeSourceId`. Not set on the JSON metadata, on derived data (cell tree,
 cell directory, stored potentials, in-edge index) and on content sections
-that only feed features a request asks for (elevation, DEM, barriers, land
-cover). The rule: two packages with the same identity hash give every id the
+that only feed features a request asks for (DEM, barriers, land cover).
+`SegmentElevation` (512) is IDENTITY although it is optional: the bicycle and
+truck costs will read it without being asked, so it changes plain answers and
+the identity hash follows the terrain. The rule: two packages with the same identity hash give every id the
 same meaning and every plain request the same answer; a request that uses an
 optional feature may differ, so result caches key on the content hash.
 
@@ -349,7 +351,7 @@ With this, `maxlength`, `hazmat`, cycleway infrastructure, `dismount`
 (FEAT-P1, P2) and anything else per attribute class land in 1.x without a
 bump, and don't have to be ready for the format-3 release.
 
-As built (draft revision 3, `LEG_ATTRS_REVISION` = 1):
+As built (draft revision 3, `LEG_ATTRS_REVISION` = 2):
 
 - The `AttrClassBytes` entry's `param` is the revision; 0 is invalid in
   format 3, and the section appears once whatever its revision. A newer
@@ -432,6 +434,65 @@ As built (draft revision 3, `LEG_ATTRS_REVISION` = 1):
 | 60 | `has_gate` | `bool` |
 | 61 | `is_access_restricted` | `bool` |
 
+- Revision 2 (`LEG_ATTRS_REVISION` = 2) appends one field, index 62
+  `groups: Option<LegGroupAttrs>`: the attributes bicycle, truck and
+  motorcycle profiles read (from `analysis/valhalla-content.md`, items E,
+  F, I and J). No stored profile reads them yet. They are a compile
+  option, in four groups (`CompileRequest::attribute_groups`, `wayfarer
+  compile --attributes bicycle,truck,road-flags,lane-connectivity|all`),
+  off by default. A build stores only the groups it was asked for (the
+  others are cleared before classes are deduplicated, so they can't split
+  classes) and lists them in `PackageParams` key 12. A build with no
+  group writes revision 1's records and `param` 1, so it costs nothing;
+  `groups` is `None` whenever every stored value is its default, so a
+  class with none of them costs one byte. A revision-1 or format-2 record
+  reads them as their defaults, and format 2 is always written with
+  revision 1's records.
+
+  `LegGroupAttrs` is itself a struct whose fields are frozen; new
+  attributes go in a later revision's field, not in it.
+
+| `LegGroupAttrs` field | Type | Group |
+|---|---|---|
+| `bicycle_network` | `u8`: `BicycleNetwork` bits (icn, ncn, rcn, lcn, mtb), from route relations | bicycle |
+| `flags` | `u32`: `LegFlags` bits: the cycle lane code (`CycleLane`: none, shared, lane, track, separate) along the way in bits 0 to 2 and against it in bits 3 to 5, then shoulder along (6) and against (7), `bicycle=use_sidepath` (8), `bicycle=dismount` (9) (all bicycle), indoor (10), cash-only toll (11) (road flags). Unknown bits are ignored and an unknown lane code reads as none. | bicycle, road flags |
+| `max_length_cm` | `Option<u16>` (`maxlength`) | truck |
+| `hgv` | `Option<u32>`: string id of the raw `hgv` tag; `designated` is the truck network | truck |
+| `hazmat_denied` | `u16`: `Hazmat` bits (`hazmat`, `hazmat:water`, `:explosive`, `:flammable`, `:gas`, ADR tunnel categories `hazmat:B` to `:E`, each `=no`) | truck |
+| `hov` | `Option<u32>`: string id of the raw `hov` tag | road flags |
+| `lane_connectivity` | `Vec<LegLaneConnectivity>`: the `type=connectivity` relations from this way, each `to_way_id i64`, `via_node_id Option<i64>`, `via_way_ids Vec<i64>`, `connectivity u32` (string id of the raw value, such as `1:1\|2:2,3`). The element's fields are frozen. | lane connectivity |
+
+  Missing against empty: a reader checks `PackageParams` key 12 first. A
+  group not listed was not stored, so a profile that needs it fails with
+  `not_stored` (package-content.md §3.3) instead of reading the defaults
+  as "no cycle lane". A listed group with a default value is a real
+  absence in the data.
+
+  Cost per group on Małopolskie, against the same build with none
+  (230.79 MB, 58,655 classes); Kraków centre (5.94 MB, 2,953 classes) in
+  brackets:
+
+| Groups | Added bytes | Share | Added classes |
+|---|---|---|---|
+| bicycle | 595,712 (17,024) | 0.26 % (0.29 %) | 4,252 (102) |
+| truck | 72,192 (4,288) | 0.03 % | 92 (8) |
+| road flags | 64,384 (5,184) | 0.03 % | 42 (16) |
+| lane connectivity | 59,712 (3,008) | 0.03 % | 3 (0) |
+| all | 613,952 (20,352) | 0.27 % (0.34 %) | 4,384 (126) |
+
+  About 59 KB of every row is the one byte each class pays once any group
+  is on; the rest is the values and the classes they split. Cycle lanes
+  split most of the classes the bicycle group adds. All of it is in the
+  class sections (`AttrClassBytes`, `AttrClassRanges`, the strings);
+  no per-edge section grows.
+
+  Curvature (item G) is not a field: it is a property of a shared info's
+  shape, and a curvature per class would split classes by shape (63 k
+  become 133 k on Małopolskie). `wayfarer_package::curvature` computes it
+  from the stored shape. If a stored motorcycle profile needs it per edge,
+  it belongs in a per-shared-info column (1 byte, about 1.3 MB on
+  Małopolskie).
+
 - Revision 1's correlation part: `road_type` (u8 code; unknown reads
   `other`), flags (u8: service-like, destination-only, gate, access
   restricted, ferry; unknown bits ignored), `layer` (varint, 0 for none,
@@ -452,10 +513,11 @@ Scalars a query depends on, as sorted 16-byte entries `key u32, flags u32
 | 5 | mode mask union | no |
 | 6 | default component id (from `RequestMeta`) | yes |
 | 7 | reach cap that `NodeReachSaturated` answers for (from `RequestMeta`) | yes |
-| 8 | package time zone, as a string id (W0, COMP 2's `--time-zone`) | yes, once W0 reads it |
+| 8 | package time zone, as the string id of a POSIX TZ rule (W0: `--time-zone`, or the country's zone); optional, UTC without it | yes |
 | 9 | ISO country code, as a string id | no |
 | 10 | retired: the draft revision development builds wrote before the release (section 12); a package with it is refused as `Outdated` | yes |
 | 11 | request grid spacing in lattice ticks: latitude in the low 32 bits, longitude in the high 32; each must divide a degree (432,000 ticks, section 9) | yes |
+| 12 | the optional attribute groups stored (`AttributeGroups` bits: bicycle 1, truck 2, road flags 4, lane connectivity 8); absent means none. A package that lists any with `AttrClassBytes` below revision 2 is refused as invalid | no |
 
 An unknown key with bit 0 set refuses the package (`TooNew`); others are
 skipped. `RequestMeta` (id 47) is retired: its node and shared-info id bases
@@ -476,8 +538,8 @@ one.
 | 32 | 16 | extent of the owned nodes: min lat, min lng, max lat, max lng (E7, i32) | the nodes' bounding box |
 | 48 | 32 | boundary hash: FEAT-D2's canonical polygon hash of the region's boundary | the clip polygon's hash, or zero |
 | 80 | 4 | halo width in metres | zero |
-| 84 | 4 | cut rule: 0 none, 1 polygon, 2 banded min cut, 3 dissection cell | 0 |
-| 88 | 4 | cut parameter (band width in metres, or cell level) | zero |
+| 84 | 4 | cut rule: 0 none, 1 polygon, 2 banded min cut, 3 dissection cell, 4 container map | 0 |
+| 88 | 4 | cut parameter (band width in metres, cell level, or index in the container map) | zero |
 | 92 | 4 | flags: bit 0 the package holds foreign-owned stub nodes (`NodeOwner` present) | zero |
 
 A reader keeps an unknown cut rule (only region code acts on it, and it
@@ -586,9 +648,9 @@ meets fewer of them (1,724,113 entries against 1,776,124).
 | 0–93 | Format 2's slot numbers, for the sections that survive unchanged: `Metadata` 0, the graph, costs, restrictions, shapes, costing tuples, request sections, attribute classes, strings, junctions, barriers, `NodeXyzFixed`, piece bits, twins, lone in-edges | as today's checks |
 | retired | 6, 22, 24, 27, 28–31, 34, 47–49, 51, 52, 56, 58, 66, 70, 71, 73, 79–85, 93 | never reused |
 | 128–191 | Layout changes of the bump: 128 `ProfileSlots`, 129 `PackageParams`, 130 `EdgeAccess` (u16), 131 `SimpleMask` (u16), 132 `ComplexMask` (u16), 133 `BarrierAccess` (u32), 134 `NodeReachSaturated` (u16), 135 `ShapeStart` (u64), 136 `AttrClassStart` (u64), 137 `StringStart` (u64), 138 `GridBlocks`, 139 `GridBlockCellStart` (block-relative u32), 140/141 `NodeSourceId`, 142 `SharedInfoCostTuple` (u32) | mandatory |
-| 256–319 | Regions: 256 `RegionInfo` (mandatory); reserved: 257 `RegionNeighbours`, 258 `NodeOwner`, 259 `PortalEdge`, 260 `PortalRef`, 261 `PortalClique` (param = column), 262 `PortalBound` (param = column), 263 `ComponentPortal` | optional |
-| 320–383 | Cells and stored potentials: 320 `CchCellTree` (written from format 3 on); 322 `CchFirstUp`, 323 `CchUpHead`, 324 `CchMetric` (param = its columns, a bitmask; written by default, `docs/design/stored-potentials.md`); reserved: 321 `CellDirectory`, 325 `InEdgeIndex` (SC-4) | optional |
-| 512–639 | Feature content: reserved 517 `DirectionalDestinations` (G4b), 518 `ConditionalTurnRestrictions` (W4), 519 `SharedInfoLimits` (P2); 512–516 and 520 are terrain, kept out of format 3 (`format-4.md`) | optional |
+| 256–319 | Regions: 256 `RegionInfo` (mandatory); 257 `RegionNeighbours`, 258 `NodeOwner`, 259 `PortalEdge`, 260 `PortalRef` (read, written by a virtual seam and a container compile), 262 `PortalBound` (param = columns, written by a container compile); reserved: 261 `PortalClique` (param = column), 263 `ComponentPortal` | optional |
+| 320–383 | Cells and stored potentials: 320 `CchCellTree` (written from format 3 on); 321 `CellDirectory` (written by default from 0.8, `docs/design/paged-package.md`); 322 `CchFirstUp`, 323 `CchUpHead`, 324 `CchMetric` (param = its columns, a bitmask; written by default, `docs/design/stored-potentials.md`); reserved: 325 `InEdgeIndex` (SC-4) | optional |
+| 512–639 | Feature content: 512 `SegmentElevation` (the `elevation` attribute group, section 6.1); reserved 517 `DirectionalDestinations` (G4b), 518 `ConditionalTurnRestrictions` (W4), 519 `SharedInfoLimits` (P2); 513–516 and 520 are terrain, kept out of format 3 (`format-4.md`) | optional |
 | `0x8000_0000`+ | Experimental | never REQUIRED |
 
 Reserved layouts, so that the format-3 spec fixes their shape before anyone
@@ -602,12 +664,209 @@ in the release that first writes it):
 | `PortalEdge` | 8 B | local edge u32, neighbour index u16 (into `RegionNeighbours`), flags u16 (bit 0 entering) |
 | `PortalRef` | 24 B | way id i64, from OSM node id i64, to OSM node id i64, in `PortalEdge` order |
 | `PortalClique` | f32 | per column: entering × leaving portal distances, row-major, `f32::INFINITY` for none, rounded down like CCH weights |
-| `PortalBound` | f32 | per column: lower bounds between portal nodes (the CCH node metric), same shape |
+| `PortalBound` | f32 | per column of its param (a bitmask), in column order: lower bounds from each entering portal edge's source to each leaving portal edge's source (the stored CCH metric's distances, rounded down), entering × leaving in `PortalEdge` order, row-major, `f32::INFINITY` for none |
 | `ComponentPortal` | 8 B | (component id u32, portal index u32), sorted |
 | `CchCellTree` | 20 B | per dissection tree node in post-order: parent u32 (`u32::MAX` for a root), first rank u32, end of its own chain nodes u32, start of its separator u32, end rank u32 (exclusive) |
 | `CellDirectory` | 64 B | per cell: tree node u32, level u16, flags u16, node, edge, shared-info and shape-byte ranges (start u64 each, the ends are the next cell's starts) [32], blake3 of the cell's bytes truncated to 16 bytes [16], zero [8] |
 | `CchFirstUp` / `CchUpHead` | u64 / u32 | per rank: first up-arc (n + 1 entries); per arc: the higher end's rank |
 | `CchMetric` | f32 | per column of its `param` (a bitmask), in column order: the up weight of every arc, then the down weight of every arc |
+
+*As built (region sections).* `RegionNeighbours`, `NodeOwner`, `PortalEdge`
+and `PortalRef` are read and checked, and `wayfarer virtual-seam` (the
+`wayfarer_package::region` module) writes them: it cuts a package along the
+top cut of its own dissection into side 0 (the cut's first child) and side 1
+(every other node), each the other's stubs, so both sides list the same
+portal edges in opposite directions. The package keeps every node and edge
+and routes exactly as before. `NodeOwner`, `PortalEdge` and `PortalRef` are
+IDENTITY and not REQUIRED (section 3); `RegionNeighbours` is neither, so a
+bundle can record a re-match without changing the identity. A
+`RegionNeighbour`'s last 8 bytes are zero, and a zero identity hash means the
+portals were not matched against a separate package (a virtual seam's
+neighbour is the rest of the same package). A `PortalRef` end without an OSM
+node is 0. Open refuses stub bits that don't cover exactly the nodes (or set
+bits past them), portal edges, references and neighbours that don't come
+together or come without `NodeOwner`, a reference count other than the portal
+count, portal edges out of order, repeated or out of range, naming a missing
+neighbour, carrying an unknown flag, or not joining an owned node and a stub
+in the direction their flag says, and a neighbour whose portal count is not
+its portals' or whose unmatched count exceeds it. `verify` also checks that
+every edge between an owned node and a stub is a portal edge and that each
+reference names its edge's way and end nodes.
+
+*As built (container compile).* `wayfarer compile --container` (the
+request's `container`, `wayfarer_package::region::container_seam`) compiles
+one container of a pair from an input clipped to the container and a halo
+around it. The border is a GeoJSON polygon; nodes inside it beyond the band
+(`bandM`, default 5 km) are owned, nodes outside beyond the band are stubs
+of the one neighbour, and the band's nodes are split by the band's minimum
+cut in node pairs, taken from the side of the smaller region id (the band
+nodes that side reaches in the residual graph are its own). A node's
+distance to the border is measured at its own latitude, so two containers
+whose polygons share a stretch of border but not their extent put the same
+nodes in its band. That cut is
+unique, so the two containers of a pair draw it alike from their own halo
+inputs whatever their node numbering, and `wayfarer match-portals` checks
+that their portal edges agree. A frozen cut (`frozenCut`) keeps another
+package's portal edges as the cut: the smaller id's side then owns the band
+nodes its deep nodes reach without crossing them, and the neighbour records
+that package's dataset hash. A portal reference names an end that has no
+OSM node (a node the compiler made) by its position. `RegionInfo` records `BANDED_MIN_CUT`, the band
+in `cut_param`, the halo and the border's hash. The cut is applied to the
+written package before it is moved into place. A band cut has one
+neighbour; a container map gives several.
+
+*As built (container map).* A container map (`*.map.json`, version 2)
+gives every point an owner, so that any compile that holds a container
+whole finds the same nodes for it: a node at a point the map lists as an
+exception belongs to the container named there, any other node to the
+container that owns its cell of a 0.0025° grid (rows `floor(lat_e7 /
+25000)`). Each row is covered by runs of cells, one container each, with
+the gaps between the cells that hold nodes split between their neighbours,
+so a node the map was not cut from still has an owner, and a point beyond
+every run goes to the nearest one. Each cell's owner is the container with
+most of its nodes; the others are exceptions, so the map keeps a cut made on
+a graph exactly. The map names only positions (E7, as OSM stores them):
+no package or OSM ids. Nodes the compiler makes (no OSM node: plaza
+centres and repaired crossings) are not in any dataset the map is cut from,
+so a compile gives each of them the owner of the OSM node next to it with
+the smallest id, which every compile that holds it and its edges agrees on,
+and one with no OSM node next to it the owner of its position. Next to it
+counts past such nodes that only continue a way (two neighbours, left by a
+crossing with a way one compile holds and another doesn't), so a stretch
+between two OSM nodes has one owner however many of them it holds. A chain of
+them is not followed: two compiles can hold different stretches of one (a
+proposed motorway in Turkey crosses some thirty roads without junctions)
+and would name different owners for it. A portal edge names such an end by
+its position.
+
+`wayfarer partition` (`wayfarer_package::container_map::partition`) cuts a
+compiled package into containers along its own nested dissection: a cell
+of at most `--container-edges` edges (default 2 M) is a container, a
+bigger one gives way to its children, and the separators and chains of
+split cells go to the container that reaches them first in breadth-first
+order. Containers under a quarter of the target are merged into the
+neighbour they share the most node pairs with, or the nearest by extent
+when they share none (the extract's small disconnected pieces). A node the
+compiler made and the nodes it joins go to one container, the one most of
+them are in, so that no cut pair ends at one. Poland at the default size
+is 20 containers of 0.7–2.0 M edges with 1,827 cut pairs; the map holds
+15,787 exceptions (0.9 MB) and is cut in 7 s.
+
+Given an extract (`.pbf`), `wayfarer partition`
+(`wayfarer_compiler::partition_pbf`) cuts it without compiling it, for
+datasets too big to compile whole. The road ways (the compile's own
+filter) give a skeleton: the road nodes that end a way or are shared by
+two ways, joined by the stretches of way between them, which are about the
+edges a compile makes. The skeleton is ordered by the compiler's nested
+dissection and cut as a package is; two stretches joining one pair (which
+the compiler splits with nodes of its own) keep their ends together. Every
+other road node takes the container of the skeleton node before it on its
+way, so a cut stretch is cut at its last segment. The dataset hash is the
+extract's BLAKE3. The ways are held packed (varint refs, 2 bytes per road
+node id under a directory of 65,536-id buckets) and the road nodes'
+locations in a temporary file (`--temp-dir`, 8 bytes per node), located
+in passes of `--nodes-per-pass` (by default as many nodes as six tenths of
+the memory available holds, about 20 bytes a node while a pass reads). A skeleton of more than `--part-edges`
+edges (two per pair, default 40 M, about 1.5 Polands) is first cut into
+parts: its nodes are grouped by a 0.02° grid, the graph of the groups is
+dissected and cut as the skeleton would be, and each boundary between two
+parts is moved to a minimum cut of the skeleton pairs within two grid
+cells of it (a maximum flow, glued pairs never cut). Each part is then
+dissected and cut on its own, so no dissection holds more than about one
+part; containers never span two parts. Poland: 10.7 M skeleton nodes, 21
+containers with 2,161 cut pairs, 85,736 exceptions (3.0 MB), 103 s and
+2.4 GiB on 4 cores; forced into 6 parts, 23 containers with 2,684 cut
+pairs (unrefined: 6,623) and 1.8 GiB. Germany (87 M road nodes, 3 parts):
+47 containers with 8,649 cut pairs, 343 s and 3.4 GiB.
+
+A container compile by the map (`{"map": ..., "container": N, "haloM":
+...}`, `map_seam`) owns the nodes the map gives the container; the rest
+are stubs, and each portal edge's stub names the container that owns it,
+so a container lists every neighbour it touches. `RegionInfo` records
+`CONTAINER_MAP`, the index in `cut_param` and the map's BLAKE3 hash as the
+boundary hash; region and bundle ids come from the map. A portal reference
+names an end without an OSM node by its position (`-1 - ((lat_e7 + 9e8)
+<< 32 | (lng_e7 + 2^31))`, negative where OSM ids are positive), so such
+portal edges match like the others.
+
+*As built (compiling a bundle).* `wayfarer split`
+(`wayfarer_compiler::split`) reads an extract's ways once (the compile's
+own road filter) and the nodes they use once, buffers each container's
+cells (its runs and exceptions, on a grid of 0.01° at least) by the halo,
+and writes one PBF per container: every road way with a node in its
+buffered cells, whole, with its nodes (the tagged ones the compile keeps
+with their tags), every way through a shared node of a way with a node
+the container owns (so that the next junction past an owned node is one in
+its compile however long the edge, as on a motorway), and every
+restriction or route relation with one of those ways as a member. It holds
+the ways, their tags, the relations and the tagged nodes packed and the
+locations in a temporary file, as the partition does: Poland's inputs are
+byte for byte the earlier split's at 1.8 GiB instead of 3.8.
+`wayfarer compile-bundle`
+(`wayfarer_compiler::bundle_compile`) splits, compiles the containers by
+the map biggest first, as many at once as their predicted peaks (210 bytes
+per edge of the map's count plus 40 % for the halo) fit the memory budget,
+and writes `manifest.json`. Poland from its extract: partition 100 s,
+then 21 containers in 162 s on 4 cores (the single package: 285 s) with a
+peak of 3.8 GiB in the split; every node is owned exactly once, all 4,746
+portal edges match, and 985 of 985 sampled routes equal the single
+package's, edge for edge. From the 6-part map: 23 containers, every portal
+edge matched, 986 of 986 routes equal (relative difference at most
+2.7e-9). Germany: 47 containers in 502 s (split 163 s), 6.8 GiB at the
+peak with four compiles at once, every portal edge matched, 9.5 GB of
+packages. Each input goes once its container compiled; `--inputs` compiles
+the inputs `wayfarer split` already wrote, so a continent's extract can be
+removed first.
+
+*As built (portal bounds and the overlay).* A container compile also
+writes `PortalBound`, for every column whose CCH metric it stores (a
+container compile stores every column's unless the request sets
+`storedPotentials`). It is one section, as `CchMetric` is: its param is the
+columns, and it holds each column's entering × leaving matrix in turn. A
+row starts at the entering edge's source (the stub it comes from), so it
+covers the crossing, and ends where the leaving edge starts; bounds chained
+through the matching portals of neighbouring containers count each crossing
+once. The values are elimination-tree many-to-many distances of the stored
+metric. Bounds are derived data, neither REQUIRED nor IDENTITY. Open checks
+that they come with portal edges, cover only stored columns, have the
+entering × leaving shape and hold no negative or NaN value.
+`wayfarer_package::bundle::Overlay` searches the portal bounds of several
+containers: the origin container's distances to its leaving portals, the
+bounds across matching portals, then the target container's distances from
+its entering portals. Every piece is a lower bound on what it stands for,
+so the result is a lower bound on the route's cost, and with halos that hold
+every shortcut it equals the single package's CCH distance.
+`wayfarer bundle` writes a manifest (`manifest.json`) of the containers, their
+ids and hashes, and how their portals match per column.
+
+*As built (routing across containers).* The engine's `regions::Bundle`
+(feature `experimental-regions`, a prototype) opens a manifest's containers,
+checking each package's dataset and content hashes against it, and routes
+across them. Every node is owned by one container, and a label lives in the
+container that owns the node it reaches; a container expands only its own
+nodes. An edge to a stub is a leaving portal edge, and the label continues
+on the neighbour's copy of it (the entering portal edge with the same
+`PortalRef`) at the same cost, so turns, restrictions and junction delays are
+always taken in the container that owns the junction. A complex restriction
+that spans a crossing is carried over by replaying, on the neighbour's
+copies, the edges since the automaton was last at its root. The search is an
+edge-based A*. Its potential in container `C` is `C`'s CCH potential towards
+its own targets and towards its leaving portals' sources, each offset by a
+Dijkstra backwards over the portal bounds from the targets, so it uses
+nothing beyond what the containers store. Results name each edge by the
+container that owns its source, with its OSM reference. An edge matches
+across packages by its way and its ends' stored positions, which packages of
+one extract share, and by shape where a closed way's two directions share
+both.
+
+The search runs from both ends, as the package search does. Backward labels
+live in the container that owns their edge's source and cross back over an
+entering portal edge onto the neighbour's leaving copy. The backward
+potential mirrors the forward one: a Dijkstra forwards over the bounds from
+the origins, and in each container a reversed CCH potential from its own
+origins and its entering portals' sources. The two sides use average
+potentials, so the package search's stopping test holds, and a join is
+checked against complex restrictions on the whole joined path.
 
 `CchFirstUp` is u64 because arc counts reach 2^31 between Europe and the
 planet (section 10); the engine's in-memory `UP_BIT` packing is its own business.
@@ -619,6 +878,70 @@ the two slices it customizes into, and a potential, which reads one
 direction, reads half the bytes per arc. The three sections are written only
 with nodes numbered by rank, are neither REQUIRED nor IDENTITY, and come
 last in the file, so a package without them is the same bytes up to them.
+
+`CellDirectory` as written (`wayfarer_package::cell_directory`,
+`docs/design/paged-package.md` section 4.2) keeps the reserved 64-byte
+entry and fixes what it means:
+
+- **Levels.** The entries are level 0's, then level 1's (a compile writes
+  two: cells of at most 2^15 and 2^18 nodes). Each level tiles the ranks
+  `0..node_count` in order, so an entry's ranges end where the next entry
+  of its level starts, or at the package's totals (node, edge and shared-info
+  counts, the length of `ShapeBytes`) for the level's last entry.
+- **Cells and top runs.** A cell (flag bit 0) is a maximal dissection
+  subtree of at most the level's node count, or a run of consecutive
+  sibling subtrees merged while they fit (flag bit 1); its tree node is
+  the first subtree's index in `CchCellTree`. A top run (no flags, tree
+  node `u32::MAX`) holds the ranks between cells: the chain nodes no cell
+  owns, the chains and separators of bigger subtrees, nodes no edge uses.
+  Two top runs are never adjacent. Other flag bits are refused.
+- **Ranges.** Nodes are rank ranges; edges are the out-edges of those
+  nodes (`NodeFirstOut`); shared infos are those whose first edge is in the
+  entry (shared infos are numbered by their first edge, so these are a
+  range); shape bytes are those shared infos' shapes.
+- **Hash.** BLAKE3, truncated to 16 bytes, over the entry's slice of every
+  dense per-node, per-edge and per-shared-info section, `ShapeBytes`, and
+  the stored arcs (`CchUpHead` and each `CchMetric` block over the arcs of
+  the entry's nodes), in file order, each cost column after the other
+  (`cell_directory::HASHED_SECTIONS`). Sparse lists, bitmaps and pools are
+  covered only by their section hashes.
+- **Checks.** `open` checks the structure: levels in order, each starting
+  at zero with ascending starts within the totals, known flags, a cell's
+  subtree starting where it starts and it (or, merged, a sibling) ending
+  where it ends, and each entry's edges starting at its first node's.
+  `verify` rebuilds the directory from the package and compares the bytes.
+- Optional, neither REQUIRED nor IDENTITY, `param` 0, with nodes numbered
+  by rank only. Being derived data, it changes the content hash and not the
+  dataset hash.
+
+### 6.1 `SegmentElevation` (512)
+
+Written only with the `elevation` attribute group (`PackageParams` key 12
+bit 4, not part of `all`), from a terrain file (`.wtr`) given at compile
+time; `wayfarer_package::elevation` holds the layout. Three u16 words per
+shared info, along its stored shape:
+
+| Word | Field |
+|---|---|
+| 0 | climb in decimetres, saturating at `0xFFFE` |
+| 1 | descent in decimetres, saturating at `0xFFFE` |
+| 2 | four 4-bit grade codes, low to high: rise (climb-weighted grade of the rising parts), fall, steepest 100 m up, steepest 100 m down |
+
+Grade code `c` stands for 0, 10, 20 … 100, 120, 140, 170, 210, 260 ‰.
+An edge that runs against its shape swaps climb with descent, rise with
+fall and the two maxima. A shared info whose shape leaves the terrain
+stores `0xFFFF` in both height words and zero codes. The section is
+IDENTITY and not REQUIRED: an engine that doesn't know it routes as
+without elevation, and the identity hash changes with the terrain. The
+check: the section is present exactly when the group is, with
+3 × shared-info-count words. The JSON metadata's `elevation` object names
+the terrain hash, its spacing, its sources and the sampler version.
+
+How heights are sampled (30 m steps, bilinear on the terrain posts, one
+chain per way, local linear smoothing with a road-class bandwidth,
+straight lines on bridges, tunnels and ferries) is the compiler's
+`package_build/elevation.rs`. On Małopolskie with the 1″ terrain the
+section is 7.7 MB (3.3 % of the package) and sampling takes about 2 s.
 
 ## 7. Profile slots and masks: what the engine changes
 
@@ -903,14 +1226,18 @@ count (edges, shared infos, restrictions) and stays u32.
 
 ## 11. What stays out of the bump
 
-- **Off-road terrain** (elevation, DEM grid, steepness, barrier lines, land
-  cover): kept for format 4 (`format-4.md`, Anton, 2026-11-24).
+- **Off-road terrain** (elevation profiles, DEM grid, steepness, barrier
+  lines, land cover): kept for format 4 (`format-4.md`, Anton, 2026-11-24).
+  Per-segment elevation (`SegmentElevation`, section 6.1) was moved into
+  format 3 as an optional section on 2026-12-03.
 - **Content sections** (directional destinations, conditional turn
   restrictions, truck limits) and
   **stored potentials and the cell directory**: optional sections, one
   release at a time after the bump, on reserved ids.
-- **Portals, cliques, bounds, owner bits, neighbours**: not written before
-  1.0 (the regions analysis, section 6.7).
+- **Cliques, bounds, component portals**: not written before 1.0 (the
+  regions analysis, section 6.7). Owner bits, portal edges, portal
+  references and neighbours are read, and written by a virtual seam and
+  by a container compile with one neighbour (section 6, as built).
 - **The OM-10 diet** (durations as a speed index, 16-bit deltas for edge
   targets and twins) and SC-8's correlation boxes. These change core sections,
   so under "one id, one layout" and the 1.x policy (section 13) they ride

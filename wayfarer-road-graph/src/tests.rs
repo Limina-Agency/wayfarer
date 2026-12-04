@@ -2704,3 +2704,235 @@ fn barrier_nodes_get_their_sar_class() {
     );
     assert_eq!(report.sar_barrier_node_count, 1);
 }
+
+fn cycleway_facts(access: DirectionalAccess, tags: &[(&str, &str)]) -> RoadWayFacts {
+    let tag = |key: &str| {
+        tags.iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, value)| value.to_string())
+    };
+    RoadWayFacts {
+        directional_access: access,
+        cycleway: tag("cycleway"),
+        cycleway_both: tag("cycleway:both"),
+        cycleway_left: tag("cycleway:left"),
+        cycleway_right: tag("cycleway:right"),
+        cycleway_left_oneway: tag("cycleway:left:oneway"),
+        cycleway_right_oneway: tag("cycleway:right:oneway"),
+        ..RoadWayFacts::default()
+    }
+}
+
+#[test]
+fn cycle_lanes_resolve_per_direction() {
+    use CycleLane::{Lane, None as NoLane, Separate, Shared, Track};
+    use DirectionalAccess::{Both, Forward};
+    let lanes = |access, tags: &[(&str, &str)], left_hand| {
+        directional_cycle_lanes(&cycleway_facts(access, tags), left_hand)
+    };
+    // Both sides of a two-way road.
+    assert_eq!(lanes(Both, &[("cycleway", "lane")], false), (Lane, Lane));
+    assert_eq!(
+        lanes(Both, &[("cycleway:both", "no")], false),
+        (NoLane, NoLane)
+    );
+    // A side serves the direction that keeps to it.
+    assert_eq!(
+        lanes(Both, &[("cycleway:right", "track")], false),
+        (Track, NoLane)
+    );
+    assert_eq!(
+        lanes(Both, &[("cycleway:right", "track")], true),
+        (NoLane, Track)
+    );
+    // A side's own value replaces the both-sides one.
+    assert_eq!(
+        lanes(
+            Both,
+            &[("cycleway:both", "lane"), ("cycleway:left", "separate")],
+            false
+        ),
+        (Lane, Separate)
+    );
+    assert_eq!(
+        lanes(
+            Both,
+            &[("cycleway", "lane"), ("cycleway:right", "no")],
+            false
+        ),
+        (NoLane, Lane)
+    );
+    // On a one-way road both sides serve its direction, except contraflow.
+    assert_eq!(
+        lanes(Forward, &[("cycleway:left", "lane")], false),
+        (Lane, NoLane)
+    );
+    assert_eq!(
+        lanes(Forward, &[("cycleway", "opposite_lane")], false),
+        (NoLane, Lane)
+    );
+    assert_eq!(
+        lanes(
+            Forward,
+            &[("cycleway:left", "lane"), ("cycleway:left:oneway", "-1")],
+            false
+        ),
+        (NoLane, Lane)
+    );
+    assert_eq!(
+        lanes(
+            Forward,
+            &[
+                ("cycleway:right", "shared_lane"),
+                ("cycleway:right:oneway", "no")
+            ],
+            false
+        ),
+        (Shared, Shared)
+    );
+    // Values naming no lane.
+    assert_eq!(
+        lanes(Both, &[("cycleway", "crossing")], false),
+        (NoLane, NoLane)
+    );
+}
+
+#[test]
+fn shoulders_resolve_per_direction() {
+    use DirectionalAccess::{Both, Forward};
+    assert_eq!(
+        directional_shoulders(Some("right"), Both, false),
+        (true, false)
+    );
+    assert_eq!(
+        directional_shoulders(Some("right"), Both, true),
+        (false, true)
+    );
+    assert_eq!(
+        directional_shoulders(Some("both"), Both, false),
+        (true, true)
+    );
+    assert_eq!(
+        directional_shoulders(Some("left"), Forward, false),
+        (true, false)
+    );
+    assert_eq!(
+        directional_shoulders(Some("no"), Both, false),
+        (false, false)
+    );
+    assert_eq!(directional_shoulders(None, Both, false), (false, false));
+}
+
+#[test]
+fn driving_side_and_cash_only_tolls() {
+    assert!(drives_on_left(Some("GB")));
+    assert!(!drives_on_left(Some("PL")));
+    assert!(!drives_on_left(None));
+    assert!(toll_is_cash_only([("cash", "yes"), ("credit_cards", "no")]));
+    assert!(!toll_is_cash_only([("cash", "yes"), ("telepass", "yes")]));
+    assert!(!toll_is_cash_only([("credit_cards", "yes")]));
+    assert!(!toll_is_cash_only(std::iter::empty()));
+}
+
+#[test]
+fn way_facts_reach_the_profile_attributes() {
+    let mut builder = RoadGraphBuilder::new("profile-attrs");
+    builder.push_way(RoutableWay {
+        osm_way_id: 10,
+        points: vec![(52.0, 21.0), (52.0, 21.001)],
+        road_type: RoadType::Secondary,
+        ..RoutableWay::default()
+    });
+    let mut graph = builder.finish();
+    graph.set_country_code(Some("PL".into()));
+    graph.set_way_facts(vec![RoadWayFacts {
+        osm_way_id: 10,
+        road_type: RoadType::Secondary,
+        highway: Some("secondary".into()),
+        bicycle: Some("use_sidepath".into()),
+        cycleway_right: Some("separate".into()),
+        shoulder: Some("both".into()),
+        maxlength: Some("12 m".into()),
+        hgv: Some("designated".into()),
+        hov: Some("lane".into()),
+        indoor: Some("no".into()),
+        hazmat_denied: Hazmat::WATER,
+        is_toll: true,
+        is_toll_cash_only: true,
+        ..RoadWayFacts::default()
+    }]);
+    graph.refresh_shared_edge_metadata();
+    let attrs = graph.shared_edge_infos.at(0).attrs.clone();
+    assert_eq!(attrs.cycle_lane_forward, CycleLane::Separate);
+    assert_eq!(attrs.cycle_lane_backward, CycleLane::None);
+    assert!(attrs.has_shoulder_forward && attrs.has_shoulder_backward);
+    assert!(attrs.bicycle_use_sidepath && !attrs.bicycle_dismount);
+    assert_eq!(attrs.max_length_cm, Some(1200));
+    assert_eq!(attrs.hgv.as_deref(), Some("designated"));
+    assert_eq!(attrs.hov.as_deref(), Some("lane"));
+    assert!(!attrs.is_indoor);
+    assert_eq!(attrs.hazmat_denied, Hazmat::WATER);
+    assert!(attrs.is_toll_cash_only);
+}
+
+#[test]
+fn relations_give_bicycle_networks_and_lane_connectivity() {
+    let mut builder = RoadGraphBuilder::new("relation-attrs");
+    for (osm_way_id, lng) in [(10, 21.0), (11, 21.001), (12, 21.002)] {
+        builder.push_way(RoutableWay {
+            osm_way_id,
+            points: vec![(52.0, lng), (52.0, lng + 0.001)],
+            road_type: RoadType::Primary,
+            ..RoutableWay::default()
+        });
+    }
+    let mut graph = builder.finish();
+    let connectivity = |relation_id, from_way_id, to_way_id, value: &str| RoadLaneConnectivity {
+        relation_id,
+        from_way_id,
+        to_way_id,
+        via_node_id: Some(5),
+        via_way_ids: Vec::new(),
+        connectivity: value.to_string(),
+    };
+    let relations = WayRelationAttributes::new(
+        vec![
+            (10, BicycleNetwork::REGIONAL),
+            (11, BicycleNetwork::LOCAL),
+            (10, BicycleNetwork::MOUNTAIN),
+        ],
+        vec![
+            connectivity(2, 11, 12, "2:1"),
+            connectivity(1, 11, 10, "1:1|2:2"),
+        ],
+    );
+    graph.refresh_route_membership_metadata_with(&relations);
+    let attrs = |graph: &RoadGraph, way_id: i64| {
+        graph
+            .shared_edge_infos
+            .iter()
+            .find(|info| info.osm_way_id == way_id)
+            .unwrap()
+            .attrs
+            .clone()
+    };
+    assert_eq!(
+        attrs(&graph, 10).bicycle_network,
+        BicycleNetwork::REGIONAL | BicycleNetwork::MOUNTAIN
+    );
+    assert_eq!(attrs(&graph, 11).bicycle_network, BicycleNetwork::LOCAL);
+    assert_eq!(attrs(&graph, 12).bicycle_network, 0);
+    let lanes = attrs(&graph, 11).lane_connectivity;
+    assert_eq!(
+        lanes
+            .iter()
+            .map(|entry| (entry.to_way_id, &*entry.connectivity))
+            .collect::<Vec<_>>(),
+        vec![(10, "1:1|2:2"), (12, "2:1")]
+    );
+    assert!(attrs(&graph, 10).lane_connectivity.is_empty());
+    // Without the relations the attributes are cleared again.
+    graph.refresh_route_membership_metadata();
+    assert_eq!(attrs(&graph, 10).bicycle_network, 0);
+    assert!(attrs(&graph, 11).lane_connectivity.is_empty());
+}

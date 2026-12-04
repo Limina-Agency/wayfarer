@@ -679,6 +679,10 @@ pub(crate) struct IsochroneSeeding<'a> {
     pub origin_of: &'a [usize],
     /// Each origin's start offset in seconds, by origin (empty: none).
     pub offsets_s: &'a [f64],
+    /// Expand towards the origins (a reverse isochrone): labels grow by
+    /// prepending in-edges and carry the cost from their edge's start to an
+    /// origin (see [`reverse_isochrone`]).
+    pub reverse: bool,
 }
 
 impl IsochroneSeeding<'_> {
@@ -783,7 +787,6 @@ impl Expansion<'_, '_> {
 
     /// Labels `edge` in restriction `state` if `cost` improves on its
     /// current label there, queued at `priority`; returns whether it did.
-    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         edge: u32,
@@ -801,7 +804,6 @@ impl Expansion<'_, '_> {
 
     /// [`Self::push`], dominated by duration instead of cost when
     /// `by_duration` (fastest-time isochrones).
-    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn push_by(
         &mut self,
@@ -814,17 +816,37 @@ impl Expansion<'_, '_> {
         state: u32,
         by_duration: bool,
     ) -> bool {
+        self.push_unless(
+            edge,
+            pred,
+            (cost, duration_s, distance_m),
+            priority,
+            state,
+            |existing| {
+                if by_duration {
+                    faster_or_tied_cheaper((existing.duration_s, existing.cost), (duration_s, cost))
+                } else {
+                    existing.cost <= cost
+                }
+            },
+        )
+    }
+
+    /// Labels `edge` in restriction `state` unless `dominated` holds for its
+    /// current label there, queued at `priority`; returns whether it did.
+    #[inline]
+    fn push_unless(
+        &mut self,
+        edge: u32,
+        pred: u32,
+        (cost, duration_s, distance_m): (f64, f64, f64),
+        priority: f64,
+        state: u32,
+        dominated: impl FnOnce(&AnalysisLabel) -> bool,
+    ) -> bool {
         let slot = self.state.slot(edge, state);
-        if slot != NO_LABEL {
-            let existing = &self.state.analysis_labels[slot as usize];
-            let dominated = if by_duration {
-                existing.duration_s <= duration_s
-            } else {
-                existing.cost <= cost
-            };
-            if dominated {
-                return false;
-            }
+        if slot != NO_LABEL && dominated(&self.state.analysis_labels[slot as usize]) {
+            return false;
         }
         let label = self.state.analysis_labels.len() as u32;
         self.state.analysis_labels.push(AnalysisLabel {
@@ -978,7 +1000,6 @@ pub(super) fn direct_same_edge(
 /// so the cell agrees with the route between the same two points.
 /// `heuristic_cost_per_m` must already be scaled for the query's overrides
 /// (see [`override_bounds`]).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn matrix_cell(
     graph: SearchGraph<'_>,
     state: &mut SearchState,
@@ -1119,7 +1140,6 @@ pub(crate) fn matrix_row(
 }
 
 /// [`matrix_row`] with the CCH potential scratch taken out of `state`.
-#[allow(clippy::too_many_arguments)]
 fn matrix_row_with(
     graph: SearchGraph<'_>,
     state: &mut SearchState,
@@ -1605,6 +1625,9 @@ pub(crate) fn isochrone(
     contours: &[AnalysisContour],
     seeding: IsochroneSeeding<'_>,
 ) -> IsochroneOutcome {
+    if seeding.reverse {
+        return reverse_isochrone(graph, state, query, origins, contours, seeding);
+    }
     let contour_reach = ContourReach::of(contours);
     let within = |cost: f64, duration_s: f64, distance_m: f64| {
         contour_reach.within(cost, duration_s, distance_m)
@@ -1778,6 +1801,240 @@ pub(crate) fn isochrone(
                 search.state,
                 &mut outcome.reached,
                 next,
+                (cost, duration_s, distance_m),
+                origin,
+            );
+        }
+    }
+    outcome
+}
+
+/// Where contour crossings lie on an edge relaxed backwards: the edge is
+/// covered from `start_fraction` (at the first value of each pair, nearer
+/// the origin) back towards its start (at the second value), and a contour
+/// in between is reached at a lower fraction.
+fn reverse_crossings(
+    crossings: &mut Vec<BoundaryCrossing>,
+    contours: &[AnalysisContour],
+    edge: u32,
+    start_fraction: f64,
+    (costs, durations, distances): ((f64, f64), (f64, f64), (f64, f64)),
+    origin: u16,
+) {
+    for (index, contour) in contours.iter().enumerate() {
+        let (start, end) = contour.metric.of(costs, durations, distances);
+        if !(start < contour.limit && contour.limit < end) || end - start <= f64::EPSILON {
+            continue;
+        }
+        let ratio = ((contour.limit - start) / (end - start)).clamp(0.0, 1.0);
+        crossings.push(BoundaryCrossing {
+            contour: index,
+            edge,
+            start_fraction,
+            end_fraction: start_fraction * (1.0 - ratio),
+            start_metric: start,
+            origin,
+        });
+    }
+}
+
+/// Whether a label at `existing` (duration, cost) dominates one at `label`
+/// in a fastest-time search: it is faster, or tied on time (up to f32
+/// summation noise, 1e-6 of it) and no dearer. Paths from many origins at zero, as
+/// an area's roads are, tie on time often; the cheaper one keeps cost
+/// contours from depending on which was queued first.
+pub(crate) fn faster_or_tied_cheaper(existing: (f64, f64), label: (f64, f64)) -> bool {
+    let window = 1e-6 * label.0.abs().max(1.0);
+    existing.0 < label.0 - window || (existing.0 <= label.0 + window && existing.1 <= label.1)
+}
+/// [`isochrone`] towards the origins: every edge from which some origin is
+/// reachable within the largest contour, each at the least cost, duration
+/// and distance from its start node to an origin, plus the points where each
+/// contour crosses an edge. A label covers its edge and the chain of edges
+/// after it; it grows by prepending an in-edge of its edge's start node,
+/// paying that edge, the turn onto the label's edge and its junction delay,
+/// with restrictions checked on the chain (the backward automaton, as the
+/// route search's backward side does). An origin point covers its edge from
+/// the start up to the point, plus its approach cost; its access stretch is
+/// the last travel of the trip, and its start offset is added as time.
+pub(crate) fn reverse_isochrone(
+    graph: SearchGraph<'_>,
+    state: &mut SearchState,
+    query: &AnalysisQuery<'_>,
+    origins: &[AnalysisPoint],
+    contours: &[AnalysisContour],
+    seeding: IsochroneSeeding<'_>,
+) -> IsochroneOutcome {
+    let contour_reach = ContourReach::of(contours);
+    let within = |cost: f64, duration_s: f64, distance_m: f64| {
+        contour_reach.within(cost, duration_s, distance_m)
+    };
+    state.edge_aux.ensure_len(state.edge_label.capacity());
+    let automata = graph.complex_automata(query.profile_bit);
+    let mut search = Expansion {
+        g: graph,
+        q: query,
+        automata,
+        state,
+        seq: 0,
+    };
+    let mut outcome = IsochroneOutcome::default();
+    let mut label_origin = Vec::<u16>::new();
+    // Ordered by time, paths that tie on time keep the cheaper one, so that
+    // which of them is labelled first does not decide what cost and distance
+    // contours measure (nor which chain the duplicate-crossing check walks).
+    let by_duration = seeding.by_duration;
+    let dominates = |cost: f64, duration_s: f64| {
+        move |existing: &AnalysisLabel| {
+            if !by_duration {
+                return existing.cost <= cost;
+            }
+            faster_or_tied_cheaper((existing.duration_s, existing.cost), (duration_s, cost))
+        }
+    };
+    // The backward restriction state of `previous` prepended to a chain in
+    // `state` that starts with `edge`, with the SAR penalty of the
+    // restrictions that completes; `None` when one bans it.
+    let prepend = |chain_state: u32, previous: u32, edge: u32| -> Option<(u32, f64)> {
+        let simple = graph.simple_restricted(previous, edge, query.profile_bit);
+        match query.restriction_penalty {
+            None => {
+                if simple {
+                    return None;
+                }
+                automata
+                    .backward_prepend(&graph, chain_state, previous)
+                    .map(|next| (next, 0.0))
+            }
+            Some(penalty) => {
+                let (next, complex) = automata.backward_step(&graph, chain_state, previous);
+                Some((next, penalty * f64::from(u32::from(simple) + complex)))
+            }
+        }
+    };
+
+    for (point, origin) in origins.iter().enumerate() {
+        let edge_cost = search.cost(origin.edge);
+        if !edge_cost.is_finite() {
+            continue;
+        }
+        let (origin_index, offset_s) = (seeding.origin(point), seeding.offset_s(point));
+        let start_s = offset_s + origin.access.duration_s;
+        let start_m = origin.access.distance_m;
+        let covered = origin.fraction.clamp(0.0, 1.0);
+        let cost = origin.approach + edge_cost * covered;
+        let duration_s = start_s + search.duration(origin.edge) * covered;
+        let distance_m = start_m + f64::from(graph.edge_length[origin.edge as usize]) * covered;
+        reverse_crossings(
+            &mut outcome.crossings,
+            contours,
+            origin.edge,
+            covered,
+            (
+                (origin.approach, cost),
+                (start_s, duration_s),
+                (start_m, distance_m),
+            ),
+            origin_index,
+        );
+        // A one-edge chain never holds a whole forbidden sequence.
+        let chain_state = automata.backward_step(&graph, ROOT, origin.edge).0;
+        if search.push_unless(
+            origin.edge,
+            NO_LABEL,
+            (cost, duration_s, distance_m),
+            seeding.key(cost, duration_s),
+            chain_state,
+            dominates(cost, duration_s),
+        ) {
+            label_origin.resize(search.state.analysis_labels.len(), 0);
+            *label_origin.last_mut().unwrap() = origin_index;
+        }
+        if within(cost, duration_s, distance_m) {
+            reach(
+                search.state,
+                &mut outcome.reached,
+                origin.edge,
+                (cost, duration_s, distance_m),
+                origin_index,
+            );
+        }
+    }
+
+    'search: while let Some((label_index, label, label_state, _)) = search.pop() {
+        outcome.counters.settled_edge_count += 1;
+        let origin = label_origin[label_index as usize];
+        let node = graph.edge_source(label.edge as usize);
+        for (previous, _) in graph.in_edges(node as usize) {
+            outcome.counters.visited_edge_count += 1;
+            if query
+                .max_visited_edge_count
+                .is_some_and(|max| outcome.counters.visited_edge_count > max)
+                || query
+                    .cancellation
+                    .interrupted_at(outcome.counters.visited_edge_count)
+            {
+                outcome.truncated = true;
+                break 'search;
+            }
+            let Some((chain_state, penalty)) = prepend(label_state, previous, label.edge) else {
+                continue;
+            };
+            let edge_cost = search.cost(previous);
+            if !edge_cost.is_finite() {
+                continue;
+            }
+            // A SAR restriction penalty is paid at the junction, like the turn.
+            let turn = graph.turn_cost(previous, label.edge) + penalty;
+            if !turn.is_finite() {
+                continue;
+            }
+            let cost = label.cost + edge_cost + turn;
+            // The junction's time is spent after leaving `previous`, as its
+            // turn cost is.
+            let left_s = label.duration_s + search.junction_delay(previous, label.edge);
+            let duration_s = left_s + search.duration(previous);
+            let distance_m = label.distance_m + f64::from(graph.edge_length[previous as usize]);
+            let metrics = (
+                (label.cost + turn, cost),
+                (left_s, duration_s),
+                (label.distance_m, distance_m),
+            );
+            // As forward: an edge already on the chain matters only where it
+            // would record a second crossing.
+            let crosses = contours.iter().any(|contour| {
+                let (start, end) = contour.metric.of(metrics.0, metrics.1, metrics.2);
+                start < contour.limit && contour.limit < end && end - start > f64::EPSILON
+            });
+            if crosses && search.path_contains(label_index, previous) {
+                continue;
+            }
+            reverse_crossings(
+                &mut outcome.crossings,
+                contours,
+                previous,
+                1.0,
+                metrics,
+                origin,
+            );
+            if !within(cost, duration_s, distance_m) {
+                continue;
+            }
+            if search.push_unless(
+                previous,
+                label_index,
+                (cost, duration_s, distance_m),
+                seeding.key(cost, duration_s),
+                chain_state,
+                dominates(cost, duration_s),
+            ) {
+                label_origin.resize(search.state.analysis_labels.len(), 0);
+                *label_origin.last_mut().unwrap() = origin;
+            }
+            reach(
+                search.state,
+                &mut outcome.reached,
+                previous,
                 (cost, duration_s, distance_m),
                 origin,
             );

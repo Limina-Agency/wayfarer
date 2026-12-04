@@ -22,6 +22,9 @@ use crate::test_support::PackageBuildOptions;
 use crate::types::MobilityProfile;
 use crate::{GeoPoint, LegRequest, LegResult, RoutingEngine};
 
+mod area_isochrone;
+mod reverse_isochrone;
+
 fn way(
     osm_way_id: i64,
     a: (f64, f64),
@@ -1076,8 +1079,17 @@ fn assert_isochrone_parity(
     actual: &crate::RouteIsochroneResult,
     context: &str,
 ) {
-    assert_eq!(expected.buckets.len(), actual.buckets.len());
-    for (expected, actual) in expected.buckets.iter().zip(&actual.buckets) {
+    assert_bucket_parity(&expected.buckets, &actual.buckets, context);
+}
+
+/// [`assert_isochrone_parity`] on buckets alone.
+fn assert_bucket_parity(
+    expected: &[crate::RouteIsochroneBucket],
+    actual: &[crate::RouteIsochroneBucket],
+    context: &str,
+) {
+    assert_eq!(expected.len(), actual.len());
+    for (expected, actual) in expected.iter().zip(actual) {
         let bucket = format!("{context} {:?} {}", expected.metric, expected.contour);
         assert_eq!(expected.edge_ids, actual.edge_ids, "{bucket}");
         // Two equal-cost predecessors can make either engine report the same
@@ -1414,6 +1426,67 @@ fn destination_only_pockets_match_the_reference() {
     }
 }
 
+/// Pockets found by walks are the components a union-find over every
+/// destination-only edge gives, each named by its least edge.
+#[test]
+fn walked_pockets_are_the_destination_only_components() {
+    use wayfarer_costing::EdgeCostFlags;
+    let dir = tempdir().unwrap();
+    let reader = persist(&grid_with_private_block(), &dir.path().join("grid.mrt"));
+    let package = reader.package.clone();
+    let view = package.view();
+    let mut walked_any = false;
+    for profile in ALL_TEST_PROFILES {
+        let bit = view.profile_bit(profile);
+        let holds = |edge: u32| {
+            let tuple = view.cost_tuple(view.edge_shared_info[edge as usize] as usize);
+            view.edge_access.profiles(edge as usize) & bit != 0
+                && EdgeCostFlags(view.si_cost_flags[tuple]).has(EdgeCostFlags::DESTINATION_ONLY)
+        };
+        let mut parent = (0..view.node_count as u32).collect::<Vec<_>>();
+        fn find(parent: &mut [u32], mut node: u32) -> u32 {
+            while parent[node as usize] != node {
+                node = parent[node as usize];
+            }
+            node
+        }
+        let held = (0..view.edge_count as u32)
+            .filter(|edge| holds(*edge))
+            .collect::<Vec<_>>();
+        for edge in &held {
+            let a = find(&mut parent, view.edge_source(*edge as usize));
+            let b = find(&mut parent, view.edge_target[*edge as usize]);
+            parent[a.max(b) as usize] = a.min(b);
+        }
+        let mut components = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+        for edge in &held {
+            let root = find(&mut parent, view.edge_source(*edge as usize));
+            components.entry(root).or_default().push(*edge);
+        }
+        let pockets = package.destination_pockets(profile);
+        assert!(!pockets.is_empty(), "{profile:?}");
+        for edge in 0..view.edge_count as u32 {
+            assert_eq!(
+                pockets.pocket_of(&view, edge).is_some(),
+                holds(edge),
+                "{profile:?} {edge}"
+            );
+        }
+        for members in components.values() {
+            for edge in members {
+                assert_eq!(
+                    pockets.pocket_of(&view, *edge),
+                    Some(members[0]),
+                    "{profile:?}"
+                );
+            }
+            assert_eq!(&*pockets.pocket_edges(members[0]), members.as_slice());
+            walked_any = true;
+        }
+    }
+    assert!(walked_any);
+}
+
 /// The grid with its 2x2 north-west corner ringed by destination-only ways:
 /// a drive between the corner and the rest needs the relaxed pass.
 fn grid_with_private_ring() -> RoadGraph {
@@ -1660,6 +1733,178 @@ fn nearest_requests_are_validated() {
         )),
         Err(crate::RouteError::NoCandidate { endpoint: "origin" })
     ));
+}
+
+/// Stops for trip tests on [`grid_graph`]: [`grid_points`] and two grid
+/// nodes.
+fn trip_stops() -> Vec<GeoPoint> {
+    let mut stops = grid_points();
+    stops.push(GeoPoint::new(0.0011, 0.0017));
+    stops.push(GeoPoint::new(0.0031, 0.0042));
+    stops
+}
+
+/// An optimised trip is the cheapest order over the matrix between its
+/// stops, found by trying every order, ties to the smallest; its legs are
+/// that matrix's cells, and routing through it succeeds. The grid's one-way
+/// street makes the matrix asymmetric.
+#[test]
+fn optimized_trips_are_the_cheapest_orders_over_the_matrix_on_grid() {
+    use crate::{OptimizeTripRequest, TripEnd, TripMetric, TripStart};
+    let dir = tempdir().unwrap();
+    let reader = persist(&grid_graph(), &dir.path().join("grid.mrt"));
+    let (_, compact) = engines(&reader);
+    let stops = trip_stops();
+    let n = stops.len();
+    let mut orders = Vec::new();
+    let mut permutation = (0..n).collect::<Vec<_>>();
+    // Heap's algorithm, then sorted: every order, smallest first.
+    fn heap(k: usize, items: &mut [usize], out: &mut Vec<Vec<usize>>) {
+        if k <= 1 {
+            out.push(items.to_vec());
+            return;
+        }
+        for i in 0..k {
+            heap(k - 1, items, out);
+            items.swap(if k.is_multiple_of(2) { i } else { 0 }, k - 1);
+        }
+    }
+    heap(n, &mut permutation, &mut orders);
+    orders.sort_unstable();
+    for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+        let matrix = compact.matrix(crate::RouteMatrixRequest::new(
+            stops.clone(),
+            stops.clone(),
+            profile,
+        ));
+        let cell = |from: usize, to: usize| &matrix.cells[from * n + to];
+        assert!(
+            matrix
+                .cells
+                .iter()
+                .all(|cell| cell.status == crate::RouteMatrixCellStatus::Reachable),
+            "{profile:?}"
+        );
+        for metric in [
+            TripMetric::Cost,
+            TripMetric::TimeSeconds,
+            TripMetric::DistanceM,
+        ] {
+            let weight = |from: usize, to: usize| {
+                let leg = cell(from, to);
+                match metric {
+                    TripMetric::Cost => leg.cost,
+                    TripMetric::TimeSeconds => leg.duration_s,
+                    TripMetric::DistanceM => leg.distance_m,
+                }
+                .unwrap()
+            };
+            for start in [TripStart::First, TripStart::Any] {
+                for end in [TripEnd::Last, TripEnd::Any, TripEnd::ReturnToStart] {
+                    let round = end == TripEnd::ReturnToStart;
+                    let total = |order: &[usize]| {
+                        let mut total: f64 =
+                            order.windows(2).map(|pair| weight(pair[0], pair[1])).sum();
+                        if round {
+                            total += weight(order[n - 1], order[0]);
+                        }
+                        total
+                    };
+                    let allowed = orders
+                        .iter()
+                        .filter(|order| (start == TripStart::Any && !round) || order[0] == 0)
+                        .filter(|order| end != TripEnd::Last || order[n - 1] == n - 1)
+                        .collect::<Vec<_>>();
+                    let best = allowed
+                        .iter()
+                        .map(|order| total(order))
+                        .fold(f64::INFINITY, f64::min);
+                    // Orders whose totals differ by rounding alone (a round
+                    // trip and its reverse on two-way streets) tie.
+                    let ties = allowed
+                        .into_iter()
+                        .filter(|order| total(order) - best <= 1e-9 * best.max(1.0))
+                        .collect::<Vec<_>>();
+                    let mut request = OptimizeTripRequest::new(stops.clone(), profile);
+                    request.start = start;
+                    request.end = end;
+                    request.metric = metric;
+                    let result = compact.optimize_trip(request.clone()).unwrap();
+                    let context = format!("{profile:?} {metric:?} {start:?} {end:?}");
+                    assert!(
+                        ties.contains(&&result.order),
+                        "{context}: {:?} weighs {} against {best} for {:?}",
+                        result.order,
+                        total(&result.order),
+                        ties[0]
+                    );
+                    assert_eq!(result.stop_count, n);
+                    assert_eq!(result.legs.len(), if round { n } else { n - 1 });
+                    for leg in &result.legs {
+                        let expected = cell(leg.from_index, leg.to_index);
+                        assert_eq!(Some(leg.cost), expected.cost, "{context}");
+                        assert_eq!(Some(leg.duration_s), expected.duration_s, "{context}");
+                        assert_eq!(Some(leg.distance_m), expected.distance_m, "{context}");
+                        assert_eq!(leg.edge_ids, expected.edge_ids, "{context}");
+                    }
+                    let cost: f64 = result.legs.iter().map(|leg| leg.cost).sum();
+                    assert_eq!(result.cost, cost, "{context}");
+
+                    let route = request.route_request(&result);
+                    assert_eq!(route.locations.len(), if round { n + 1 } else { n });
+                    assert_eq!(route.locations[0].point, stops[result.order[0]]);
+                    if metric == TripMetric::Cost && profile == MobilityProfile::Wheeled {
+                        compact.route(route).unwrap();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn optimized_trip_requests_are_validated() {
+    use crate::{OptimizeTripRequest, RouteError, TripEnd};
+    let dir = tempdir().unwrap();
+    let reader = persist(&grid_graph(), &dir.path().join("grid.mrt"));
+    let (_, compact) = engines(&reader);
+    let request = |stops: Vec<GeoPoint>| {
+        compact.optimize_trip(OptimizeTripRequest::new(stops, MobilityProfile::Wheeled))
+    };
+    assert!(matches!(
+        request(grid_points()[..1].to_vec()),
+        Err(RouteError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        request(vec![grid_points()[0]; crate::limits::MAX_TRIP_STOPS + 1]),
+        Err(RouteError::RequestTooLarge { .. })
+    ));
+    assert!(matches!(
+        request(vec![grid_points()[0], GeoPoint::new(f64::NAN, 0.0)]),
+        Err(RouteError::InvalidRequest { .. })
+    ));
+    let mut stops = grid_points();
+    stops.insert(2, GeoPoint::new(0.5, 0.5));
+    assert!(matches!(
+        request(stops),
+        Err(RouteError::NoCandidate { endpoint: "stop" })
+    ));
+    // Twelve stops, the limit, solve; two stops at the same place too.
+    let mut stops = trip_stops();
+    stops.extend(grid_points()[..4].iter().copied());
+    assert_eq!(stops.len(), crate::limits::MAX_TRIP_STOPS);
+    let mut twelve = OptimizeTripRequest::new(stops, MobilityProfile::Wheeled);
+    twelve.end = TripEnd::ReturnToStart;
+    twelve.include_edge_ids = false;
+    let result = compact.optimize_trip(twelve).unwrap();
+    let mut order = result.order.clone();
+    order.sort_unstable();
+    assert_eq!(
+        order,
+        (0..crate::limits::MAX_TRIP_STOPS).collect::<Vec<_>>()
+    );
+    assert_eq!(result.order[0], 0);
+    assert!(result.legs.iter().all(|leg| leg.edge_ids.is_empty()));
 }
 
 /// A target no source can reach in a strict pass (ringed by destination-only
@@ -2214,6 +2459,219 @@ fn derived_default_columns_equal_stored_columns() {
         // Same costs, same factor.
         assert_eq!(stored.heuristic_cost_per_m, derived.heuristic_cost_per_m);
     }
+}
+
+/// A column under penalty options (the avoid options, `prefer_paved`,
+/// `prefer_known_route_refs`, `allow_ford`) is not scanned: it is costed a
+/// page at a time as it is read, to the same bits as costing every edge,
+/// and its potential and straight-line factors from the costing algebra
+/// bound every edge it can use, no tighter than a scan's.
+#[test]
+fn penalty_option_columns_are_paged_and_read_as_costed_ones() {
+    let dir = tempdir().unwrap();
+    let reader = persist(&costing_grid_graph(), &dir.path().join("costing.mrt"));
+    let graph = reader.package.clone();
+    let view = graph.view();
+    let defaults = crate::RouteCostingOptions::default();
+    let option_sets = [
+        crate::RouteCostingOptions {
+            avoid_motorways: 1.0,
+            ..defaults
+        },
+        crate::RouteCostingOptions {
+            avoid_tolls: 0.5,
+            avoid_ferries: 1.0,
+            avoid_gates: 0.3,
+            avoid_tracks: 0.7,
+            avoid_paths: 0.2,
+            ..defaults
+        },
+        crate::RouteCostingOptions {
+            prefer_paved: 1.0,
+            avoid_access_restricted: 1.0,
+            ..defaults
+        },
+        crate::RouteCostingOptions {
+            prefer_known_route_refs: 0.2,
+            allow_ford: false,
+            avoid_destination_only: 0.6,
+            ..defaults
+        },
+        // 0.75: below the stored column's useful bound, so its own metric's
+        // potentials bound it, after a scan.
+        crate::RouteCostingOptions {
+            prefer_known_route_refs: 1.0,
+            ..defaults
+        },
+        // A speed option: no algebra, scanned.
+        crate::RouteCostingOptions {
+            top_speed_kph: Some(40.0),
+            ..defaults
+        },
+    ];
+    let mut paged = 0;
+    let mut seen = std::collections::HashSet::new();
+    for profile in ALL_TEST_PROFILES {
+        for (index, costing) in option_sets.iter().enumerate() {
+            for allow_destination_only in [true, false] {
+                let context = format!("{profile:?} options {index} {allow_destination_only}");
+                let columns::ColumnHandle::Derived(derived) =
+                    graph.request_column(profile, costing, allow_destination_only)
+                else {
+                    panic!("{context}: not derived");
+                };
+                let expect_paged = columns::least_cost_ratio(&costing.normalized())
+                    .is_some_and(|ratio| ratio >= 0.9)
+                    && graph.file().column_for(profile).is_some()
+                    && graph.file().column_for(profile)
+                        == graph.file().column_for(columns::bound_profile(profile));
+                assert_eq!(derived.is_paged(), expect_paged, "{context}");
+                let fresh = seen.insert((
+                    format!("{:?}", columns::canonical(profile)),
+                    index,
+                    allow_destination_only,
+                ));
+                if expect_paged && fresh {
+                    // The page table alone: no page of 8 KiB yet.
+                    assert!(
+                        derived.value_bytes() < 8 << 10,
+                        "{context}: costed before read"
+                    );
+                }
+                let scanned = columns::derive_column(
+                    &view,
+                    columns::ColumnKey {
+                        profile: columns::canonical(profile),
+                        costing: costing.normalized(),
+                        allow_destination_only,
+                        sar: None,
+                    },
+                    graph.file().column_for(columns::bound_profile(profile)),
+                );
+                let handle = columns::ColumnHandle::Derived(derived.clone());
+                let scanned = columns::ColumnHandle::Derived(Arc::new(scanned));
+                let (column, scanned) = (handle.column(&view), scanned.column(&view));
+                for edge in 0..view.edge_count as u32 {
+                    assert_eq!(
+                        column.cost(edge).to_bits(),
+                        scanned.cost(edge).to_bits(),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        column.duration(edge).to_bits(),
+                        scanned.duration(edge).to_bits(),
+                        "{context}"
+                    );
+                }
+                if !expect_paged {
+                    continue;
+                }
+                paged += 1;
+                let Some((columns::PotentialBase::Stored(stored), factor)) = column.potential
+                else {
+                    panic!("{context}: no stored bound");
+                };
+                let Some((_, scanned_factor)) = scanned.potential else {
+                    panic!("{context}: the scan found no bound");
+                };
+                assert!(
+                    factor <= scanned_factor * (1.0 + 1e-6),
+                    "{context}: {factor} > {scanned_factor}"
+                );
+                for edge in 0..view.edge_count {
+                    let cost = column.cost(edge as u32);
+                    if cost.is_finite() {
+                        let base = view.edge_cost[stored * view.edge_count + edge];
+                        assert!(base.is_finite(), "{context}: opens edge {edge}");
+                        assert!(
+                            f64::from(cost) >= factor * f64::from(base),
+                            "{context}: edge {edge}"
+                        );
+                    }
+                }
+                assert!(
+                    column.heuristic_cost_per_m <= scanned.heuristic_cost_per_m,
+                    "{context}"
+                );
+                assert!(
+                    handle.piece_kinds(&view).is_some()
+                        == view.piece_kinds.column(stored).is_some()
+                );
+            }
+        }
+    }
+    assert!(paged > 10, "{paged}");
+}
+
+/// The memory budget bounds what a package keeps between requests: over
+/// it, a search's end drops pooled search pages, derived columns, own
+/// metrics and walked pockets; requests still route, to the same results.
+#[test]
+fn the_memory_budget_bounds_what_is_kept() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("grid.mrt");
+    persist(&grid_with_private_block(), &path);
+    let open = || {
+        Arc::new(
+            RoutingPackage::open_with_profile(&path, RoutePackageMemoryProfile::Mobile).unwrap(),
+        )
+    };
+    let package = open();
+    assert_eq!(package.memory_budget(), Some(64 << 20));
+    let engine = RoutingEngine::from_package(package.clone());
+    let avoid = |request: &mut LegRequest| request.options.costing.avoid_tolls = 1.0;
+    let routes = |engine: &RoutingEngine| {
+        let mut costs = Vec::new();
+        for origin in grid_points() {
+            for destination in grid_points() {
+                for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+                    costs.push(route(engine, origin, destination, profile, avoid).map(|r| r.cost));
+                    costs.push(route(engine, origin, destination, profile, |_| {}).map(|r| r.cost));
+                }
+            }
+        }
+        costs
+    };
+    let expected = routes(&engine);
+    let kept = package.memory_stats();
+    assert!(kept.derived_column_bytes > 0, "{kept:?}");
+    assert!(kept.search_state_bytes > 0, "{kept:?}");
+    assert_eq!(
+        kept.total_bytes,
+        kept.budgeted_bytes + kept.potential_bytes,
+        "{kept:?}"
+    );
+    assert_eq!(
+        kept.budgeted_bytes,
+        kept.search_state_bytes
+            + kept.derived_column_bytes
+            + kept.own_metric_bytes
+            + kept.pocket_bytes
+    );
+    // Nothing kept: dropped at once, and again at the end of each search.
+    package.set_memory_budget(Some(0));
+    assert_eq!(
+        package.memory_stats().budgeted_bytes,
+        0,
+        "{:?}",
+        package.memory_stats()
+    );
+    assert_eq!(routes(&engine), expected);
+    let after = package.memory_stats();
+    assert_eq!(after.budgeted_bytes, 0, "{after:?}");
+    assert_eq!(after.budget_bytes, Some(0));
+    // Unbounded keeps them again.
+    package.set_memory_budget(None);
+    assert_eq!(routes(&engine), expected);
+    assert!(package.memory_stats().derived_column_bytes > 0);
+    // A fresh package with a budget routes the same.
+    let fresh = open();
+    fresh.set_memory_budget(Some(1 << 10));
+    assert_eq!(
+        routes(&RoutingEngine::from_package(fresh.clone())),
+        expected
+    );
+    assert!(fresh.memory_stats().budgeted_bytes <= 1 << 10);
 }
 
 /// A strict column (destination-only edges unusable) under default options
@@ -10583,6 +11041,174 @@ fn costed_sar_off_network_legs_are_in_the_totals() {
     assert!((cell.cost.unwrap() - costed.cost).abs() <= 1e-6 * costed.cost);
     assert!((cell.duration_s.unwrap() - costed.duration_s).abs() <= 1e-6 * costed.duration_s);
     assert_matrix_parity(&oracle.matrix(matrix.clone()), &compact.matrix(matrix));
+}
+
+/// A street 111 m north of the point across a road at ~55 m, and one 222 m
+/// south on the point's own side, joined 555 m to the east past the end of
+/// the road between. `between` edits the road between.
+fn barrier_graph(between: impl Fn(&mut RoutableWay)) -> RoadGraph {
+    let (both, residential) = (DirectionalAccess::Both, RoadType::Residential);
+    let mut road = way(
+        1,
+        (0.0005, -0.004),
+        (0.0005, 0.004),
+        10,
+        11,
+        RoadType::Motorway,
+        both,
+    );
+    road.highway = Some("motorway".into());
+    between(&mut road);
+    small_graph(
+        "barrier",
+        vec![
+            road,
+            way(
+                2,
+                (0.001, -0.005),
+                (0.001, 0.005),
+                20,
+                21,
+                residential,
+                both,
+            ),
+            way(
+                3,
+                (-0.002, -0.005),
+                (-0.002, 0.005),
+                30,
+                31,
+                residential,
+                both,
+            ),
+            way(
+                4,
+                (0.001, 0.005),
+                (-0.002, 0.005),
+                21,
+                31,
+                residential,
+                both,
+            ),
+        ],
+    )
+}
+
+/// FEAT-X2a: an access stretch doesn't cross a motorway or a trunk motorroad
+/// at ground level, so the point joins the street on its own side. A bridge,
+/// a tunnel or a trunk road without `motorroad=yes` is no barrier. Engine and
+/// oracle agree, routes and matrices alike, and the crossing candidates are
+/// reported as rejected.
+#[test]
+fn access_legs_do_not_cross_motorways() {
+    let point = GeoPoint::new(0.0, 0.0);
+    let destination = GeoPoint::new(0.001, 0.003);
+    let trunk = |motorroad: Option<&'static str>| {
+        move |road: &mut RoutableWay| {
+            road.highway = Some("trunk".into());
+            road.motorroad = motorroad.map(Into::into);
+        }
+    };
+    type Edit = Box<dyn Fn(&mut RoutableWay)>;
+    let cases: [(&str, Edit, bool); 6] = [
+        ("motorway", Box::new(|_| {}), true),
+        (
+            "motorway link",
+            Box::new(|road| road.highway = Some("motorway_link".into())),
+            true,
+        ),
+        ("trunk motorroad", Box::new(trunk(Some("yes"))), true),
+        ("trunk", Box::new(trunk(None)), false),
+        (
+            "motorway bridge",
+            Box::new(|road| road.has_bridge = true),
+            false,
+        ),
+        (
+            "motorway tunnel",
+            Box::new(|road| road.has_tunnel = true),
+            false,
+        ),
+    ];
+    let dir = tempdir().unwrap();
+    for (name, between, barrier) in cases {
+        let reader = persist(
+            &barrier_graph(between),
+            &dir.path()
+                .join(format!("barrier-{}.mrt", name.replace(' ', "-"))),
+        );
+        let (oracle, compact) = engines(&reader);
+        for profile in [MobilityProfile::OnFoot, MobilityProfile::Wheeled] {
+            let context = format!("{name}, {profile:?}");
+            correlation_rejects_crossings(&compact, point, profile, barrier, &context);
+            // A car may join the road between itself (a stretch may start or
+            // end on a barrier, only not cross one), and drives along it.
+            if profile == MobilityProfile::Wheeled {
+                continue;
+            }
+            let expected = route(&oracle, point, destination, profile, with_access).unwrap();
+            let actual = route(&compact, point, destination, profile, with_access).unwrap();
+            assert!(
+                (expected.cost - actual.cost).abs() <= 1e-4 * expected.cost,
+                "{context}: {} vs {}",
+                expected.cost,
+                actual.cost
+            );
+            let join = actual.off_network.as_ref().unwrap().origin.clone().unwrap();
+            let expected_lat = if barrier { -0.002 } else { 0.001 };
+            assert!(
+                (join.join_point.lat - expected_lat).abs() < 1e-6,
+                "{context}: joins at {:?}",
+                join.join_point
+            );
+            // A matrix cell is the same route.
+            let mut matrix =
+                crate::RouteMatrixRequest::new(vec![point], vec![destination], profile);
+            matrix.options.off_network = Some(crate::access::RouteOffNetworkOptions::default());
+            let cell = compact.matrix(matrix.clone()).cells[0].clone();
+            assert!(
+                (cell.cost.unwrap() - actual.cost).abs() <= 1e-6 * actual.cost,
+                "{context}"
+            );
+            assert_matrix_parity(&oracle.matrix(matrix.clone()), &compact.matrix(matrix));
+        }
+    }
+}
+
+/// With costed access legs the correlator rejects the north street's two
+/// edges when the road between is a barrier, and keeps them otherwise.
+fn correlation_rejects_crossings(
+    compact: &RoutingEngine,
+    point: GeoPoint,
+    profile: MobilityProfile,
+    barrier: bool,
+    context: &str,
+) {
+    let policy = crate::CorrelationPolicy {
+        access: Some(crate::access::RouteOffNetworkOptions::default()),
+        ..Default::default()
+    };
+    let search = crate::correlator::Correlator::new(compact.route_graph_view()).search_expanding(
+        point,
+        profile,
+        crate::access::AccessRole::Origin,
+        &policy,
+        &Default::default(),
+    );
+    let crossed = search
+        .rejected_candidates
+        .iter()
+        .filter(|rejected| {
+            rejected.reason == crate::types::CorrelationRejectReason::AccessCrossesBarrier
+        })
+        .count();
+    assert_eq!(crossed, if barrier { 2 } else { 0 }, "{context}");
+    let north = search
+        .candidates
+        .iter()
+        .filter(|candidate| (candidate.snapped_point.lat - 0.001).abs() < 1e-6)
+        .count();
+    assert_eq!(north, if barrier { 0 } else { 2 }, "{context}");
 }
 
 /// Access options out of bounds are invalid requests, for routes, matrices

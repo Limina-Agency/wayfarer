@@ -1,8 +1,10 @@
 //! The routing package format: header, section table, sections, the
 //! section view queries read, the shape codec and the writer.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -44,7 +46,10 @@ pub const MAX_READ_FORMAT_VERSION: u32 = ROUTING_PACKAGE_FORMAT_VERSION;
 /// revision only appends fields to the one before (design section 5.3), so a
 /// reader decodes the fields of its own revision from a newer record and
 /// fills those an older record lacks with their defaults.
-pub const LEG_ATTRS_REVISION: u32 = 1;
+///
+/// A compile without optional attribute groups writes revision 1, the bytes
+/// of a build from before revision 2.
+pub const LEG_ATTRS_REVISION: u32 = 2;
 pub const HEADER_FIXED_BYTES: usize = 256;
 /// A format-2 section table entry: offset u64, length u64, blake3.
 pub const TABLE_ENTRY_BYTES: usize = 48;
@@ -380,11 +385,48 @@ pub enum Section {
     /// the entry's `param` sets, in column order; per column the weights
     /// lower → higher rank of every arc, then higher → lower (f32).
     CchMetric,
+    /// Format 3 (id 257), optional, with [`Section::PortalEdge`]: one 64-byte
+    /// [`RegionNeighbour`] per neighbouring region the portals lead to.
+    /// Neither REQUIRED nor IDENTITY, so a bundle can record a re-match
+    /// without changing the region's identity.
+    RegionNeighbours,
+    /// Format 3 (id 258), optional: the stub nodes, owned by a neighbour, as
+    /// bits (`[node / 64]`, bit `node % 64`). Present exactly when
+    /// [`RegionInfo::flags`] has [`REGION_HAS_NODE_OWNER`]. IDENTITY, not
+    /// REQUIRED: an engine that ignores it routes over the stubs, which are
+    /// real roads compiled with the same rules.
+    NodeOwner,
+    /// Format 3 (id 259), optional: one 8-byte [`PortalEdge`] per edge
+    /// between an owned node and a stub, sorted by edge. IDENTITY.
+    PortalEdge,
+    /// Format 3 (id 260), optional: one 24-byte [`PortalRef`] per portal
+    /// edge, in [`Section::PortalEdge`] order: how a neighbour names the same
+    /// edge. IDENTITY.
+    PortalRef,
+    /// Format 3 (id 262), optional: per column of its `param` (a bitmask), in
+    /// column order, a lower bound on the cost from each entering portal
+    /// edge's source to each leaving portal edge's source, entering × leaving
+    /// in [`Section::PortalEdge`] order, row-major, `f32::INFINITY` for none
+    /// (the stored CCH metric's distances, rounded down). Derived data:
+    /// neither REQUIRED nor IDENTITY. Needs the portal sections.
+    PortalBound,
+    /// Format 3 (id 321), optional: the package's cells at two levels
+    /// ([`crate::cell_directory`]), one 64-byte
+    /// [`crate::cell_directory::CellEntry`] each. Derived data: neither
+    /// REQUIRED nor IDENTITY. Needs nodes numbered by rank.
+    CellDirectory,
+    /// Format 3 (id 512), optional, with the `elevation` attribute group:
+    /// per shared info three u16 words ([`crate::elevation::SegmentElevation`]),
+    /// climb and descent in decimetres along the shape and four grade codes,
+    /// sampled from a terrain file. IDENTITY (it changes answers once a
+    /// profile reads it), not REQUIRED: an engine that doesn't know it routes
+    /// without it.
+    SegmentElevation,
 }
 
 /// Every section this build knows, of any format; the internal index of
 /// [`Section`] (not its format-3 id, see [`Section::id`]).
-pub const SECTION_COUNT: usize = Section::CchMetric as usize + 1;
+pub const SECTION_COUNT: usize = Section::SegmentElevation as usize + 1;
 /// The sections a format-2 table lists, in slot order: `Metadata` to
 /// `CchRank`.
 pub const FORMAT2_SECTION_COUNT: usize = Section::CchRank as usize + 1;
@@ -505,6 +547,13 @@ pub const SECTIONS: [Section; SECTION_COUNT] = [
     Section::CchFirstUp,
     Section::CchUpHead,
     Section::CchMetric,
+    Section::RegionNeighbours,
+    Section::NodeOwner,
+    Section::PortalEdge,
+    Section::PortalRef,
+    Section::PortalBound,
+    Section::CellDirectory,
+    Section::SegmentElevation,
 ];
 
 /// Whether a section is in format-3 packages.
@@ -518,7 +567,7 @@ pub enum Presence {
     /// Not in format 3; its id is never reused.
     Retired,
     /// In a format-3 package or not, as its compile chose (the stored CCH
-    /// potentials).
+    /// potentials, a region's stubs and portals).
     Optional,
 }
 
@@ -553,6 +602,13 @@ impl Section {
             Self::CchFirstUp => 322,
             Self::CchUpHead => 323,
             Self::CchMetric => 324,
+            Self::RegionNeighbours => 257,
+            Self::NodeOwner => 258,
+            Self::PortalEdge => 259,
+            Self::PortalRef => 260,
+            Self::PortalBound => 262,
+            Self::CellDirectory => 321,
+            Self::SegmentElevation => 512,
             other => other as u32,
         }
     }
@@ -580,6 +636,13 @@ impl Section {
             322 => Some(Self::CchFirstUp),
             323 => Some(Self::CchUpHead),
             324 => Some(Self::CchMetric),
+            257 => Some(Self::RegionNeighbours),
+            258 => Some(Self::NodeOwner),
+            259 => Some(Self::PortalEdge),
+            260 => Some(Self::PortalRef),
+            262 => Some(Self::PortalBound),
+            321 => Some(Self::CellDirectory),
+            512 => Some(Self::SegmentElevation),
             id if (id as usize) < FORMAT2_SECTION_COUNT => Self::from_index(id as usize),
             _ => None,
         }
@@ -631,7 +694,16 @@ impl Section {
             | Self::GridCellStart
             | Self::SharedInfoCostTuple => Presence::Retired,
             Self::NodeLatE7 | Self::NodeLngE7 | Self::CchCellTree => Presence::Conditional,
-            Self::CchFirstUp | Self::CchUpHead | Self::CchMetric => Presence::Optional,
+            Self::CchFirstUp
+            | Self::CchUpHead
+            | Self::CchMetric
+            | Self::RegionNeighbours
+            | Self::NodeOwner
+            | Self::PortalEdge
+            | Self::PortalRef
+            | Self::PortalBound
+            | Self::CellDirectory
+            | Self::SegmentElevation => Presence::Optional,
             _ => Presence::Mandatory,
         }
     }
@@ -647,15 +719,28 @@ impl Section {
     }
 
     /// The flags a format-3 entry of the section carries: every section a
-    /// format-3 package holds is REQUIRED but the cell tree; all but the JSON
-    /// metadata (which no query reads) and the cell tree are IDENTITY. The
-    /// cell tree only says how the ranks group into cells: a query never
-    /// reads it, and the node order it describes is in the identity through
-    /// every per-node section.
+    /// format-3 package holds is REQUIRED but the cell tree, the stored
+    /// potentials and the region sections; all but the JSON metadata (which
+    /// no query reads), the cell tree, the stored potentials and the region
+    /// neighbours are IDENTITY. The cell tree only says how the ranks group
+    /// into cells: a query never reads it, and the node order it describes
+    /// is in the identity through every per-node section. The stubs and
+    /// portals say which nodes the region owns and how its seams are named,
+    /// so they are in the identity, but an engine that ignores them answers
+    /// every request as before (`docs/design/format-3.md`, section 3).
     pub fn format_3_flags(self) -> u32 {
         match self {
             Self::Metadata => SECTION_REQUIRED,
-            Self::CchCellTree | Self::CchFirstUp | Self::CchUpHead | Self::CchMetric => 0,
+            Self::CchCellTree
+            | Self::CchFirstUp
+            | Self::CchUpHead
+            | Self::CchMetric
+            | Self::RegionNeighbours
+            | Self::PortalBound
+            | Self::CellDirectory => 0,
+            Self::NodeOwner | Self::PortalEdge | Self::PortalRef | Self::SegmentElevation => {
+                SECTION_IDENTITY
+            }
             _ => SECTION_REQUIRED | SECTION_IDENTITY,
         }
     }
@@ -826,6 +911,13 @@ pub const SECTION_ELEMENT_BYTES: [usize; SECTION_COUNT] = [
     8, // CchFirstUp (format 3, optional)
     4, // CchUpHead (format 3, optional)
     4, // CchMetric: f32 weights (format 3, optional)
+    REGION_NEIGHBOUR_BYTES, // RegionNeighbours (format 3, optional)
+    8, // NodeOwner: u64 stub bits (format 3, optional)
+    PORTAL_EDGE_BYTES, // PortalEdge (format 3, optional)
+    PORTAL_REF_BYTES, // PortalRef (format 3, optional)
+    4, // PortalBound: f32 bounds (format 3, optional)
+    crate::cell_directory::CELL_ENTRY_BYTES, // CellDirectory: one CellEntry per cell (format 3, optional)
+    2, // SegmentElevation: three u16 words per shared info (format 3, optional)
 ];
 
 pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
@@ -943,6 +1035,13 @@ pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
     "CchFirstUp",
     "CchUpHead",
     "CchMetric",
+    "RegionNeighbours",
+    "NodeOwner",
+    "PortalEdge",
+    "PortalRef",
+    "PortalBound",
+    "CellDirectory",
+    "SegmentElevation",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -994,11 +1093,31 @@ pub struct RoutingPackageMetadata<Q = PackageQuality> {
     /// nodes, see [`crate::sar`]): the minimum factors of the SAR
     /// relaxations, which the bound metrics of SAR columns use.
     pub sar: crate::sar::SarPackageInfo,
+    /// Where [`Section::SegmentElevation`]'s heights came from: absent
+    /// without the `elevation` group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<ElevationSource>,
+}
+
+/// The terrain file a package's elevation was sampled from, recorded in its
+/// metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ElevationSource {
+    /// The terrain file's hash (`wayfarer_terrain::terrain::terrain_hash`),
+    /// in hex.
+    pub terrain_hash_hex: String,
+    /// Its post spacing in lattice ticks (120 = 1″).
+    pub spacing_ticks: u32,
+    /// Its sources text: the DEMs with their licences and attribution.
+    pub sources: String,
+    /// The version of the compiler's sampling rules
+    /// (`wayfarer_compiler`'s `ELEVATION_SAMPLER_VERSION`).
+    pub sampler_version: u32,
 }
 
 /// Keys of [`Section::PackageParams`] (`docs/design/format-3.md`, section
-/// 5.4). Keys 8 (time zone) and 9 (country code) are reserved and not
-/// written yet.
+/// 5.4). Key 9 (country code) is reserved and not written yet.
 pub mod param_key {
     /// The costing model the stored costs were baked with. Must understand.
     pub const COSTING_MODEL_VERSION: u32 = 1;
@@ -1014,6 +1133,11 @@ pub mod param_key {
     pub const DEFAULT_COMPONENT: u32 = 6;
     /// The reach cap `NodeReachSaturated` answers for. Must understand.
     pub const REACH_CAP: u32 = 7;
+    /// The package's time zone, the conditional restrictions' local time:
+    /// the string id of a POSIX TZ rule ([`crate::time_zone`]). Optional
+    /// (UTC without it); must understand, so that an engine that would
+    /// evaluate the restrictions in UTC refuses the package.
+    pub const TIME_ZONE: u32 = 8;
     /// Retired: the draft revision that development builds wrote while
     /// format 3 was being built. A package that has it is a draft and is
     /// refused (`Outdated`); the key is never reused.
@@ -1022,6 +1146,10 @@ pub mod param_key {
     /// [`super::LATTICE_TICKS_PER_DEGREE`] ticks: latitude in the low 32
     /// bits, longitude in the high 32. Format 3; must understand.
     pub const REQUEST_GRID_SPACING: u32 = 11;
+    /// The [`crate::AttributeGroups`] the attribute classes store, written
+    /// when there are any (absent: none). Not must-understand: an engine
+    /// that doesn't know the groups doesn't read their fields either.
+    pub const ATTRIBUTE_GROUPS: u32 = 12;
 }
 
 /// Ticks of the global lattice per degree (a tick is 1/120″;
@@ -1074,6 +1202,12 @@ pub struct PackageParams {
     /// Format 3's request grid spacing in lattice ticks, (latitude,
     /// longitude); `None` in format 2, whose dense grid states its own.
     pub request_grid_spacing: Option<[u32; 2]>,
+    /// The string id of the package's time zone, a POSIX TZ rule
+    /// ([`param_key::TIME_ZONE`]); `None`: UTC (always in format 2).
+    pub time_zone: Option<u32>,
+    /// The optional attribute groups the attribute classes store (none in
+    /// format 2, and when the key is absent).
+    pub attribute_groups: crate::AttributeGroups,
 }
 
 impl PackageParams {
@@ -1087,9 +1221,10 @@ impl PackageParams {
             | SAR_VEHICLE_ON_PATHS_MIN_FACTOR
             | DEFAULT_COMPONENT
             | REACH_CAP
+            | TIME_ZONE
             | DRAFT_REVISION
             | REQUEST_GRID_SPACING => Some(PARAM_MUST_UNDERSTAND),
-            MODE_MASK_UNION => Some(0),
+            MODE_MASK_UNION | ATTRIBUTE_GROUPS => Some(0),
             _ => None,
         }
     }
@@ -1116,11 +1251,17 @@ impl PackageParams {
             (DEFAULT_COMPONENT, u64::from(self.default_component)),
             (REACH_CAP, self.reach_cap),
         ];
+        if let Some(time_zone) = self.time_zone {
+            entries.push((TIME_ZONE, u64::from(time_zone)));
+        }
         if let Some([lat, lng]) = self.request_grid_spacing {
             entries.push((
                 REQUEST_GRID_SPACING,
                 u64::from(lat) | (u64::from(lng) << 32),
             ));
+        }
+        if !self.attribute_groups.is_empty() {
+            entries.push((ATTRIBUTE_GROUPS, u64::from(self.attribute_groups.0)));
         }
         entries
             .into_iter()
@@ -1214,6 +1355,17 @@ impl PackageParams {
                 }
                 spacing
             }),
+            time_zone: values
+                .get(&TIME_ZONE)
+                .map(|&id| {
+                    u32::try_from(id).map_err(|_| {
+                        invalid(format!("package parameter {TIME_ZONE} is out of range"))
+                    })
+                })
+                .transpose()?,
+            attribute_groups: crate::AttributeGroups(
+                values.get(&ATTRIBUTE_GROUPS).map_or(0, |bits| *bits as u32),
+            ),
         })
     }
 }
@@ -1363,6 +1515,8 @@ pub struct PackageFile {
     /// The columns [`Section::CchMetric`] holds, as a bitmask (its param); 0
     /// when the section is absent.
     pub(crate) cch_metric_columns: u32,
+    /// The columns [`Section::PortalBound`] holds, as a bitmask (its param).
+    pub(crate) portal_bound_columns: u32,
     /// In format 3 the costing model, SAR factors and mode mask union come
     /// from [`Section::PackageParams`] (see [`Self::params`]), not the JSON.
     pub(crate) metadata: RoutingPackageMetadata,
@@ -1377,6 +1531,8 @@ pub struct PackageFile {
     /// The nodes with an OSM id, sorted by it (then by node), built on first
     /// use (see [`Sections::nodes_with_osm_id`]).
     pub(crate) osm_node_lookup: OnceLock<Vec<u32>>,
+    /// Which checks the open ran.
+    pub(crate) validation: ValidationMode,
 }
 
 impl std::fmt::Debug for PackageFile {
@@ -1484,9 +1640,146 @@ pub const REGION_INFO_BYTES: usize = 96;
 /// [`RegionInfo::flags`] bit 0: the package holds foreign-owned stub nodes,
 /// listed in a `NodeOwner` section (id [`NODE_OWNER_SECTION_ID`]).
 pub const REGION_HAS_NODE_OWNER: u32 = 1 << 0;
-/// The format-3 id reserved for `NodeOwner` (`docs/design/format-3.md`,
-/// section 6), which this build doesn't read.
+/// The format-3 id of [`Section::NodeOwner`] (`docs/design/format-3.md`,
+/// section 6).
 pub const NODE_OWNER_SECTION_ID: u32 = 258;
+/// The bytes of one [`RegionNeighbour`] ([`Section::RegionNeighbours`]).
+pub const REGION_NEIGHBOUR_BYTES: usize = 64;
+/// The bytes of one [`PortalEdge`] ([`Section::PortalEdge`]).
+pub const PORTAL_EDGE_BYTES: usize = 8;
+/// The bytes of one [`PortalRef`] ([`Section::PortalRef`]).
+pub const PORTAL_REF_BYTES: usize = 24;
+/// [`PortalEdge::flags`] bit 0: the edge enters the region, from a stub to an
+/// owned node (clear: it leaves, from an owned node to a stub).
+pub const PORTAL_ENTERING: u16 = 1 << 0;
+/// A [`PortalRef`] end named by nothing: OSM ids are positive, so 0 names
+/// none. Packages name an end without an OSM node (a crossing the compiler
+/// inserted, or a plaza centre) by its position instead
+/// ([`portal_ref_position_node`]).
+pub const PORTAL_REF_NO_NODE: i64 = 0;
+
+/// How a [`PortalRef`] names an end without an OSM node: by its E7
+/// position, as a negative number (OSM ids are positive), so that every
+/// compile that makes the node names it alike.
+pub fn portal_ref_position_node(lat_e7: i32, lng_e7: i32) -> i64 {
+    let lat = (i64::from(lat_e7) + 900_000_000).clamp(0, (1 << 31) - 1);
+    let lng = i64::from(lng_e7) + (1 << 31);
+    -1 - ((lat << 32) | lng)
+}
+
+/// The E7 position a [`portal_ref_position_node`] names; `None` for an OSM
+/// node or [`PORTAL_REF_NO_NODE`].
+pub fn portal_ref_node_position(node: i64) -> Option<(i32, i32)> {
+    if node >= 0 {
+        return None;
+    }
+    let bits = -1 - node;
+    let lat = (bits >> 32) - 900_000_000;
+    let lng = (bits & 0xffff_ffff) - (1 << 31);
+    Some((lat as i32, lng as i32))
+}
+
+/// One neighbouring region in [`Section::RegionNeighbours`]: who the
+/// portals with its index lead to, and what they were matched against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RegionNeighbour {
+    /// The neighbour's [`RegionInfo::region_id`].
+    pub region_id: [u8; 16],
+    /// The neighbour's identity hash the portals were matched against; zero
+    /// when they were not matched against a separate package (a virtual
+    /// seam, whose neighbour is the rest of the same package).
+    pub identity_hash: [u8; 32],
+    /// The [`PortalEdge`]s whose neighbour index is this entry.
+    pub portal_count: u32,
+    /// Of those, the ones the neighbour's portal table has no match for.
+    pub unmatched_count: u32,
+}
+
+impl RegionNeighbour {
+    pub fn to_bytes(self) -> [u8; REGION_NEIGHBOUR_BYTES] {
+        let mut bytes = [0u8; REGION_NEIGHBOUR_BYTES];
+        bytes[0..16].copy_from_slice(&self.region_id);
+        bytes[16..48].copy_from_slice(&self.identity_hash);
+        bytes[48..52].copy_from_slice(&self.portal_count.to_le_bytes());
+        bytes[52..56].copy_from_slice(&self.unmatched_count.to_le_bytes());
+        bytes
+    }
+
+    /// An entry's bytes; `None` when its reserved bytes are not zero.
+    pub fn from_bytes(bytes: &[u8; REGION_NEIGHBOUR_BYTES]) -> Option<Self> {
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        bytes[56..].iter().all(|byte| *byte == 0).then(|| Self {
+            region_id: bytes[0..16].try_into().unwrap(),
+            identity_hash: bytes[16..48].try_into().unwrap(),
+            portal_count: u32_at(48),
+            unmatched_count: u32_at(52),
+        })
+    }
+}
+
+/// One edge between an owned node and a stub ([`Section::PortalEdge`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortalEdge {
+    /// The package's edge.
+    pub edge: u32,
+    /// Its index into [`Section::RegionNeighbours`]: the stub's owner.
+    pub neighbour: u16,
+    /// [`PORTAL_ENTERING`]; other bits are zero.
+    pub flags: u16,
+}
+
+impl PortalEdge {
+    /// Whether the edge enters the region (stub → owned node).
+    pub fn entering(&self) -> bool {
+        self.flags & PORTAL_ENTERING != 0
+    }
+
+    pub fn to_bytes(self) -> [u8; PORTAL_EDGE_BYTES] {
+        let mut bytes = [0u8; PORTAL_EDGE_BYTES];
+        bytes[0..4].copy_from_slice(&self.edge.to_le_bytes());
+        bytes[4..6].copy_from_slice(&self.neighbour.to_le_bytes());
+        bytes[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; PORTAL_EDGE_BYTES]) -> Self {
+        Self {
+            edge: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            neighbour: u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+            flags: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+        }
+    }
+}
+
+/// How a neighbour names a portal edge ([`Section::PortalRef`]): the OSM
+/// way and the OSM nodes the edge leaves and reaches (an end without one by
+/// its position, [`portal_ref_position_node`]). A negative way id is a
+/// plaza of that OSM way, as in edge references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PortalRef {
+    pub way_id: i64,
+    pub from_node: i64,
+    pub to_node: i64,
+}
+
+impl PortalRef {
+    pub fn to_bytes(self) -> [u8; PORTAL_REF_BYTES] {
+        let mut bytes = [0u8; PORTAL_REF_BYTES];
+        bytes[0..8].copy_from_slice(&self.way_id.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.from_node.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.to_node.to_le_bytes());
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; PORTAL_REF_BYTES]) -> Self {
+        let i64_at = |at: usize| i64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        Self {
+            way_id: i64_at(0),
+            from_node: i64_at(8),
+            to_node: i64_at(16),
+        }
+    }
+}
 /// [`Section::NodeSourceIdHigh`] of a node with no OSM node (a crossing the
 /// compiler inserted, or a plaza centre); its low part is zero.
 pub const NO_SOURCE_NODE_HIGH: u16 = u16::MAX;
@@ -1508,6 +1801,10 @@ pub mod cut_rule {
     pub const BANDED_MIN_CUT: u32 = 2;
     /// A dissection cell ([`super::RegionInfo::cut_param`] is its level).
     pub const DISSECTION_CELL: u32 = 3;
+    /// A container of a container map
+    /// (`wayfarer_package::container_map`): [`super::RegionInfo::cut_param`]
+    /// is its index in the map and the boundary hash is the map's hash.
+    pub const CONTAINER_MAP: u32 = 4;
 }
 
 /// [`Section::RegionInfo`]: where the package sits in a bundle of regions
@@ -2043,6 +2340,68 @@ pub struct RoutingPackageVerification {
     pub byte_len: u64,
     /// In file order.
     pub sections: Vec<RoutingPackageSection>,
+    /// The token that lets [`PackageFile::open_with`] skip the checks this
+    /// verify ran, until the file changes ([`PackageValidation::Trusted`]).
+    /// `None` when the file changed during the verify or its modification
+    /// time can't be read.
+    pub trust_token: Option<String>,
+}
+
+/// The checks an open runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PackageValidation {
+    /// Every check of [`PackageFile::open`].
+    #[default]
+    Full,
+    /// A [`RoutingPackageVerification::trust_token`] of the file: when it
+    /// matches the file (its root checksum, length and modification time)
+    /// and this build's version, the open checks the header, the section
+    /// table, the cell tree, the cell directory and the cells of the
+    /// coarsest level's top runs, and nothing else; `verify` checked the
+    /// rest. Any other token opens with every check.
+    Trusted(String),
+}
+
+/// The checks an open ran ([`PackageFile::validation`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ValidationMode {
+    /// Every check of [`PackageFile::open`].
+    #[default]
+    Full,
+    /// The checks of [`PackageValidation::Trusted`], on a token that matched.
+    Trusted,
+}
+
+/// What a trust token binds: the root checksum (`content_hash`), the file's
+/// length and modification time (`stamp`), and the version of the build
+/// whose checks passed. `None` without a modification time.
+fn trust_token(content_hash: &str, stamp: &std::fs::Metadata) -> Option<String> {
+    let modified = stamp
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!(
+        "wft1:{content_hash}:{}:{modified}:{}",
+        stamp.len(),
+        env!("CARGO_PKG_VERSION")
+    ))
+}
+
+/// Maps the package file at `path`, with its metadata as the open handle
+/// sees it.
+fn map_package(path: &Path) -> Result<(Mmap, std::fs::Metadata), RoutingPackageError> {
+    let file = File::open(path)?;
+    let stamp = file.metadata()?;
+    // SAFETY: packages are written atomically (temp file + rename, see
+    // `move_into_place`) and never modified in place; the mapping is
+    // validated before any use. `File::open` shares delete access on
+    // Windows, which lets a newer package be moved into place while this
+    // one stays mapped.
+    let map = unsafe { Mmap::map(&file)? };
+    Ok((map, stamp))
 }
 
 impl PackageFile {
@@ -2057,18 +2416,83 @@ impl PackageFile {
     /// are not hashed (see [`Self::verify`]). An older package format is
     /// `Outdated`.
     pub fn open(path: &Path) -> Result<Self, RoutingPackageError> {
-        let file = File::open(path)?;
-        // SAFETY: packages are written atomically (temp file + rename, see
-        // `move_into_place`) and never modified in place; the mapping is
-        // validated before any use. `File::open` shares delete access on
-        // Windows, which lets a newer package be moved into place while this
-        // one stays mapped.
-        let map = unsafe { Mmap::map(&file)? };
-        Self::from_storage(Storage::Mapped(map))
+        Self::from_storage(Storage::Mapped(map_package(path)?.0), true)
+    }
+
+    /// Opens a package with the checks `validation` names. A trust token
+    /// that doesn't match the file (it changed since the verify, or another
+    /// build verified it) opens with every check, as [`Self::open`];
+    /// [`Self::validation`] says which ran. On a token that matches, the
+    /// open reads the header, the section table, the cell tree and
+    /// directory and the top cells: O(cells), not O(file).
+    pub fn open_with(
+        path: &Path,
+        validation: &PackageValidation,
+    ) -> Result<Self, RoutingPackageError> {
+        let PackageValidation::Trusted(token) = validation else {
+            return Self::open(path);
+        };
+        let (map, stamp) = map_package(path)?;
+        let mut graph = Self::from_storage(Storage::Mapped(map), false)?;
+        if trust_token(&graph.content_hash, &stamp).as_deref() == Some(token.as_str())
+            && graph.check_trusted().is_ok()
+        {
+            graph.validation = ValidationMode::Trusted;
+            return Ok(graph);
+        }
+        graph.validate()?;
+        graph.validate_request_sections()?;
+        Ok(graph)
+    }
+
+    /// The checks the open ran.
+    pub fn validation(&self) -> ValidationMode {
+        self.validation
+    }
+
+    /// What a trusted open checks besides the header and table, which
+    /// parsing them checks: the cell tree, the cell directory's structure
+    /// and the cells of the coarsest level's top runs (the separators no
+    /// cell holds, which a route's search reaches first).
+    fn check_trusted(&self) -> Result<(), RoutingPackageError> {
+        if self.layout.nodes_by_rank
+            && !crate::cch_order::is_cell_tree(&self.cell_tree(), self.counts.node_count)
+        {
+            return Err(RoutingPackageError::Invalid(
+                "the cell tree is invalid".into(),
+            ));
+        }
+        self.check_cell_directory()?;
+        let Some(directory) = self.cell_directory() else {
+            return Ok(());
+        };
+        let Some(top) = directory.level_count().checked_sub(1) else {
+            return Ok(());
+        };
+        for (index, entry) in directory.level(top).iter().enumerate() {
+            if !entry.is_cell() {
+                self.check_cell(&directory, top, index)?;
+            }
+        }
+        Ok(())
     }
 
     /// Opens a package held in memory.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, RoutingPackageError> {
+        Self::from_storage(Self::owned(bytes), true)
+    }
+
+    /// A package held in memory with its header and table parsed but none
+    /// of `open`'s checks of the sections run, for tests of the range
+    /// checks ([`Self::check_cell`]) and fuzzing. Nothing may route on it:
+    /// the searches index by the sections unchecked.
+    #[doc(hidden)]
+    pub fn from_bytes_unvalidated(bytes: &[u8]) -> Result<Self, RoutingPackageError> {
+        Self::from_storage(Self::owned(bytes), false)
+    }
+
+    /// 8-byte aligned storage holding a copy of `bytes`.
+    fn owned(bytes: &[u8]) -> Storage {
         let mut words = vec![0u64; bytes.len().div_ceil(8)];
         // SAFETY: `words` holds at least `bytes.len()` bytes.
         unsafe {
@@ -2078,7 +2502,7 @@ impl PackageFile {
                 bytes.len(),
             );
         }
-        Self::from_storage(Storage::Owned(words, bytes.len()))
+        Storage::Owned(words, bytes.len())
     }
 
     /// Checks a package file end to end: the header, the root checksum, every
@@ -2088,7 +2512,8 @@ impl PackageFile {
     pub fn verify(path: &Path) -> Result<RoutingPackageVerification, RoutingPackageError> {
         use std::io::{Seek, SeekFrom};
         let mut file = File::open(path)?;
-        let byte_len = file.metadata()?.len();
+        let stamp = file.metadata()?;
+        let byte_len = stamp.len();
         let file_len = usize::try_from(byte_len)
             .map_err(|_| RoutingPackageError::Invalid("file exceeds the address space".into()))?;
         let mut prefix = vec![0u8; HEADER_FIXED_BYTES.min(file_len)];
@@ -2156,11 +2581,20 @@ impl PackageFile {
         // Structure (bounds, monotone offsets, index ranges) on the hashed bytes.
         let graph = Self::open(path)?;
         graph.check_stored_potentials_exact()?;
+        graph.check_cell_directory_exact()?;
+        graph.check_portals_exact()?;
+        // The file `open` mapped is the one hashed if the path still names a
+        // file of the same length and modification time.
+        let unchanged = std::fs::metadata(path).is_ok_and(|now| {
+            now.len() == stamp.len() && now.modified().ok() == stamp.modified().ok()
+        });
+        let trust_token = trust_token(&graph.content_hash, &stamp).filter(|_| unchanged);
         Ok(RoutingPackageVerification {
             dataset_hash: graph.dataset_hash,
             content_hash: graph.content_hash,
             byte_len,
             sections,
+            trust_token,
         })
     }
 
@@ -2234,7 +2668,7 @@ impl PackageFile {
         }
     }
 
-    fn from_storage(storage: Storage) -> Result<Self, RoutingPackageError> {
+    fn from_storage(storage: Storage, validate: bool) -> Result<Self, RoutingPackageError> {
         let bytes = storage.bytes();
         if !(bytes.as_ptr() as usize).is_multiple_of(8) {
             return Err(RoutingPackageError::Invalid(
@@ -2280,6 +2714,8 @@ impl PackageFile {
                 })?,
                 reach_cap: word(5).unwrap_or_default(),
                 request_grid_spacing: None,
+                time_zone: None,
+                attribute_groups: crate::AttributeGroups::NONE,
             }
         };
         let profiles = if header.version >= 3 {
@@ -2306,10 +2742,7 @@ impl PackageFile {
                     "the package needs region flags {unknown_flags:#x}, which this build doesn't read"
                 )));
             }
-            let has_node_owner = header
-                .unknown_sections
-                .iter()
-                .any(|section| section.id == NODE_OWNER_SECTION_ID);
+            let has_node_owner = header.sections[Section::NodeOwner as usize] != (0, 0);
             if (region.flags & REGION_HAS_NODE_OWNER != 0) != has_node_owner {
                 return Err(RoutingPackageError::Invalid(
                     "region info and the node owner section disagree".into(),
@@ -2324,6 +2757,11 @@ impl PackageFile {
         } else {
             None
         };
+        if !params.attribute_groups.leg_groups().is_empty() && header.leg_attrs_revision < 2 {
+            return Err(RoutingPackageError::Invalid(
+                "the package lists attribute groups its attribute classes can't hold".into(),
+            ));
+        }
         let graph = Self {
             storage,
             counts: header.counts,
@@ -2334,6 +2772,7 @@ impl PackageFile {
             unknown_sections: header.unknown_sections,
             leg_attrs_revision: header.leg_attrs_revision,
             cch_metric_columns: header.cch_metric_columns,
+            portal_bound_columns: header.portal_bound_columns,
             metadata,
             params,
             profiles,
@@ -2341,10 +2780,25 @@ impl PackageFile {
             edge_id_lookup: OnceLock::new(),
             region,
             osm_node_lookup: OnceLock::new(),
+            validation: ValidationMode::Full,
         };
-        graph.validate()?;
-        graph.validate_request_sections()?;
+        if validate {
+            graph.validate()?;
+            graph.validate_request_sections()?;
+            if graph.params.time_zone.is_some() && graph.time_zone().is_none() {
+                return Err(RoutingPackageError::Invalid(
+                    "the package's time zone is not a POSIX TZ rule".into(),
+                ));
+            }
+        }
         Ok(graph)
+    }
+
+    /// A section's bytes, whatever its element size (for sections of
+    /// records decoded one by one).
+    fn section_raw(&self, section: Section) -> &[u8] {
+        let (offset, len) = self.sections[section as usize];
+        &self.storage.bytes()[offset..offset + len]
     }
 
     pub fn slice<T: Pod>(&self, section: Section) -> &[T] {
@@ -2510,11 +2964,7 @@ impl PackageFile {
         } else {
             MAX_COST_TUPLES
         };
-        let rows_ok = match self.cost_tuples() {
-            CostTuples::Narrow(rows) => all_of(rows, |row| usize::from(*row) < tuples),
-            CostTuples::Wide(rows) => all_of(rows, |row| (*row as usize) < tuples),
-        };
-        if tuples > max_tuples || (c.shared_info_count > 0 && tuples == 0) || !rows_ok {
+        if tuples > max_tuples || (c.shared_info_count > 0 && tuples == 0) {
             return invalid("costing tuples are invalid");
         }
         let wide_shared = self.slice::<u32>(Section::SharedInfoWayWideShared);
@@ -2528,11 +2978,6 @@ impl PackageFile {
         }
         if !self.metadata.sar.is_valid() {
             return invalid("sar minimum factors are invalid");
-        }
-        if !all_of(self.slice::<u8>(Section::SharedInfoLegalReason), |reason| {
-            crate::sar::LegalReason(*reason).is_valid()
-        }) {
-            return invalid("legal reasons are invalid");
         }
         let barrier_nodes = self.slice::<u32>(Section::BarrierNode);
         let barrier_classes = self.slice::<u8>(Section::BarrierClass);
@@ -2553,26 +2998,9 @@ impl PackageFile {
         {
             return invalid("barrier nodes are invalid");
         }
-        if self
-            .slice::<u16>(Section::NodeSourceIdHigh)
-            .iter()
-            .zip(self.slice::<u32>(Section::NodeSourceIdLow))
-            .any(|(high, low)| *high == NO_SOURCE_NODE_HIGH && *low != 0)
-        {
-            return invalid("node source ids are invalid");
-        }
-        if !all_of(self.slice::<u8>(Section::EdgeJunction), |byte| {
-            byte & !(junction::CONTROL_MASK | junction::MINOR_APPROACH) == 0
-                && byte & junction::CONTROL_MASK <= TrafficControl::MAX_CODE
-        }) {
-            return invalid("edge junction section is malformed");
-        }
-        // Headings are whole degrees below 360 (costing folds their
-        // differences into 0..=180 and would overflow past it), or none.
-        let heading_ok = |heading: &u16| *heading < 360 || *heading == NO_HEADING;
-        if !all_of(self.slice::<u16>(Section::EdgeHeadingStart), heading_ok)
-            || !all_of(self.slice::<u16>(Section::LoneHeadingEnd), heading_ok)
-        {
+        // Headings are whole degrees below 360, or none (see
+        // `check_ranges` for the out-edges').
+        if !all_of(self.slice::<u16>(Section::LoneHeadingEnd), heading_is_valid) {
             return invalid("edge headings out of range");
         }
         if c.node_count >= u32::MAX as usize || c.edge_count >= u32::MAX as usize {
@@ -2585,32 +3013,18 @@ impl PackageFile {
         {
             return invalid("profile column out of range");
         }
+        // The ends of the adjacency offsets (`check_ranges` checks that
+        // they ascend).
         let first_out = self.slice::<u32>(Section::NodeFirstOut);
         if first_out.first() != Some(&0)
             || first_out.last().map(|last| *last as usize) != Some(c.edge_count)
-            || !ascending(first_out)
         {
             return invalid("node adjacency offsets are not monotonic");
         }
         let n = c.node_count as u32;
         let e = c.edge_count as u32;
         let s = c.shared_info_count as u32;
-        if !all_of(self.slice::<u32>(Section::EdgeTarget), |v| *v < n)
-            || !all_of(self.slice::<u32>(Section::EdgeSharedInfo), |v| *v < s)
-        {
-            return invalid("edge reference out of range");
-        }
-        // The searches need non-negative arc costs: a negative or NaN one
-        // breaks the label order (a path's predecessors can then form a
-        // cycle). Infinity marks an edge a column can't use.
-        let non_negative = |section: Section| all_of(self.slice::<f32>(section), |v| *v >= 0.0);
-        let finite =
-            |section: Section| all_of(self.slice::<f32>(section), |v| v.is_finite() && *v >= 0.0);
-        if !non_negative(Section::EdgeCost)
-            || !non_negative(Section::EdgeDuration)
-            || !finite(Section::EdgeLength)
-            || !self.profiles.heuristic_costs().iter().all(|v| *v >= 0.0)
-        {
+        if !self.profiles.heuristic_costs().iter().all(|v| *v >= 0.0) {
             return invalid("edge costs, durations, lengths or bound factors are invalid");
         }
         // The lookup is built on first use: the ids must be distinct, and
@@ -2628,8 +3042,13 @@ impl PackageFile {
         if !distinct_below(self.slice::<u32>(Section::EdgeId), span_limit) {
             return invalid("edge ids are not distinct or span too many values");
         }
-        self.check_twins()?;
+        // Everything per node, edge and shared info, over the whole package.
+        let lone = self.check_ranges(0..c.node_count, 0..c.edge_count, 0..c.shared_info_count)?;
+        self.check_twins(lone)?;
         self.check_stored_potentials()?;
+        self.check_region_sections()?;
+        self.check_cell_directory()?;
+        self.check_segment_elevation()?;
         let pool_len = self.slice::<u32>(Section::SharedInfoRouteRefPool).len();
         let starts = self.slice::<u32>(Section::SharedInfoRouteRefStart);
         if starts.first().is_some_and(|first| *first != 0)
@@ -2671,11 +3090,6 @@ impl PackageFile {
                 .is_some_and(|last| *last as usize != prefix_pool.len())
         {
             return invalid("complex restrictions are invalid");
-        }
-        if !all_of(self.slice::<u8>(Section::EdgeRoadRank), |rank| {
-            road_type_from_rank(*rank).is_some()
-        }) {
-            return invalid("edge road rank out of range");
         }
         let conditional = self.slice::<u32>(Section::ConditionalEdges);
         if conditional.windows(2).any(|pair| pair[0] >= pair[1])
@@ -2773,6 +3187,29 @@ impl PackageFile {
         }
     }
 
+    /// [`Section::SegmentElevation`]: three words per shared info, present
+    /// exactly when the parameters list the `elevation` group, and with no
+    /// unknown grade code (every 4-bit code is one).
+    fn check_segment_elevation(&self) -> Result<(), RoutingPackageError> {
+        let words = self.slice::<u16>(Section::SegmentElevation);
+        let present = self.has_section(Section::SegmentElevation);
+        let listed = self
+            .params
+            .attribute_groups
+            .contains(crate::AttributeGroups::ELEVATION);
+        if present != listed {
+            return Err(RoutingPackageError::Invalid(
+                "the segment elevation section and the elevation attribute group disagree".into(),
+            ));
+        }
+        if present && Some(words.len()) != self.counts.shared_info_count.checked_mul(3) {
+            return Err(RoutingPackageError::Invalid(
+                "the segment elevation section does not hold three words per shared info".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The stored CCH sections (`docs/design/stored-potentials.md`): the
     /// topology needs nodes numbered by rank, and must be one (see
     /// [`crate::cch::check_stored_arcs`]) whose arcs cover every edge; a
@@ -2801,9 +3238,15 @@ impl PackageFile {
                 lone_in_edge: view.lone_in_edge,
                 lone_in_present: view.lone_in_present,
             };
+            // The global part of `check_stored_arcs`, then its per-node
+            // part by range.
             if !self.layout.nodes_by_rank
                 || first_up.len() != self.counts.node_count + 1
-                || !crate::cch::check_stored_arcs(first_up, up_head)
+                || first_up[0] != 0
+                || first_up[self.counts.node_count] != up_head.len() as u64
+                || up_head.len() >= crate::cch::UP_BIT as usize
+                || self.counts.node_count >= crate::cch::NO_NODE as usize
+                || !self.check_arc_topology()
                 || !crate::cch::arcs_cover_edges(&graph, first_up, up_head)
             {
                 return invalid("topology");
@@ -2824,11 +3267,155 @@ impl PackageFile {
             || columns == 0
             || columns & !stored_columns != 0
             || expected != Some(metric.len())
-            || !all_of(metric, |weight| *weight >= 0.0)
+            || !self.check_arc_metric()
         {
             return invalid("metric");
         }
         Ok(())
+    }
+
+    /// [`Self::check_arc_range`]'s topology part over every node, by blocks
+    /// in parallel.
+    fn check_arc_topology(&self) -> bool {
+        use rayon::prelude::*;
+        let first_up = self.slice::<u64>(Section::CchFirstUp);
+        let up_head = self.slice::<u32>(Section::CchUpHead);
+        let n = self.counts.node_count;
+        ascending(first_up)
+            && (0..n.div_ceil(CHECK_NODES)).into_par_iter().all(|chunk| {
+                let start = chunk * CHECK_NODES;
+                crate::cch::check_arcs_range(first_up, up_head, start..(start + CHECK_NODES).min(n))
+            })
+    }
+
+    /// No stored weight is negative or NaN (whole-package form of
+    /// [`Self::check_arc_range`]'s metric part).
+    fn check_arc_metric(&self) -> bool {
+        all_of(self.slice::<f32>(Section::CchMetric), |weight| {
+            *weight >= 0.0
+        })
+    }
+
+    /// The cell directory's structure, when the package has one (see
+    /// [`Self::cell_directory`]).
+    fn check_cell_directory(&self) -> Result<(), RoutingPackageError> {
+        if !self.has_section(Section::CellDirectory) {
+            return Ok(());
+        }
+        if !self.layout.nodes_by_rank || self.cell_directory().is_none() {
+            return Err(RoutingPackageError::Invalid(
+                "the cell directory is invalid".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The cell directory ([`Section::CellDirectory`]), when the package
+    /// has a valid one: its entries tile the package level by level and fit
+    /// the cell tree and the adjacency
+    /// ([`crate::cell_directory::check_entries`]). `open` refuses a package
+    /// whose directory doesn't.
+    pub fn cell_directory(&self) -> Option<crate::cell_directory::CellDirectory> {
+        use crate::cell_directory::{CELL_ENTRY_BYTES, CellEntry};
+        if !self.has_section(Section::CellDirectory) {
+            return None;
+        }
+        let (offset, len) = self.sections[Section::CellDirectory as usize];
+        let entries = self.storage.bytes()[offset..offset + len]
+            .as_chunks::<CELL_ENTRY_BYTES>()
+            .0
+            .iter()
+            .map(CellEntry::from_bytes)
+            .collect::<Option<Vec<_>>>()?;
+        crate::cell_directory::check_entries(
+            entries,
+            self.cell_totals(),
+            &self.cell_tree(),
+            self.slice::<u32>(Section::NodeFirstOut),
+        )
+    }
+
+    /// Where a cell directory's levels end: the package's totals.
+    fn cell_totals(&self) -> crate::cell_directory::CellTotals {
+        crate::cell_directory::CellTotals {
+            node_count: self.counts.node_count as u64,
+            edge_count: self.counts.edge_count as u64,
+            shared_count: self.counts.shared_info_count as u64,
+            shape_len: self.sections[Section::ShapeBytes as usize].1 as u64,
+        }
+    }
+
+    /// Whether the cell directory is the one the package's sections give,
+    /// bit for bit ([`crate::cell_directory::build`] at the directory's own
+    /// levels' node bounds is not recoverable from the entries, so it is
+    /// rebuilt at [`crate::cell_directory::CELL_LEVEL_NODES`], the bounds a
+    /// compile writes). Derived data, outside the identity hash.
+    fn check_cell_directory_exact(&self) -> Result<(), RoutingPackageError> {
+        use crate::cell_directory::CELL_LEVEL_NODES;
+        if !self.has_section(Section::CellDirectory) {
+            return Ok(());
+        }
+        let invalid = || {
+            RoutingPackageError::Invalid(
+                "the cell directory is not the one the package's sections give".into(),
+            )
+        };
+        let built = self
+            .build_cell_directory(&CELL_LEVEL_NODES)?
+            .ok_or_else(invalid)?;
+        let (offset, len) = self.sections[Section::CellDirectory as usize];
+        if built.to_bytes() != self.storage.bytes()[offset..offset + len] {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// The cell directory of the package's sections at `levels` (node
+    /// bounds per level), as a compile writes it
+    /// ([`crate::cell_directory::build`]); `None` without the rank layout,
+    /// or when shared infos don't follow their first edge. `verify` compares
+    /// the stored one with this at [`crate::cell_directory::CELL_LEVEL_NODES`].
+    pub fn build_cell_directory(
+        &self,
+        levels: &[u32],
+    ) -> Result<Option<crate::cell_directory::CellDirectory>, RoutingPackageError> {
+        use crate::cell_directory::DirectoryInputs;
+        if !self.layout.nodes_by_rank || levels.is_empty() {
+            return Ok(None);
+        }
+        let invalid = || RoutingPackageError::Invalid("a shape start is out of bounds".to_string());
+        let tree = self.cell_tree();
+        let inputs = DirectoryInputs {
+            tree: &tree,
+            totals: self.cell_totals(),
+            first_out: self.slice::<u32>(Section::NodeFirstOut),
+            edge_shared_info: self.slice::<u32>(Section::EdgeSharedInfo),
+            first_up: self.slice::<u64>(Section::CchFirstUp),
+        };
+        let shape_start = self.slice::<u64>(Section::ShapeStart64);
+        let shape_bytes = self.slice::<u8>(Section::ShapeBytes);
+        let shape_of = |shared: u64| -> Result<u64, RoutingPackageError> {
+            let block = shared as usize / SHAPE_START_STRIDE;
+            let start = *shape_start.get(block).ok_or_else(invalid)?;
+            let mut at = start as usize;
+            for _ in 0..shared as usize % SHAPE_START_STRIDE {
+                at = skip_shape(shape_bytes, at).ok_or_else(invalid)?;
+            }
+            Ok(at as u64)
+        };
+        let bytes = self.storage.bytes();
+        crate::cell_directory::build(
+            &inputs,
+            levels,
+            shape_of,
+            |section| self.sections[section as usize].1,
+            |section, range| {
+                let (offset, _) = self.sections[section as usize];
+                Ok(Cow::Borrowed(
+                    &bytes[offset + range.start..offset + range.end],
+                ))
+            },
+        )
     }
 
     /// Whether the stored CCH sections are the ones the package's graph
@@ -2879,23 +3466,279 @@ impl PackageFile {
         Ok(())
     }
 
-    /// Twins pair edges
-    /// of one shared info between the same two nodes in opposite directions
-    /// (an involution without fixed points), and `LoneInEdge` lists exactly
-    /// the edges without a twin, by (target, edge), with their targets'
-    /// bits in `LoneInPresent`. Then the twins of a node's out-edges and its
-    /// lone in-edges are exactly the edges into it.
-    fn check_twins(&self) -> Result<(), RoutingPackageError> {
+    /// The region sections (`docs/design/format-3.md`, section 6): the stub
+    /// bits cover the nodes and no more; portal edges, their references and
+    /// the neighbours come together and need the stubs; portal edges are
+    /// sorted and distinct, name a neighbour, and each joins an owned node
+    /// and a stub in the direction its flag says; each neighbour counts its
+    /// portals. That every edge between an owned node and a stub is listed,
+    /// and that each reference names its edge, is [`Self::verify`]'s check.
+    fn check_region_sections(&self) -> Result<(), RoutingPackageError> {
+        let invalid = |what: &str| {
+            Err(RoutingPackageError::Invalid(format!(
+                "the region's {what} are invalid"
+            )))
+        };
+        let node_count = self.counts.node_count;
+        let owner = self.slice::<u64>(Section::NodeOwner);
+        if self.has_section(Section::NodeOwner) {
+            let tail_bits = node_count % 64;
+            if owner.len() != node_count.div_ceil(64)
+                || (tail_bits != 0 && owner[owner.len() - 1] >> tail_bits != 0)
+            {
+                return invalid("stub nodes");
+            }
+        }
+        let portals = self.has_section(Section::PortalEdge);
+        if portals != self.has_section(Section::PortalRef)
+            || portals != self.has_section(Section::RegionNeighbours)
+        {
+            return invalid("portal sections");
+        }
+        if !portals {
+            return if self.has_section(Section::PortalBound) {
+                invalid("portal bounds")
+            } else {
+                Ok(())
+            };
+        }
+        if !self.has_section(Section::NodeOwner) {
+            return invalid("portal sections");
+        }
+        let neighbours = self.region_neighbours().ok_or_else(|| {
+            RoutingPackageError::Invalid("the region's neighbours are invalid".into())
+        })?;
+        if neighbours.is_empty() || neighbours.len() > usize::from(u16::MAX) + 1 {
+            return invalid("neighbours");
+        }
+        let view = self.view();
+        let count = view.portal_edge_count();
+        if view.portal_ref.len() / PORTAL_REF_BYTES != count {
+            return invalid("portal references");
+        }
+        let mut per_neighbour = vec![0u64; neighbours.len()];
+        let mut previous = None;
+        for index in 0..count {
+            let portal = view.portal_edge(index);
+            let edge = portal.edge as usize;
+            if previous.is_some_and(|previous| previous >= portal.edge)
+                || edge >= self.counts.edge_count
+                || usize::from(portal.neighbour) >= neighbours.len()
+                || portal.flags & !PORTAL_ENTERING != 0
+            {
+                return invalid("portal edges");
+            }
+            previous = Some(portal.edge);
+            let source_stub = view.is_stub(view.edge_source(edge));
+            let target_stub = view.is_stub(view.edge_target[edge]);
+            if source_stub == target_stub || portal.entering() != source_stub {
+                return invalid("portal edges");
+            }
+            per_neighbour[usize::from(portal.neighbour)] += 1;
+        }
+        for (neighbour, portals) in neighbours.iter().zip(&per_neighbour) {
+            if u64::from(neighbour.portal_count) != *portals
+                || neighbour.unmatched_count > neighbour.portal_count
+            {
+                return invalid("neighbours");
+            }
+        }
+        if self.has_section(Section::PortalBound) {
+            let columns = self.portal_bound_columns;
+            let entering = (0..count)
+                .filter(|i| view.portal_edge(*i).entering())
+                .count();
+            let size = entering * (count - entering);
+            let stored_columns = u32::try_from(self.counts.column_count)
+                .ok()
+                .filter(|count| *count < 32)
+                .map_or(u32::MAX, |count| (1u32 << count) - 1);
+            if columns & !stored_columns != 0
+                || view.portal_bound.len() != size * columns.count_ones() as usize
+                || view
+                    .portal_bound
+                    .iter()
+                    .any(|bound| bound.is_nan() || *bound < 0.0)
+            {
+                return invalid("portal bounds");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the portal edges are every edge between an owned node and a
+    /// stub, and each reference names its edge: its shared info's way and
+    /// the OSM nodes of its ends (an end without one by its position).
+    fn check_portals_exact(&self) -> Result<(), RoutingPackageError> {
+        if !self.has_section(Section::NodeOwner) {
+            return Ok(());
+        }
+        let view = self.view();
+        let mut listed = 0usize;
+        let mut next = 0usize;
+        let count = view.portal_edge_count();
+        for edge in 0..self.counts.edge_count {
+            let crossing =
+                view.is_stub(view.edge_source(edge)) != view.is_stub(view.edge_target[edge]);
+            if !crossing {
+                continue;
+            }
+            if next >= count || view.portal_edge(next).edge as usize != edge {
+                return Err(RoutingPackageError::Invalid(format!(
+                    "edge {edge} joins an owned node and a stub but is not a portal edge"
+                )));
+            }
+            if view.portal_ref(next) != view.portal_ref_of_edge(edge) {
+                return Err(RoutingPackageError::Invalid(format!(
+                    "portal edge {edge}'s reference does not name it"
+                )));
+            }
+            next += 1;
+            listed += 1;
+        }
+        if listed != count {
+            return Err(RoutingPackageError::Invalid(
+                "a portal edge does not join an owned node and a stub".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The region's neighbours ([`Section::RegionNeighbours`]), empty without
+    /// the section; `None` when an entry's reserved bytes are not zero.
+    pub fn region_neighbours(&self) -> Option<Vec<RegionNeighbour>> {
+        self.section_raw(Section::RegionNeighbours)
+            .as_chunks::<REGION_NEIGHBOUR_BYTES>()
+            .0
+            .iter()
+            .map(RegionNeighbour::from_bytes)
+            .collect()
+    }
+
+    /// The checks of `open` that read one node's, edge's or shared info's
+    /// own entries (and, for twins, its twin's): over `nodes`, their
+    /// out-edges `edges` and the shared infos `shared` (`docs/design/
+    /// paged-package.md`, PG-2). `open` runs them over the whole package;
+    /// a cell's are its entry's ranges ([`Self::check_cell`]). They need
+    /// the global checks done (section lengths, the adjacency's ends), and
+    /// `edges` to be `nodes`' out-edges. Returns how many of `nodes`'
+    /// out-edges have no twin.
+    ///
+    /// Nodes: the adjacency offsets ascend and stay within the edges; a
+    /// node without an OSM id has no low bits. Edges: targets and shared
+    /// infos in range, junction codes, headings, road ranks, costs and
+    /// durations not negative or NaN, lengths finite; a twin is an edge of
+    /// the same shared info back to the node, whose twin is the edge.
+    /// Shared infos: legal reasons and costing tuples.
+    pub fn check_ranges(
+        &self,
+        nodes: Range<usize>,
+        edges: Range<usize>,
+        shared: Range<usize>,
+    ) -> Result<usize, RoutingPackageError> {
         use rayon::prelude::*;
+        let invalid = |message: &str| Err(RoutingPackageError::Invalid(message.to_string()));
         let c = self.counts;
-        let invalid = || RoutingPackageError::Invalid("edge twins are invalid".into());
+        if nodes.start > nodes.end
+            || nodes.end > c.node_count
+            || edges.start > edges.end
+            || edges.end > c.edge_count
+            || shared.start > shared.end
+            || shared.end > c.shared_info_count
+        {
+            return invalid("a checked range is out of bounds");
+        }
+        let first_out = &self.slice::<u32>(Section::NodeFirstOut)[nodes.start..=nodes.end];
+        if !ascending(first_out)
+            || first_out
+                .last()
+                .is_some_and(|last| *last as usize > c.edge_count)
+        {
+            return invalid("node adjacency offsets are not monotonic");
+        }
+        let high = self.slice::<u16>(Section::NodeSourceIdHigh);
+        let low = self.slice::<u32>(Section::NodeSourceIdLow);
+        if !high.is_empty()
+            && high[nodes.clone()]
+                .iter()
+                .zip(&low[nodes.clone()])
+                .any(|(high, low)| *high == NO_SOURCE_NODE_HIGH && *low != 0)
+        {
+            return invalid("node source ids are invalid");
+        }
+        let (n, s) = (c.node_count as u32, c.shared_info_count as u32);
+        if !all_of(
+            &self.slice::<u32>(Section::EdgeTarget)[edges.clone()],
+            |v| *v < n,
+        ) || !all_of(
+            &self.slice::<u32>(Section::EdgeSharedInfo)[edges.clone()],
+            |v| *v < s,
+        ) {
+            return invalid("edge reference out of range");
+        }
+        if !all_of(
+            &self.slice::<u8>(Section::EdgeJunction)[edges.clone()],
+            |byte| {
+                byte & !(junction::CONTROL_MASK | junction::MINOR_APPROACH) == 0
+                    && byte & junction::CONTROL_MASK <= TrafficControl::MAX_CODE
+            },
+        ) {
+            return invalid("edge junction section is malformed");
+        }
+        if !all_of(
+            &self.slice::<u16>(Section::EdgeHeadingStart)[edges.clone()],
+            heading_is_valid,
+        ) {
+            return invalid("edge headings out of range");
+        }
+        if !all_of(
+            &self.slice::<u8>(Section::EdgeRoadRank)[edges.clone()],
+            |rank| road_type_from_rank(*rank).is_some(),
+        ) {
+            return invalid("edge road rank out of range");
+        }
+        // The searches need non-negative arc costs: a negative or NaN one
+        // breaks the label order (a path's predecessors can then form a
+        // cycle). Infinity marks an edge a column can't use.
+        let columns_ok = |section: Section| {
+            let values = self.slice::<f32>(section);
+            (0..c.column_count).all(|column| {
+                let base = column * c.edge_count;
+                all_of(&values[base + edges.start..base + edges.end], |v| *v >= 0.0)
+            })
+        };
+        if !columns_ok(Section::EdgeCost)
+            || !columns_ok(Section::EdgeDuration)
+            || !all_of(
+                &self.slice::<f32>(Section::EdgeLength)[edges.clone()],
+                |v| v.is_finite() && *v >= 0.0,
+            )
+        {
+            return invalid("edge costs, durations, lengths or bound factors are invalid");
+        }
+        if !all_of(
+            &self.slice::<u8>(Section::SharedInfoLegalReason)[shared.clone()],
+            |reason| crate::sar::LegalReason(*reason).is_valid(),
+        ) {
+            return invalid("legal reasons are invalid");
+        }
+        let tuples = self.slice::<u8>(Section::SharedInfoCostFlags).len();
+        let rows_ok = match self.cost_tuples() {
+            CostTuples::Narrow(rows) => {
+                all_of(&rows[shared.clone()], |row| usize::from(*row) < tuples)
+            }
+            CostTuples::Wide(rows) => all_of(&rows[shared.clone()], |row| (*row as usize) < tuples),
+        };
+        if !rows_ok {
+            return invalid("costing tuples are invalid");
+        }
+        // Twins, by blocks of nodes in parallel: the edges without a twin,
+        // or `None` at a bad twin.
         let first_out = self.slice::<u32>(Section::NodeFirstOut);
         let targets = self.slice::<u32>(Section::EdgeTarget);
-        let shared = self.slice::<u32>(Section::EdgeSharedInfo);
+        let edge_shared = self.slice::<u32>(Section::EdgeSharedInfo);
         let twins = self.slice::<u32>(Section::EdgeTwin);
-        // By blocks of nodes in parallel: the edges without a twin, or
-        // `None` at a bad twin.
-        let lone = (0..c.node_count)
+        nodes
             .into_par_iter()
             .with_min_len(CHECK_NODES)
             .try_fold(
@@ -2912,7 +3755,7 @@ impl PackageFile {
                             || twin == edge
                             || twins[at] != edge
                             || targets[at] as usize != node
-                            || shared[at] != shared[edge as usize]
+                            || edge_shared[at] != edge_shared[edge as usize]
                         {
                             return None;
                         }
@@ -2921,7 +3764,86 @@ impl PackageFile {
                 },
             )
             .try_reduce(|| 0, |a, b| Some(a + b))
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| RoutingPackageError::Invalid("edge twins are invalid".into()))
+    }
+
+    /// The stored CCH topology's and metric's checks over `nodes`: the
+    /// first up-arcs ascend over them, each node's heads are above it and
+    /// below the node count, strictly ascending, and its parent's (but the
+    /// parent), and the stored weights of their arcs are not negative or
+    /// NaN. True without a stored topology. A head's parent may be in
+    /// another range: its list is read, so the check of a cell assumes its
+    /// ancestors' lists are checked (they are the separators above it).
+    fn check_arc_range(&self, nodes: Range<usize>) -> bool {
+        let first_up = self.slice::<u64>(Section::CchFirstUp);
+        let up_head = self.slice::<u32>(Section::CchUpHead);
+        if first_up.is_empty() {
+            return true;
+        }
+        let Some(bounds) = first_up.get(nodes.start..=nodes.end) else {
+            return false;
+        };
+        if !ascending(bounds)
+            || bounds
+                .last()
+                .is_some_and(|last| *last > up_head.len() as u64)
+            || !crate::cch::check_arcs_range(first_up, up_head, nodes.clone())
+        {
+            return false;
+        }
+        let arcs = bounds[0] as usize..bounds[bounds.len() - 1] as usize;
+        let metric = self.slice::<f32>(Section::CchMetric);
+        let arc_count = up_head.len();
+        if arc_count == 0 {
+            return true;
+        }
+        (0..metric.len() / arc_count).all(|block| {
+            let base = block * arc_count;
+            all_of(&metric[base + arcs.start..base + arcs.end], |weight| {
+                *weight >= 0.0
+            })
+        })
+    }
+
+    /// [`Self::check_ranges`] and the stored arcs' checks over entry
+    /// `index` of `level` of the package's cell directory: what `open`
+    /// checks of the cell's own bytes. A package `open` accepted passes
+    /// every entry (with the cell's ancestors checked first, the top runs
+    /// of higher ranks, for the stored arcs).
+    pub fn check_cell(
+        &self,
+        directory: &crate::cell_directory::CellDirectory,
+        level: usize,
+        index: usize,
+    ) -> Result<(), RoutingPackageError> {
+        let ranges = directory.ranges(level, index);
+        let range = |r: Range<u64>| r.start as usize..r.end as usize;
+        self.check_ranges(
+            range(ranges.nodes.clone()),
+            range(ranges.edges),
+            range(ranges.shared),
+        )?;
+        if !self.check_arc_range(range(ranges.nodes)) {
+            return Err(RoutingPackageError::Invalid(
+                "the stored CCH topology is invalid".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Twins pair edges
+    /// of one shared info between the same two nodes in opposite directions
+    /// (an involution without fixed points), and `LoneInEdge` lists exactly
+    /// the edges without a twin, by (target, edge), with their targets'
+    /// bits in `LoneInPresent`. Then the twins of a node's out-edges and its
+    /// lone in-edges are exactly the edges into it.
+    /// `lone` is the count of edges without a twin, from the per-node part
+    /// of the check ([`Self::check_ranges`]).
+    fn check_twins(&self, lone: usize) -> Result<(), RoutingPackageError> {
+        let c = self.counts;
+        let invalid = || RoutingPackageError::Invalid("edge twins are invalid".into());
+        let targets = self.slice::<u32>(Section::EdgeTarget);
+        let twins = self.slice::<u32>(Section::EdgeTwin);
         let rank = self.slice::<u32>(Section::CchRank);
         // n distinct ranks below n: a permutation.
         if !rank.is_empty() && (rank.len() != c.node_count || !distinct_below(rank, c.node_count)) {
@@ -3047,6 +3969,18 @@ impl PackageFile {
     /// The scalars queries read beyond the sections.
     pub fn params(&self) -> &PackageParams {
         &self.params
+    }
+
+    /// The package's time zone ([`param_key::TIME_ZONE`]), the local time of
+    /// its conditional restrictions; `None`: UTC. Its rule was checked when
+    /// the package opened.
+    pub fn time_zone(&self) -> Option<crate::time_zone::PosixTimeZone> {
+        crate::time_zone::PosixTimeZone::parse(self.time_zone_rule()?)
+    }
+
+    /// The POSIX TZ rule of [`Self::time_zone`], as stored.
+    pub fn time_zone_rule(&self) -> Option<&str> {
+        self.view().string(self.params.time_zone?)
     }
 
     /// The format-3 sections this build doesn't know, which it skipped.
@@ -3220,6 +4154,7 @@ impl PackageFile {
             si_speeds: self.slice(Section::SharedInfoSpeeds),
             si_cost_tuple: self.cost_tuples(),
             si_legal_reason: self.slice(Section::SharedInfoLegalReason),
+            si_elevation: self.slice(Section::SegmentElevation),
             barrier_node: self.slice(Section::BarrierNode),
             barrier_class: self.slice(Section::BarrierClass),
             barrier_access: self.barrier_accesses(),
@@ -3241,6 +4176,11 @@ impl PackageFile {
             cch_up_head: self.slice(Section::CchUpHead),
             cch_metric: self.slice(Section::CchMetric),
             cch_metric_columns: self.cch_metric_columns,
+            node_owner: self.slice(Section::NodeOwner),
+            portal_edge: self.section_raw(Section::PortalEdge),
+            portal_ref: self.section_raw(Section::PortalRef),
+            portal_bound: self.slice(Section::PortalBound),
+            portal_bound_columns: self.portal_bound_columns,
             node_count: self.counts.node_count,
             edge_count: self.counts.edge_count,
         }
@@ -3280,6 +4220,8 @@ pub struct ParsedHeader {
     leg_attrs_revision: u32,
     /// The [`Section::CchMetric`] entry's `param`, or 0 without one.
     cch_metric_columns: u32,
+    /// The [`Section::PortalBound`] entry's `param`, or 0 without one.
+    portal_bound_columns: u32,
     root_checksum_hex: String,
     identity_hash_hex: String,
 }
@@ -3459,6 +4401,7 @@ fn parse_header_v2(
         unknown_sections: Vec::new(),
         leg_attrs_revision: 0,
         cch_metric_columns: 0,
+        portal_bound_columns: 0,
         identity_hash_hex: root_checksum_hex.clone(),
         root_checksum_hex,
     })
@@ -3520,6 +4463,7 @@ fn parse_header_v3(
     let mut unknown_sections = Vec::new();
     let mut leg_attrs_revision = 0;
     let mut cch_metric_columns = 0;
+    let mut portal_bound_columns = 0;
     let mut identity = blake3::Hasher::new();
     identity.update(IDENTITY_HASH_TAG);
     let mut identity_header = header[..HEADER_FIXED_BYTES].to_vec();
@@ -3572,7 +4516,7 @@ fn parse_header_v3(
                 }
                 let param_ok = match known {
                     Section::AttrClassBytes => param >= 1,
-                    Section::CchMetric => param != 0,
+                    Section::CchMetric | Section::PortalBound => param != 0,
                     _ => param == 0,
                 };
                 if elem as usize != known.element_bytes()
@@ -3595,6 +4539,9 @@ fn parse_header_v3(
                 }
                 if known == Section::CchMetric {
                     cch_metric_columns = param;
+                }
+                if known == Section::PortalBound {
+                    portal_bound_columns = param;
                 }
                 sections[known as usize] = (offset, len);
                 present[known as usize] = true;
@@ -3685,6 +4632,7 @@ fn parse_header_v3(
         unknown_sections,
         leg_attrs_revision,
         cch_metric_columns,
+        portal_bound_columns,
         root_checksum_hex: root.to_hex().to_string(),
         identity_hash_hex: identity.finalize().to_hex().to_string(),
     })
@@ -3803,6 +4751,23 @@ pub struct Sections<'g> {
     /// Read through [`Self::stored_cch_metric`].
     pub cch_metric: &'g [f32],
     pub cch_metric_columns: u32,
+    /// The stub nodes' bits ([`Section::NodeOwner`]), checked at open; empty
+    /// when the package owns every node. Read through [`Self::is_stub`].
+    pub node_owner: &'g [u64],
+    /// The portal edges and their references ([`Section::PortalEdge`],
+    /// [`Section::PortalRef`]), checked at open. Read through
+    /// [`Self::portal_edge`] and [`Self::portal_ref`].
+    pub portal_edge: &'g [u8],
+    pub portal_ref: &'g [u8],
+    /// The portal bounds ([`Section::PortalBound`]): per column of
+    /// `portal_bound_columns` (a bitmask), in column order, entering ×
+    /// leaving bounds, checked at open. Read through [`Self::portal_bounds`].
+    pub portal_bound: &'g [f32],
+    pub portal_bound_columns: u32,
+    /// [`Section::SegmentElevation`]: three words per shared info, empty
+    /// without the `elevation` group. Read through
+    /// [`Self::segment_elevation`].
+    pub si_elevation: &'g [u16],
     pub node_count: usize,
     pub edge_count: usize,
 }
@@ -4121,6 +5086,12 @@ const CHECK_NODES: usize = 1 << 13;
 
 /// Whether `ok` holds for every value; checked in parallel by chunks, as
 /// any section the size of the graph faults its pages in.
+/// Headings are whole degrees below 360 (costing folds their differences
+/// into 0..=180 and would overflow past it), or none.
+fn heading_is_valid(heading: &u16) -> bool {
+    *heading < 360 || *heading == NO_HEADING
+}
+
 pub(crate) fn all_of<T: Sync>(values: &[T], ok: impl Fn(&T) -> bool + Sync) -> bool {
     use rayon::prelude::*;
     values
@@ -4360,6 +5331,140 @@ impl<'g> Sections<'g> {
             .filter(|edge| *edge != u32::MAX)
     }
 
+    /// Whether `node` is a stub, owned by a neighbouring region
+    /// ([`Section::NodeOwner`]); false in a package that owns every node.
+    #[inline]
+    pub fn is_stub(&self, node: u32) -> bool {
+        self.node_owner
+            .get(node as usize / 64)
+            .is_some_and(|bits| bits >> (node % 64) & 1 != 0)
+    }
+
+    /// The number of portal edges ([`Section::PortalEdge`]).
+    pub fn portal_edge_count(&self) -> usize {
+        self.portal_edge.len() / PORTAL_EDGE_BYTES
+    }
+
+    /// The indices of the entering portal edges and of the leaving ones, in
+    /// [`Section::PortalEdge`] order: the rows and columns of
+    /// [`Self::portal_bounds`].
+    pub fn portal_sides(&self) -> (Vec<u32>, Vec<u32>) {
+        (0..self.portal_edge_count() as u32)
+            .partition(|index| self.portal_edge(*index as usize).entering())
+    }
+
+    /// Cost column `column`'s portal bounds, entering × leaving row-major
+    /// (see [`Section::PortalBound`]); `None` when the package stores none
+    /// for the column.
+    pub fn portal_bounds(&self, column: usize) -> Option<&'g [f32]> {
+        let bit = 1u32.checked_shl(column as u32)?;
+        if self.portal_bound_columns & bit == 0 {
+            return None;
+        }
+        let count = self.portal_bound_columns.count_ones() as usize;
+        let size = self.portal_bound.len() / count.max(1);
+        let index = (self.portal_bound_columns & (bit - 1)).count_ones() as usize;
+        self.portal_bound.get(size * index..size * (index + 1))
+    }
+
+    /// Portal edge `index` (below [`Self::portal_edge_count`]).
+    pub fn portal_edge(&self, index: usize) -> PortalEdge {
+        let at = index * PORTAL_EDGE_BYTES;
+        PortalEdge::from_bytes(
+            self.portal_edge[at..at + PORTAL_EDGE_BYTES]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// The reference of portal edge `index`.
+    pub fn portal_ref(&self, index: usize) -> PortalRef {
+        let at = index * PORTAL_REF_BYTES;
+        PortalRef::from_bytes(
+            self.portal_ref[at..at + PORTAL_REF_BYTES]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// How a neighbour names `edge`: its shared info's way and the OSM nodes
+    /// of its ends (an end without one by its position,
+    /// [`portal_ref_position_node`]).
+    pub fn portal_ref_of_edge(&self, edge: usize) -> PortalRef {
+        let node = |node: u32| {
+            self.osm_node_id(node).unwrap_or_else(|| {
+                let (lat, lng) = self.node_e7(node);
+                portal_ref_position_node(lat, lng)
+            })
+        };
+        PortalRef {
+            way_id: self.si_way.get(self.edge_shared_info[edge] as usize),
+            from_node: node(self.edge_source(edge)),
+            to_node: node(self.edge_target[edge]),
+        }
+    }
+
+    /// Whether `node` is the end `name` names in a [`PortalRef`]: its OSM
+    /// node, its position for a node without one, any node without one for
+    /// [`PORTAL_REF_NO_NODE`].
+    fn is_portal_end(&self, node: u32, name: i64) -> bool {
+        match (self.osm_node_id(node), name) {
+            (Some(osm), name) => osm == name,
+            (None, PORTAL_REF_NO_NODE) => true,
+            (None, name) => portal_ref_node_position(name) == Some(self.node_e7(node)),
+        }
+    }
+
+    /// The edges `reference` names: out of the nodes of its from-node, to
+    /// the nodes of its to-node, on its way. Usually one; none when the
+    /// package doesn't hold the edge. When neither end is an OSM node, every
+    /// node is scanned, so this is meant for the few such references.
+    pub fn edges_of_portal_ref(&self, reference: PortalRef) -> Vec<u32> {
+        let on_way =
+            |edge: usize| self.si_way.get(self.edge_shared_info[edge] as usize) == reference.way_id;
+        let mut edges = Vec::new();
+        if reference.from_node > 0 {
+            for source in self.nodes_with_osm_id(reference.from_node) {
+                let source = *source as usize;
+                for edge in self.first_out[source]..self.first_out[source + 1] {
+                    let edge = edge as usize;
+                    if self.is_portal_end(self.edge_target[edge], reference.to_node) && on_way(edge)
+                    {
+                        edges.push(edge as u32);
+                    }
+                }
+            }
+        } else if reference.to_node > 0 {
+            for target in self.nodes_with_osm_id(reference.to_node) {
+                for (edge, source) in self.in_edges(*target as usize) {
+                    if self.is_portal_end(source, reference.from_node) && on_way(edge as usize) {
+                        edges.push(edge);
+                    }
+                }
+            }
+            edges.sort_unstable();
+        } else if reference.from_node != PORTAL_REF_NO_NODE
+            || reference.to_node != PORTAL_REF_NO_NODE
+        {
+            for source in 0..self.node_count as u32 {
+                if self.osm_node_id(source).is_some()
+                    || !self.is_portal_end(source, reference.from_node)
+                {
+                    continue;
+                }
+                let source = source as usize;
+                for edge in self.first_out[source]..self.first_out[source + 1] {
+                    let edge = edge as usize;
+                    if self.is_portal_end(self.edge_target[edge], reference.to_node) && on_way(edge)
+                    {
+                        edges.push(edge as u32);
+                    }
+                }
+            }
+        }
+        edges
+    }
+
     /// The stored metric of cost column `column`, its up and down weights by
     /// arc of the stored topology; `None` when the package stores none for
     /// the column.
@@ -4448,6 +5553,29 @@ impl<'g> Sections<'g> {
                 lookup[*slot as usize] = edge as u32;
             }
             lookup
+        })
+    }
+
+    /// Shared info `shared`'s elevation along its shape, `None` when the
+    /// package stores no elevation. A shared info outside the terrain reads
+    /// as [`crate::elevation::SegmentElevation::UNKNOWN`].
+    #[inline]
+    pub fn segment_elevation(&self, shared: usize) -> Option<crate::elevation::SegmentElevation> {
+        let words = self.si_elevation.get(shared * 3..shared * 3 + 3)?;
+        Some(crate::elevation::SegmentElevation::from_words([
+            words[0], words[1], words[2],
+        ]))
+    }
+
+    /// Edge `edge`'s elevation in its travel direction (the shared info's,
+    /// reversed for an edge that runs against the shape).
+    #[inline]
+    pub fn edge_elevation(&self, edge: usize) -> Option<crate::elevation::SegmentElevation> {
+        let record = self.segment_elevation(*self.edge_shared_info.get(edge)? as usize)?;
+        Some(if self.edge_flags[edge] & EDGE_FLAG_SHAPE_REVERSED != 0 {
+            record.reversed()
+        } else {
+            record
         })
     }
 
@@ -4875,6 +6003,11 @@ pub struct PackageWriter {
     /// [`Section::CchMetric`]'s columns (its `param`), set by
     /// [`Self::put_cch_metric`].
     cch_metric_columns: u32,
+    /// The header's counts, set by [`Self::set_header`].
+    counts: Option<PackageCounts>,
+    /// The attribute-class record revision the request sections were
+    /// encoded at ([`Self::set_leg_attrs_revision`]).
+    leg_attrs_revision: u32,
     /// The spill file and its length so far.
     spill: Option<(File, u64)>,
     /// The first failed spill write, reported by [`Self::write_to`].
@@ -4941,6 +6074,8 @@ impl PackageWriter {
             nodes_by_rank: false,
             sections: (0..SECTION_COUNT).map(|_| None).collect(),
             cch_metric_columns: 0,
+            counts: None,
+            leg_attrs_revision: LEG_ATTRS_REVISION,
             spill: spill.map(|file| (file, 0)),
             spill_error: None,
             sealed: OnceLock::new(),
@@ -5023,6 +6158,7 @@ impl PackageWriter {
         }
         self.node_e7_derived = layout.node_e7_derived;
         self.nodes_by_rank = layout.nodes_by_rank;
+        self.counts = Some(counts);
         if self.format == PackageFormat::V2 {
             let words = counts.column_count * counts.node_count.div_ceil(64);
             for section in RESERVED_ZERO_SECTIONS {
@@ -5038,8 +6174,12 @@ impl PackageWriter {
     /// for `NodeLatE7` and `NodeLngE7` in format 3, not derived.
     fn writes(&self, section: Section) -> bool {
         if self.format == PackageFormat::V3 && section.format_3_presence() == Presence::Optional {
+            let put = self.sections[section as usize].is_some();
             // The stored CCH sections, by rank.
-            return self.nodes_by_rank && self.sections[section as usize].is_some();
+            return match section {
+                Section::SegmentElevation => put,
+                _ => self.nodes_by_rank && put,
+            };
         }
         section.is_written(
             self.format,
@@ -5211,10 +6351,119 @@ impl PackageWriter {
         self.put(Section::CchMetric, weights);
     }
 
+    /// Puts [`Section::CellDirectory`], built from the sections put so far
+    /// ([`crate::cell_directory::build`] with `levels`), so it is put last,
+    /// after every section its hashes cover. Only a format-3 package with
+    /// nodes numbered by rank and a header holds one; one whose shared
+    /// infos don't follow their first edge gets none. Returns whether it
+    /// was put.
+    pub fn put_cell_directory(&mut self, levels: &[u32]) -> std::io::Result<bool> {
+        use crate::cell_directory::{CellTotals, DirectoryInputs};
+        let Some(counts) = self.counts else {
+            return Ok(false);
+        };
+        if self.format != PackageFormat::V3 || !self.nodes_by_rank || levels.is_empty() {
+            return Ok(false);
+        }
+        let tree = self
+            .read_all(Section::CchCellTree)?
+            .as_chunks::<{ crate::cch_order::CELL_TREE_ENTRY_BYTES }>()
+            .0
+            .iter()
+            .map(crate::cch_order::CellTreeEntry::from_bytes)
+            .collect::<Vec<_>>();
+        let first_out = u32s(&self.read_all(Section::NodeFirstOut)?);
+        let edge_shared_info = u32s(&self.read_all(Section::EdgeSharedInfo)?);
+        let first_up = self
+            .read_all(Section::CchFirstUp)?
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|bytes| u64::from_le_bytes(*bytes))
+            .collect::<Vec<_>>();
+        let shape_start = u64s(&self.read_all(Section::ShapeStart64)?);
+        let inputs = DirectoryInputs {
+            tree: &tree,
+            totals: CellTotals {
+                node_count: counts.node_count as u64,
+                edge_count: counts.edge_count as u64,
+                shared_count: counts.shared_info_count as u64,
+                shape_len: self.section_len(Section::ShapeBytes as usize) as u64,
+            },
+            first_out: &first_out,
+            edge_shared_info: &edge_shared_info,
+            first_up: &first_up,
+        };
+        let shape_of = |shared: u64| -> std::io::Result<u64> {
+            let invalid = || std::io::Error::other("a shape start is out of bounds");
+            let block = shared as usize / SHAPE_START_STRIDE;
+            let (start, end) = (
+                *shape_start.get(block).ok_or_else(invalid)?,
+                *shape_start.get(block + 1).ok_or_else(invalid)?,
+            );
+            let bytes = self.read_range(Section::ShapeBytes, start as usize..end as usize)?;
+            let mut at = 0;
+            for _ in 0..shared as usize % SHAPE_START_STRIDE {
+                at = skip_shape(&bytes, at).ok_or_else(invalid)?;
+            }
+            Ok(start + at as u64)
+        };
+        let directory = crate::cell_directory::build(
+            &inputs,
+            levels,
+            shape_of,
+            |section| self.section_len(section as usize),
+            |section, range| self.read_range(section, range),
+        )?;
+        drop((tree, first_out, edge_shared_info, first_up, shape_start));
+        let Some(directory) = directory else {
+            return Ok(false);
+        };
+        self.put(Section::CellDirectory, directory.to_bytes());
+        Ok(true)
+    }
+
+    /// A section's bytes `range`: borrowed when it is in memory, read from
+    /// the spill file when it was spilled (empty when it was not put).
+    fn read_range(&self, section: Section, range: Range<usize>) -> std::io::Result<Cow<'_, [u8]>> {
+        match (&self.sections[section as usize], &self.spill) {
+            (Some(SectionData::Spilled { offset, len, .. }), Some((file, _))) => {
+                use std::io::{Read, Seek, SeekFrom};
+                if range.start > range.end || range.end > *len {
+                    return Err(std::io::Error::other("a section range is out of bounds"));
+                }
+                let mut file = file;
+                file.seek(SeekFrom::Start(offset + range.start as u64))?;
+                let mut bytes = vec![0u8; range.len()];
+                file.read_exact(&mut bytes)?;
+                Ok(Cow::Owned(bytes))
+            }
+            _ => self
+                .section_bytes(section as usize)
+                .unwrap_or_default()
+                .get(range)
+                .map(Cow::Borrowed)
+                .ok_or_else(|| std::io::Error::other("a section range is out of bounds")),
+        }
+    }
+
+    /// A section's bytes (see [`Self::read_range`]).
+    fn read_all(&self, section: Section) -> std::io::Result<Cow<'_, [u8]>> {
+        self.read_range(section, 0..self.section_len(section as usize))
+    }
+
+    /// The revision of the attribute-class records put
+    /// ([`Section::AttrClassBytes`]'s `param`): [`LEG_ATTRS_REVISION`]
+    /// unless set, 1 for records without the optional attribute groups.
+    pub fn set_leg_attrs_revision(&mut self, revision: u32) {
+        self.leg_attrs_revision = revision;
+    }
+
     /// The `param` of a format-3 table entry of `section`.
     fn param(&self, section: Section) -> u32 {
         match section {
             Section::CchMetric => self.cch_metric_columns,
+            Section::AttrClassBytes => self.leg_attrs_revision,
             _ => section.format_3_param(),
         }
     }
@@ -5417,6 +6666,26 @@ impl PackageWriter {
             .expect("writing to a Vec cannot fail");
         out
     }
+}
+
+/// Little-endian u32s of `bytes` (a trailing partial value is dropped).
+fn u32s(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_le_bytes(*bytes))
+        .collect()
+}
+
+/// Little-endian u64s of `bytes` (likewise).
+fn u64s(bytes: &[u8]) -> Vec<u64> {
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|bytes| u64::from_le_bytes(*bytes))
+        .collect()
 }
 
 /// A section's checksum: BLAKE3 over its bytes.

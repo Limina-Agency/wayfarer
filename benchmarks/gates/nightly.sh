@@ -15,11 +15,17 @@
 #    timing, baseline (a) against this build (b), alternating on the same
 #    package. Skipped with a note when the baseline cannot open the package
 #    (a newer format).
+# 4. Memory of a cold open and first request: paged_probe on the gate's
+#    package with the mobile profile and the page cache dropped, against
+#    per-region bounds on the file pages the open and the first request read
+#    and the heap the first request grows (PROBE_BOUNDS overrides them).
 #
 # Writes out_dir/summary.md (Markdown) and out_dir/nightly.json (the numbers),
 # with the gate's output, the package and the logs next to them. Exit status
-# is the gate's: timings are recorded, never judged here, because shared CI
-# runners are too noisy for a latency threshold.
+# is the gate's, or the probe's when the gate passed and the probe found a
+# number over its bound: those counts repeat run to run. Timings are
+# recorded, never judged here, because shared CI runners are too noisy for a
+# latency threshold.
 #
 #   REGION=krakow-centre   the in-repo fixture (CI); malopolskie needs
 #                          MALOPOLSKIE_PBF and runs on cloud machines, not CI
@@ -34,11 +40,19 @@ baseline="${3:-}"
 [[ -n "$baseline" ]] && baseline="$(cd "$baseline" && pwd)"
 export REGION="${REGION:-krakow-centre}"
 corpus="$HERE/$REGION-corpus.json"
+# Probe bounds in MiB, a margin over what main measured (2026-12-02):
+# Małopolskie opens reading 172 MiB of 220, and its first drive reads 17 MiB
+# more and grows the heap by 6 MiB; the Kraków centre package is 6 MiB.
 case "$REGION" in
-  malopolskie) pbf="${MALOPOLSKIE_PBF:?set MALOPOLSKIE_PBF for REGION=malopolskie}" ;;
-  krakow-centre) pbf="$HERE/../../fixtures/krakow-centre.osm.pbf" ;;
+  malopolskie)
+    pbf="${MALOPOLSKIE_PBF:?set MALOPOLSKIE_PBF for REGION=malopolskie}"
+    probe_bounds="--max-open-file-mib 200 --max-first-file-mib 24 --max-first-heap-mib 12" ;;
+  krakow-centre)
+    pbf="$HERE/../../fixtures/krakow-centre.osm.pbf"
+    probe_bounds="--max-open-file-mib 6 --max-first-file-mib 1 --max-first-heap-mib 8" ;;
   *) echo "unknown REGION $REGION" >&2; exit 2 ;;
 esac
+probe_bounds="${PROBE_BOUNDS:-$probe_bounds}"
 
 step() { printf '\n== %s\n' "$*"; }
 
@@ -54,7 +68,17 @@ package="$out/pkg/$REGION/routing.mrt"
 
 phase_args=()
 timing_args=()
+probe_args=()
+probe_status=0
 if [[ -f "$package" ]]; then
+  if [[ -x "$bin/paged_probe" ]]; then
+    step "memory of a cold open and first request"
+    # shellcheck disable=SC2086 # the bounds are separate words
+    "$bin/paged_probe" "$package" "$corpus" --cold --mobile $probe_bounds \
+      | tee "$out/probe.txt" || probe_status=$?
+    probe_args=(--probe "$out/probe.txt" --probe-status "$probe_status")
+  fi
+
   step "latency by class"
   DUMP_PHASE_BENCH="${PHASE_RUNS:-5}" "$bin/route_response_dump" "$package" "$corpus" \
     | tee "$out/phase.txt"
@@ -80,6 +104,8 @@ python3 "$HERE/nightly_summary.py" --region "$REGION" --corpus "$corpus" --gate 
   --baseline-commit "$(cat "$baseline/COMMIT" 2>/dev/null || true)" \
   --pbf "$pbf" \
   ${phase_args[@]+"${phase_args[@]}"} ${timing_args[@]+"${timing_args[@]}"} \
+  ${probe_args[@]+"${probe_args[@]}"} \
   --json "$out/nightly.json" >"$out/summary.md"
 cat "$out/summary.md"
-exit "$gate_status"
+if [[ "$gate_status" != 0 ]]; then exit "$gate_status"; fi
+exit "$probe_status"

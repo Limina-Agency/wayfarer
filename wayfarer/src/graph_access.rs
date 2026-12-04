@@ -643,6 +643,31 @@ impl<'a> GraphAccess<'a> {
         prefixes.len()
     }
 
+    /// Every whole forbidden sequence (required prefix, then the restricted
+    /// edge) of the complex restrictions that apply to `profile`, each once.
+    #[cfg(feature = "reference")]
+    pub(crate) fn complex_restriction_sequences(&self, profile: MobilityProfile) -> Vec<Vec<u64>> {
+        let profile_mask = profile.mobility_mode_mask();
+        let mut sequences = self
+            .index
+            .complex_restrictions_by_to_edge
+            .iter()
+            .flat_map(|(to_edge, restrictions)| {
+                restrictions
+                    .iter()
+                    .filter(move |restriction| restriction.applies_to_mode(profile_mask))
+                    .map(move |restriction| {
+                        let mut sequence = restriction.required_prefix.clone();
+                        sequence.push(*to_edge);
+                        sequence
+                    })
+            })
+            .collect::<Vec<_>>();
+        sequences.sort_unstable();
+        sequences.dedup();
+        sequences
+    }
+
     /// The required prefixes of every complex restriction that applies to
     /// `profile`.
     #[cfg(feature = "reference")]

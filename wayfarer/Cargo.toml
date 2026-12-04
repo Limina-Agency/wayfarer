@@ -73,9 +73,13 @@ wayfarer-compiler = { path = "../wayfarer-compiler", features = ["road-graph-sna
 wayfarer-road-graph = { workspace = true, features = ["snapshot"] }
 # Path only (no version), so publishing drops it: a versioned self-dependency
 # would need this crate on crates.io before its first release.
-wayfarer = { path = ".", features = ["reference", "debug-env", "terrain"] }
+wayfarer = { path = ".", features = ["reference", "debug-env", "terrain", "experimental-regions"] }
 petgraph = { workspace = true }
 tempfile = "3"
+
+# mincore and page-cache eviction in examples/paged_probe.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
 
 [[example]]
 name = "portal_parity"

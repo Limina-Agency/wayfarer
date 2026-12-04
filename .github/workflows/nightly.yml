@@ -12,6 +12,8 @@ name: Gate and fuzz
 # - fuzz: every fuzz target in parallel with overflow checks, time-boxed, on
 #   corpora kept in the Actions cache; the targets use the Monaco fixture
 #   (scripts/fuzz-nightly.sh).
+# - mobile: the XCFramework and the AAR, with a Monaco route in an iOS
+#   simulator, from Swift on macOS and in an Android emulator (mobile.yml).
 #
 # The Małopolskie gate (V3/V4 in the work plan) stays a cloud-machine run:
 # REGION=malopolskie MALOPOLSKIE_PBF=<extract> benchmarks/gates/nightly.sh.
@@ -27,7 +29,7 @@ on:
       jobs:
         description: Which jobs to run
         type: choice
-        options: [all, gate, fuzz]
+        options: [all, gate, fuzz, mobile]
         default: all
 
 permissions:
@@ -51,7 +53,7 @@ env:
 jobs:
   gate:
     # Scheduled runs have no inputs and run both jobs.
-    if: github.event_name == 'schedule' || inputs.jobs != 'fuzz'
+    if: github.event_name == 'schedule' || inputs.jobs == 'all' || inputs.jobs == 'gate'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -123,7 +125,7 @@ jobs:
             ${{ runner.temp }}/nightly/gate/routes.jsonl
 
   fuzz:
-    if: github.event_name == 'schedule' || inputs.jobs != 'gate'
+    if: github.event_name == 'schedule' || inputs.jobs == 'all' || inputs.jobs == 'fuzz'
     runs-on: ubuntu-24.04 # 4 cores on public repositories: one per target
     timeout-minutes: 150
     steps:
@@ -164,3 +166,7 @@ jobs:
           path: |
             fuzz/artifacts
             fuzz/logs
+
+  mobile:
+    if: github.event_name == 'schedule' || inputs.jobs == 'all' || inputs.jobs == 'mobile'
+    uses: ./.github/workflows/mobile.yml

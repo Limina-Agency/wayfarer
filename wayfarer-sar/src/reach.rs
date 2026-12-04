@@ -54,7 +54,8 @@ pub struct ReachRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at_ms: Option<i64>,
     /// The time the prediction is for (UTC ms); also the time overlay windows
-    /// are evaluated at. Explicit, so a plan replays.
+    /// and conditional restrictions are evaluated at. Explicit, so a plan
+    /// replays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_ms: Option<i64>,
     /// How the person travels (default `on_foot`).
