@@ -1,6 +1,8 @@
 //! Reverse isochrones (travel to the origins) against the reference oracle,
 //! on the package, the overlay patch and under restrictions.
 
+use super::overlays::{grid_overlay, unused_connector_overlay};
+use super::sar_stage0::{randomly_restricted_grid, sar_turn_restrictions};
 use super::*;
 use crate::{RouteIsochroneDirection, RouteIsochroneOrder, RouteIsochroneOrigin};
 
