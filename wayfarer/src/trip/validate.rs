@@ -6,7 +6,7 @@ use super::{
     MAX_ROUTE_OVERLAY_SPEED_KPH, MAX_ROUTE_OVERLAYS, MAX_ROUTE_PROJECTION_DISTANCE_M,
     MAX_ROUTE_PROVENANCE_VALUES, MAX_ROUTE_STRING_BYTES, MAX_ROUTE_TOTAL_STRING_BYTES,
     RouteLegMode, RouteLocation, RouteOverlay, RouteOverlayPolicy, RouteRequest, apply_overlays,
-    invalid, now_ms, too_large,
+    invalid, too_large, window_evaluation_time,
 };
 use crate::{
     GeoPoint, MobilityProfile, RouteDynamicOverlay, RouteEdgeCostMultiplierRange, RouteEdgeRange,
@@ -144,11 +144,12 @@ pub(crate) fn validate_query_overlays(overlays: &[RouteOverlay]) -> Result<(), R
     Ok(())
 }
 
-/// Folds a matrix, isochrone or nearest request's overlays into its
-/// options as a route does: windows evaluated at one time
-/// (`conditional_restriction_eval_at_ms`, else `departure_at_ms`, else
-/// now), overlays for other profiles left out. The options are checked
-/// again, since overlays add edge constraints.
+/// Resolves a matrix, isochrone or nearest request's evaluation time and
+/// folds its overlays into its options as a route does: windows and
+/// conditional tags evaluated at one time (`conditional_restriction_eval_at_ms`,
+/// else `departure_at_ms`; a windowed overlay without either is refused),
+/// overlays for other profiles left out. The options are checked again,
+/// since overlays add edge constraints.
 pub(crate) fn apply_query_overlays(
     engine: &RoutingEngine,
     overlays: &[RouteOverlay],
@@ -156,16 +157,11 @@ pub(crate) fn apply_query_overlays(
     departure_at_ms: Option<i64>,
     options: &mut RouteOptions,
 ) -> Result<(), RouteError> {
+    let evaluation_at_ms = crate::time::resolve_evaluation_time(engine, departure_at_ms, options);
     if overlays.is_empty() {
         return Ok(());
     }
-    let evaluated_at_ms = overlays.iter().any(RouteOverlay::has_window).then(|| {
-        options
-            .costing
-            .conditional_restriction_eval_at_ms
-            .or(departure_at_ms)
-            .unwrap_or_else(now_ms)
-    });
+    let evaluated_at_ms = window_evaluation_time(overlays, evaluation_at_ms)?;
     apply_overlays(
         engine,
         overlays,

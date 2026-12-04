@@ -997,8 +997,7 @@ pub struct RoutingPackageMetadata<Q = PackageQuality> {
 }
 
 /// Keys of [`Section::PackageParams`] (`docs/design/format-3.md`, section
-/// 5.4). Keys 8 (time zone) and 9 (country code) are reserved and not
-/// written yet.
+/// 5.4). Key 9 (country code) is reserved and not written yet.
 pub mod param_key {
     /// The costing model the stored costs were baked with. Must understand.
     pub const COSTING_MODEL_VERSION: u32 = 1;
@@ -1014,6 +1013,11 @@ pub mod param_key {
     pub const DEFAULT_COMPONENT: u32 = 6;
     /// The reach cap `NodeReachSaturated` answers for. Must understand.
     pub const REACH_CAP: u32 = 7;
+    /// The package's time zone, the conditional restrictions' local time:
+    /// the string id of a POSIX TZ rule ([`crate::time_zone`]). Optional
+    /// (UTC without it); must understand, so that an engine that would
+    /// evaluate the restrictions in UTC refuses the package.
+    pub const TIME_ZONE: u32 = 8;
     /// Retired: the draft revision that development builds wrote while
     /// format 3 was being built. A package that has it is a draft and is
     /// refused (`Outdated`); the key is never reused.
@@ -1074,6 +1078,9 @@ pub struct PackageParams {
     /// Format 3's request grid spacing in lattice ticks, (latitude,
     /// longitude); `None` in format 2, whose dense grid states its own.
     pub request_grid_spacing: Option<[u32; 2]>,
+    /// The string id of the package's time zone, a POSIX TZ rule
+    /// ([`param_key::TIME_ZONE`]); `None`: UTC (always in format 2).
+    pub time_zone: Option<u32>,
 }
 
 impl PackageParams {
@@ -1087,6 +1094,7 @@ impl PackageParams {
             | SAR_VEHICLE_ON_PATHS_MIN_FACTOR
             | DEFAULT_COMPONENT
             | REACH_CAP
+            | TIME_ZONE
             | DRAFT_REVISION
             | REQUEST_GRID_SPACING => Some(PARAM_MUST_UNDERSTAND),
             MODE_MASK_UNION => Some(0),
@@ -1116,6 +1124,9 @@ impl PackageParams {
             (DEFAULT_COMPONENT, u64::from(self.default_component)),
             (REACH_CAP, self.reach_cap),
         ];
+        if let Some(time_zone) = self.time_zone {
+            entries.push((TIME_ZONE, u64::from(time_zone)));
+        }
         if let Some([lat, lng]) = self.request_grid_spacing {
             entries.push((
                 REQUEST_GRID_SPACING,
@@ -1214,6 +1225,14 @@ impl PackageParams {
                 }
                 spacing
             }),
+            time_zone: values
+                .get(&TIME_ZONE)
+                .map(|&id| {
+                    u32::try_from(id).map_err(|_| {
+                        invalid(format!("package parameter {TIME_ZONE} is out of range"))
+                    })
+                })
+                .transpose()?,
         })
     }
 }
@@ -2280,6 +2299,7 @@ impl PackageFile {
                 })?,
                 reach_cap: word(5).unwrap_or_default(),
                 request_grid_spacing: None,
+                time_zone: None,
             }
         };
         let profiles = if header.version >= 3 {
@@ -2344,6 +2364,11 @@ impl PackageFile {
         };
         graph.validate()?;
         graph.validate_request_sections()?;
+        if graph.params.time_zone.is_some() && graph.time_zone().is_none() {
+            return Err(RoutingPackageError::Invalid(
+                "the package's time zone is not a POSIX TZ rule".into(),
+            ));
+        }
         Ok(graph)
     }
 
@@ -3047,6 +3072,18 @@ impl PackageFile {
     /// The scalars queries read beyond the sections.
     pub fn params(&self) -> &PackageParams {
         &self.params
+    }
+
+    /// The package's time zone ([`param_key::TIME_ZONE`]), the local time of
+    /// its conditional restrictions; `None`: UTC. Its rule was checked when
+    /// the package opened.
+    pub fn time_zone(&self) -> Option<crate::time_zone::PosixTimeZone> {
+        crate::time_zone::PosixTimeZone::parse(self.time_zone_rule()?)
+    }
+
+    /// The POSIX TZ rule of [`Self::time_zone`], as stored.
+    pub fn time_zone_rule(&self) -> Option<&str> {
+        self.view().string(self.params.time_zone?)
     }
 
     /// The format-3 sections this build doesn't know, which it skipped.

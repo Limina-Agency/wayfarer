@@ -40,6 +40,7 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
         "costingModelVersion": metadata.costing_model_version,
         "graphId": metadata.graph_id,
         "countryCode": metadata.country_code,
+        "timeZone": package.time_zone_rule(),
         "datasetHash": package.dataset_hash(),
         "contentHash": package.content_hash(),
         "byteLen": package.byte_len(),

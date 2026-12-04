@@ -511,10 +511,14 @@ fn format_3_drops_stored_ids_and_reserved_sections_and_states_its_params() {
         back[&Some(pa.default_component)],
         Some(pb.default_component)
     );
+    // Format 2 has no parameter to name a time zone.
+    assert_eq!(pa.time_zone, None);
+    assert_eq!(v3.time_zone_rule(), Some("CET-1CEST,M3.5.0,M10.5.0/3"));
     assert_eq!(
         PackageParams {
             default_component: pa.default_component,
             request_grid_spacing: None,
+            time_zone: None,
             ..*pb
         },
         *pa
@@ -833,6 +837,30 @@ fn package_params_are_checked_and_drafts_are_refused() {
     let needed = with_params(|entries| entries.push((40, PARAM_MUST_UNDERSTAND, 9)));
     let error = open(&needed.encode()).unwrap_err();
     assert!(matches!(error, RoutingPackageError::TooNew(_)), "{error}");
+
+    // Monaco's time zone (from its country) names a POSIX TZ rule in the
+    // string table; string 0 is a road name.
+    assert_eq!(
+        open(&format_3().encode()).unwrap().time_zone_rule(),
+        Some("CET-1CEST,M3.5.0,M10.5.0/3")
+    );
+    let set_zone = |flags: u32, id: u64| {
+        with_params(|entries| {
+            for entry in entries.iter_mut() {
+                if entry.0 == param_key::TIME_ZONE {
+                    *entry = (param_key::TIME_ZONE, flags, id);
+                }
+            }
+        })
+    };
+    for id in [0, u64::from(u32::MAX)] {
+        let error = open_error(&set_zone(PARAM_MUST_UNDERSTAND, id));
+        assert!(error.contains("time zone"), "{id}: {error}");
+    }
+    assert!(open_error(&set_zone(0, 0)).contains("flags"));
+    let without_zone =
+        with_params(|entries| entries.retain(|entry| entry.0 != param_key::TIME_ZONE));
+    assert_eq!(open(&without_zone.encode()).unwrap().time_zone(), None);
 
     let missing = with_params(|entries| entries.retain(|entry| entry.0 != param_key::REACH_CAP));
     assert!(open_error(&missing).contains("missing"));

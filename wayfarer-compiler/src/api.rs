@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use osm_pbf_ingest::IngestBuildProfile;
 use serde::{Deserialize, Serialize};
 use wayfarer_package::format::{PackageFormat, profile_slot};
+use wayfarer_package::time_zone::PosixTimeZone;
 use wayfarer_package::{CancelToken, MobilityProfile};
 use wayfarer_road_graph::RoadGraphPackageManifest;
 
@@ -23,7 +24,8 @@ use crate::{
 ///
 /// ```json
 /// {"input": "monaco.osm.pbf", "output": "routing.mrt", "country": "MC",
-///  "memory": "low", "threads": 2, "profiles": ["wheeled", "on_foot", "legged"]}
+///  "timeZone": "Europe/Monaco", "memory": "low", "threads": 2,
+///  "profiles": ["wheeled", "on_foot", "legged"]}
 /// ```
 ///
 /// Only `input` and `output` are required. In Rust, start from
@@ -60,6 +62,16 @@ pub struct CompileRequest {
     /// The ISO country code recorded in the package (`"PL"`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
+    /// The package's time zone, the local time its conditional restrictions
+    /// (`no @ (Mo-Fr 07:00-09:00)`) are read in: an IANA zone
+    /// (`"Europe/Warsaw"`, from the tzdata the compiler was built with) or a
+    /// POSIX TZ rule (`"CET-1CEST,M3.5.0,M10.5.0/3"`). The package stores the
+    /// zone's current rule. Default: the country's zone, when all of its
+    /// zones follow one rule (`PL`, `MC`, `DE`; not `US` or `ES`); else none,
+    /// and the engine reads the restrictions in UTC. A package with a time
+    /// zone needs an engine of 0.8 or later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
     /// Memory against speed for the ingest; see [`MemoryProfile`].
     #[serde(default)]
     pub memory: MemoryProfile,
@@ -115,6 +127,7 @@ impl CompileRequest {
             scratch_dir: None,
             graph_id: None,
             country: None,
+            time_zone: None,
             memory: MemoryProfile::default(),
             threads: None,
             profiles: None,
@@ -139,6 +152,12 @@ impl CompileRequest {
     /// See [`CompileRequest::country`](#structfield.country).
     pub fn country(mut self, country: impl Into<String>) -> Self {
         self.country = Some(country.into());
+        self
+    }
+
+    /// See [`CompileRequest::time_zone`](#structfield.time_zone).
+    pub fn time_zone(mut self, time_zone: impl Into<String>) -> Self {
+        self.time_zone = Some(time_zone.into());
         self
     }
 
@@ -178,7 +197,37 @@ impl CompileRequest {
         }
         options.package_format = self.package_format;
         options.stored_potentials = self.stored_potentials.clone();
+        options.time_zone = self
+            .resolved_time_zone()
+            .ok()
+            .flatten()
+            .map(|(_, rule)| rule);
         options
+    }
+
+    /// The package's time zone, as (the name it is known by, its POSIX
+    /// rule): the request's, else the country's (see
+    /// [`CompileRequest::time_zone`](#structfield.time_zone)).
+    pub(crate) fn resolved_time_zone(&self) -> Result<Option<(String, String)>, CompileError> {
+        if let Some(time_zone) = &self.time_zone {
+            if let Some(rule) = crate::time_zones::zone_rule(time_zone) {
+                return Ok(Some((time_zone.clone(), rule.to_string())));
+            }
+            if PosixTimeZone::parse(time_zone).is_some() {
+                return Ok(Some((time_zone.clone(), time_zone.clone())));
+            }
+            return Err(CompileError::InvalidRequest(format!(
+                "unknown time zone {time_zone:?}: not an IANA zone of tzdata {} nor a POSIX TZ rule",
+                crate::time_zones::TZDATA_VERSION
+            )));
+        }
+        Ok(self
+            .country
+            .as_deref()
+            .and_then(|country| crate::time_zones::country_zone(&country.to_ascii_uppercase()))
+            .and_then(|zone| {
+                crate::time_zones::zone_rule(zone).map(|rule| (zone.to_string(), rule.to_string()))
+            }))
     }
 
     /// The graph id the package records: the request's, or one from the input
@@ -221,6 +270,7 @@ impl CompileRequest {
         if self.profiles.as_ref().is_some_and(Vec::is_empty) {
             return invalid("the profile list is empty");
         }
+        self.resolved_time_zone()?;
         Ok(())
     }
 }
@@ -313,6 +363,11 @@ pub struct CompileResult {
     pub costing_model_version: u32,
     pub graph_id: String,
     pub country: Option<String>,
+    /// The package's time zone, as the request or its country named it
+    /// (`"Europe/Warsaw"`); `None`: UTC. See
+    /// [`CompileRequest::time_zone`](#structfield.time_zone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
     /// Nodes and directed edges in the package.
     pub node_count: u64,
     pub edge_count: u64,
@@ -470,6 +525,7 @@ pub(crate) fn compile_reporting(
         costing_model_version: written.costing_model_version,
         graph_id,
         country: request.country.clone(),
+        time_zone: request.resolved_time_zone()?.map(|(name, _)| name),
         node_count: written.node_count,
         edge_count: written.edge_count,
         report: written.report,

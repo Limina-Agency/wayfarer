@@ -40,6 +40,9 @@ pub(crate) struct RequestBuildInput<'a> {
     /// shared info `i` id `i + 1`); the build checks that they are and
     /// stores none.
     pub implied_ids: bool,
+    /// The package's time zone (a POSIX TZ rule), interned after every
+    /// other string so it numbers none of theirs.
+    pub time_zone: Option<&'a str>,
 }
 
 /// Built request sections, ready for the writer.
@@ -77,9 +80,15 @@ pub(crate) struct RequestSections {
     conditional_shared: Vec<u32>,
     conditional_start: Vec<u32>,
     conditional_pool: Vec<u32>,
+    time_zone: Option<u32>,
 }
 
 impl RequestSections {
+    /// The string id of the package's time zone, if it has one.
+    pub(crate) fn time_zone(&self) -> Option<u32> {
+        self.time_zone
+    }
+
     pub(crate) fn byte_len(&self) -> usize {
         let offset_bytes = if self.format_3 { 8 } else { 4 };
         (self.meta.len()
@@ -613,6 +622,11 @@ pub(crate) fn build_request_sections(
     // words per node.
     let reach_saturated = reach_saturated(input, SATURATION_CAP);
 
+    // Format 3 only: format 2 has no package parameters to name it.
+    let time_zone = input
+        .time_zone
+        .filter(|_| input.implied_ids)
+        .map(|rule| table.string(rule));
     let string_start = if table.string_start.is_empty() {
         vec![0u64]
     } else {
@@ -663,6 +677,7 @@ pub(crate) fn build_request_sections(
             ]
         },
         format_3: input.implied_ids,
+        time_zone,
         grid,
         cell_start,
         grid_blocks,

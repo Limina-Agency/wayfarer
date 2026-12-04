@@ -467,10 +467,13 @@ pub struct RouteRequest {
     /// Closures and other overlays, as geometry or package edges.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<RouteOverlay>,
-    /// When the trip departs (UTC ms): the time overlay windows are
-    /// evaluated at, unless the costing options set
-    /// `conditional_restriction_eval_at_ms`; absent both, the time of the
-    /// request.
+    /// When the trip departs (UTC ms): the time overlay windows and
+    /// conditional restrictions (`no @ (Mo-Fr 07:00-09:00)`, read in the
+    /// package's local time) are evaluated at, unless the costing options
+    /// set `conditional_restriction_eval_at_ms`. Absent both, no conditional
+    /// restriction applies and an overlay with a time window is refused:
+    /// the engine doesn't read the clock, so pass the current time for
+    /// "now".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
     /// Dynamic overlays (split edges, connectors) for one routed leg only,
@@ -554,14 +557,12 @@ pub(crate) fn route(
         leg_dynamic_overlays,
         ..
     } = request;
-    // Overlay windows are evaluated at one time for the whole request.
-    let evaluated_at_ms = overlays.iter().any(RouteOverlay::has_window).then(|| {
-        options
-            .costing
-            .conditional_restriction_eval_at_ms
-            .or(departure_at_ms)
-            .unwrap_or_else(now_ms)
-    });
+    // Overlay windows and conditional tags are evaluated at one time for
+    // the whole request.
+    let evaluation_at_ms =
+        crate::time::resolve_evaluation_time(engine, departure_at_ms, &mut options);
+    let evaluated_at_ms = window_evaluation_time(&overlays, evaluation_at_ms)
+        .map_err(|error| RouteFailure::new(error, RouteDiagnostics::default()))?;
     let alternatives_requested = options.alternatives.requested_alternative_count > 0;
     if legs.len() > 1 || legs.contains(&RouteLegMode::Direct) {
         options.alternatives.requested_alternative_count = 0;
@@ -679,10 +680,21 @@ pub(crate) fn route(
     Ok(result)
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+/// The time `overlays`' windows are evaluated at: the request's evaluation
+/// time when any has a window (`None` when none has). A windowed overlay
+/// without a time is refused: the engine doesn't read the clock.
+fn window_evaluation_time(
+    overlays: &[RouteOverlay],
+    evaluation_at_ms: Option<i64>,
+) -> Result<Option<i64>, RouteError> {
+    if !overlays.iter().any(RouteOverlay::has_window) {
+        return Ok(None);
+    }
+    evaluation_at_ms
+        .map(Some)
+        .ok_or(RouteError::InvalidRequest {
+            reason: "an overlay with a time window needs departureAtMs",
+        })
 }
 
 /// The request's SAR option against the package (`RouteSarCapability`):

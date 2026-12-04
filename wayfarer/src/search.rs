@@ -160,8 +160,10 @@ impl RoutingEngine {
     /// One leg between two points: the search [`RoutingEngine::route`] runs
     /// for each routed leg of a request. A failure carries the search's
     /// diagnostics.
-    pub fn route_leg(&self, request: LegRequest) -> Result<LegResult, RouteFailure> {
+    pub fn route_leg(&self, mut request: LegRequest) -> Result<LegResult, RouteFailure> {
         let total_started = Instant::now();
+        // Conditional tags are read in the package's local time.
+        crate::time::set_utc_offset(self, &mut request.options);
         let cancellation = &request.options.cancellation;
         cancellation
             .check()

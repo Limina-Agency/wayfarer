@@ -452,7 +452,7 @@ Scalars a query depends on, as sorted 16-byte entries `key u32, flags u32
 | 5 | mode mask union | no |
 | 6 | default component id (from `RequestMeta`) | yes |
 | 7 | reach cap that `NodeReachSaturated` answers for (from `RequestMeta`) | yes |
-| 8 | package time zone, as a string id (W0, COMP 2's `--time-zone`) | yes, once W0 reads it |
+| 8 | package time zone, as the string id of a POSIX TZ rule (W0: `--time-zone`, or the country's zone); optional, UTC without it | yes |
 | 9 | ISO country code, as a string id | no |
 | 10 | retired: the draft revision development builds wrote before the release (section 12); a package with it is refused as `Outdated` | yes |
 | 11 | request grid spacing in lattice ticks: latitude in the low 32 bits, longitude in the high 32; each must divide a degree (432,000 ticks, section 9) | yes |

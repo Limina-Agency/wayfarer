@@ -93,6 +93,7 @@ mod search;
 mod spatial;
 #[cfg(test)]
 mod test_support;
+mod time;
 mod transitions;
 mod trip;
 mod types;
