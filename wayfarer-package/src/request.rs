@@ -1003,6 +1003,11 @@ impl StringsAndClasses {
 #[derive(Default)]
 pub struct LegClassCache(FxHashMap<u32, SharedEdgeInfo>);
 
+/// Whether each attribute class is an access barrier
+/// ([`RequestView::is_access_barrier`]), by class id.
+#[derive(Default)]
+pub struct AccessBarrierClasses(FxHashMap<u32, bool>);
+
 /// One correlation candidate: what the correlator's first checks read
 /// (access, component, layer, level, polyline in travel direction).
 /// `RequestView::correlation_record` builds the full record for candidates
@@ -1612,6 +1617,38 @@ impl RequestView<'_> {
         };
         let level = self.string(get_varint(bytes, &mut at)?);
         Some((layer, level))
+    }
+
+    /// Whether a straight line across open ground may not cross `edge`
+    /// (FEAT-X2a): a motorway or motorway link, or a trunk road tagged
+    /// `motorroad=yes`, at ground level (neither a bridge nor a tunnel). Read
+    /// from the attribute class, each class decoded once across calls sharing
+    /// `classes`; only motorway-class roads (motorways and trunks) are decoded.
+    pub fn is_access_barrier(&self, edge: u32, classes: &mut AccessBarrierClasses) -> bool {
+        let Some(&shared) = self.graph.edge_shared_info.get(edge as usize) else {
+            return false;
+        };
+        let shared = shared as usize;
+        let Some(&class) = self.shared_attr_class.get(shared) else {
+            return false;
+        };
+        if let Some(&barrier) = classes.0.get(&class) {
+            return barrier;
+        }
+        let motorway_class = self
+            .class_parts(shared)
+            .and_then(|(correlation, _)| correlation.first().copied())
+            .is_some_and(|code| road_type_from_code(code) == RoadType::Motorway);
+        let barrier = motorway_class
+            && self.leg_shared_info(shared).is_some_and(|info| {
+                let motorway = info
+                    .highway
+                    .as_deref()
+                    .is_some_and(|highway| highway.starts_with("motorway"));
+                (motorway || info.is_motorroad) && !info.is_bridge && !info.is_tunnel
+            });
+        classes.0.insert(class, barrier);
+        barrier
     }
 
     /// The road graph's edge record of `edge` as a route leg reads it: the

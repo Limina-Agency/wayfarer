@@ -194,6 +194,11 @@ pub enum CorrelationRejectReason {
     BelowMinReach,
     LayerMismatch,
     LevelMismatch,
+    // With costed access legs (`offNetwork`), the straight line from the
+    // requested point to the candidate crosses a motorway or a trunk
+    // motorroad at ground level (FEAT-X2a). A plain comment, so that the
+    // schema keeps one string enum.
+    AccessCrossesBarrier,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

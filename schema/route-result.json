@@ -451,7 +451,8 @@
         "below_min_component_size",
         "below_min_reach",
         "layer_mismatch",
-        "level_mismatch"
+        "level_mismatch",
+        "access_crosses_barrier"
       ]
     },
     "CorrelationScoreBreakdown": {

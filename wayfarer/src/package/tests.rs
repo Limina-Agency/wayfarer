@@ -10585,6 +10585,174 @@ fn costed_sar_off_network_legs_are_in_the_totals() {
     assert_matrix_parity(&oracle.matrix(matrix.clone()), &compact.matrix(matrix));
 }
 
+/// A street 111 m north of the point across a road at ~55 m, and one 222 m
+/// south on the point's own side, joined 555 m to the east past the end of
+/// the road between. `between` edits the road between.
+fn barrier_graph(between: impl Fn(&mut RoutableWay)) -> RoadGraph {
+    let (both, residential) = (DirectionalAccess::Both, RoadType::Residential);
+    let mut road = way(
+        1,
+        (0.0005, -0.004),
+        (0.0005, 0.004),
+        10,
+        11,
+        RoadType::Motorway,
+        both,
+    );
+    road.highway = Some("motorway".into());
+    between(&mut road);
+    small_graph(
+        "barrier",
+        vec![
+            road,
+            way(
+                2,
+                (0.001, -0.005),
+                (0.001, 0.005),
+                20,
+                21,
+                residential,
+                both,
+            ),
+            way(
+                3,
+                (-0.002, -0.005),
+                (-0.002, 0.005),
+                30,
+                31,
+                residential,
+                both,
+            ),
+            way(
+                4,
+                (0.001, 0.005),
+                (-0.002, 0.005),
+                21,
+                31,
+                residential,
+                both,
+            ),
+        ],
+    )
+}
+
+/// FEAT-X2a: an access stretch doesn't cross a motorway or a trunk motorroad
+/// at ground level, so the point joins the street on its own side. A bridge,
+/// a tunnel or a trunk road without `motorroad=yes` is no barrier. Engine and
+/// oracle agree, routes and matrices alike, and the crossing candidates are
+/// reported as rejected.
+#[test]
+fn access_legs_do_not_cross_motorways() {
+    let point = GeoPoint::new(0.0, 0.0);
+    let destination = GeoPoint::new(0.001, 0.003);
+    let trunk = |motorroad: Option<&'static str>| {
+        move |road: &mut RoutableWay| {
+            road.highway = Some("trunk".into());
+            road.motorroad = motorroad.map(Into::into);
+        }
+    };
+    type Edit = Box<dyn Fn(&mut RoutableWay)>;
+    let cases: [(&str, Edit, bool); 6] = [
+        ("motorway", Box::new(|_| {}), true),
+        (
+            "motorway link",
+            Box::new(|road| road.highway = Some("motorway_link".into())),
+            true,
+        ),
+        ("trunk motorroad", Box::new(trunk(Some("yes"))), true),
+        ("trunk", Box::new(trunk(None)), false),
+        (
+            "motorway bridge",
+            Box::new(|road| road.has_bridge = true),
+            false,
+        ),
+        (
+            "motorway tunnel",
+            Box::new(|road| road.has_tunnel = true),
+            false,
+        ),
+    ];
+    let dir = tempdir().unwrap();
+    for (name, between, barrier) in cases {
+        let reader = persist(
+            &barrier_graph(between),
+            &dir.path()
+                .join(format!("barrier-{}.mrt", name.replace(' ', "-"))),
+        );
+        let (oracle, compact) = engines(&reader);
+        for profile in [MobilityProfile::OnFoot, MobilityProfile::Wheeled] {
+            let context = format!("{name}, {profile:?}");
+            correlation_rejects_crossings(&compact, point, profile, barrier, &context);
+            // A car may join the road between itself (a stretch may start or
+            // end on a barrier, only not cross one), and drives along it.
+            if profile == MobilityProfile::Wheeled {
+                continue;
+            }
+            let expected = route(&oracle, point, destination, profile, with_access).unwrap();
+            let actual = route(&compact, point, destination, profile, with_access).unwrap();
+            assert!(
+                (expected.cost - actual.cost).abs() <= 1e-4 * expected.cost,
+                "{context}: {} vs {}",
+                expected.cost,
+                actual.cost
+            );
+            let join = actual.off_network.as_ref().unwrap().origin.clone().unwrap();
+            let expected_lat = if barrier { -0.002 } else { 0.001 };
+            assert!(
+                (join.join_point.lat - expected_lat).abs() < 1e-6,
+                "{context}: joins at {:?}",
+                join.join_point
+            );
+            // A matrix cell is the same route.
+            let mut matrix =
+                crate::RouteMatrixRequest::new(vec![point], vec![destination], profile);
+            matrix.options.off_network = Some(crate::access::RouteOffNetworkOptions::default());
+            let cell = compact.matrix(matrix.clone()).cells[0].clone();
+            assert!(
+                (cell.cost.unwrap() - actual.cost).abs() <= 1e-6 * actual.cost,
+                "{context}"
+            );
+            assert_matrix_parity(&oracle.matrix(matrix.clone()), &compact.matrix(matrix));
+        }
+    }
+}
+
+/// With costed access legs the correlator rejects the north street's two
+/// edges when the road between is a barrier, and keeps them otherwise.
+fn correlation_rejects_crossings(
+    compact: &RoutingEngine,
+    point: GeoPoint,
+    profile: MobilityProfile,
+    barrier: bool,
+    context: &str,
+) {
+    let policy = crate::CorrelationPolicy {
+        access: Some(crate::access::RouteOffNetworkOptions::default()),
+        ..Default::default()
+    };
+    let search = crate::correlator::Correlator::new(compact.route_graph_view()).search_expanding(
+        point,
+        profile,
+        crate::access::AccessRole::Origin,
+        &policy,
+        &Default::default(),
+    );
+    let crossed = search
+        .rejected_candidates
+        .iter()
+        .filter(|rejected| {
+            rejected.reason == crate::types::CorrelationRejectReason::AccessCrossesBarrier
+        })
+        .count();
+    assert_eq!(crossed, if barrier { 2 } else { 0 }, "{context}");
+    let north = search
+        .candidates
+        .iter()
+        .filter(|candidate| (candidate.snapped_point.lat - 0.001).abs() < 1e-6)
+        .count();
+    assert_eq!(north, if barrier { 0 } else { 2 }, "{context}");
+}
+
 /// Access options out of bounds are invalid requests, for routes, matrices
 /// and isochrones alike.
 #[test]
