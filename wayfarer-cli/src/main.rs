@@ -4,6 +4,7 @@
 
 use clap::{Parser, Subcommand};
 
+mod bundle;
 mod compile;
 mod pace;
 mod package;
@@ -49,6 +50,15 @@ enum Command {
     Compile(compile::CompileArgs),
     Info(package::InfoArgs),
     Verify(package::VerifyArgs),
+    #[command(name = "virtual-seam")]
+    VirtualSeam(package::VirtualSeamArgs),
+    #[command(name = "match-portals")]
+    MatchPortals(package::MatchPortalsArgs),
+    Bundle(package::BundleArgs),
+    Partition(package::PartitionArgs),
+    Split(bundle::SplitArgs),
+    #[command(name = "compile-bundle")]
+    CompileBundle(bundle::CompileBundleArgs),
     Route(query::RouteArgs),
     Matrix(query::MatrixArgs),
     Nearest(query::NearestArgs),
@@ -96,6 +106,12 @@ fn main() {
         Command::Compile(args) => compile::run(args),
         Command::Info(args) => package::info(args),
         Command::Verify(args) => package::verify(args),
+        Command::VirtualSeam(args) => package::virtual_seam(args),
+        Command::MatchPortals(args) => package::match_portals(args),
+        Command::Bundle(args) => package::bundle(args),
+        Command::Partition(args) => package::partition(args),
+        Command::Split(args) => bundle::split(args),
+        Command::CompileBundle(args) => bundle::compile_bundle_command(args),
         Command::Route(args) => query::route(args),
         Command::Matrix(args) => query::matrix(args),
         Command::Nearest(args) => query::nearest(args),
@@ -255,7 +271,7 @@ mod tests {
         else {
             panic!("not compile");
         };
-        let request = args.request_from_flags().unwrap();
+        let request = args.request_from_flags().unwrap().unwrap();
         assert_eq!(
             request,
             wayfarer_compiler::CompileRequest::new("monaco.osm.pbf", "routing.mrt")

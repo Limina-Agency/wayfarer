@@ -3,7 +3,8 @@
 //! identity and content hashes, the slot table and u16 masks, versioned
 //! attribute-class records, the region info and OSM node ids, rank
 //! numbering and the cell tree, the wide offsets and the lattice request
-//! grid, and the checks against hostile packages.
+//! grid, a region's stubs and portals (a virtual seam), and the checks
+//! against hostile packages.
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -19,12 +20,15 @@ use wayfarer_package::cell_directory::{
 };
 use wayfarer_package::format::{
     HEADER_V3_LAYOUT_FLAGS, LAYOUT_NODES_BY_RANK, LEG_ATTRS_REVISION, NO_SLOT_COLUMN,
-    NO_SOURCE_NODE_HIGH, NODE_OWNER_SECTION_ID, PARAM_MUST_UNDERSTAND, PROFILE_SLOT_BYTES,
-    PackageFile, PackageFormat, PackageParams, PackageValidation, ProfileSlot,
-    REGION_HAS_NODE_OWNER, REGION_INFO_BYTES, RegionInfo, RoutingPackageError, SECTION_IDENTITY,
-    SECTION_REQUIRED, Section, ValidationMode, param_key, profile_code,
+    NO_SOURCE_NODE_HIGH, NODE_OWNER_SECTION_ID, PARAM_MUST_UNDERSTAND, PORTAL_EDGE_BYTES,
+    PORTAL_ENTERING, PORTAL_REF_BYTES, PORTAL_REF_NO_NODE, PROFILE_SLOT_BYTES, PackageFile,
+    PackageFormat, PackageParams, PackageValidation, PortalEdge, PortalRef, ProfileSlot,
+    REGION_HAS_NODE_OWNER, REGION_INFO_BYTES, REGION_NEIGHBOUR_BYTES, RegionInfo, RegionNeighbour,
+    RoutingPackageError, SECTION_IDENTITY, SECTION_REQUIRED, Section, ValidationMode, cut_rule,
+    param_key, profile_code,
 };
 use wayfarer_package::raw::{RawPackage, RawSection, resign};
+use wayfarer_package::region;
 
 /// Monaco compiled in both formats, once.
 fn monaco() -> &'static (Vec<u8>, Vec<u8>) {
@@ -1430,12 +1434,13 @@ fn region_info_is_checked() {
     let error = open_error(&with_region(|region| region.flags = REGION_HAS_NODE_OWNER));
     assert!(error.contains("node owner"), "{error}");
     let mut owner = format_3();
+    let node_count = open(&monaco().1).unwrap().counts().node_count;
     owner.sections.push(RawSection {
         id: NODE_OWNER_SECTION_ID,
         param: 0,
         flags: SECTION_IDENTITY,
         element_bytes: 8,
-        bytes: vec![0; 8],
+        bytes: vec![0; 8 * node_count.div_ceil(64)],
     });
     owner.sections.sort_by_key(|section| section.id);
     let error = open_error(&owner);
@@ -2636,4 +2641,1123 @@ fn elevation_requests_need_a_terrain() {
     let error = compile(&no_group, &CancelToken::new(), |_| {}).unwrap_err();
     assert_eq!(error.code(), "invalid_request", "{error}");
     assert!(!output.exists());
+}
+
+/// Monaco (format 3) as side `side` of a virtual seam along its dissection.
+fn monaco_seam(side: usize) -> &'static [u8] {
+    static SIDES: OnceLock<[Vec<u8>; 2]> = OnceLock::new();
+    &SIDES.get_or_init(|| {
+        let plain = open(&monaco().1).unwrap();
+        [0, 1].map(|side| region::virtual_seam(&plain, side).unwrap())
+    })[side]
+}
+
+/// `value` without the hashes that name the package.
+fn without_package_hashes(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|key, _| key != "datasetHash" && key != "contentHash");
+            map.values_mut().for_each(without_package_hashes);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(without_package_hashes),
+        _ => {}
+    }
+}
+
+#[test]
+fn a_virtual_seam_states_stubs_and_portals_and_routes_as_before() {
+    let plain = open(&monaco().1).unwrap();
+    let sides = [0, 1].map(|side| open(monaco_seam(side)).unwrap());
+    let views = [sides[0].view(), sides[1].view()];
+    let node_count = plain.counts().node_count;
+    // Side 0 owns the top cut's first child, side 1 every other node.
+    let half = region::dissection_half(&plain).unwrap();
+    assert!(!half.is_empty() && (half.len()) < node_count);
+    for node in 0..node_count as u32 {
+        assert_eq!(views[0].is_stub(node), !half.contains(&node), "node {node}");
+        assert_eq!(views[1].is_stub(node), half.contains(&node), "node {node}");
+    }
+    assert!(!plain.view().is_stub(0));
+    // Both sides list the same portal edges, in opposite directions, and
+    // each reference names its edge.
+    let count = views[0].portal_edge_count();
+    assert!(count > 0);
+    assert_eq!(views[1].portal_edge_count(), count);
+    for index in 0..count {
+        let (a, b) = (views[0].portal_edge(index), views[1].portal_edge(index));
+        assert_eq!((a.edge, a.neighbour, b.neighbour), (b.edge, 0, 0));
+        assert_ne!(a.entering(), b.entering());
+        let reference = views[0].portal_ref(index);
+        assert_eq!(reference, views[1].portal_ref(index));
+        assert_eq!(reference, views[0].portal_ref_of_edge(a.edge as usize));
+        if reference.from_node != PORTAL_REF_NO_NODE || reference.to_node != PORTAL_REF_NO_NODE {
+            assert!(
+                views[0].edges_of_portal_ref(reference).contains(&a.edge),
+                "{reference:?}"
+            );
+        }
+    }
+    // The region info: the owned nodes' extent, ids that name each other,
+    // the dissection rule and the stub flag.
+    let regions = [0, 1].map(|side| *sides[side].region_info().unwrap());
+    let neighbours = [0, 1].map(|side| sides[side].region_neighbours().unwrap());
+    for side in [0, 1] {
+        let region = regions[side];
+        assert_eq!(region.flags, REGION_HAS_NODE_OWNER);
+        assert_eq!(
+            (region.cut_rule, region.cut_param),
+            (cut_rule::DISSECTION_CELL, 1)
+        );
+        assert_eq!(region.bundle_id, regions[1 - side].bundle_id);
+        assert_ne!(region.region_id, [0; 16]);
+        assert_eq!(neighbours[side].len(), 1);
+        let neighbour = neighbours[side][0];
+        assert_eq!(neighbour.region_id, regions[1 - side].region_id);
+        assert_eq!(neighbour.identity_hash, [0; 32]);
+        assert_eq!(
+            (neighbour.portal_count, neighbour.unmatched_count),
+            (count as u32, 0)
+        );
+        let view = &views[side];
+        let [min_lat, min_lng, max_lat, max_lng] = region.extent_e7;
+        for node in (0..node_count as u32).filter(|node| !view.is_stub(*node)) {
+            let (lat, lng) = view.node_e7(node);
+            assert!((min_lat..=max_lat).contains(&lat) && (min_lng..=max_lng).contains(&lng));
+        }
+    }
+    assert_ne!(regions[0].extent_e7, plain.region_info().unwrap().extent_e7);
+    // The stubs and portals are in the identity, the neighbours not; the
+    // flags say so. Every other section keeps its bytes.
+    assert_ne!(sides[0].dataset_hash(), plain.dataset_hash());
+    assert_ne!(sides[0].dataset_hash(), sides[1].dataset_hash());
+    let raw = RawPackage::parse(monaco_seam(0)).unwrap();
+    let flags = |section: Section| raw.sections[raw.position(section.id()).unwrap()].flags;
+    assert_eq!(flags(Section::RegionNeighbours), 0);
+    for section in [Section::NodeOwner, Section::PortalEdge, Section::PortalRef] {
+        assert_eq!(flags(section), SECTION_IDENTITY, "{section:?}");
+    }
+    let plain_raw = format_3();
+    assert_eq!(raw.sections.len(), plain_raw.sections.len() + 4);
+    for section in &plain_raw.sections {
+        let same = &raw.sections[raw.position(section.id).unwrap()];
+        if section.id != Section::RegionInfo.id() {
+            assert_eq!(same.bytes, section.bytes, "section {}", section.id);
+        }
+    }
+    let changed = with_region_of(monaco_seam(0), |neighbours| {
+        neighbours[0].unmatched_count = 1
+    });
+    assert_eq!(
+        open(&changed.encode()).unwrap().dataset_hash(),
+        sides[0].dataset_hash()
+    );
+    // `verify` finds every portal edge and reference right.
+    let dir = tempfile::tempdir().unwrap();
+    for side in [0, 1] {
+        let path = dir.path().join(format!("side-{side}.mrt"));
+        std::fs::write(&path, monaco_seam(side)).unwrap();
+        PackageFile::verify(&path).unwrap();
+    }
+    // A region is cut once; a virtual seam has two sides.
+    assert!(region::virtual_seam(&sides[0], 0).is_err());
+    assert!(region::virtual_seam(&plain, 2).is_err());
+    // Routes and matrices are the plain package's: the stubs are real roads.
+    let engines = [monaco().1.as_slice(), monaco_seam(0), monaco_seam(1)].map(|bytes| {
+        RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(bytes).unwrap()))
+    });
+    let points = points();
+    let as_json = |result: &dyn erased::Json| {
+        let mut value = result.json();
+        zero_timings(&mut value);
+        without_package_hashes(&mut value);
+        value
+    };
+    for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+        for from in &points {
+            for to in &points {
+                let [a, b, c] = [0, 1, 2].map(|at| {
+                    match engines[at].route(RouteRequest::new(*from, *to, profile)) {
+                        Ok(route) => as_json(&route),
+                        Err(failure) => {
+                            let mut value = as_json(&*failure.diagnostics);
+                            value["error"] = format!("{:?}", failure.error).into();
+                            value
+                        }
+                    }
+                });
+                assert_same(&a, &b, &format!("side 0, {profile:?} {from:?} -> {to:?}"));
+                assert_same(&a, &c, &format!("side 1, {profile:?} {from:?} -> {to:?}"));
+            }
+        }
+    }
+    let request: RouteMatrixRequest = serde_json::from_value(serde_json::json!({
+        "sources": points.iter().map(|p| serde_json::json!({"lat": p.lat, "lng": p.lng})).collect::<Vec<_>>(),
+        "targets": points.iter().map(|p| serde_json::json!({"lat": p.lat, "lng": p.lng})).collect::<Vec<_>>(),
+        "profile": "wheeled",
+    }))
+    .unwrap();
+    let [a, b] = [0, 1].map(|at| as_json(&engines[at].matrix(request.clone())));
+    assert_same(&a, &b, "the wheeled matrix");
+}
+
+/// `package` (a region) with its neighbours changed by `edit`.
+fn with_region_of(package: &[u8], edit: impl FnOnce(&mut Vec<RegionNeighbour>)) -> RawPackage {
+    let mut raw = RawPackage::parse(package).unwrap();
+    let at = raw.position(Section::RegionNeighbours.id()).unwrap();
+    let mut neighbours = raw.sections[at]
+        .bytes
+        .as_chunks::<REGION_NEIGHBOUR_BYTES>()
+        .0
+        .iter()
+        .map(|bytes| RegionNeighbour::from_bytes(bytes).unwrap())
+        .collect::<Vec<_>>();
+    edit(&mut neighbours);
+    raw.sections[at].bytes = neighbours.iter().flat_map(|n| n.to_bytes()).collect();
+    raw
+}
+
+/// Side 0 of Monaco's virtual seam with section `section`'s bytes changed
+/// by `edit`.
+fn with_seam_section(section: Section, edit: impl FnOnce(&mut Vec<u8>)) -> RawPackage {
+    let mut raw = RawPackage::parse(monaco_seam(0)).unwrap();
+    let at = raw.position(section.id()).unwrap();
+    edit(&mut raw.sections[at].bytes);
+    raw
+}
+
+fn edit_portal(bytes: &mut [u8], index: usize, edit: impl FnOnce(&mut PortalEdge)) {
+    let at = index * PORTAL_EDGE_BYTES;
+    let chunk: &mut [u8; PORTAL_EDGE_BYTES] =
+        (&mut bytes[at..at + PORTAL_EDGE_BYTES]).try_into().unwrap();
+    let mut portal = PortalEdge::from_bytes(chunk);
+    edit(&mut portal);
+    *chunk = portal.to_bytes();
+}
+
+fn edit_ref(bytes: &mut [u8], index: usize, edit: impl FnOnce(&mut PortalRef)) {
+    let at = index * PORTAL_REF_BYTES;
+    let chunk: &mut [u8; PORTAL_REF_BYTES] =
+        (&mut bytes[at..at + PORTAL_REF_BYTES]).try_into().unwrap();
+    let mut reference = PortalRef::from_bytes(chunk);
+    edit(&mut reference);
+    *chunk = reference.to_bytes();
+}
+
+fn verify_error(raw: &RawPackage) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("routing.mrt");
+    std::fs::write(&path, raw.encode()).unwrap();
+    match PackageFile::verify(&path) {
+        Ok(_) => panic!("the package verified"),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[test]
+fn region_sections_are_checked() {
+    let node_count = open(&monaco().1).unwrap().counts().node_count;
+    let count = open(monaco_seam(0)).unwrap().view().portal_edge_count();
+    // The stub bits cover the nodes, and no more.
+    let raw = with_seam_section(Section::NodeOwner, |bytes| bytes.truncate(bytes.len() - 8));
+    assert!(open_error(&raw).contains("stub nodes"));
+    if !node_count.is_multiple_of(64) {
+        let raw = with_seam_section(Section::NodeOwner, |bytes| {
+            let last = bytes.len() - 1;
+            bytes[last] |= 0x80;
+        });
+        assert!(open_error(&raw).contains("stub nodes"));
+    }
+    // Portal edges, references and neighbours come together, with stubs.
+    for section in [
+        Section::PortalEdge,
+        Section::PortalRef,
+        Section::RegionNeighbours,
+    ] {
+        let mut raw = RawPackage::parse(monaco_seam(0)).unwrap();
+        let at = raw.position(section.id()).unwrap();
+        raw.sections.remove(at);
+        assert!(open_error(&raw).contains("portal sections"), "{section:?}");
+    }
+    // A reference per portal edge.
+    let raw = with_seam_section(Section::PortalRef, |bytes| {
+        bytes.truncate(bytes.len() - PORTAL_REF_BYTES)
+    });
+    assert!(open_error(&raw).contains("portal references"));
+    // Portal edges: sorted, distinct, in range, a known neighbour, known
+    // flags, and the direction their flag says between an owned node and a
+    // stub.
+    type Edit = fn(&mut Vec<u8>);
+    let cases: [Edit; 6] = [
+        |bytes| {
+            let second: [u8; PORTAL_EDGE_BYTES] = bytes[PORTAL_EDGE_BYTES..2 * PORTAL_EDGE_BYTES]
+                .try_into()
+                .unwrap();
+            bytes[..PORTAL_EDGE_BYTES].copy_from_slice(&second);
+        },
+        |bytes| edit_portal(bytes, 0, |portal| portal.edge = u32::MAX),
+        |bytes| edit_portal(bytes, 0, |portal| portal.neighbour = 1),
+        |bytes| edit_portal(bytes, 0, |portal| portal.flags |= 1 << 3),
+        |bytes| edit_portal(bytes, 0, |portal| portal.flags ^= PORTAL_ENTERING),
+        |bytes| edit_portal(bytes, 0, |portal| portal.edge -= 1),
+    ];
+    assert!(count >= 2);
+    for (case, edit) in cases.into_iter().enumerate() {
+        let error = open_error(&with_seam_section(Section::PortalEdge, edit));
+        assert!(error.contains("portal edges"), "case {case}: {error}");
+    }
+    // Each neighbour counts its portals; reserved bytes are zero; at least
+    // one neighbour.
+    let error = open_error(&with_region_of(monaco_seam(0), |n| n[0].portal_count += 1));
+    assert!(error.contains("neighbours"), "{error}");
+    let error = open_error(&with_region_of(monaco_seam(0), |n| {
+        n[0].unmatched_count = n[0].portal_count + 1
+    }));
+    assert!(error.contains("neighbours"), "{error}");
+    let raw = with_seam_section(Section::RegionNeighbours, |bytes| bytes[63] = 1);
+    assert!(open_error(&raw).contains("neighbours"));
+    let raw = with_seam_section(Section::RegionNeighbours, |bytes| bytes.clear());
+    assert!(open_error(&raw).contains("neighbours"));
+    // Element sizes and flags are the section's.
+    let mut raw = RawPackage::parse(monaco_seam(0)).unwrap();
+    let at = raw.position(Section::NodeOwner.id()).unwrap();
+    raw.sections[at].flags = SECTION_REQUIRED | SECTION_IDENTITY;
+    assert!(open_error(&raw).contains("wrong element size, flags"));
+    // `verify`: every edge between an owned node and a stub is a portal
+    // edge, and each reference names its edge.
+    let raw = with_seam_section(Section::PortalRef, |bytes| {
+        edit_ref(bytes, 0, |r| r.way_id += 1)
+    });
+    assert!(open(&raw.encode()).is_ok());
+    assert!(verify_error(&raw).contains("reference does not name it"));
+    let mut raw = RawPackage::parse(monaco_seam(0)).unwrap();
+    for (section, bytes) in [
+        (Section::PortalEdge, PORTAL_EDGE_BYTES),
+        (Section::PortalRef, PORTAL_REF_BYTES),
+    ] {
+        let at = raw.position(section.id()).unwrap();
+        raw.sections[at].bytes.drain(..bytes);
+    }
+    let raw = {
+        let mut raw = raw;
+        let at = raw.position(Section::RegionNeighbours.id()).unwrap();
+        let mut neighbour =
+            RegionNeighbour::from_bytes(raw.sections[at].bytes.as_slice().try_into().unwrap())
+                .unwrap();
+        neighbour.portal_count -= 1;
+        raw.sections[at].bytes = neighbour.to_bytes().to_vec();
+        raw
+    };
+    assert!(open(&raw.encode()).is_ok());
+    assert!(verify_error(&raw).contains("is not a portal edge"));
+}
+
+/// Monaco compiled as the containers west and east of 7.42° E (band 300 m,
+/// halo 800 m), both from the whole extract, and their GeoJSON borders.
+fn monaco_containers() -> &'static ([Vec<u8>; 2], [wayfarer_compiler::CompileResult; 2]) {
+    static CONTAINERS: OnceLock<([Vec<u8>; 2], [wayfarer_compiler::CompileResult; 2])> =
+        OnceLock::new();
+    CONTAINERS.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+        let results = [0, 1].map(|side| {
+            let output = dir.path().join(format!("container-{side}.mrt"));
+            let request =
+                CompileRequest::new(&pbf, &output).container(monaco_container(dir.path(), side));
+            compile(&request, &CancelToken::new(), |_| {}).unwrap()
+        });
+        let bytes = [0, 1]
+            .map(|side| std::fs::read(dir.path().join(format!("container-{side}.mrt"))).unwrap());
+        (bytes, results)
+    })
+}
+
+const CONTAINER_IDS: [&str; 2] = [
+    "01000000000000000000000000000000",
+    "02000000000000000000000000000000",
+];
+
+/// Side `side` of Monaco's container pair, its border written to `dir`.
+fn monaco_container(dir: &Path, side: usize) -> wayfarer_compiler::ContainerSpec {
+    let ring = if side == 0 {
+        serde_json::json!([
+            [0.0, 40.0],
+            [7.42, 40.0],
+            [7.42, 47.0],
+            [0.0, 47.0],
+            [0.0, 40.0]
+        ])
+    } else {
+        serde_json::json!([
+            [7.42, 40.0],
+            [10.0, 40.0],
+            [10.0, 47.0],
+            [7.42, 47.0],
+            [7.42, 40.0]
+        ])
+    };
+    let boundary = dir.join(format!("border-{side}.geojson"));
+    let feature = serde_json::json!({
+        "type": "Feature", "properties": {},
+        "geometry": {"type": "Polygon", "coordinates": [ring]},
+    });
+    std::fs::write(&boundary, feature.to_string()).unwrap();
+    let mut spec = wayfarer_compiler::ContainerSpec::new(
+        boundary,
+        CONTAINER_IDS[side],
+        CONTAINER_IDS[1 - side],
+    );
+    spec.band_m = Some(300);
+    spec.halo_m = 800;
+    spec
+}
+
+#[test]
+fn a_container_compile_cuts_the_band_where_both_sides_agree() {
+    let (bytes, results) = monaco_containers();
+    let plain = open(&monaco().1).unwrap();
+    let sides = [0, 1].map(|side| open(&bytes[side]).unwrap());
+    let views = [sides[0].view(), sides[1].view()];
+    let node_count = plain.counts().node_count;
+    assert_eq!(sides[0].counts().node_count, node_count);
+    // Every node is owned by exactly one side, and deep nodes by their own.
+    let mut owned = [0usize; 2];
+    let osm = |view: &wayfarer_package::format::Sections<'_>, node: u32| view.osm_node_id(node);
+    let by_osm: std::collections::HashMap<i64, u32> = (0..node_count as u32)
+        .filter_map(|node| osm(&views[1], node).map(|id| (id, node)))
+        .collect();
+    for node in 0..node_count as u32 {
+        let stub = views[0].is_stub(node);
+        owned[usize::from(stub)] += 1;
+        let (lat, lng) = views[0].node_lat_lng(node);
+        let metres_east = (lng - 7.42) * 111_320.0 * wayfarer_package::math::cos(lat.to_radians());
+        if metres_east < -310.0 {
+            assert!(!stub, "node {node} is deep west");
+        } else if metres_east > 310.0 {
+            assert!(stub, "node {node} is deep east");
+        }
+        if let Some(other) = osm(&views[0], node).and_then(|id| by_osm.get(&id)) {
+            assert_ne!(views[1].is_stub(*other), stub, "node {node}");
+        }
+    }
+    assert!(owned[0] > 0 && owned[1] > 0);
+    // The reports, the region info and the neighbours.
+    for side in [0, 1] {
+        let report = results[side].report.container.as_ref().unwrap();
+        let view = &views[side];
+        let stubs = (0..node_count as u32).filter(|n| view.is_stub(*n)).count();
+        assert_eq!(report.stub_node_count, stubs);
+        assert_eq!(report.owned_node_count, node_count - stubs);
+        assert_eq!(
+            report.portal_edges_entering + report.portal_edges_leaving,
+            view.portal_edge_count()
+        );
+        assert!(report.band_node_count > 0 && report.cut_pair_count > 0);
+        assert_eq!(
+            (
+                report.frozen_unresolved_count,
+                report.unmatched_portal_count
+            ),
+            (0, 0)
+        );
+        let region = sides[side].region_info().unwrap();
+        assert_eq!(region.flags, REGION_HAS_NODE_OWNER);
+        assert_eq!(
+            (region.cut_rule, region.cut_param, region.halo_m),
+            (cut_rule::BANDED_MIN_CUT, 300, 800)
+        );
+        assert_eq!(region.region_id[0], side as u8 + 1);
+        let neighbours = sides[side].region_neighbours().unwrap();
+        assert_eq!(neighbours.len(), 1);
+        assert_eq!(neighbours[0].region_id[0], 2 - side as u8);
+        assert_eq!(results[side].dataset_hash, sides[side].dataset_hash());
+    }
+    assert_ne!(
+        sides[0].region_info().unwrap().boundary_hash,
+        sides[1].region_info().unwrap().boundary_hash
+    );
+    // Both list the same portal edges, entering one and leaving the other.
+    let found = region::match_portals(&views[0], &views[1]);
+    assert!(found.matched > 0);
+    assert_eq!(
+        (found.same_direction, found.only_first, found.only_second),
+        (0, 0, 0),
+        "{found:?}"
+    );
+    // The whole extract is there, so routes are the plain package's.
+    let engines = [monaco().1.as_slice(), &bytes[0], &bytes[1]].map(|bytes| {
+        RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(bytes).unwrap()))
+    });
+    let points = points();
+    for from in &points {
+        for to in &points {
+            let [a, b, c] = [0, 1, 2].map(|at| {
+                let route = engines[at]
+                    .route(RouteRequest::new(*from, *to, MobilityProfile::Wheeled))
+                    .map(|route| {
+                        let mut value = erased::Json::json(&route);
+                        zero_timings(&mut value);
+                        without_package_hashes(&mut value);
+                        value
+                    });
+                route.map_err(|failure| format!("{:?}", failure.error))
+            });
+            assert_eq!(a, b, "west {from:?} -> {to:?}");
+            assert_eq!(a, c, "east {from:?} -> {to:?}");
+        }
+    }
+}
+
+#[test]
+fn a_container_compile_keeps_a_frozen_cut_and_checks_its_request() {
+    let (bytes, _) = monaco_containers();
+    let dir = tempfile::tempdir().unwrap();
+    let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+    // East again, keeping west's cut: the same package and no unmatched
+    // portal, the neighbour named by its dataset hash.
+    let west = dir.path().join("west.mrt");
+    std::fs::write(&west, &bytes[0]).unwrap();
+    let mut spec = monaco_container(dir.path(), 1);
+    spec.frozen_cut = Some(west.clone());
+    let output = dir.path().join("east.mrt");
+    let result = compile(
+        &CompileRequest::new(&pbf, &output).container(spec.clone()),
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    let report = result.report.container.unwrap();
+    assert_eq!(
+        (
+            report.cut_pair_count,
+            report.frozen_unresolved_count,
+            report.unmatched_portal_count
+        ),
+        (0, 0, 0)
+    );
+    let east = PackageFile::open(&output).unwrap();
+    let fresh = open(&bytes[1]).unwrap();
+    assert_eq!(east.dataset_hash(), fresh.dataset_hash());
+    let neighbour = east.region_neighbours().unwrap()[0];
+    assert_ne!(neighbour.identity_hash, [0; 32]);
+    let found = region::match_portals(&east.view(), &open(&bytes[0]).unwrap().view());
+    assert_eq!(
+        (found.same_direction, found.only_first, found.only_second),
+        (0, 0, 0)
+    );
+    // Requests that can't be compiled fail before the compile starts.
+    let invalid = |edit: &dyn Fn(&mut wayfarer_compiler::ContainerSpec)| {
+        let mut spec = monaco_container(dir.path(), 0);
+        edit(&mut spec);
+        let request = CompileRequest::new(&pbf, dir.path().join("bad.mrt")).container(spec);
+        match compile(&request, &CancelToken::new(), |_| {}) {
+            Err(error) => {
+                assert_eq!(error.code(), "invalid_request", "{error}");
+                error.to_string()
+            }
+            Ok(_) => panic!("compiled"),
+        }
+    };
+    assert!(invalid(&|spec| spec.region_id = Some("xyz".into())).contains("regionId"));
+    assert!(invalid(&|spec| spec.neighbour_id = spec.region_id.clone()).contains("same id"));
+    assert!(invalid(&|spec| spec.halo_m = spec.band_m.unwrap()).contains("halo"));
+    assert!(invalid(&|spec| spec.band_m = Some(0)).contains("band"));
+    assert!(
+        invalid(&|spec| spec.boundary = Some(dir.path().join("none.geojson"))).contains("boundary")
+    );
+    std::fs::write(
+        dir.path().join("point.geojson"),
+        r#"{"type": "Point", "coordinates": [7.4, 43.7]}"#,
+    )
+    .unwrap();
+    assert!(
+        invalid(&|spec| spec.boundary = Some(dir.path().join("point.geojson")))
+            .contains("boundary")
+    );
+    let mut request = CompileRequest::new(&pbf, dir.path().join("v2.mrt"))
+        .container(monaco_container(dir.path(), 0));
+    request.package_format = PackageFormat::V2;
+    assert_eq!(
+        compile(&request, &CancelToken::new(), |_| {})
+            .unwrap_err()
+            .code(),
+        "invalid_request"
+    );
+    assert!(!dir.path().join("bad.mrt").exists());
+    // A cut that doesn't separate the sides fails the compile and leaves
+    // nothing behind: the plain package has no portal edges.
+    let plain = dir.path().join("plain.mrt");
+    std::fs::write(&plain, &monaco().1).unwrap();
+    let mut spec = monaco_container(dir.path(), 1);
+    spec.frozen_cut = Some(plain);
+    let output = dir.path().join("unseparated.mrt");
+    let error = compile(
+        &CompileRequest::new(&pbf, &output).container(spec),
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("separate"), "{error}");
+    assert!(!output.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains("unseparated"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
+    use wayfarer_package::bundle::{Manifest, Overlay};
+    let (bytes, results) = monaco_containers();
+    let plain = open(&monaco().1).unwrap();
+    let sides = [0, 1].map(|side| open(&bytes[side]).unwrap());
+    let views = [sides[0].view(), sides[1].view()];
+    // Every stored column has bounds, entering × leaving each.
+    for side in [0, 1] {
+        let view = &views[side];
+        assert_eq!(view.portal_bound_columns, view.cch_metric_columns);
+        assert_eq!(
+            view.portal_bound_columns.count_ones(),
+            2,
+            "a container stores every column"
+        );
+        assert_eq!(
+            results[side]
+                .report
+                .container
+                .as_ref()
+                .unwrap()
+                .portal_bound_columns,
+            view.portal_bound_columns
+        );
+        let (entering, leaving) = view.portal_sides();
+        for column in 0..2 {
+            let bounds = view.portal_bounds(column).unwrap();
+            assert_eq!(bounds.len(), entering.len() * leaving.len());
+            assert!(bounds.iter().any(|bound| bound.is_finite()));
+        }
+    }
+    // The overlay of the two matches every leaving portal edge, and its
+    // distances are the plain package's (both containers hold the whole
+    // extract), never more.
+    let column = 0;
+    assert!(plain.view().stored_cch_metric(column).is_some());
+    let (overlay, found) = Overlay::new(&views, column).unwrap();
+    let leaving: usize = views.iter().map(|view| view.portal_sides().1.len()).sum();
+    assert_eq!((found.matched, found.unmatched), (leaving, 0));
+    let plain_view = plain.view();
+    let plain_node = |id: i64| plain_view.nodes_with_osm_id(id).first().copied();
+    let owned = |side: usize| -> Vec<(u32, u32)> {
+        let view = &views[side];
+        (0..view.node_count as u32)
+            .filter(|node| !view.is_stub(*node))
+            .filter_map(|node| Some((node, plain_node(view.osm_node_id(node)?)?)))
+            .step_by(97)
+            .collect()
+    };
+    let nodes = [owned(0), owned(1)];
+    let (mut compared, mut crossing) = (0, 0);
+    for from_side in [0, 1] {
+        for to_side in [0, 1] {
+            let sources: Vec<u32> = nodes[from_side].iter().map(|(_, p)| *p).collect();
+            let targets: Vec<u32> = nodes[to_side].iter().map(|(_, p)| *p).collect();
+            let expected = region::cch_distances(&plain_view, column, &sources, &targets).unwrap();
+            for (i, (from, _)) in nodes[from_side].iter().enumerate() {
+                for (j, (to, _)) in nodes[to_side].iter().enumerate() {
+                    let want = expected[i * targets.len() + j];
+                    let got = overlay.distance(from_side, *from, to_side, *to);
+                    if want.is_finite() {
+                        assert!(
+                            (got - want).abs() <= 1e-4 * want.max(1.0),
+                            "{from_side}:{from} -> {to_side}:{to}: overlay {got}, plain {want}"
+                        );
+                    } else {
+                        assert!(got.is_infinite());
+                    }
+                    compared += 1;
+                    crossing += usize::from(from_side != to_side && want.is_finite());
+                }
+            }
+        }
+    }
+    assert!(compared > 100 && crossing > 50, "{compared} {crossing}");
+    // The manifest names both regions and the overlay's columns.
+    let manifest = Manifest::new(&[
+        ("west.mrt".into(), &sides[0]),
+        ("east.mrt".into(), &sides[1]),
+    ])
+    .unwrap();
+    assert_eq!(manifest.regions.len(), 2);
+    assert_eq!(manifest.regions[0].region_id, CONTAINER_IDS[0]);
+    assert_eq!(manifest.regions[0].neighbours, [CONTAINER_IDS[1]]);
+    assert_eq!(manifest.regions[1].dataset_hash, sides[1].dataset_hash());
+    assert_eq!(manifest.overlay.len(), 2);
+    assert_eq!(manifest.overlay[0].portals.unmatched, 0);
+    assert!(
+        Manifest::new(&[
+            ("west.mrt".into(), &sides[0]),
+            ("again.mrt".into(), &sides[0])
+        ])
+        .is_err()
+    );
+    assert!(Manifest::new(&[("plain.mrt".into(), &plain)]).is_err());
+    // Bounds are derived: not in the identity. A wrong length, a negative
+    // bound, or bounds without portals don't open.
+    let without = {
+        let mut raw = RawPackage::parse(&bytes[0]).unwrap();
+        raw.sections
+            .retain(|section| section.id != Section::PortalBound.id());
+        raw
+    };
+    assert_eq!(
+        open(&without.encode()).unwrap().dataset_hash(),
+        sides[0].dataset_hash()
+    );
+    let edit = |change: &dyn Fn(&mut RawSection)| {
+        let mut raw = RawPackage::parse(&bytes[0]).unwrap();
+        let at = raw.position(Section::PortalBound.id()).unwrap();
+        change(&mut raw.sections[at]);
+        open_error(&raw)
+    };
+    assert!(edit(&|s| s.bytes.truncate(s.bytes.len() - 4)).contains("portal bounds"));
+    assert!(
+        edit(&|s| s.bytes[..4].copy_from_slice(&(-1.0f32).to_le_bytes())).contains("portal bounds")
+    );
+    assert!(edit(&|s| s.param = 0b100).contains("portal bounds"));
+    let mut bare = format_3();
+    let at = RawPackage::parse(&bytes[0]).unwrap();
+    let bound_section = at.sections[at.position(Section::PortalBound.id()).unwrap()].clone();
+    let insert_at = bare
+        .sections
+        .iter()
+        .position(|s| s.id > bound_section.id)
+        .unwrap_or(bare.sections.len());
+    bare.sections.insert(insert_at, bound_section);
+    assert!(
+        open_error(&bare).contains("portal bounds"),
+        "{}",
+        open_error(&bare)
+    );
+}
+
+/// Routes `cases` random pairs of points (wheeled and on foot alternately)
+/// in `bundle` and in `plain`, snapped on `plain` and translated onto the
+/// containers, and checks they agree: the same cost, distance and duration
+/// by the two-directional search, the same cost by the forward one, no
+/// unmatched crossing or unresolved replay, and every edge in its source's
+/// container. Returns the routes found, those that crossed containers and
+/// those that took the same edges.
+#[cfg(feature = "experimental-regions")]
+fn bundle_route_parity(
+    bundle: &wayfarer::regions::Bundle,
+    plain: &Arc<RoutingPackage>,
+    cases: usize,
+) -> (usize, usize, usize) {
+    use wayfarer::SnapRequest;
+    use wayfarer::regions::package_route;
+    let engine = RoutingEngine::from_package(plain.clone());
+    let view = plain.file().view();
+    let point = |node: u32| {
+        let (lat, lng) = view.node_lat_lng(node);
+        GeoPoint::new(lat, lng)
+    };
+    let mut seed = 11u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as u32
+    };
+    let (mut routed, mut crossing, mut same_edges) = (0, 0, 0);
+    for case in 0..cases {
+        let profile = if case % 2 == 0 {
+            MobilityProfile::Wheeled
+        } else {
+            MobilityProfile::OnFoot
+        };
+        let node_count = view.node_count as u32;
+        let (from, to) = (point(next() % node_count), point(next() % node_count));
+        let snap = |point: GeoPoint| engine.snap(SnapRequest::new(point, profile)).candidates;
+        let (origins, destinations) = (snap(from), snap(to));
+        if origins.is_empty() || destinations.is_empty() {
+            continue;
+        }
+        let translate = |locations: &[wayfarer::CorrelatedLocation]| {
+            locations
+                .iter()
+                .map(|location| {
+                    // The same edge in a container: same shape, in the same
+                    // direction (a closed way's two directions share ends).
+                    let found = bundle.translate(plain, location).expect("a container edge");
+                    let there = bundle.package(found.region).file().view();
+                    let (mut want, mut got) = (Vec::new(), Vec::new());
+                    view.edge_shape(view.edge_for_id(location.edge_id).unwrap(), &mut want);
+                    there.edge_shape(there.edge_for_id(found.location.edge_id).unwrap(), &mut got);
+                    assert_eq!(want, got);
+                    found
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = package_route(plain, profile, &origins, &destinations).unwrap();
+        let (bundle_origins, bundle_destinations) = (translate(&origins), translate(&destinations));
+        let found = bundle
+            .route(profile, &bundle_origins, &bundle_destinations)
+            .unwrap();
+        // The forward search alone finds the same cost.
+        let forward = bundle
+            .route_forward(profile, &bundle_origins, &bundle_destinations)
+            .unwrap();
+        match (&forward, &found) {
+            (None, None) => {}
+            (Some(forward), Some(found)) => assert!(
+                (forward.total_cost - found.total_cost).abs() <= 1e-9 * found.total_cost.max(1.0),
+                "case {case}: {} forward, {} both ways",
+                forward.total_cost,
+                found.total_cost
+            ),
+            _ => panic!("case {case}: the forward and two-directional searches disagree"),
+        }
+        match (&expected, &found) {
+            (None, None) => {}
+            (Some(expected), Some(found)) => {
+                routed += 1;
+                let window = 1e-6 * expected.total_cost.max(1.0);
+                assert!(
+                    (expected.total_cost - found.total_cost).abs() <= window,
+                    "case {case}: {} in the bundle, {} in the package",
+                    found.total_cost,
+                    expected.total_cost
+                );
+                assert!((expected.distance_m - found.distance_m).abs() <= 1e-3);
+                assert!((expected.duration_s - found.duration_s).abs() <= 1e-3);
+                same_edges += usize::from(expected.edge_refs == found.edge_refs);
+                crossing += usize::from(found.portal_crossings > 0);
+                let stats = found.bundle.as_ref().unwrap();
+                assert_eq!(stats.unmatched_crossing_count, 0);
+                assert_eq!(stats.unresolved_replay_count, 0);
+                for edge in &found.edges {
+                    let view = bundle.package(usize::from(edge.region)).file().view();
+                    let source = view.edge_source(edge.edge as usize);
+                    assert!(!view.is_stub(source), "an edge in its source's container");
+                }
+            }
+            _ => panic!("case {case}: {expected:?} in the package, {found:?} in the bundle"),
+        }
+    }
+    (routed, crossing, same_edges)
+}
+
+/// Monaco cut by a container map into several containers, each compiled
+/// from the whole extract by the map: every node is owned by exactly one,
+/// some have several neighbours, every portal edge matches, and the bundle
+/// routes as the plain package.
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn a_container_map_cuts_a_package_into_containers_that_route_as_it() {
+    use wayfarer::regions::Bundle;
+    use wayfarer_package::container_map::{ContainerMap, partition};
+
+    let plain_file = open(&monaco().1).unwrap();
+    let plain_view = plain_file.view();
+    let edges = plain_view.edge_count as u64;
+    let (map, report) = partition(&plain_file, edges / 5).unwrap();
+    assert!(
+        map.containers.len() >= 4,
+        "{} containers",
+        map.containers.len()
+    );
+    assert_eq!(
+        map.containers.iter().map(|c| c.node_count).sum::<u64>(),
+        plain_view.node_count as u64
+    );
+    assert!(map.containers.iter().all(|c| c.edge_count * 4 >= edges / 5));
+    assert!(map.containers.iter().any(|c| c.neighbours.len() >= 2));
+    assert_eq!(report.cut_without_osm_node, 0);
+    assert!(report.cut_pairs > 0);
+    assert_eq!(ContainerMap::from_json(&map.to_json()).unwrap(), map);
+    // The same package cuts the same map.
+    assert_eq!(partition(&plain_file, edges / 5).unwrap().0, map);
+
+    let dir = tempfile::tempdir().unwrap();
+    let map_path = dir.path().join("monaco.map.json");
+    std::fs::write(&map_path, map.to_json()).unwrap();
+    let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+    let mut containers = Vec::new();
+    for (index, entry) in map.containers.iter().enumerate() {
+        let output = dir.path().join(format!("container-{index}.mrt"));
+        let request = CompileRequest::new(&pbf, &output).country("MC").container(
+            wayfarer_compiler::ContainerSpec::from_map(&map_path, index as u32),
+        );
+        let result = compile(&request, &CancelToken::new(), |_| {}).unwrap();
+        let cut = result.report.container.as_ref().unwrap();
+        assert_eq!(
+            cut.owned_node_count as u64, entry.node_count,
+            "container {index}"
+        );
+        assert_eq!(
+            cut.neighbour_count,
+            entry.neighbours.len(),
+            "container {index}"
+        );
+        assert_eq!(cut.nearest_node_count, 0);
+        let file = PackageFile::open(&output).unwrap();
+        let info = file.region_info().unwrap();
+        assert_eq!(
+            info.cut_rule,
+            wayfarer_package::format::cut_rule::CONTAINER_MAP
+        );
+        assert_eq!(info.cut_param, index as u32);
+        assert_eq!(info.boundary_hash, map.hash());
+        containers.push(Arc::new(RoutingPackage::open(&output).unwrap()));
+    }
+    let bundle = Bundle::new(containers).unwrap();
+    for summary in bundle.summary() {
+        assert_eq!(summary.matched_leaving, summary.portal_edges_leaving);
+    }
+    let plain = Arc::new(RoutingPackage::from_bytes(&monaco().1).unwrap());
+    let (routed, crossing, same_edges) = bundle_route_parity(&bundle, &plain, 120);
+    assert!(routed >= 60, "{routed} routes");
+    assert!(crossing >= 20, "{crossing} routes crossed containers");
+    assert!(
+        same_edges * 10 >= routed * 8,
+        "{same_edges} of {routed} took the same edges"
+    );
+
+    // Requests that mix the two rules, or name no container of the map,
+    // fail before the compile starts.
+    let invalid = |spec: wayfarer_compiler::ContainerSpec| {
+        let request = CompileRequest::new(&pbf, dir.path().join("bad.mrt")).container(spec);
+        match compile(&request, &CancelToken::new(), |_| {}) {
+            Err(error) => {
+                assert_eq!(error.code(), "invalid_request", "{error}");
+                error.to_string()
+            }
+            Ok(_) => panic!("compiled"),
+        }
+    };
+    let count = map.containers.len() as u32;
+    assert!(
+        invalid(wayfarer_compiler::ContainerSpec::from_map(&map_path, count))
+            .contains("not container")
+    );
+    let mut mixed = wayfarer_compiler::ContainerSpec::from_map(&map_path, 0);
+    mixed.band_m = Some(300);
+    assert!(invalid(mixed).contains("only map"));
+    let mut no_index = wayfarer_compiler::ContainerSpec::from_map(&map_path, 0);
+    no_index.container = None;
+    assert!(invalid(no_index).contains("index"));
+}
+
+/// Monaco compiled as a whole bundle from its container map: the extract is
+/// split by the containers' footprints, every container compiles from its
+/// own input, each owns exactly its nodes, and the bundle opened from the
+/// manifest routes as the plain package.
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
+    use wayfarer::regions::Bundle;
+    use wayfarer_compiler::bundle_compile::{BundleCompile, compile_bundle};
+    use wayfarer_package::container_map::partition;
+
+    let plain_file = open(&monaco().1).unwrap();
+    let edges = plain_file.view().edge_count as u64;
+    let (map, _) = partition(&plain_file, edges / 5).unwrap();
+    assert!((0..map.containers.len() as u32).all(|c| !map.container_cells(c).is_empty()));
+    let dir = tempfile::tempdir().unwrap();
+    let map_path = dir.path().join("monaco.map.json");
+    std::fs::write(&map_path, map.to_json()).unwrap();
+    let job = BundleCompile {
+        input: Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf"),
+        map: map_path,
+        out_dir: dir.path().join("bundle"),
+        halo_m: 500,
+        threads: 2,
+        memory_budget: 1 << 30,
+        country: Some("MC".into()),
+        keep_inputs: true,
+        split_inputs: None,
+    };
+    let report = compile_bundle(&job, &CancelToken::new(), &|_| {}).unwrap();
+    assert_eq!(report.containers.len(), map.containers.len());
+    for (built, entry) in report.containers.iter().zip(&map.containers) {
+        assert_eq!(built.owned_node_count as u64, entry.node_count);
+        assert_eq!(built.neighbour_count, entry.neighbours.len());
+    }
+    // Monaco is small for a 500 m halo, but some inputs hold less than the
+    // whole extract.
+    assert!(
+        report
+            .split
+            .containers
+            .iter()
+            .any(|input| input.way_count < report.split.way_count)
+    );
+    let bundle = Bundle::open(&report.manifest).unwrap();
+    for summary in bundle.summary() {
+        assert_eq!(summary.matched_leaving, summary.portal_edges_leaving);
+    }
+    let plain = Arc::new(RoutingPackage::from_bytes(&monaco().1).unwrap());
+    let (routed, crossing, same_edges) = bundle_route_parity(&bundle, &plain, 80);
+    assert!(routed >= 40, "{routed} routes");
+    assert!(crossing >= 10, "{crossing} routes crossed containers");
+    assert!(
+        same_edges * 10 >= routed * 8,
+        "{same_edges} of {routed} took the same edges"
+    );
+}
+
+/// Monaco's extract cut into containers without compiling it, through the
+/// parts path a continent takes (a coarse first cut, min-cut refined), then
+/// compiled as a bundle: every container owns exactly its nodes and the
+/// bundle routes as the plain package.
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn a_bundle_compiles_from_an_extract_cut_into_parts_and_routes_as_the_package() {
+    use wayfarer::regions::Bundle;
+    use wayfarer_compiler::bundle_compile::{BundleCompile, compile_bundle};
+    use wayfarer_compiler::partition_pbf::{PbfPartitionOptions, partition_pbf};
+
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = PbfPartitionOptions::new(u64::MAX);
+    options.threads = 2;
+    options.temp_dir = dir.path().to_path_buf();
+    options.coarse_cell_e7 = 5_000;
+    // Containers of about an eighth of the skeleton's edges (two per pair).
+    let (_, skeleton) = partition_pbf(&input, &options, &CancelToken::new(), &|_| {}).unwrap();
+    let edges = 2 * skeleton.skeleton_pair_count as u64;
+    options.container_edges = edges / 8;
+    let (whole, whole_report) =
+        partition_pbf(&input, &options, &CancelToken::new(), &|_| {}).unwrap();
+    assert_eq!(whole_report.part_count, 1);
+    options.part_edges = edges / 2;
+    let (map, report) = partition_pbf(&input, &options, &CancelToken::new(), &|_| {}).unwrap();
+    assert!(report.part_count >= 2, "{} parts", report.part_count);
+    assert_eq!(
+        partition_pbf(&input, &options, &CancelToken::new(), &|_| {})
+            .unwrap()
+            .0,
+        map
+    );
+    let total = |map: &wayfarer_package::container_map::ContainerMap| {
+        map.containers.iter().map(|c| c.node_count).sum::<u64>()
+    };
+    assert_eq!(total(&map), total(&whole));
+    assert_eq!(map.dataset_hash, whole.dataset_hash);
+    assert!(
+        map.containers.len() >= 4,
+        "{} containers",
+        map.containers.len()
+    );
+    let map_path = dir.path().join("monaco.map.json");
+    std::fs::write(&map_path, map.to_json()).unwrap();
+    let job = BundleCompile {
+        input,
+        map: map_path,
+        out_dir: dir.path().join("bundle"),
+        halo_m: 500,
+        threads: 2,
+        memory_budget: 1 << 30,
+        country: Some("MC".into()),
+        keep_inputs: false,
+        split_inputs: None,
+    };
+    let built = compile_bundle(&job, &CancelToken::new(), &|_| {}).unwrap();
+    assert_eq!(built.containers.len(), map.containers.len());
+    assert!(built.containers.iter().all(|c| c.owned_node_count > 0));
+    let bundle = Bundle::open(&built.manifest).unwrap();
+    for summary in bundle.summary() {
+        assert_eq!(summary.matched_leaving, summary.portal_edges_leaving);
+    }
+    let plain = Arc::new(RoutingPackage::from_bytes(&monaco().1).unwrap());
+    let (routed, crossing, _) = bundle_route_parity(&bundle, &plain, 80);
+    assert!(routed >= 40, "{routed} routes");
+    assert!(crossing >= 10, "{crossing} routes crossed containers");
+}
+
+/// Monaco's container pair opened as a bundle routes as the plain package:
+/// the same costs and edges (by OSM reference) on random pairs of points
+/// for wheeled and on foot, some crossing between the containers, by the
+/// two-directional search and by the forward one. Both
+/// containers hold the whole extract, so every route is in both; the
+/// Poland gate checks containers clipped to their halos.
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn a_bundle_routes_across_containers_as_the_plain_package() {
+    use wayfarer::SnapRequest;
+    use wayfarer::regions::{Bundle, BundleError};
+    use wayfarer_package::bundle::Manifest;
+
+    let (bytes, _) = monaco_containers();
+    let containers = bytes
+        .each_ref()
+        .map(|bytes| Arc::new(RoutingPackage::from_bytes(bytes).unwrap()));
+    let bundle = Bundle::new(containers.to_vec()).unwrap();
+    for (region, summary) in bundle.summary().iter().enumerate() {
+        assert_eq!(summary.region_id, CONTAINER_IDS[region]);
+        assert_eq!(summary.matched_leaving, summary.portal_edges_leaving);
+        assert!(summary.owned_node_count < summary.node_count);
+    }
+    let plain = Arc::new(RoutingPackage::from_bytes(&monaco().1).unwrap());
+    let (routed, crossing, same_edges) = bundle_route_parity(&bundle, &plain, 120);
+    let view = plain.file().view();
+    let point = |node: u32| {
+        let (lat, lng) = view.node_lat_lng(node);
+        GeoPoint::new(lat, lng)
+    };
+    assert!(routed >= 60, "{routed} routes");
+    assert!(
+        crossing >= 10,
+        "{crossing} routes crossed between the containers"
+    );
+    // The rest are ties at the same cost: the search breaks them by edge
+    // ids, which differ between the packages.
+    assert!(
+        same_edges * 10 >= routed * 8,
+        "{same_edges} of {routed} took the same edges"
+    );
+
+    // Snapping in the bundle keeps owned edges only, and routes.
+    let points = (point(0), point(view.node_count as u32 / 2));
+    let snapped = |point: GeoPoint| bundle.snap(&SnapRequest::new(point, MobilityProfile::Wheeled));
+    let (origins, destinations) = (snapped(points.0), snapped(points.1));
+    assert!(!origins.is_empty() && !destinations.is_empty());
+    assert!(
+        bundle
+            .route(MobilityProfile::Wheeled, &origins, &destinations)
+            .unwrap()
+            .is_some()
+    );
+
+    // Opened from a manifest; a changed package or a plain one is refused.
+    let dir = tempfile::tempdir().unwrap();
+    let mut regions = Vec::new();
+    for side in [0, 1] {
+        let name = format!("container-{side}.mrt");
+        std::fs::write(dir.path().join(&name), &bytes[side]).unwrap();
+        regions.push((name, open(&bytes[side]).unwrap()));
+    }
+    let entries = regions
+        .iter()
+        .map(|(name, file)| (name.clone(), file))
+        .collect::<Vec<_>>();
+    let manifest = Manifest::new(&entries).unwrap();
+    let path = dir.path().join("manifest.json");
+    std::fs::write(&path, serde_json::to_string(&manifest).unwrap()).unwrap();
+    let opened = Bundle::open(&path).unwrap();
+    assert_eq!(opened.region_count(), 2);
+    std::fs::write(dir.path().join("container-1.mrt"), &monaco().1).unwrap();
+    assert!(matches!(
+        Bundle::open(&path),
+        Err(BundleError::Manifest(_) | BundleError::Package(_))
+    ));
+    assert!(matches!(
+        Bundle::new(vec![plain.clone()]),
+        Err(BundleError::NotABundle(_))
+    ));
+    assert!(matches!(
+        Bundle::new(vec![containers[0].clone(), containers[0].clone()]),
+        Err(BundleError::NotABundle(_))
+    ));
 }

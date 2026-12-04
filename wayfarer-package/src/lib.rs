@@ -9,6 +9,10 @@
 //!   read, the shape codec and the writer;
 //! - [`request`]: the request sections endpoint correlation and route legs
 //!   read, and the codecs the compiler encodes them with.
+//! - [`region`]: a package's stub nodes and portal edges in a bundle of
+//!   regions: the container cut (a banded minimum cut around a
+//!   [`boundary`], or a frozen one) and the virtual seam that cuts a
+//!   package along its own dissection.
 //!
 //! A package is one memory-mappable file holding the road network of an
 //! OpenStreetMap extract, with per-profile edge costs, turn restrictions and
@@ -63,17 +67,21 @@
 //! builds wrote are refused as `Outdated`.
 
 pub mod barrier;
+pub mod boundary;
+pub mod bundle;
 mod cancel;
 pub mod cch;
 pub mod cch_order;
 pub mod cell_directory;
 #[doc(hidden)]
 pub mod codec;
+pub mod container_map;
 pub mod elevation;
 pub mod format;
 pub mod math;
 #[doc(hidden)]
 pub mod raw;
+pub mod region;
 #[doc(hidden)]
 pub mod request;
 pub mod sar;

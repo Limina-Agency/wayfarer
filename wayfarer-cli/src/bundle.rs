@@ -1,0 +1,144 @@
+//! `wayfarer split`: an extract cut into the inputs of a container map's
+//! containers. `wayfarer compile-bundle`: every container of a map compiled
+//! from one extract, side by side within a memory budget, and the bundle's
+//! manifest.
+
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+
+use clap::Args;
+use wayfarer_compiler::bundle_compile::{BundleCompile, compile_bundle};
+use wayfarer_package::CancelToken;
+use wayfarer_package::container_map::ContainerMap;
+
+use crate::{Failure, print_json};
+
+/// Split an extract into one input per container of a container map
+/// (`c{index}.osm.pbf` in the output directory): the road ways with a node
+/// within the halo of the container's cells, whole, with their nodes
+/// and relations. Prints what each holds as JSON.
+#[derive(Debug, Args)]
+pub(crate) struct SplitArgs {
+    /// The OpenStreetMap extract.
+    #[arg(value_name = "input.osm.pbf")]
+    input: PathBuf,
+    /// The container map (`wayfarer partition`).
+    #[arg(long, value_name = "map.json")]
+    map: PathBuf,
+    /// The output directory.
+    #[arg(short, long, value_name = "DIR")]
+    output: PathBuf,
+    /// How far past a container's cells its input reaches, in metres.
+    #[arg(long, value_name = "M", default_value_t = 2000)]
+    halo_m: u32,
+    /// Worker threads (default: every core).
+    #[arg(long, value_name = "N")]
+    threads: Option<NonZeroUsize>,
+}
+
+/// Compile every container of a container map from one extract: split it
+/// (as `wayfarer split`), compile the containers biggest first, as many at
+/// once as their predicted peak memory fits the budget, and write
+/// `manifest.json` next to the packages (`c{index}.mrt`). Prints the report
+/// as JSON.
+#[derive(Debug, Args)]
+pub(crate) struct CompileBundleArgs {
+    /// The OpenStreetMap extract, holding every container of the map.
+    #[arg(value_name = "input.osm.pbf", required_unless_present = "inputs")]
+    input: Option<PathBuf>,
+    /// The container map (`wayfarer partition`).
+    #[arg(long, value_name = "map.json")]
+    map: PathBuf,
+    /// The output directory.
+    #[arg(short, long, value_name = "DIR")]
+    output: PathBuf,
+    /// How far past a container's cells its input reaches, in metres.
+    #[arg(long, value_name = "M", default_value_t = 2000)]
+    halo_m: u32,
+    /// Threads in all (default: every core).
+    #[arg(long, value_name = "N")]
+    threads: Option<NonZeroUsize>,
+    /// The memory the compiles running at once may use, in GiB, by their
+    /// predicted peaks (default: three quarters of the machine's).
+    #[arg(long, value_name = "GIB")]
+    memory_gib: Option<f64>,
+    /// The ISO 3166-1 country code every container is compiled for.
+    #[arg(long, value_name = "CC")]
+    country: Option<String>,
+    /// Keep the split inputs in `inputs/` (otherwise each goes once its
+    /// container compiled).
+    #[arg(long)]
+    keep_inputs: bool,
+    /// Compile the inputs `wayfarer split` already wrote in DIR for the
+    /// same map and halo instead of splitting an extract (they are kept).
+    #[arg(long, value_name = "DIR", conflicts_with = "input")]
+    inputs: Option<PathBuf>,
+}
+
+fn threads(requested: Option<NonZeroUsize>) -> usize {
+    requested.map_or_else(
+        || std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+        NonZeroUsize::get,
+    )
+}
+
+/// The machine's memory in bytes (Linux; 8 GiB elsewhere).
+fn machine_memory() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))
+                .and_then(|rest| {
+                    rest.trim()
+                        .trim_end_matches("kB")
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+        })
+        .map_or(8 << 30, |kib| kib * 1024)
+}
+
+fn read_map(path: &PathBuf) -> Result<ContainerMap, Failure> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+    ContainerMap::from_json(&text)
+        .map_err(|error| Failure::new(format!("{}: {error}", path.display())))
+}
+
+pub(crate) fn split(args: SplitArgs) -> Result<(), Failure> {
+    let map = read_map(&args.map)?;
+    let report = wayfarer_compiler::split::split_by_map(
+        &args.input,
+        &map,
+        args.halo_m,
+        &args.output,
+        threads(args.threads),
+    )
+    .map_err(|error| Failure::new(format!("{}: {error}", args.input.display())))?;
+    print_json(&report)
+}
+
+pub(crate) fn compile_bundle_command(args: CompileBundleArgs) -> Result<(), Failure> {
+    let memory_budget = args.memory_gib.map_or(machine_memory() / 4 * 3, |gib| {
+        (gib * f64::from(1u32 << 30)) as u64
+    });
+    let job = BundleCompile {
+        input: args.input.unwrap_or_default(),
+        map: args.map,
+        out_dir: args.output,
+        halo_m: args.halo_m,
+        threads: threads(args.threads),
+        memory_budget,
+        country: args.country,
+        keep_inputs: args.keep_inputs,
+        split_inputs: args.inputs,
+    };
+    let started = std::time::Instant::now();
+    let report = compile_bundle(&job, &CancelToken::new(), &|event| {
+        eprintln!("{:8.1} s  {event}", started.elapsed().as_secs_f64());
+    })
+    .map_err(|error| Failure::new(error.to_string()))?;
+    print_json(&report)
+}

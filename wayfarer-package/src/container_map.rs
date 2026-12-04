@@ -1,0 +1,1120 @@
+//! A container map: how a dataset is cut into the containers of a bundle,
+//! frozen once computed (`docs/design/format-3.md`, section 6).
+//!
+//! The map gives every point an owner, so that any compile that holds a
+//! container whole finds the same nodes for it, whatever else its input
+//! holds: a node at a point named in the map's exceptions belongs to the
+//! container named there, and any other node to the container that owns the
+//! grid cell it lies in ([`ContainerMap::owner`]). Each row of the grid is
+//! covered by runs of cells, one container each, gaps between the cells that
+//! hold nodes included, so that a node the map was not cut from still has an
+//! owner; a point beyond every run goes to the nearest run. A cut made from
+//! a graph keeps its node pairs exactly: the nodes a cell's majority doesn't
+//! own are exceptions. The map names nothing by package or OSM ids, only by
+//! coordinates (in 1e-7 degrees, as OSM stores them), so the compiler's own
+//! nodes have owners too.
+//!
+//! [`partition`] cuts a compiled package along its own nested dissection
+//! ([`Section::CchCellTree`]), and [`partition_graph`] any node graph along a
+//! dissection computed for it (the compiler cuts an extract's road skeleton
+//! this way, without compiling it): a cell with at most the target number of
+//! edges is a container, a bigger one gives way to its children, and the
+//! separators and chains of the cells that were split go to the container
+//! they first reach. Containers far below the target are merged into the
+//! neighbour they share the most node pairs with.
+//!
+//! [`map_seam`] cuts a container's package by the map: the nodes the map
+//! gives the container are its own, every other node is a stub, and a portal
+//! edge's stub names the neighbour that owns it, so a container may have
+//! several.
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
+
+use crate::cch_order::{CellTreeEntry, NO_PARENT, NodeGraph};
+use crate::format::{
+    PackageFile, RegionInfo, RegionNeighbour, RoutingPackageError, Section, cut_rule,
+};
+use crate::region::{Seam, seam_with_owners};
+
+/// [`ContainerMap::map_version`] written today.
+pub const MAP_VERSION: u32 = 2;
+
+const UNSET: u32 = u32::MAX;
+
+/// [`ContainerMap::cell_e7`]: 0.0025°, about 280 m by 180 m at 50° N.
+pub const MAP_CELL_E7: i32 = 25_000;
+
+/// A container map (`*.map.json`): the containers of one dataset and who
+/// owns each point (see the module docs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerMap {
+    /// The layout ([`MAP_VERSION`]).
+    pub map_version: u32,
+    /// The bundle id every container takes, 32 hex digits.
+    pub bundle_id: String,
+    /// The hash of the dataset the map was cut from (a package's dataset
+    /// hash, or an extract's blake3).
+    pub dataset_hash: String,
+    /// The target number of edges per container.
+    pub container_edges: u64,
+    /// The grid's cell size in 1e-7 degrees: a point's row is
+    /// `floor(lat_e7 / cell_e7)`, its column `floor(lng_e7 / cell_e7)`.
+    pub cell_e7: i32,
+    pub containers: Vec<MapContainer>,
+    /// Runs of cells `[row, first column, last column, container]`, by row
+    /// then column, not overlapping.
+    pub cells: Vec<[i32; 4]>,
+    /// Points owned by another container than their cell's,
+    /// `[lat_e7, lng_e7, container]`, by latitude then longitude, one per
+    /// point.
+    pub exceptions: Vec<[i32; 3]>,
+}
+
+/// One container of a [`ContainerMap`], as the dataset it was cut from has
+/// it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapContainer {
+    /// Its region id, 32 hex digits.
+    pub region_id: String,
+    /// Its graph nodes.
+    pub node_count: u64,
+    /// Edges leaving its nodes.
+    pub edge_count: u64,
+    /// Its nodes' bounding box in E7: min lat, min lng, max lat, max lng.
+    pub extent_e7: [i32; 4],
+    /// The containers it shares node pairs with (indices).
+    pub neighbours: Vec<u32>,
+}
+
+/// Where [`ContainerMap::owner`] found a point's owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerSource {
+    Exception,
+    Cell,
+    /// Beyond every run: the nearest one.
+    Nearest,
+}
+
+/// What [`partition`] and [`partition_graph`] found besides the map.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PartitionReport {
+    /// Cells of the dissection that became containers, before merging.
+    pub cells: usize,
+    /// Containers merged into a neighbour for being small.
+    pub merged: usize,
+    /// Separator and chain nodes of split cells, given to a container.
+    pub filled_nodes: usize,
+    /// Nodes moved to another container so that no node the compiler made
+    /// (without an OSM node) is an end of a cut pair.
+    pub moved_nodes: usize,
+    /// Node pairs of the graph between two containers.
+    pub cut_pairs: usize,
+    /// Cut pairs whose edge has an end without an OSM node (none, after the
+    /// moves).
+    pub cut_without_osm_node: usize,
+    /// Grid cells holding nodes, and the cells with nodes of more than one
+    /// container.
+    pub occupied_cells: usize,
+    pub mixed_cells: usize,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != 2 * N {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (at, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(2 * at..2 * at + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn id(dataset_hash: &str, container_edges: u64, what: &[u8]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"wayfarer container map\0");
+    hasher.update(dataset_hash.as_bytes());
+    hasher.update(&container_edges.to_le_bytes());
+    hasher.update(what);
+    hex(&hasher.finalize().as_bytes()[..16])
+}
+
+fn cell_key(row: i32, column: i32) -> u64 {
+    (u64::from(row as u32) << 32) | u64::from(column as u32)
+}
+
+impl ContainerMap {
+    /// The map's hash: blake3 of its JSON, as [`Self::to_json`] writes it.
+    /// Containers cut by the map store it as their boundary hash.
+    pub fn hash(&self) -> [u8; 32] {
+        *blake3::hash(self.to_json().as_bytes()).as_bytes()
+    }
+
+    /// The map as JSON, one container, run or exception per line.
+    pub fn to_json(&self) -> String {
+        let mut text = serde_json::to_string_pretty(&ContainerMap {
+            containers: Vec::new(),
+            cells: Vec::new(),
+            exceptions: Vec::new(),
+            ..self.clone()
+        })
+        .expect("a map serializes");
+        // Long lists one entry per line rather than one number per line.
+        fn list<T: Serialize>(entries: &[T]) -> String {
+            if entries.is_empty() {
+                return "[]".to_string();
+            }
+            let lines: Vec<String> = entries
+                .iter()
+                .map(|entry| serde_json::to_string(entry).expect("an entry serializes"))
+                .collect();
+            format!("[\n    {}\n  ]", lines.join(",\n    "))
+        }
+        text = text.replace(
+            "\"containers\": []",
+            &format!("\"containers\": {}", list(&self.containers)),
+        );
+        text = text.replace(
+            "\"cells\": []",
+            &format!("\"cells\": {}", list(&self.cells)),
+        );
+        text = text.replace(
+            "\"exceptions\": []",
+            &format!("\"exceptions\": {}", list(&self.exceptions)),
+        );
+        text.push('\n');
+        text
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, RoutingPackageError> {
+        let map: Self = serde_json::from_str(text)
+            .map_err(|error| RoutingPackageError::Invalid(format!("container map: {error}")))?;
+        if map.map_version != MAP_VERSION {
+            return Err(RoutingPackageError::Unsupported(format!(
+                "container map version {} (this build reads {MAP_VERSION})",
+                map.map_version
+            )));
+        }
+        let invalid = |what: &str| {
+            Err(RoutingPackageError::Invalid(format!(
+                "container map: {what}"
+            )))
+        };
+        let count = map.containers.len() as i64;
+        let names_none = |owner: i32| owner < 0 || i64::from(owner) >= count;
+        if map.cell_e7 <= 0 {
+            return invalid("a cell size of zero");
+        }
+        if map
+            .cells
+            .iter()
+            .any(|[_, first, last, owner]| first > last || names_none(*owner))
+            || map
+                .exceptions
+                .iter()
+                .any(|[_, _, owner]| names_none(*owner))
+        {
+            return invalid("a run or an exception names no container of the map");
+        }
+        if !map
+            .cells
+            .windows(2)
+            .all(|pair| (pair[0][0], pair[0][2]) < (pair[1][0], pair[1][1]))
+        {
+            return invalid("runs out of order or overlapping");
+        }
+        if !map
+            .exceptions
+            .windows(2)
+            .all(|pair| (pair[0][0], pair[0][1]) < (pair[1][0], pair[1][1]))
+        {
+            return invalid("exceptions out of order or repeated");
+        }
+        Ok(map)
+    }
+
+    /// The container that owns the point `(lat_e7, lng_e7)` (see the module
+    /// docs), and how it was found.
+    pub fn owner(&self, lat_e7: i32, lng_e7: i32) -> (u32, OwnerSource) {
+        if let Ok(at) = self
+            .exceptions
+            .binary_search_by(|[lat, lng, _]| (*lat, *lng).cmp(&(lat_e7, lng_e7)))
+        {
+            return (self.exceptions[at][2] as u32, OwnerSource::Exception);
+        }
+        let (row, column) = (
+            lat_e7.div_euclid(self.cell_e7),
+            lng_e7.div_euclid(self.cell_e7),
+        );
+        if let Some(owner) = self.run_at(row, column) {
+            return (owner, OwnerSource::Cell);
+        }
+        (self.nearest(row, column), OwnerSource::Nearest)
+    }
+
+    fn run_at(&self, row: i32, column: i32) -> Option<u32> {
+        // The last run starting at or before the cell.
+        let at = self
+            .cells
+            .partition_point(|[r, first, _, _]| (*r, *first) <= (row, column));
+        let [r, _, last, owner] = *self.cells.get(at.checked_sub(1)?)?;
+        (r == row && column <= last).then_some(owner as u32)
+    }
+
+    /// The owner of the run nearest to a cell no run covers: by Chebyshev
+    /// distance in cells, then the lower row, then the lower column.
+    fn nearest(&self, row: i32, column: i32) -> u32 {
+        let (Some(top), Some(bottom)) = (self.cells.first(), self.cells.last()) else {
+            return 0;
+        };
+        let reach = (i64::from(row) - i64::from(top[0]))
+            .abs()
+            .max((i64::from(row) - i64::from(bottom[0])).abs());
+        // (distance, row, column of the nearest cell, owner)
+        let mut best: Option<(i64, i32, i32, u32)> = None;
+        for k in 0..=reach {
+            if best.is_some_and(|(distance, ..)| distance <= k) {
+                break;
+            }
+            let rows = [i64::from(row) - k, i64::from(row) + k];
+            for candidate in rows.into_iter().take(if k == 0 { 1 } else { 2 }) {
+                let Ok(candidate) = i32::try_from(candidate) else {
+                    continue;
+                };
+                let from = self.cells.partition_point(|run| run[0] < candidate);
+                let to = self.cells.partition_point(|run| run[0] <= candidate);
+                for [_, first, last, owner] in &self.cells[from..to] {
+                    let nearest_column = column.clamp(*first, *last);
+                    let distance = k.max((i64::from(column) - i64::from(nearest_column)).abs());
+                    let entry = (distance, candidate, nearest_column, *owner as u32);
+                    if best
+                        .is_none_or(|best| (entry.0, entry.1, entry.2) < (best.0, best.1, best.2))
+                    {
+                        best = Some(entry);
+                    }
+                }
+            }
+        }
+        best.map_or(0, |(.., owner)| owner)
+    }
+
+    /// The cells holding container `container`'s points: its runs and the
+    /// cells of its exceptions, as runs `[row, first column, last column]`
+    /// by row then column. What a splitter buffers by the halo to cut the
+    /// container's input.
+    pub fn container_cells(&self, container: u32) -> Vec<[i32; 3]> {
+        let mut runs: Vec<[i32; 3]> = self
+            .cells
+            .iter()
+            .filter(|run| run[3] as u32 == container)
+            .map(|run| [run[0], run[1], run[2]])
+            .collect();
+        runs.extend(
+            self.exceptions
+                .iter()
+                .filter(|exception| exception[2] as u32 == container)
+                .map(|[lat, lng, _]| {
+                    let (row, column) =
+                        (lat.div_euclid(self.cell_e7), lng.div_euclid(self.cell_e7));
+                    [row, column, column]
+                }),
+        );
+        runs.sort_unstable();
+        let mut merged: Vec<[i32; 3]> = Vec::with_capacity(runs.len());
+        for run in runs {
+            match merged.last_mut() {
+                Some(last) if last[0] == run[0] && run[1] <= last[2].saturating_add(1) => {
+                    last[2] = last[2].max(run[2]);
+                }
+                _ => merged.push(run),
+            }
+        }
+        merged
+    }
+}
+
+/// The nodes of a dataset a map is cut from, for [`build_map`]: per node
+/// its position, its container, and the edges leaving it (`None` for a
+/// point that is no graph node, such as a shape point of a way). Each call
+/// of `visit` is one pass over the nodes, calling `each` with
+/// `(lat_e7, lng_e7, container, edges)`.
+pub trait MapNodes {
+    fn visit(&self, each: &mut dyn FnMut(i32, i32, u32, Option<u64>));
+}
+
+/// The map of a labelled dataset: containers `0..count` with their
+/// `neighbours`, nodes from `nodes`; each cell's owner by majority (ties to
+/// the lower container), and every node its cell's owner doesn't own an
+/// exception. Fills the report's cell counts.
+pub fn build_map(
+    nodes: &dyn MapNodes,
+    count: usize,
+    neighbours: Vec<Vec<u32>>,
+    dataset_hash: &str,
+    container_edges: u64,
+    cell_e7: i32,
+    report: &mut PartitionReport,
+) -> ContainerMap {
+    let mut containers: Vec<MapContainer> = (0..count)
+        .map(|at| MapContainer {
+            region_id: id(
+                dataset_hash,
+                container_edges,
+                format!("container {at}").as_bytes(),
+            ),
+            node_count: 0,
+            edge_count: 0,
+            extent_e7: [i32::MAX, i32::MAX, i32::MIN, i32::MIN],
+            neighbours: Vec::new(),
+        })
+        .collect();
+    let mut votes: FxHashMap<(u64, u32), u32> = FxHashMap::default();
+    nodes.visit(&mut |lat, lng, own, edges| {
+        let container = &mut containers[own as usize];
+        if let Some(edges) = edges {
+            container.node_count += 1;
+            container.edge_count += edges;
+        }
+        let box_ = &mut container.extent_e7;
+        *box_ = [
+            box_[0].min(lat),
+            box_[1].min(lng),
+            box_[2].max(lat),
+            box_[3].max(lng),
+        ];
+        let key = cell_key(lat.div_euclid(cell_e7), lng.div_euclid(cell_e7));
+        *votes.entry((key, own)).or_default() += 1;
+    });
+    for (container, mut set) in containers.iter_mut().zip(neighbours) {
+        if container.extent_e7[0] > container.extent_e7[2] {
+            container.extent_e7 = [0; 4];
+        }
+        set.sort_unstable();
+        set.dedup();
+        container.neighbours = set;
+    }
+    // Each cell's owner: the most nodes, then the lower container.
+    let mut owner: FxHashMap<u64, (u32, u32)> = FxHashMap::default();
+    let mut labels_per_cell: FxHashMap<u64, u32> = FxHashMap::default();
+    for ((key, own), votes) in votes {
+        *labels_per_cell.entry(key).or_default() += 1;
+        let entry = owner.entry(key).or_insert((own, votes));
+        if (votes, std::cmp::Reverse(own)) > (entry.1, std::cmp::Reverse(entry.0)) {
+            *entry = (own, votes);
+        }
+    }
+    report.occupied_cells = owner.len();
+    report.mixed_cells = labels_per_cell
+        .values()
+        .filter(|labels| **labels > 1)
+        .count();
+    drop(labels_per_cell);
+    let mut exceptions: Vec<[i32; 3]> = Vec::new();
+    nodes.visit(&mut |lat, lng, own, _| {
+        let key = cell_key(lat.div_euclid(cell_e7), lng.div_euclid(cell_e7));
+        if owner[&key].0 != own {
+            exceptions.push([lat, lng, own as i32]);
+        }
+    });
+    exceptions.sort_unstable();
+    exceptions.dedup_by(|next, kept| next[0] == kept[0] && next[1] == kept[1]);
+    let mut occupied: Vec<(i32, i32, u32)> = owner
+        .into_iter()
+        .map(|(key, (own, _))| ((key >> 32) as u32 as i32, key as u32 as i32, own))
+        .collect();
+    occupied.sort_unstable();
+    // Runs per row: a gap between two cells of one container is theirs; a
+    // gap between two containers is split in the middle, the left one
+    // taking the odd cell.
+    let mut cells: Vec<[i32; 4]> = Vec::new();
+    for (row, column, own) in occupied {
+        match cells.last_mut() {
+            Some(last) if last[0] == row && last[3] as u32 == own => last[2] = column,
+            Some(last) if last[0] == row => {
+                let left_end = last[2] + (column - last[2]) / 2;
+                last[2] = left_end;
+                cells.push([row, left_end + 1, column, own as i32]);
+            }
+            _ => cells.push([row, column, column, own as i32]),
+        }
+    }
+    ContainerMap {
+        map_version: MAP_VERSION,
+        bundle_id: id(dataset_hash, container_edges, b"bundle"),
+        dataset_hash: dataset_hash.to_string(),
+        container_edges,
+        cell_e7,
+        containers,
+        cells,
+        exceptions,
+    }
+}
+
+/// A dissected graph to cut into containers ([`partition_graph`]).
+#[derive(Clone, Copy)]
+pub struct DissectedGraph<'a> {
+    pub graph: &'a NodeGraph,
+    /// The dissection tree of a cell-major order
+    /// ([`crate::cch_order::cell_major_order_until`]), post-order.
+    pub tree: &'a [CellTreeEntry],
+    /// The order (rank → node); `None` when nodes are numbered by rank.
+    pub order: Option<&'a [u32]>,
+    /// Edges leaving each node: the size of containers.
+    pub edges: &'a dyn Fn(u32) -> u64,
+    /// Each node's position in E7.
+    pub position: &'a dyn Fn(u32) -> (i32, i32),
+    /// Nodes the compiler made (no OSM node): glued to their neighbours so
+    /// that none ends a cut pair.
+    pub synthetic: &'a dyn Fn(u32) -> bool,
+    /// Node pairs kept in one container: the ends of stretches the compiler
+    /// splits with nodes of its own (two stretches joining one pair).
+    pub glue: &'a [(u32, u32)],
+}
+
+/// The nodes of `dissected` labelled with containers of at most about
+/// `container_edges` edges (see the module docs), numbered by their
+/// smallest node: the labels and the container count.
+pub fn partition_graph(
+    dissected: &DissectedGraph<'_>,
+    container_edges: u64,
+    report: &mut PartitionReport,
+) -> (Vec<u32>, usize) {
+    let DissectedGraph {
+        graph,
+        tree,
+        order,
+        edges,
+        position,
+        synthetic,
+        glue,
+    } = *dissected;
+    let container_edges = container_edges.max(1);
+    let node_count = graph.node_count();
+    let node_at = |rank: u32| order.map_or(rank, |order| order[rank as usize]);
+    let mut label = vec![UNSET; node_count];
+    let mut count = 0u32;
+    if let Some(root) = tree.len().checked_sub(1) {
+        debug_assert_eq!(tree[root].parent, NO_PARENT);
+        let mut prefix = Vec::with_capacity(node_count + 1);
+        prefix.push(0u64);
+        let mut sum = 0u64;
+        for rank in 0..node_count as u32 {
+            sum += edges(node_at(rank));
+            prefix.push(sum);
+        }
+        let edges_in = |from: u32, to: u32| prefix[to as usize] - prefix[from as usize];
+        let mut children = vec![Vec::new(); tree.len()];
+        for (index, entry) in tree.iter().enumerate().take(root) {
+            children[entry.parent as usize].push(index);
+        }
+        // Cells top down: small enough or a leaf, a container; otherwise its
+        // children, its chains and separator filled in below.
+        let mut stack = vec![root];
+        while let Some(at) = stack.pop() {
+            let entry = tree[at];
+            if edges_in(entry.first_rank, entry.end_rank) <= container_edges
+                || children[at].is_empty()
+            {
+                for rank in entry.first_rank..entry.end_rank {
+                    label[node_at(rank) as usize] = count;
+                }
+                count += 1;
+                continue;
+            }
+            // Reversed, so cells come off the stack in rank order.
+            stack.extend(children[at].iter().rev());
+        }
+    }
+    report.cells = count as usize;
+    // Separators and chains: the container that reaches them first, in
+    // breadth-first order from every labelled node.
+    let mut queue: std::collections::VecDeque<u32> = (0..node_count as u32)
+        .filter(|node| {
+            label[*node as usize] != UNSET
+                && graph
+                    .neighbours(*node)
+                    .iter()
+                    .any(|next| label[*next as usize] == UNSET)
+        })
+        .collect();
+    while let Some(node) = queue.pop_front() {
+        for next in graph.neighbours(node) {
+            if label[*next as usize] == UNSET {
+                label[*next as usize] = label[node as usize];
+                report.filled_nodes += 1;
+                queue.push_back(*next);
+            }
+        }
+    }
+    // Pieces no container reaches (components left to the root's chains):
+    // a container each, merged below.
+    for start in 0..node_count as u32 {
+        if label[start as usize] != UNSET {
+            continue;
+        }
+        label[start as usize] = count;
+        let mut piece = vec![start];
+        while let Some(node) = piece.pop() {
+            for next in graph.neighbours(node) {
+                if label[*next as usize] == UNSET {
+                    label[*next as usize] = count;
+                    piece.push(*next);
+                }
+            }
+        }
+        count += 1;
+    }
+    // A node the compiler made (no OSM node) can't name a cut pair that
+    // another input finds again, so it never sits on the cut: it and every
+    // node it joins go to one container, the one most of them are in.
+    let mut group: Vec<u32> = (0..node_count as u32).collect();
+    fn find(group: &mut [u32], mut node: u32) -> u32 {
+        while group[node as usize] != node {
+            group[node as usize] = group[group[node as usize] as usize];
+            node = group[node as usize];
+        }
+        node
+    }
+    let mut glued = false;
+    let mut join = |group: &mut [u32], node: u32, next: u32| {
+        let (a, b) = (find(group, node), find(group, next));
+        if a != b {
+            group[a.max(b) as usize] = a.min(b);
+            glued = true;
+        }
+    };
+    for node in 0..node_count as u32 {
+        if !synthetic(node) {
+            continue;
+        }
+        for next in graph.neighbours(node) {
+            join(&mut group, node, *next);
+        }
+    }
+    for (a, b) in glue {
+        join(&mut group, *a, *b);
+    }
+    if glued {
+        let mut members = Vec::new();
+        for node in 0..node_count as u32 {
+            let root = find(&mut group, node);
+            if root != node {
+                members.push((root, node));
+                members.push((root, root));
+            }
+        }
+        members.sort_unstable();
+        members.dedup();
+        for chunk in members.chunk_by(|a, b| a.0 == b.0) {
+            let mut counts: FxHashMap<u32, u32> = FxHashMap::default();
+            for (_, node) in chunk {
+                *counts.entry(label[*node as usize]).or_default() += 1;
+            }
+            if counts.len() < 2 {
+                continue;
+            }
+            let winner = counts
+                .iter()
+                .max_by_key(|(label, count)| (**count, std::cmp::Reverse(**label)))
+                .map(|(label, _)| *label)
+                .expect("a vote");
+            for (_, node) in chunk {
+                if label[*node as usize] != winner {
+                    label[*node as usize] = winner;
+                    report.moved_nodes += 1;
+                }
+            }
+        }
+    }
+    drop(group);
+    // Sizes, extents and shared pairs per container.
+    let count = count as usize;
+    let mut size = vec![0u64; count];
+    let mut extent: Vec<Option<[i32; 4]>> = vec![None; count];
+    let mut shared: Vec<FxHashMap<u32, u64>> = vec![FxHashMap::default(); count];
+    for node in 0..node_count as u32 {
+        let own = label[node as usize];
+        size[own as usize] += edges(node);
+        let (lat, lng) = position(node);
+        let box_ = &mut extent[own as usize];
+        *box_ = Some(match *box_ {
+            None => [lat, lng, lat, lng],
+            Some([a, b, c, d]) => [a.min(lat), b.min(lng), c.max(lat), d.max(lng)],
+        });
+        for next in graph.neighbours(node) {
+            let other = label[*next as usize];
+            if other != own {
+                *shared[own as usize].entry(other).or_default() += 1;
+            }
+        }
+    }
+    // Merge containers below a quarter of the target, smallest first, into
+    // the neighbour they share the most pairs with (an isolated one into the
+    // nearest by extent).
+    let mut merged_into: Vec<u32> = (0..count as u32).collect();
+    let mut alive = count;
+    let is_small = |size: u64| size * 4 < container_edges;
+    let mut big: Vec<usize> = (0..count).filter(|at| !is_small(size[*at])).collect();
+    let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize)>> = (0..count)
+        .filter(|at| is_small(size[*at]))
+        .map(|at| std::cmp::Reverse((size[at], at)))
+        .collect();
+    while let Some(std::cmp::Reverse((popped, small))) = heap.pop() {
+        if merged_into[small] != small as u32 || popped != size[small] {
+            continue;
+        }
+        if alive == 1 {
+            break;
+        }
+        let target = shared[small]
+            .iter()
+            .max_by_key(|(other, pairs)| (**pairs, std::cmp::Reverse(**other)))
+            .map(|(other, _)| *other as usize)
+            .unwrap_or_else(|| {
+                let [a, b, c, d] = extent[small].unwrap_or_default();
+                let (lat, lng) = ((a as i64 + c as i64) / 2, (b as i64 + d as i64) / 2);
+                let gap = |box_: [i32; 4]| {
+                    let dy = (box_[0] as i64 - lat).max(lat - box_[2] as i64).max(0);
+                    let dx = (box_[1] as i64 - lng).max(lng - box_[3] as i64).max(0);
+                    dy.max(dx)
+                };
+                // The big containers when there are any: thousands of
+                // small pieces merge this way.
+                let nearest = |candidates: &mut dyn Iterator<Item = usize>| {
+                    candidates
+                        .filter(|at| *at != small && merged_into[*at] == *at as u32)
+                        .min_by_key(|at| (gap(extent[*at].unwrap_or_default()), *at))
+                };
+                nearest(&mut big.iter().copied())
+                    .or_else(|| nearest(&mut (0..count)))
+                    .expect("another container")
+            });
+        merged_into[small] = target as u32;
+        alive -= 1;
+        report.merged += 1;
+        size[target] += size[small];
+        extent[target] = match (extent[target], extent[small]) {
+            (Some([a, b, c, d]), Some([e, f, g, h])) => {
+                Some([a.min(e), b.min(f), c.max(g), d.max(h)])
+            }
+            (box_, None) | (None, box_) => box_,
+        };
+        let moved = std::mem::take(&mut shared[small]);
+        for (other, pairs) in moved {
+            let other = other as usize;
+            shared[other].remove(&(small as u32));
+            if other == target {
+                continue;
+            }
+            *shared[target].entry(other as u32).or_default() += pairs;
+            *shared[other].entry(target as u32).or_default() += pairs;
+        }
+        shared[target].remove(&(small as u32));
+        if is_small(size[target]) {
+            heap.push(std::cmp::Reverse((size[target], target)));
+        } else if is_small(size[target] - size[small]) {
+            big.push(target);
+        }
+    }
+    // Final labels, numbered by each container's smallest node.
+    let resolve = |mut at: u32| {
+        while merged_into[at as usize] != at {
+            at = merged_into[at as usize];
+        }
+        at
+    };
+    let mut number = vec![UNSET; count];
+    let mut next = 0u32;
+    for own in &mut label {
+        let at = resolve(*own);
+        if number[at as usize] == UNSET {
+            number[at as usize] = next;
+            next += 1;
+        }
+        *own = number[at as usize];
+    }
+    (label, next as usize)
+}
+
+/// The containers each container shares a node pair of `graph` with, and
+/// the number of such pairs.
+pub fn label_neighbours(graph: &NodeGraph, label: &[u32], count: usize) -> (Vec<Vec<u32>>, usize) {
+    let mut neighbours = vec![FxHashSet::default(); count];
+    let mut pairs = 0;
+    for node in 0..graph.node_count() as u32 {
+        let own = label[node as usize];
+        for next in graph.neighbours(node) {
+            let other = label[*next as usize];
+            if other != own {
+                neighbours[own as usize].insert(other);
+                if node < *next {
+                    pairs += 1;
+                }
+            }
+        }
+    }
+    let neighbours = neighbours
+        .into_iter()
+        .map(|set| set.into_iter().collect())
+        .collect();
+    (neighbours, pairs)
+}
+
+/// `file` (format 3 with a dissection tree, nodes numbered by rank) cut into
+/// containers of at most about `container_edges` edges (see the module
+/// docs).
+pub fn partition(
+    file: &PackageFile,
+    container_edges: u64,
+) -> Result<(ContainerMap, PartitionReport), RoutingPackageError> {
+    if !file.has_section(Section::CchCellTree) {
+        return Err(RoutingPackageError::Unsupported(
+            "partitioning needs a package with a dissection tree".into(),
+        ));
+    }
+    if file.has_section(Section::NodeOwner) {
+        return Err(RoutingPackageError::Unsupported(
+            "the package is already a region with stubs".into(),
+        ));
+    }
+    let view = file.view();
+    let first_out = view.first_out;
+    let graph = NodeGraph::new(first_out, view.edge_target);
+    let tree = file.cell_tree();
+    let edges = |node: u32| u64::from(first_out[node as usize + 1] - first_out[node as usize]);
+    let position = |node: u32| view.node_e7(node);
+    let synthetic = |node: u32| view.osm_node_id(node).is_none();
+    let mut report = PartitionReport::default();
+    let (label, count) = partition_graph(
+        &DissectedGraph {
+            graph: &graph,
+            tree: &tree,
+            order: None,
+            edges: &edges,
+            position: &position,
+            synthetic: &synthetic,
+            glue: &[],
+        },
+        container_edges,
+        &mut report,
+    );
+    let (neighbours, cut_pairs) = label_neighbours(&graph, &label, count);
+    report.cut_pairs = cut_pairs;
+    let mut seen = FxHashSet::default();
+    for edge in 0..view.edge_count {
+        let (source, target) = (view.edge_source(edge), view.edge_target[edge]);
+        if label[source as usize] == label[target as usize]
+            || !seen.insert((source.min(target), source.max(target)))
+        {
+            continue;
+        }
+        if view.osm_node_id(source).is_none() || view.osm_node_id(target).is_none() {
+            report.cut_without_osm_node += 1;
+        }
+    }
+    struct Nodes<'a, 'g> {
+        view: &'a crate::format::Sections<'g>,
+        label: &'a [u32],
+    }
+    impl MapNodes for Nodes<'_, '_> {
+        fn visit(&self, each: &mut dyn FnMut(i32, i32, u32, Option<u64>)) {
+            let first_out = self.view.first_out;
+            for node in 0..self.view.node_count as u32 {
+                let (lat, lng) = self.view.node_e7(node);
+                let edges = first_out[node as usize + 1] - first_out[node as usize];
+                each(lat, lng, self.label[node as usize], Some(u64::from(edges)));
+            }
+        }
+    }
+    let map = build_map(
+        &Nodes {
+            view: &view,
+            label: &label,
+        },
+        count,
+        neighbours,
+        file.dataset_hash(),
+        container_edges.max(1),
+        MAP_CELL_E7,
+        &mut report,
+    );
+    Ok((map, report))
+}
+
+/// What [`map_seam`] found besides the sections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MapCutReport {
+    pub owned_count: usize,
+    pub stub_count: usize,
+    /// Nodes the map's exceptions name, and nodes beyond every run.
+    pub exception_nodes: usize,
+    pub nearest_nodes: usize,
+    pub neighbour_count: usize,
+}
+
+/// The region sections of `file` (a compile of an input that holds
+/// container `container` of `map` whole) as that container: see the module
+/// docs. `halo_m` is recorded only. Fails when the package holds none of
+/// the container's nodes, or no neighbour.
+pub fn map_seam(
+    file: &PackageFile,
+    map: &ContainerMap,
+    container: usize,
+    halo_m: u32,
+) -> Result<(Seam, MapCutReport), RoutingPackageError> {
+    let unsupported = |message: String| RoutingPackageError::Unsupported(message);
+    let base = *file
+        .region_info()
+        .ok_or_else(|| unsupported("a container cut needs a format-3 package".into()))?;
+    if file.has_section(Section::NodeOwner) {
+        return Err(unsupported(
+            "the package is already a region with stubs".into(),
+        ));
+    }
+    let entry = map.containers.get(container).ok_or_else(|| {
+        unsupported(format!(
+            "the map has {} containers, not {}",
+            map.containers.len(),
+            container + 1
+        ))
+    })?;
+    let invalid_id = || RoutingPackageError::Invalid("container map: a malformed id".into());
+    let region_id = unhex::<16>(&entry.region_id).ok_or_else(invalid_id)?;
+    let bundle_id = unhex::<16>(&map.bundle_id).ok_or_else(invalid_id)?;
+    let view = file.view();
+    let mut report = MapCutReport::default();
+    let label: Vec<u32> = (0..view.node_count as u32)
+        .map(|node| {
+            let (lat, lng) = view.node_e7(node);
+            let (owner, source) = map.owner(lat, lng);
+            match source {
+                OwnerSource::Exception => report.exception_nodes += 1,
+                OwnerSource::Nearest => report.nearest_nodes += 1,
+                OwnerSource::Cell => {}
+            }
+            owner
+        })
+        .collect();
+    let label = synthetic_owners(&view, label);
+    let container = container as u32;
+    // Neighbours: the owners of the stubs portal edges reach, in map order.
+    let mut neighbour_labels = Vec::new();
+    for edge in 0..view.edge_count {
+        let ends = [
+            label[view.edge_source(edge) as usize],
+            label[view.edge_target[edge] as usize],
+        ];
+        if (ends[0] == container) != (ends[1] == container) {
+            neighbour_labels.push(if ends[0] == container {
+                ends[1]
+            } else {
+                ends[0]
+            });
+        }
+    }
+    neighbour_labels.sort_unstable();
+    neighbour_labels.dedup();
+    let neighbour_index: FxHashMap<u32, u16> = neighbour_labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| (*label, index as u16))
+        .collect();
+    let owner: Vec<Option<u16>> = label
+        .iter()
+        .map(|label| {
+            if *label == container {
+                report.owned_count += 1;
+                None
+            } else {
+                report.stub_count += 1;
+                // Stubs no portal edge reaches join no neighbour; any index
+                // will do.
+                Some(neighbour_index.get(label).copied().unwrap_or(0))
+            }
+        })
+        .collect();
+    if report.owned_count == 0 {
+        return Err(unsupported(format!(
+            "the input holds no node of container {container}"
+        )));
+    }
+    let neighbours = neighbour_labels
+        .iter()
+        .map(|label| {
+            unhex::<16>(&map.containers[*label as usize].region_id)
+                .map(|region_id| RegionNeighbour {
+                    region_id,
+                    ..RegionNeighbour::default()
+                })
+                .ok_or_else(invalid_id)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if neighbours.is_empty() {
+        return Err(unsupported(
+            "the container has no neighbour in this input: a map of one container cuts nothing"
+                .into(),
+        ));
+    }
+    report.neighbour_count = neighbours.len();
+    let region = RegionInfo {
+        region_id,
+        bundle_id,
+        boundary_hash: map.hash(),
+        halo_m,
+        cut_rule: cut_rule::CONTAINER_MAP,
+        cut_param: container,
+        ..base
+    };
+    Ok((seam_with_owners(&view, region, &owner, neighbours), report))
+}
+
+/// `label` with each node the compiler made (no OSM node) given to the
+/// owner of the OSM node next to it with the smallest id: the map can't name
+/// it, and every compile that holds it and its edges finds the same OSM
+/// nodes next to it. Next to it means along each of its edges, past any
+/// such node that only continues the way (two neighbours): a crossing with
+/// a way that one compile holds and another doesn't, or that the compile
+/// dropped, can leave one, and a stretch between two OSM nodes must have
+/// one owner however many of them it holds. A node with no OSM node next to
+/// it keeps the owner of its position. A chain of crossings (such nodes
+/// with more neighbours) is not followed: two compiles may hold different
+/// stretches of one (a proposed motorway crossing thirty roads without
+/// junctions) and would name different owners for it.
+fn synthetic_owners(view: &crate::format::Sections<'_>, label: Vec<u32>) -> Vec<u32> {
+    let graph = NodeGraph::new(view.first_out, view.edge_target);
+    // The OSM node and its owner that the walk from `node` towards `next`
+    // reaches past nodes the compiler made with two neighbours.
+    let reach = |node: u32, next: u32| {
+        let (mut from, mut at) = (node, next);
+        loop {
+            if let Some(osm) = view.osm_node_id(at) {
+                return Some((osm, label[at as usize]));
+            }
+            match graph.neighbours(at) {
+                [a, b] if at != node => {
+                    let onward = if *a == from { *b } else { *a };
+                    (from, at) = (at, onward);
+                }
+                _ => return None,
+            }
+        }
+    };
+    (0..view.node_count as u32)
+        .map(|node| {
+            if view.osm_node_id(node).is_some() {
+                return label[node as usize];
+            }
+            graph
+                .neighbours(node)
+                .iter()
+                .filter_map(|next| reach(node, *next))
+                .min()
+                .map_or(label[node as usize], |(_, owner)| owner)
+        })
+        .collect()
+}
+
+/// `file` cut as container `container` of `map`: the bytes of the package
+/// with the container's region sections ([`map_seam`],
+/// [`crate::region::with_seam`]).
+pub fn map_package(
+    file: &PackageFile,
+    map: &ContainerMap,
+    container: usize,
+    halo_m: u32,
+) -> Result<(Vec<u8>, Seam, MapCutReport), RoutingPackageError> {
+    let (seam, report) = map_seam(file, map, container, halo_m)?;
+    let bytes = crate::region::with_seam(file.storage.bytes(), &seam)?;
+    Ok((bytes, seam, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(cells: Vec<[i32; 4]>, exceptions: Vec<[i32; 3]>) -> ContainerMap {
+        ContainerMap {
+            map_version: MAP_VERSION,
+            bundle_id: String::new(),
+            dataset_hash: String::new(),
+            container_edges: 1,
+            cell_e7: 10,
+            containers: Vec::new(),
+            cells,
+            exceptions,
+        }
+    }
+
+    #[test]
+    fn a_point_is_owned_by_its_exception_its_run_or_the_nearest_run() {
+        let map = map(
+            vec![[0, 0, 4, 0], [0, 5, 9, 1], [3, 2, 2, 2]],
+            vec![[5, 5, 1]],
+        );
+        assert_eq!(map.owner(5, 5), (1, OwnerSource::Exception));
+        assert_eq!(map.owner(5, 6), (0, OwnerSource::Cell));
+        assert_eq!(map.owner(9, 95), (1, OwnerSource::Cell));
+        assert_eq!(map.owner(31, 25), (2, OwnerSource::Cell));
+        // Row 1, column 5: row 0's cells 4 (run 0) and 5 (run 1) are both
+        // one cell away; the lower column wins.
+        assert_eq!(map.owner(15, 50), (0, OwnerSource::Nearest));
+        // Row 2, column 2: row 3's run is one row away, row 0's two.
+        assert_eq!(map.owner(25, 25), (2, OwnerSource::Nearest));
+        // Left of every run in row 0.
+        assert_eq!(map.owner(0, -30), (0, OwnerSource::Nearest));
+        assert_eq!(map.container_cells(1), vec![[0, 0, 0], [0, 5, 9]]);
+    }
+
+    struct Points(Vec<(i32, i32, u32, u64)>);
+
+    impl MapNodes for Points {
+        fn visit(&self, each: &mut dyn FnMut(i32, i32, u32, Option<u64>)) {
+            for (lat, lng, own, edges) in &self.0 {
+                each(*lat, *lng, *own, (*edges > 0).then_some(*edges));
+            }
+        }
+    }
+
+    #[test]
+    fn a_built_map_gives_every_node_its_label() {
+        let points = Points(vec![
+            (1, 1, 0, 2),
+            (2, 2, 0, 2),
+            (3, 3, 1, 2),
+            (1, 45, 1, 2),
+            (1, 46, 1, 0),
+            (1, 99, 0, 2),
+            (21, 5, 1, 1),
+        ]);
+        let mut report = PartitionReport::default();
+        let map = build_map(
+            &points,
+            2,
+            vec![vec![1], vec![0]],
+            "hash",
+            10,
+            10,
+            &mut report,
+        );
+        for (lat, lng, own, _) in &points.0 {
+            assert_eq!(map.owner(*lat, *lng).0, *own, "{lat} {lng}");
+        }
+        assert_eq!(map.exceptions, vec![[3, 3, 1]]);
+        // Row 0: column 0 (0), column 4 (1), column 9 (0): gaps split.
+        assert_eq!(
+            map.cells,
+            vec![[0, 0, 2, 0], [0, 3, 6, 1], [0, 7, 9, 0], [2, 0, 0, 1]]
+        );
+        assert_eq!(map.containers[0].node_count, 3);
+        assert_eq!(map.containers[1].edge_count, 5);
+        assert_eq!((report.occupied_cells, report.mixed_cells), (4, 1));
+        let text = map.to_json();
+        assert_eq!(ContainerMap::from_json(&text).unwrap(), map);
+    }
+}

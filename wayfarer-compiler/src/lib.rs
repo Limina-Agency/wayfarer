@@ -30,7 +30,11 @@
 //! costing model. The compiler writes the same bytes for the same input on
 //! every platform, build profile, memory profile and thread count.
 
+pub mod bundle_compile;
 pub mod package_build;
+pub mod partition_pbf;
+mod road_extract;
+pub mod split;
 
 use osm_pbf_ingest::Tags;
 use osm_pbf_ingest::{
@@ -40,7 +44,8 @@ use osm_pbf_ingest::{
     run_pass2_with_options,
 };
 pub use package_build::{
-    PackageBuildOptions, PackageBuildReport, StoredPotential, StoredPotentialSet, StoredPotentials,
+    ContainerOptions, ContainerReport, ContainerRule, PackageBuildOptions, PackageBuildReport,
+    StoredPotential, StoredPotentialSet, StoredPotentials,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -71,8 +76,8 @@ mod route_memberships;
 mod time_zones;
 
 pub use api::{
-    CompileError, CompileProgress, CompileRequest, CompileResult, MemoryProfile, compile,
-    host_protocol,
+    CompileError, CompileProgress, CompileRequest, CompileResult, ContainerSpec, MemoryProfile,
+    compile, host_protocol,
 };
 pub use compile_job::CompileJob;
 pub use wayfarer_package::{AttributeGroups, CancelToken, MobilityProfile};
@@ -1682,7 +1687,7 @@ fn is_barrier_node(tags: &(impl PbfTagLookup + ?Sized)) -> bool {
 
 /// The nodes the ingest keeps: barriers, traffic controls and numbered
 /// motorway junctions.
-fn is_kept_node(tags: &(impl PbfTagLookup + ?Sized)) -> bool {
+pub(crate) fn is_kept_node(tags: &(impl PbfTagLookup + ?Sized)) -> bool {
     is_barrier_node(tags)
         || traffic_control_from_tags(tags).is_some()
         || junction_exit_from_tags(tags).is_some()
@@ -1744,7 +1749,7 @@ fn traffic_control_point(node: &osm_pbf_ingest::NormalizedNode) -> Option<Traffi
 
 /// The ways `collect_way` reads: every other way yields neither facts nor a
 /// routable line.
-fn is_road_way(tags: &(impl PbfTagLookup + ?Sized)) -> bool {
+pub(crate) fn is_road_way(tags: &(impl PbfTagLookup + ?Sized)) -> bool {
     tags.has_tag("highway") || is_ferry_line(tags)
 }
 

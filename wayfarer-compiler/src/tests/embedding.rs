@@ -534,12 +534,13 @@ fn the_profiles_option_is_camel_case_json_and_never_empty() {
             .profiles([MobilityProfile::OnFoot, MobilityProfile::Legged])
     );
     assert_eq!(
-        request.package_build_options().profiles,
+        request.package_build_options().unwrap().profiles,
         [MobilityProfile::OnFoot, MobilityProfile::Legged]
     );
     assert_eq!(
         CompileRequest::new("a.osm.pbf", "a.mrt")
             .package_build_options()
+            .unwrap()
             .profiles,
         PackageBuildOptions::default().profiles
     );
