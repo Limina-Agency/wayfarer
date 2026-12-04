@@ -15,9 +15,11 @@ pub struct RouteMatrixRequest {
     /// a route applies them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<crate::RouteOverlay>,
-    /// The time overlay windows are evaluated at (UTC ms), unless the
-    /// costing options set `conditional_restriction_eval_at_ms`; absent
-    /// both, the time of the request.
+    /// The time overlay windows and conditional restrictions (read in the
+    /// package's local time) are evaluated at (UTC ms), unless the costing
+    /// options set `conditional_restriction_eval_at_ms`. Absent both, no
+    /// conditional restriction applies and an overlay with a time window is
+    /// refused: the engine doesn't read the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
     /// `false` leaves out the cells' `edge_ids` (the search is the same; the
@@ -178,9 +180,11 @@ pub struct RouteIsochroneRequest {
     /// a route applies them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<crate::RouteOverlay>,
-    /// The time overlay windows are evaluated at (UTC ms), unless the
-    /// costing options set `conditional_restriction_eval_at_ms`; absent
-    /// both, the time of the request.
+    /// The time overlay windows and conditional restrictions (read in the
+    /// package's local time) are evaluated at (UTC ms), unless the costing
+    /// options set `conditional_restriction_eval_at_ms`. Absent both, no
+    /// conditional restriction applies and an overlay with a time window is
+    /// refused: the engine doesn't read the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
     /// `false` leaves out the buckets' `edge_ids`; boundary fragments keep
@@ -374,9 +378,11 @@ pub struct NearestRequest {
     /// a route applies them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<crate::RouteOverlay>,
-    /// The time overlay windows are evaluated at (UTC ms), unless the
-    /// costing options set `conditional_restriction_eval_at_ms`; absent
-    /// both, the time of the request.
+    /// The time overlay windows and conditional restrictions (read in the
+    /// package's local time) are evaluated at (UTC ms), unless the costing
+    /// options set `conditional_restriction_eval_at_ms`. Absent both, no
+    /// conditional restriction applies and an overlay with a time window is
+    /// refused: the engine doesn't read the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
     /// `false` leaves out the hits' `edge_ids` (the search is the same; the

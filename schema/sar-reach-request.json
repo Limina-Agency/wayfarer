@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "atMs": {
-      "description": "The time the prediction is for (UTC ms); also the time overlay windows\nare evaluated at. Explicit, so a plan replays.",
+      "description": "The time the prediction is for (UTC ms); also the time overlay windows\nand conditional restrictions are evaluated at. Explicit, so a plan\nreplays.",
       "type": [
         "integer",
         "null"
@@ -612,6 +612,7 @@
           "default": 0.0
         },
         "conditionalRestrictionEvalAtMs": {
+          "description": "When `*:conditional` tags are evaluated (UTC ms); `None`: never, so\nnone applies. The engine sets it from the request's\n`departure_at_ms` when it is absent.",
           "type": [
             "integer",
             "null"

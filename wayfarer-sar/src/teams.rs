@@ -159,7 +159,8 @@ pub struct TeamPlanRequest {
     /// snaps those points to the network for free.
     #[serde(default = "yes")]
     pub off_trail: bool,
-    /// The time overlay windows are evaluated at (UTC ms).
+    /// The time overlay windows and conditional restrictions are evaluated
+    /// at (UTC ms); see `RouteMatrixRequest::departure_at_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_ms: Option<i64>,
     /// `false` leaves out the territories' `edgeIds`.

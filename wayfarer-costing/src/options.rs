@@ -38,8 +38,17 @@ pub struct RouteCostingOptions {
     pub fixed_speed_kph: Option<f64>,
     #[serde(default)]
     pub top_speed_kph: Option<f64>,
+    /// When `*:conditional` tags are evaluated (UTC ms); `None`: never, so
+    /// none applies. The engine sets it from the request's
+    /// `departure_at_ms` when it is absent.
     #[serde(default)]
     pub conditional_restriction_eval_at_ms: Option<i64>,
+    /// The package's offset from UTC at `conditional_restriction_eval_at_ms`,
+    /// in seconds: conditions such as `Mo-Fr 07:00-09:00` are local times.
+    /// The engine sets it from the package's time zone at every request; it
+    /// is not part of the JSON request.
+    #[serde(skip)]
+    pub conditional_restriction_utc_offset_s: i32,
 }
 
 impl Default for RouteCostingOptions {
@@ -61,6 +70,7 @@ impl Default for RouteCostingOptions {
             fixed_speed_kph: None,
             top_speed_kph: None,
             conditional_restriction_eval_at_ms: None,
+            conditional_restriction_utc_offset_s: 0,
         }
     }
 }
@@ -86,7 +96,20 @@ impl RouteCostingOptions {
             conditional_restriction_eval_at_ms: self
                 .conditional_restriction_eval_at_ms
                 .filter(|value| *value >= 0),
+            conditional_restriction_utc_offset_s: self.conditional_restriction_utc_offset_s,
         }
+    }
+
+    /// The local date and time `*:conditional` tags are evaluated at:
+    /// `conditional_restriction_eval_at_ms` shifted by
+    /// `conditional_restriction_utc_offset_s`; `None` without an evaluation
+    /// time.
+    pub fn conditional_restriction_local_time(&self) -> Option<chrono::NaiveDateTime> {
+        let utc_ms = self.conditional_restriction_eval_at_ms?;
+        let local_ms = utc_ms
+            .checked_add(i64::from(self.conditional_restriction_utc_offset_s).checked_mul(1000)?)?;
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(local_ms)
+            .map(|datetime| datetime.naive_utc())
     }
 }
 

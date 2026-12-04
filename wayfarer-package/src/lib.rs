@@ -75,6 +75,7 @@ pub mod raw;
 #[doc(hidden)]
 pub mod request;
 pub mod sar;
+pub mod time_zone;
 
 pub use cancel::CancelToken;
 

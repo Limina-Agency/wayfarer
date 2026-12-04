@@ -19,21 +19,22 @@ pub enum ConditionalAccess {
 }
 
 /// The strongest effect of the `*:conditional` access tags active at the
-/// options' evaluation time on `profile`; [`ConditionalAccess::Unchanged`]
-/// without an evaluation time.
+/// options' evaluation time (in local time,
+/// [`RouteCostingOptions::conditional_restriction_local_time`]) on
+/// `profile`; [`ConditionalAccess::Unchanged`] without an evaluation time.
 pub fn active_conditional_access(
     conditional_restrictions: &[String],
     options: &RouteCostingOptions,
     profile: ProfilePolicy,
 ) -> ConditionalAccess {
-    let Some(timestamp_ms) = options.conditional_restriction_eval_at_ms else {
+    let Some(local_time) = options.conditional_restriction_local_time() else {
         return ConditionalAccess::Unchanged;
     };
     conditional_restrictions
         .iter()
         .flat_map(|restriction| parse_conditional_restrictions(restriction))
         .filter(|parsed| conditional_key_blocks_profile(&parsed.key, profile))
-        .filter(|parsed| parsed_condition_active(parsed.condition.as_deref(), timestamp_ms))
+        .filter(|parsed| parsed_condition_active(parsed.condition.as_deref(), local_time))
         .map(|parsed| parsed.access_effect(profile))
         .max()
         .unwrap_or(ConditionalAccess::Unchanged)
@@ -58,7 +59,7 @@ pub fn active_conditional_access_closure<'r>(
     options: &RouteCostingOptions,
     profile: MobilityProfile,
 ) -> Option<&'r str> {
-    let timestamp_ms = options.conditional_restriction_eval_at_ms?;
+    let local_time = options.conditional_restriction_local_time()?;
     let profile = ProfilePolicy::from_profile(profile);
     conditional_restrictions
         .iter()
@@ -68,7 +69,7 @@ pub fn active_conditional_access_closure<'r>(
                 .any(|parsed| {
                     conditional_key_blocks_profile(&parsed.key, profile)
                         && parsed.access_effect(profile) == ConditionalAccess::Closed
-                        && parsed_condition_active(parsed.condition.as_deref(), timestamp_ms)
+                        && parsed_condition_active(parsed.condition.as_deref(), local_time)
                 })
         })
         .map(String::as_str)
@@ -78,14 +79,12 @@ pub fn active_conditional_maxspeed_kph(
     conditional_restrictions: &[String],
     options: &RouteCostingOptions,
 ) -> Option<f64> {
-    let timestamp_ms = options.conditional_restriction_eval_at_ms?;
+    let local_time = options.conditional_restriction_local_time()?;
     conditional_restrictions
         .iter()
         .flat_map(|restriction| parse_conditional_restrictions(restriction))
         .filter(|restriction| restriction.key == "maxspeed")
-        .filter(|restriction| {
-            parsed_condition_active(restriction.condition.as_deref(), timestamp_ms)
-        })
+        .filter(|restriction| parsed_condition_active(restriction.condition.as_deref(), local_time))
         .filter_map(|restriction| parse_conditional_speed_kph(&restriction.value))
         .next()
 }
@@ -228,13 +227,15 @@ pub fn parse_conditional_speed_kph(value: &str) -> Option<f64> {
         .filter(|&speed| speed.is_finite() && speed > 0.0)
 }
 
-pub fn parsed_condition_active(condition: Option<&str>, timestamp_ms: i64) -> bool {
+/// Whether a condition holds at the local date and time `datetime` (a
+/// clause without one always does). Public and school holidays (`PH`, `SH`)
+/// and sun times (`sunrise`, `sunset`, `dawn`, `dusk`) are not supported: a
+/// term that needs one to hold never holds (`Mo-Fr sunset-sunrise`,
+/// `PH 08:00-12:00`), and a holiday listed with weekdays is left out
+/// (`Mo-Fr,PH` holds Monday to Friday).
+pub fn parsed_condition_active(condition: Option<&str>, datetime: chrono::NaiveDateTime) -> bool {
     let Some(condition) = condition.map(str::trim).filter(|value| !value.is_empty()) else {
         return true;
-    };
-    let Some(datetime) = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(timestamp_ms)
-    else {
-        return false;
     };
     condition
         .split(';')
@@ -247,17 +248,32 @@ pub fn parsed_condition_active(condition: Option<&str>, timestamp_ms: i64) -> bo
 /// `AND` term must hold; a term with no date, weekday or time (a vehicle
 /// property such as `weight>7.5`, or `wet`) never holds, as the request has
 /// no vehicle that could meet it.
-pub fn condition_part_active(part: &str, datetime: chrono::DateTime<chrono::Utc>) -> bool {
+pub fn condition_part_active(part: &str, datetime: chrono::NaiveDateTime) -> bool {
     let words = part.split_whitespace().collect::<Vec<_>>();
     words
         .split(|word| *word == "AND")
         .all(|term| condition_term_active(&term.join(" "), datetime))
 }
 
-fn condition_term_active(part: &str, datetime: chrono::DateTime<chrono::Utc>) -> bool {
-    let date_active = date_range_active(part, datetime.date_naive());
+fn condition_term_active(part: &str, datetime: chrono::NaiveDateTime) -> bool {
+    let date_active = date_range_active(part, datetime.date());
     let weekday_active = weekday_condition_active(part, datetime.weekday());
     let time_active = time_condition_active(part, datetime.hour() * 60 + datetime.minute());
+    // Holidays and sun times need a calendar and a location this engine
+    // doesn't have: a sun time makes the term unknown, and so does a holiday
+    // that selects days on its own (`PH 08:00-12:00`, `SH Mo-Su`); one listed
+    // with weekdays is left out (`Mo-Fr,PH` keeps Mo-Fr).
+    let sun_time = part
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|word| matches!(word, "sunrise" | "sunset" | "dawn" | "dusk"));
+    let holiday = part.split_whitespace().any(|word| {
+        word.trim_matches(|ch| matches!(ch, '(' | ')'))
+            .split(',')
+            .all(|segment| matches!(segment, "PH" | "SH"))
+    });
+    if sun_time || holiday {
+        return false;
+    }
 
     (date_active.unwrap_or(true) && weekday_active.unwrap_or(true) && time_active.unwrap_or(true))
         && (date_active.is_some() || weekday_active.is_some() || time_active.is_some())
@@ -641,6 +657,69 @@ mod tests {
         let tag = "access:conditional=no @ (Mo-Su 00:00-24:00)";
         assert_eq!(
             access(tag, &RouteCostingOptions::default(), CAR),
+            ConditionalAccess::Unchanged
+        );
+    }
+
+    #[test]
+    fn conditions_are_local_times_at_the_package_offset() {
+        // Mo-Fr 07:00-09:00 local in Poland in summer (UTC+2): 05:00-07:00
+        // UTC. 2026-11-18 is a Wednesday; take a summer offset to see it.
+        let tag = "motor_vehicle:conditional=no @ (Mo-Fr 07:00-09:00)";
+        let summer = |hour, minute| RouteCostingOptions {
+            conditional_restriction_utc_offset_s: 7_200,
+            ..at(18, hour, minute)
+        };
+        assert_eq!(access(tag, &summer(5, 30), CAR), ConditionalAccess::Closed);
+        assert_eq!(
+            access(tag, &summer(7, 30), CAR),
+            ConditionalAccess::Unchanged
+        );
+        // In UTC the same instants read the other way round.
+        assert_eq!(
+            access(tag, &at(18, 5, 30), CAR),
+            ConditionalAccess::Unchanged
+        );
+        assert_eq!(access(tag, &at(18, 7, 30), CAR), ConditionalAccess::Closed);
+        // The offset moves the weekday too: Friday 23:30 UTC is Saturday
+        // 00:30 at UTC+1.
+        let night = "motor_vehicle:conditional=no @ (Sa 00:00-01:00)";
+        let friday_late = RouteCostingOptions {
+            conditional_restriction_utc_offset_s: 3_600,
+            ..at(20, 23, 30)
+        };
+        assert_eq!(access(night, &friday_late, CAR), ConditionalAccess::Closed);
+        assert_eq!(
+            access(night, &at(20, 23, 30), CAR),
+            ConditionalAccess::Unchanged
+        );
+    }
+
+    #[test]
+    fn holidays_and_sun_times_are_not_evaluated() {
+        for tag in [
+            "access:conditional=no @ (PH)",
+            "access:conditional=no @ (PH 00:00-24:00)",
+            "access:conditional=no @ (sunset-sunrise)",
+            "access:conditional=no @ (Mo-Su sunset-sunrise)",
+            "access:conditional=no @ (Mo-Su (sunset-01:00)-24:00)",
+            "access:conditional=no @ (Mo-Su dusk-dawn)",
+            "access:conditional=no @ (SH Mo-Su)",
+        ] {
+            assert_eq!(
+                access(tag, &at(18, 8, 0), CAR),
+                ConditionalAccess::Unchanged,
+                "{tag}"
+            );
+        }
+        // A holiday beside weekdays is left out.
+        let weekdays = "access:conditional=no @ (Mo-Fr,PH 07:00-09:00)";
+        assert_eq!(
+            access(weekdays, &at(18, 8, 0), CAR),
+            ConditionalAccess::Closed
+        );
+        assert_eq!(
+            access(weekdays, &at(21, 8, 0), CAR),
             ConditionalAccess::Unchanged
         );
     }

@@ -474,6 +474,7 @@ impl RoutingPackage {
         // Conditional tags are the request's sparse overrides, not the
         // column's: requests at different times share one column.
         costing.conditional_restriction_eval_at_ms = None;
+        costing.conditional_restriction_utc_offset_s = 0;
         let key = ColumnKey {
             profile: canonical(profile),
             costing,

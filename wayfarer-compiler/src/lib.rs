@@ -68,6 +68,7 @@ mod compile_job;
 mod job;
 mod profiling;
 mod route_memberships;
+mod time_zones;
 
 pub use api::{
     CompileError, CompileProgress, CompileRequest, CompileResult, MemoryProfile, compile,

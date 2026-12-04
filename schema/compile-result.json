@@ -56,6 +56,13 @@
     "report": {
       "description": "What the package build stored (restrictions, shapes, pieces, ...)\nand its timings.",
       "$ref": "#/$defs/PackageBuildReport"
+    },
+    "timeZone": {
+      "description": "The package's time zone, as the request or its country named it\n(`\"Europe/Warsaw\"`); `None`: UTC. See\n[`CompileRequest::time_zone`](#structfield.time_zone).",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "required": [

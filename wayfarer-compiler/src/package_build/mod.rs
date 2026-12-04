@@ -92,6 +92,9 @@ pub struct PackageBuildOptions {
     /// `None`: the default, the topology and `wheeled`'s metric, or the
     /// topology alone when `wheeled` has no column.
     pub stored_potentials: Option<StoredPotentials>,
+    /// The package's time zone, a POSIX TZ rule (format 3 only): the local
+    /// time of its conditional restrictions. `None`: UTC.
+    pub time_zone: Option<String>,
 }
 
 impl Default for PackageBuildOptions {
@@ -101,6 +104,7 @@ impl Default for PackageBuildOptions {
             cch_order: true,
             package_format: PackageFormat::V3,
             stored_potentials: None,
+            time_zone: None,
         }
     }
 }
@@ -1593,6 +1597,7 @@ fn build_package_from(
         edge_profile_access: &edge_profile_access,
         shared_raw: &shared_raw,
         implied_ids,
+        time_zone: options.time_zone.as_deref(),
     })?;
     report.request_byte_len = request_sections.byte_len();
     report.request_opposing_exception_count = request_sections.opposing_exception_count();
@@ -1653,6 +1658,7 @@ fn build_package_from(
             default_component: request_sections.default_component(),
             reach_cap: wayfarer_package::request::SATURATION_CAP as u64,
             request_grid_spacing: Some([REQUEST_GRID_SPACING_TICKS; 2]),
+            time_zone: request_sections.time_zone(),
         }
         .to_section(),
     );

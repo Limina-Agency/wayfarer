@@ -5624,3 +5624,144 @@ fn overlay_routes_keep_turn_penalties_junction_counts_and_recosts() {
         );
     }
 }
+
+/// A direct primary closed to cars `Mo-Fr 07:00-09:00`, and a detour.
+fn rush_hour_closure_graph() -> RoadGraph {
+    let mut closed = way(1, vec![(52.0, 21.0), (52.0, 21.002)], RoadType::Primary);
+    closed.conditional_restrictions =
+        vec!["motor_vehicle:conditional=no @ (Mo-Fr 07:00-09:00)".into()];
+    graph_from_ways(
+        "rush-hour-closure",
+        vec![
+            closed,
+            way(2, vec![(52.0, 21.0), (52.0008, 21.001)], RoadType::Primary),
+            way(
+                3,
+                vec![(52.0008, 21.001), (52.0, 21.002)],
+                RoadType::Primary,
+            ),
+        ],
+    )
+}
+
+/// An engine over `graph`'s format-3 package with time zone `rule`
+/// (`None`: UTC).
+fn engine_in_time_zone(graph: &RoadGraph, rule: Option<&str>) -> RoutingEngine {
+    let options = PackageBuildOptions {
+        time_zone: rule.map(str::to_string),
+        ..PackageBuildOptions::default()
+    };
+    let (bytes, _) = wayfarer_compiler::package_build::package_bytes(graph, &options).unwrap();
+    RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(&bytes).unwrap()))
+}
+
+const CENTRAL_EUROPE: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
+
+/// 2026-11-18 (a Wednesday) at `hour`:`minute` UTC.
+fn wednesday_utc_ms(hour: u32, minute: u32) -> i64 {
+    chrono::NaiveDate::from_ymd_opt(2026, 11, 18)
+        .unwrap()
+        .and_hms_opt(hour, minute, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis()
+}
+
+fn rush_hour_request(departure_at_ms: Option<i64>) -> RouteRequest {
+    let mut request = RouteRequest::new(
+        GeoPoint::new(52.0, 21.00002),
+        GeoPoint::new(52.0, 21.00198),
+        MobilityProfile::Wheeled,
+    );
+    request.options.max_correlation_distance_m = 20;
+    request.departure_at_ms = departure_at_ms;
+    request
+}
+
+/// Whether the route took the direct way (about 136 m) rather than the
+/// detour (about 225 m).
+fn took_direct_way(engine: &RoutingEngine, request: RouteRequest) -> bool {
+    let route = engine.route(request).unwrap();
+    route.distance_m < 180.0
+}
+
+#[test]
+fn conditional_restrictions_follow_the_departure_in_the_packages_local_time() {
+    let graph = rush_hour_closure_graph();
+    let warsaw = engine_in_time_zone(&graph, Some(CENTRAL_EUROPE));
+    let utc = engine_in_time_zone(&graph, None);
+    assert!(warsaw.time_zone().is_some());
+    assert_eq!(utc.time_zone(), None);
+
+    // 06:30 UTC is 07:30 in Warsaw in November: closed there, open in UTC.
+    let early = rush_hour_request(Some(wednesday_utc_ms(6, 30)));
+    assert!(!took_direct_way(&warsaw, early.clone()));
+    assert!(took_direct_way(&utc, early));
+    // 08:30 UTC is 09:30 in Warsaw: open there, closed in UTC.
+    let late = rush_hour_request(Some(wednesday_utc_ms(8, 30)));
+    assert!(took_direct_way(&warsaw, late.clone()));
+    assert!(!took_direct_way(&utc, late));
+    // Without a time no conditional restriction applies.
+    assert!(took_direct_way(&warsaw, rush_hour_request(None)));
+    // The costing options' evaluation time still wins over the departure.
+    let mut explicit = rush_hour_request(Some(wednesday_utc_ms(12, 0)));
+    explicit.options.costing.conditional_restriction_eval_at_ms = Some(wednesday_utc_ms(6, 30));
+    assert!(!took_direct_way(&warsaw, explicit));
+
+    // The matrix follows the departure too.
+    let mut matrix = RouteMatrixRequest::new(
+        vec![(52.0, 21.00002).into()],
+        vec![(52.0, 21.00198).into()],
+        MobilityProfile::Wheeled,
+    );
+    matrix.options.max_correlation_distance_m = 20;
+    let open = warsaw.matrix(matrix.clone()).cells[0].distance_m.unwrap();
+    matrix.departure_at_ms = Some(wednesday_utc_ms(6, 30));
+    let closed = warsaw.matrix(matrix).cells[0].distance_m.unwrap();
+    assert!(closed > open + 50.0, "open {open} m, closed {closed} m");
+}
+
+#[test]
+fn windowed_overlays_need_a_time() {
+    let graph = rush_hour_closure_graph();
+    let engine = engine_in_time_zone(&graph, Some(CENTRAL_EUROPE));
+    let mut closure = wayfarer::RouteOverlay::new(
+        RouteOverlayGeometryKind::Line,
+        vec![GeoPoint::new(52.0, 21.0009), GeoPoint::new(52.0, 21.0011)],
+        wayfarer::RouteOverlayPolicy::NoGo,
+        10,
+    );
+    closure.valid_to_ms = Some(wednesday_utc_ms(12, 0));
+
+    let without_time = rush_hour_request(None).with_overlay(closure.clone());
+    assert!(matches!(
+        engine.route(without_time).map_err(|failure| failure.error),
+        Err(RouteError::InvalidRequest { .. })
+    ));
+    let mut matrix = RouteMatrixRequest::new(
+        vec![(52.0, 21.00002).into()],
+        vec![(52.0, 21.00198).into()],
+        MobilityProfile::Wheeled,
+    );
+    matrix.options.max_correlation_distance_m = 20;
+    matrix.overlays = vec![closure.clone()];
+    let cell = engine.matrix(matrix).cells.remove(0);
+    assert_eq!(cell.status, RouteMatrixCellStatus::Failed);
+    assert!(
+        cell.failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("departureAtMs")),
+        "{cell:?}"
+    );
+
+    // In its window the closure applies; after it, it doesn't.
+    let before = rush_hour_request(Some(wednesday_utc_ms(10, 0))).with_overlay(closure.clone());
+    let route = engine.route(before).unwrap();
+    assert!(route.distance_m > 180.0);
+    assert_eq!(
+        route.overlay_windows.unwrap().evaluated_at_ms,
+        wednesday_utc_ms(10, 0)
+    );
+    let after = rush_hour_request(Some(wednesday_utc_ms(13, 0))).with_overlay(closure);
+    assert!(took_direct_way(&engine, after));
+}

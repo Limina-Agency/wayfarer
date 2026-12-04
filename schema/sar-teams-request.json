@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "atMs": {
-      "description": "The time overlay windows are evaluated at (UTC ms).",
+      "description": "The time overlay windows and conditional restrictions are evaluated\nat (UTC ms); see `RouteMatrixRequest::departure_at_ms`.",
       "type": [
         "integer",
         "null"
@@ -521,6 +521,7 @@
           "default": 0.0
         },
         "conditionalRestrictionEvalAtMs": {
+          "description": "When `*:conditional` tags are evaluated (UTC ms); `None`: never, so\nnone applies. The engine sets it from the request's\n`departure_at_ms` when it is absent.",
           "type": [
             "integer",
             "null"

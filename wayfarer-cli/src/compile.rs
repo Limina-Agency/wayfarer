@@ -30,7 +30,7 @@ pub(crate) const CANCELLED_STATUS: i32 = 130;
 /// status 130.
 ///
 /// Instead of paths and flags, `--request` takes the compile as JSON
-/// ({"input", "output", "scratchDir", "graphId", "country", "memory":
+/// ({"input", "output", "scratchDir", "graphId", "country", "timeZone", "memory":
 /// "standard"|"low", "threads", "profiles", "storedPotentials"}), the same
 /// JSON the C ABI takes.
 /// With `--protocol` the command speaks the host protocol (version 1): JSON
@@ -57,6 +57,11 @@ pub(crate) struct CompileArgs {
     /// The ISO country code recorded in the package.
     #[arg(long, value_name = "CC", conflicts_with = "request")]
     country: Option<String>,
+    /// The package's time zone, the local time of its conditional
+    /// restrictions: an IANA zone (Europe/Warsaw) or a POSIX TZ rule
+    /// [default: the country's zone when it has one rule, else UTC].
+    #[arg(long, value_name = "ZONE", conflicts_with = "request")]
+    time_zone: Option<String>,
     /// The package's graph id [default: the input's name without .osm.pbf].
     #[arg(long, value_name = "ID", conflicts_with = "request")]
     graph_id: Option<String>,
@@ -126,6 +131,7 @@ impl CompileArgs {
         request.scratch_dir = self.scratch_dir.clone();
         request.graph_id = self.graph_id.clone();
         request.country = self.country.clone();
+        request.time_zone = self.time_zone.clone();
         request.memory = if self.low_memory {
             MemoryProfile::Low
         } else {

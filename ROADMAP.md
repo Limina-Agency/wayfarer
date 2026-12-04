@@ -928,7 +928,7 @@ Format 4 freezes the layouts X14 writes.
 
 | Id | Item | Pri | Depends on |
 |---|---|---|---|
-| FEAT-W0 | One evaluation time in local time: `departure_at_ms` drives conditionals, package `timeZone` (POSIX rule) or a request offset, per-leg departure; parser fixes (`;` in parentheses, `AND`, `24:00`). Parser fixes done in 0.3 (#28); local time per D3: one time zone per package plus a request offset | P0 | — |
+| FEAT-W0 | One evaluation time in local time: `departure_at_ms` drives conditionals, package `timeZone` (POSIX rule) or a request offset, per-leg departure; parser fixes (`;` in parentheses, `AND`, `24:00`). Parser fixes done in 0.3 (#28). One time zone per package (`--time-zone`, defaulted from `--country`), `departure_at_ms` driving conditionals and no wall clock in the engine done after 0.7; a request offset for multi-zone extracts and per-leg departure remain | P0 | — |
 | FEAT-W1 | Depart-at with restrictions and overlay windows evaluated along the route | P1 | FEAT-W0, API-7a |
 | FEAT-W2 | Arrive-by | P1 | FEAT-W1 |
 | FEAT-W3 | Bulk speed layer (engine-level derived column) for traffic and historical speeds | P2 | API-6 |
