@@ -1735,6 +1735,178 @@ fn nearest_requests_are_validated() {
     ));
 }
 
+/// Stops for trip tests on [`grid_graph`]: [`grid_points`] and two grid
+/// nodes.
+fn trip_stops() -> Vec<GeoPoint> {
+    let mut stops = grid_points();
+    stops.push(GeoPoint::new(0.0011, 0.0017));
+    stops.push(GeoPoint::new(0.0031, 0.0042));
+    stops
+}
+
+/// An optimised trip is the cheapest order over the matrix between its
+/// stops, found by trying every order, ties to the smallest; its legs are
+/// that matrix's cells, and routing through it succeeds. The grid's one-way
+/// street makes the matrix asymmetric.
+#[test]
+fn optimized_trips_are_the_cheapest_orders_over_the_matrix_on_grid() {
+    use crate::{OptimizeTripRequest, TripEnd, TripMetric, TripStart};
+    let dir = tempdir().unwrap();
+    let reader = persist(&grid_graph(), &dir.path().join("grid.mrt"));
+    let (_, compact) = engines(&reader);
+    let stops = trip_stops();
+    let n = stops.len();
+    let mut orders = Vec::new();
+    let mut permutation = (0..n).collect::<Vec<_>>();
+    // Heap's algorithm, then sorted: every order, smallest first.
+    fn heap(k: usize, items: &mut [usize], out: &mut Vec<Vec<usize>>) {
+        if k <= 1 {
+            out.push(items.to_vec());
+            return;
+        }
+        for i in 0..k {
+            heap(k - 1, items, out);
+            items.swap(if k.is_multiple_of(2) { i } else { 0 }, k - 1);
+        }
+    }
+    heap(n, &mut permutation, &mut orders);
+    orders.sort_unstable();
+    for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+        let matrix = compact.matrix(crate::RouteMatrixRequest::new(
+            stops.clone(),
+            stops.clone(),
+            profile,
+        ));
+        let cell = |from: usize, to: usize| &matrix.cells[from * n + to];
+        assert!(
+            matrix
+                .cells
+                .iter()
+                .all(|cell| cell.status == crate::RouteMatrixCellStatus::Reachable),
+            "{profile:?}"
+        );
+        for metric in [
+            TripMetric::Cost,
+            TripMetric::TimeSeconds,
+            TripMetric::DistanceM,
+        ] {
+            let weight = |from: usize, to: usize| {
+                let leg = cell(from, to);
+                match metric {
+                    TripMetric::Cost => leg.cost,
+                    TripMetric::TimeSeconds => leg.duration_s,
+                    TripMetric::DistanceM => leg.distance_m,
+                }
+                .unwrap()
+            };
+            for start in [TripStart::First, TripStart::Any] {
+                for end in [TripEnd::Last, TripEnd::Any, TripEnd::ReturnToStart] {
+                    let round = end == TripEnd::ReturnToStart;
+                    let total = |order: &[usize]| {
+                        let mut total: f64 =
+                            order.windows(2).map(|pair| weight(pair[0], pair[1])).sum();
+                        if round {
+                            total += weight(order[n - 1], order[0]);
+                        }
+                        total
+                    };
+                    let allowed = orders
+                        .iter()
+                        .filter(|order| (start == TripStart::Any && !round) || order[0] == 0)
+                        .filter(|order| end != TripEnd::Last || order[n - 1] == n - 1)
+                        .collect::<Vec<_>>();
+                    let best = allowed
+                        .iter()
+                        .map(|order| total(order))
+                        .fold(f64::INFINITY, f64::min);
+                    // Orders whose totals differ by rounding alone (a round
+                    // trip and its reverse on two-way streets) tie.
+                    let ties = allowed
+                        .into_iter()
+                        .filter(|order| total(order) - best <= 1e-9 * best.max(1.0))
+                        .collect::<Vec<_>>();
+                    let mut request = OptimizeTripRequest::new(stops.clone(), profile);
+                    request.start = start;
+                    request.end = end;
+                    request.metric = metric;
+                    let result = compact.optimize_trip(request.clone()).unwrap();
+                    let context = format!("{profile:?} {metric:?} {start:?} {end:?}");
+                    assert!(
+                        ties.contains(&&result.order),
+                        "{context}: {:?} weighs {} against {best} for {:?}",
+                        result.order,
+                        total(&result.order),
+                        ties[0]
+                    );
+                    assert_eq!(result.stop_count, n);
+                    assert_eq!(result.legs.len(), if round { n } else { n - 1 });
+                    for leg in &result.legs {
+                        let expected = cell(leg.from_index, leg.to_index);
+                        assert_eq!(Some(leg.cost), expected.cost, "{context}");
+                        assert_eq!(Some(leg.duration_s), expected.duration_s, "{context}");
+                        assert_eq!(Some(leg.distance_m), expected.distance_m, "{context}");
+                        assert_eq!(leg.edge_ids, expected.edge_ids, "{context}");
+                    }
+                    let cost: f64 = result.legs.iter().map(|leg| leg.cost).sum();
+                    assert_eq!(result.cost, cost, "{context}");
+
+                    let route = request.route_request(&result);
+                    assert_eq!(route.locations.len(), if round { n + 1 } else { n });
+                    assert_eq!(route.locations[0].point, stops[result.order[0]]);
+                    if metric == TripMetric::Cost && profile == MobilityProfile::Wheeled {
+                        compact.route(route).unwrap();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn optimized_trip_requests_are_validated() {
+    use crate::{OptimizeTripRequest, RouteError, TripEnd};
+    let dir = tempdir().unwrap();
+    let reader = persist(&grid_graph(), &dir.path().join("grid.mrt"));
+    let (_, compact) = engines(&reader);
+    let request = |stops: Vec<GeoPoint>| {
+        compact.optimize_trip(OptimizeTripRequest::new(stops, MobilityProfile::Wheeled))
+    };
+    assert!(matches!(
+        request(grid_points()[..1].to_vec()),
+        Err(RouteError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        request(vec![grid_points()[0]; crate::limits::MAX_TRIP_STOPS + 1]),
+        Err(RouteError::RequestTooLarge { .. })
+    ));
+    assert!(matches!(
+        request(vec![grid_points()[0], GeoPoint::new(f64::NAN, 0.0)]),
+        Err(RouteError::InvalidRequest { .. })
+    ));
+    let mut stops = grid_points();
+    stops.insert(2, GeoPoint::new(0.5, 0.5));
+    assert!(matches!(
+        request(stops),
+        Err(RouteError::NoCandidate { endpoint: "stop" })
+    ));
+    // Twelve stops, the limit, solve; two stops at the same place too.
+    let mut stops = trip_stops();
+    stops.extend(grid_points()[..4].iter().copied());
+    assert_eq!(stops.len(), crate::limits::MAX_TRIP_STOPS);
+    let mut twelve = OptimizeTripRequest::new(stops, MobilityProfile::Wheeled);
+    twelve.end = TripEnd::ReturnToStart;
+    twelve.include_edge_ids = false;
+    let result = compact.optimize_trip(twelve).unwrap();
+    let mut order = result.order.clone();
+    order.sort_unstable();
+    assert_eq!(
+        order,
+        (0..crate::limits::MAX_TRIP_STOPS).collect::<Vec<_>>()
+    );
+    assert_eq!(result.order[0], 0);
+    assert!(result.legs.iter().all(|leg| leg.edge_ids.is_empty()));
+}
+
 /// A target no source can reach in a strict pass (ringed by destination-only
 /// ways) leaves the strict rows instead of making each flood the grid; every
 /// cell is the one the flooding rows gave.

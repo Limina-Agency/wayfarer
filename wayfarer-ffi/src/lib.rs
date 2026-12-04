@@ -55,11 +55,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wayfarer::{
-    CancelToken, MapMatchRequest, NavigationPositionSample, NearestRequest, PackageQualityStatus,
-    PackageValidation, PreparedNavigationRoute, ProjectRequest, RouteAreaIsochroneRequest,
-    RouteCancellation, RouteError, RouteIsochroneRequest, RouteMatrixRequest, RouteNavigationInput,
-    RouteNavigationProgress, RouteNavigationProgressOptions, RoutePackageMemoryProfile,
-    RouteResult, RoutingEngine, RoutingPackage, RoutingPackageError, SnapRequest, limits,
+    CancelToken, MapMatchRequest, NavigationPositionSample, NearestRequest, OptimizeTripRequest,
+    PackageQualityStatus, PackageValidation, PreparedNavigationRoute, ProjectRequest,
+    RouteAreaIsochroneRequest, RouteCancellation, RouteError, RouteIsochroneRequest,
+    RouteMatrixRequest, RouteNavigationInput, RouteNavigationProgress,
+    RouteNavigationProgressOptions, RoutePackageMemoryProfile, RouteResult, RoutingEngine,
+    RoutingPackage, RoutingPackageError, SnapRequest, limits,
 };
 use wayfarer_service::{
     RouteWorkflowError, RouteWorkflowRequest, RouteWorkflowSourceContext, RoutingSourceId,
@@ -830,6 +831,37 @@ pub unsafe extern "C" fn wayfarer_nearest(
             request.options.cancellation = cancellation(cancel);
             engine
                 .nearest(request)
+                .map_err(|error| Failure::route(&error))
+        })
+    }
+}
+
+/// Answers `request_json` (an `OptimizeTripRequest`: `{"stops",
+/// "profile", "start", "end", "metric", "options"}`) with an
+/// `OptimizeTripResult`: the order to visit the stops in that costs least
+/// over the matrix between them (exact, ties to the smallest order), with
+/// each leg's cell. A request beyond [`OptimizeTripRequest::validate`]'s
+/// limits fails with `request_too_large` or `invalid_request`, a stop off
+/// the network with `no_candidate`, one with no order whose every leg is
+/// reachable with `disconnected` or `no_path`, and a cancelled one with
+/// [`WAYFARER_CANCELLED`].
+///
+/// # Safety
+/// As for [`wayfarer_route`]; `cancel` is null or a live token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_optimize_trip(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    cancel: *const WayfarerCancelToken,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        respond(out_json, || {
+            let engine = engine(package)?;
+            let mut request: OptimizeTripRequest = read_json(request_json, "request")?;
+            request.options.cancellation = cancellation(cancel);
+            engine
+                .optimize_trip(request)
                 .map_err(|error| Failure::route(&error))
         })
     }

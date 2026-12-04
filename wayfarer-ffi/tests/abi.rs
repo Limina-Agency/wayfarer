@@ -361,7 +361,9 @@ fn call_with_cancel(
 
 const NEAREST: &str = r#"{"source": {"lat": 52.0, "lng": 21.0002}, "targets": [{"lat": 52.0, "lng": 21.0018}, {"lat": 52.0, "lng": 21.0009}], "k": 1, "profile": "wheeled"}"#;
 
-const CANCELLABLE: [(&str, CancellableCall, &str); 7] = [
+const OPTIMIZE_TRIP: &str = r#"{"stops": [{"lat": 52.0, "lng": 21.0002}, {"lat": 52.0, "lng": 21.0018}, {"lat": 52.0, "lng": 21.0009}], "profile": "wheeled", "end": "any"}"#;
+
+const CANCELLABLE: [(&str, CancellableCall, &str); 8] = [
     ("route", wayfarer_route_with_cancel, ROUTE),
     ("matrix", wayfarer_matrix_with_cancel, MATRIX),
     ("isochrone", wayfarer_isochrone_with_cancel, ISOCHRONE),
@@ -373,6 +375,7 @@ const CANCELLABLE: [(&str, CancellableCall, &str); 7] = [
     ("workflow", wayfarer_route_with_cancel, WORKFLOW),
     ("map match", wayfarer_map_match, MAP_MATCH),
     ("nearest", wayfarer_nearest, NEAREST),
+    ("optimize trip", wayfarer_optimize_trip, OPTIMIZE_TRIP),
 ];
 
 #[test]

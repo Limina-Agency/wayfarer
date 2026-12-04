@@ -161,6 +161,9 @@ wayfarer route <routing.mrt> --from LAT,LNG [--via LAT,LNG ...] --to LAT,LNG
 wayfarer matrix <routing.mrt> --source LAT,LNG ... --target LAT,LNG ... [--profile P]
 wayfarer nearest <routing.mrt> --source LAT,LNG --target LAT,LNG ... [-k N]
                  [--direction from_source|to_source] [--profile P]
+wayfarer trip <routing.mrt> --stop LAT,LNG --stop LAT,LNG ... [--start first|any]
+              [--end last|any|return_to_start] [--metric cost|time_seconds|distance_m]
+              [--profile P]
 wayfarer isochrone <routing.mrt> (--from LAT,LNG | --area LAT,LNG --area LAT,LNG --area LAT,LNG ...)
                    [--minutes N ...] [--distance-m M ...] [--reverse] [--profile P]
 wayfarer snap <routing.mrt> --at LAT,LNG [--max-distance-m M] [--profile P]
@@ -173,7 +176,10 @@ instead: the route's line and where each location snapped, ready for QGIS or
 geojson.io. `nearest` returns the `k` targets (1 by default) cheapest to reach
 from the source by route cost, cheapest first, each named by its index among
 the `--target`s; with `--direction to_source`, the targets that reach the
-source soonest. `isochrone` takes travel-time contours (`--minutes`), distance
+source soonest. `trip` returns the order to visit 2 to 12 stops in that costs
+least (exact over the matrix between them), each stop named by its index among
+the `--stop`s, with every leg; by default it starts at the first stop and ends
+at the last. `isochrone` takes travel-time contours (`--minutes`), distance
 contours in metres along the cheapest path (`--distance-m`), or both, and
 returns one bucket per contour; with `--reverse` it measures travel to
 `--from` instead of from it (where could someone have come from). With

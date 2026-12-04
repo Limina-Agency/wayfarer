@@ -1,8 +1,8 @@
 //! An offline routing engine over routing packages (`routing.mrt`): routes with
-//! alternatives and maneuvers, matrices, isochrones, map matching and
-//! navigation progress, on a memory-mapped search graph. Requests can carry
-//! dynamic overlays (blocks, avoidances, cost multipliers, connectors) that are
-//! costed per request. This crate is library-only: the route compiler writes
+//! alternatives and maneuvers, matrices, trip optimisation, isochrones, map
+//! matching and navigation progress, on a memory-mapped search graph. Requests
+//! can carry dynamic overlays (blocks, avoidances, cost multipliers,
+//! connectors) that are costed per request. This crate is library-only: the route compiler writes
 //! packages, and the C ABI and service crates build on this one.
 //!
 //! ```no_run
@@ -73,6 +73,7 @@ mod map_matching;
 mod matrix;
 mod navigation;
 mod nearest;
+mod optimize_trip;
 mod overlay;
 pub mod pace_calibration;
 mod package;
@@ -147,6 +148,9 @@ pub use navigation::{
     RouteNavigationProgress, RouteNavigationProgressOptions, RouteNavigationSnapCandidate,
     RouteNavigationSnapCandidateReason, RouteNavigationSnapCandidateStatus,
     RouteNavigationSnapDiagnostics, RouteNavigationStatus, evaluate_route_navigation_progress,
+};
+pub use optimize_trip::{
+    OptimizeTripRequest, OptimizeTripResult, TripEnd, TripLeg, TripMetric, TripStart,
 };
 pub use overlay::{
     RouteOverlayDiagnostics, RouteOverlayGeometryKind, RouteOverlayGeometryProjection,

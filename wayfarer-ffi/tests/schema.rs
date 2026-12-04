@@ -8,10 +8,10 @@ use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
 use wayfarer::{
     MapMatchRequest, MapMatchResult, NavigationPositionSample, NearestRequest, NearestResult,
-    ProjectRequest, RouteAreaIsochroneRequest, RouteAreaIsochroneResult, RouteIsochroneRequest,
-    RouteIsochroneResult, RouteMatrixRequest, RouteMatrixResult, RouteNavigationInput,
-    RouteNavigationProgress, RouteNavigationProgressOptions, RouteOverlayGeometryProjection,
-    SnapRequest, SnapResult,
+    OptimizeTripRequest, OptimizeTripResult, ProjectRequest, RouteAreaIsochroneRequest,
+    RouteAreaIsochroneResult, RouteIsochroneRequest, RouteIsochroneResult, RouteMatrixRequest,
+    RouteMatrixResult, RouteNavigationInput, RouteNavigationProgress,
+    RouteNavigationProgressOptions, RouteOverlayGeometryProjection, SnapRequest, SnapResult,
 };
 use wayfarer_compiler::{CompileProgress, CompileRequest, CompileResult};
 use wayfarer_sar::{
@@ -55,6 +55,8 @@ fn schemas_match_the_types() {
         ("map-match-result", result::<MapMatchResult>()),
         ("nearest-request", request::<NearestRequest>()),
         ("nearest-result", result::<NearestResult>()),
+        ("optimize-trip-request", request::<OptimizeTripRequest>()),
+        ("optimize-trip-result", result::<OptimizeTripResult>()),
         ("snap-request", request::<SnapRequest>()),
         ("snap-result", result::<SnapResult>()),
         ("project-request", request::<ProjectRequest>()),
