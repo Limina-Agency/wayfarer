@@ -977,13 +977,34 @@ pub fn map_seam(
 /// `label` with each node the compiler made (no OSM node) given to the
 /// owner of the OSM node next to it with the smallest id: the map can't name
 /// it, and every compile that holds it and its edges finds the same OSM
-/// nodes next to it. A node with no OSM node next to it keeps the owner of
-/// its position. Only the nodes next to it count, not a chain of such nodes:
-/// two compiles may hold different stretches of a chain (a proposed
-/// motorway crossing thirty roads without junctions) and would name
-/// different owners for it.
+/// nodes next to it. Next to it means along each of its edges, past any
+/// such node that only continues the way (two neighbours): a crossing with
+/// a way that one compile holds and another doesn't, or that the compile
+/// dropped, can leave one, and a stretch between two OSM nodes must have
+/// one owner however many of them it holds. A node with no OSM node next to
+/// it keeps the owner of its position. A chain of crossings (such nodes
+/// with more neighbours) is not followed: two compiles may hold different
+/// stretches of one (a proposed motorway crossing thirty roads without
+/// junctions) and would name different owners for it.
 fn synthetic_owners(view: &crate::format::Sections<'_>, label: Vec<u32>) -> Vec<u32> {
     let graph = NodeGraph::new(view.first_out, view.edge_target);
+    // The OSM node and its owner that the walk from `node` towards `next`
+    // reaches past nodes the compiler made with two neighbours.
+    let reach = |node: u32, next: u32| {
+        let (mut from, mut at) = (node, next);
+        loop {
+            if let Some(osm) = view.osm_node_id(at) {
+                return Some((osm, label[at as usize]));
+            }
+            match graph.neighbours(at) {
+                [a, b] if at != node => {
+                    let onward = if *a == from { *b } else { *a };
+                    (from, at) = (at, onward);
+                }
+                _ => return None,
+            }
+        }
+    };
     (0..view.node_count as u32)
         .map(|node| {
             if view.osm_node_id(node).is_some() {
@@ -992,10 +1013,7 @@ fn synthetic_owners(view: &crate::format::Sections<'_>, label: Vec<u32>) -> Vec<
             graph
                 .neighbours(node)
                 .iter()
-                .filter_map(|next| {
-                    view.osm_node_id(*next)
-                        .map(|osm| (osm, label[*next as usize]))
-                })
+                .filter_map(|next| reach(node, *next))
                 .min()
                 .map_or(label[node as usize], |(_, owner)| owner)
         })
