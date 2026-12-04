@@ -64,6 +64,31 @@ pub struct BundleCompileReport {
     pub split_ms: u128,
     pub compile_ms: u128,
     pub manifest_ms: u128,
+    /// Leaving portal edges no other container lists as entering, the
+    /// first [`UNMATCHED_LISTED`] of them.
+    pub unmatched_portals: Vec<UnmatchedPortal>,
+}
+
+/// The most unmatched portal edges [`BundleCompileReport`] lists.
+pub const UNMATCHED_LISTED: usize = 200;
+
+/// A leaving portal edge no other container lists as entering.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnmatchedPortal {
+    /// The container leaving and the one its stub names.
+    pub container: usize,
+    pub neighbour: usize,
+    pub way_id: i64,
+    pub from_node: i64,
+    pub to_node: i64,
+    pub from_e7: (i32, i32),
+    pub to_e7: (i32, i32),
+    /// Whether the neighbour holds nodes with the edge's OSM ids, and its
+    /// edges for the reference.
+    pub neighbour_has_from: bool,
+    pub neighbour_has_to: bool,
+    pub neighbour_edges: usize,
 }
 
 /// One container's compile ([`BundleCompileReport`]).
@@ -246,6 +271,7 @@ pub fn compile_bundle(
     let regions: Vec<(String, &PackageFile)> = names.iter().cloned().zip(files.iter()).collect();
     let manifest = wayfarer_package::bundle::Manifest::new(&regions)
         .map_err(|error| failed(error.to_string()))?;
+    let unmatched_portals = unmatched_portals(&files);
     let manifest_path = job.out_dir.join("manifest.json");
     let text = serde_json::to_string_pretty(&manifest)
         .map_err(|error| failed(format!("Failed to encode the manifest: {error}")))?;
@@ -263,7 +289,64 @@ pub fn compile_bundle(
         split_ms,
         compile_ms,
         manifest_ms: manifested_at.elapsed().as_millis(),
+        unmatched_portals,
     })
+}
+
+/// The leaving portal edges of `files` (one bundle's containers, by index)
+/// that no other container lists as entering.
+fn unmatched_portals(files: &[PackageFile]) -> Vec<UnmatchedPortal> {
+    let views: Vec<_> = files.iter().map(PackageFile::view).collect();
+    let mut entering = rustc_hash::FxHashSet::default();
+    for view in &views {
+        let (into, _) = view.portal_sides();
+        entering.extend(into.iter().map(|index| view.portal_ref(*index as usize)));
+    }
+    let by_id: rustc_hash::FxHashMap<[u8; 16], usize> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(at, file)| file.region_info().map(|info| (info.region_id, at)))
+        .collect();
+    let mut found = Vec::new();
+    for (at, view) in views.iter().enumerate() {
+        let neighbours = files[at].region_neighbours().unwrap_or_default();
+        let (_, leaving) = view.portal_sides();
+        for index in leaving {
+            let reference = view.portal_ref(index as usize);
+            if entering.contains(&reference) {
+                continue;
+            }
+            let edge = view.portal_edge(index as usize);
+            let neighbour = neighbours
+                .get(edge.neighbour as usize)
+                .and_then(|neighbour| by_id.get(&neighbour.region_id).copied())
+                .unwrap_or(usize::MAX);
+            let other = views.get(neighbour);
+            let (source, target) = (
+                view.edge_source(edge.edge as usize),
+                view.edge_target[edge.edge as usize],
+            );
+            found.push(UnmatchedPortal {
+                container: at,
+                neighbour,
+                way_id: reference.way_id,
+                from_node: reference.from_node,
+                to_node: reference.to_node,
+                from_e7: view.node_e7(source),
+                to_e7: view.node_e7(target),
+                neighbour_has_from: other
+                    .is_some_and(|other| !other.nodes_with_osm_id(reference.from_node).is_empty()),
+                neighbour_has_to: other
+                    .is_some_and(|other| !other.nodes_with_osm_id(reference.to_node).is_empty()),
+                neighbour_edges: other
+                    .map_or(0, |other| other.edges_of_portal_ref(reference).len()),
+            });
+            if found.len() == UNMATCHED_LISTED {
+                return found;
+            }
+        }
+    }
+    found
 }
 
 fn compile_container(
