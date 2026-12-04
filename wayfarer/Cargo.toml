@@ -77,6 +77,10 @@ wayfarer = { path = ".", features = ["reference", "debug-env", "terrain"] }
 petgraph = { workspace = true }
 tempfile = "3"
 
+# mincore and page-cache eviction in examples/paged_probe.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+
 [[example]]
 name = "portal_parity"
 required-features = ["terrain", "reference"]
