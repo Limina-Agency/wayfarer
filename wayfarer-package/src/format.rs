@@ -46,7 +46,10 @@ pub const MAX_READ_FORMAT_VERSION: u32 = ROUTING_PACKAGE_FORMAT_VERSION;
 /// revision only appends fields to the one before (design section 5.3), so a
 /// reader decodes the fields of its own revision from a newer record and
 /// fills those an older record lacks with their defaults.
-pub const LEG_ATTRS_REVISION: u32 = 1;
+///
+/// A compile without optional attribute groups writes revision 1, the bytes
+/// of a build from before revision 2.
+pub const LEG_ATTRS_REVISION: u32 = 2;
 pub const HEADER_FIXED_BYTES: usize = 256;
 /// A format-2 section table entry: offset u64, length u64, blake3.
 pub const TABLE_ENTRY_BYTES: usize = 48;
@@ -387,11 +390,18 @@ pub enum Section {
     /// [`crate::cell_directory::CellEntry`] each. Derived data: neither
     /// REQUIRED nor IDENTITY. Needs nodes numbered by rank.
     CellDirectory,
+    /// Format 3 (id 512), optional, with the `elevation` attribute group:
+    /// per shared info three u16 words ([`crate::elevation::SegmentElevation`]),
+    /// climb and descent in decimetres along the shape and four grade codes,
+    /// sampled from a terrain file. IDENTITY (it changes answers once a
+    /// profile reads it), not REQUIRED: an engine that doesn't know it routes
+    /// without it.
+    SegmentElevation,
 }
 
 /// Every section this build knows, of any format; the internal index of
 /// [`Section`] (not its format-3 id, see [`Section::id`]).
-pub const SECTION_COUNT: usize = Section::CellDirectory as usize + 1;
+pub const SECTION_COUNT: usize = Section::SegmentElevation as usize + 1;
 /// The sections a format-2 table lists, in slot order: `Metadata` to
 /// `CchRank`.
 pub const FORMAT2_SECTION_COUNT: usize = Section::CchRank as usize + 1;
@@ -513,6 +523,7 @@ pub const SECTIONS: [Section; SECTION_COUNT] = [
     Section::CchUpHead,
     Section::CchMetric,
     Section::CellDirectory,
+    Section::SegmentElevation,
 ];
 
 /// Whether a section is in format-3 packages.
@@ -562,6 +573,7 @@ impl Section {
             Self::CchUpHead => 323,
             Self::CchMetric => 324,
             Self::CellDirectory => 321,
+            Self::SegmentElevation => 512,
             other => other as u32,
         }
     }
@@ -590,6 +602,7 @@ impl Section {
             323 => Some(Self::CchUpHead),
             324 => Some(Self::CchMetric),
             321 => Some(Self::CellDirectory),
+            512 => Some(Self::SegmentElevation),
             id if (id as usize) < FORMAT2_SECTION_COUNT => Self::from_index(id as usize),
             _ => None,
         }
@@ -641,9 +654,11 @@ impl Section {
             | Self::GridCellStart
             | Self::SharedInfoCostTuple => Presence::Retired,
             Self::NodeLatE7 | Self::NodeLngE7 | Self::CchCellTree => Presence::Conditional,
-            Self::CchFirstUp | Self::CchUpHead | Self::CchMetric | Self::CellDirectory => {
-                Presence::Optional
-            }
+            Self::CchFirstUp
+            | Self::CchUpHead
+            | Self::CchMetric
+            | Self::CellDirectory
+            | Self::SegmentElevation => Presence::Optional,
             _ => Presence::Mandatory,
         }
     }
@@ -672,6 +687,7 @@ impl Section {
             | Self::CchUpHead
             | Self::CchMetric
             | Self::CellDirectory => 0,
+            Self::SegmentElevation => SECTION_IDENTITY,
             _ => SECTION_REQUIRED | SECTION_IDENTITY,
         }
     }
@@ -843,6 +859,7 @@ pub const SECTION_ELEMENT_BYTES: [usize; SECTION_COUNT] = [
     4, // CchUpHead (format 3, optional)
     4, // CchMetric: f32 weights (format 3, optional)
     crate::cell_directory::CELL_ENTRY_BYTES, // CellDirectory: one CellEntry per cell (format 3, optional)
+    2, // SegmentElevation: three u16 words per shared info (format 3, optional)
 ];
 
 pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
@@ -961,6 +978,7 @@ pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
     "CchUpHead",
     "CchMetric",
     "CellDirectory",
+    "SegmentElevation",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1012,6 +1030,27 @@ pub struct RoutingPackageMetadata<Q = PackageQuality> {
     /// nodes, see [`crate::sar`]): the minimum factors of the SAR
     /// relaxations, which the bound metrics of SAR columns use.
     pub sar: crate::sar::SarPackageInfo,
+    /// Where [`Section::SegmentElevation`]'s heights came from: absent
+    /// without the `elevation` group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<ElevationSource>,
+}
+
+/// The terrain file a package's elevation was sampled from, recorded in its
+/// metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ElevationSource {
+    /// The terrain file's hash (`wayfarer_terrain::terrain::terrain_hash`),
+    /// in hex.
+    pub terrain_hash_hex: String,
+    /// Its post spacing in lattice ticks (120 = 1″).
+    pub spacing_ticks: u32,
+    /// Its sources text: the DEMs with their licences and attribution.
+    pub sources: String,
+    /// The version of the compiler's sampling rules
+    /// (`wayfarer_compiler`'s `ELEVATION_SAMPLER_VERSION`).
+    pub sampler_version: u32,
 }
 
 /// Keys of [`Section::PackageParams`] (`docs/design/format-3.md`, section
@@ -1044,6 +1083,10 @@ pub mod param_key {
     /// [`super::LATTICE_TICKS_PER_DEGREE`] ticks: latitude in the low 32
     /// bits, longitude in the high 32. Format 3; must understand.
     pub const REQUEST_GRID_SPACING: u32 = 11;
+    /// The [`crate::AttributeGroups`] the attribute classes store, written
+    /// when there are any (absent: none). Not must-understand: an engine
+    /// that doesn't know the groups doesn't read their fields either.
+    pub const ATTRIBUTE_GROUPS: u32 = 12;
 }
 
 /// Ticks of the global lattice per degree (a tick is 1/120″;
@@ -1099,6 +1142,9 @@ pub struct PackageParams {
     /// The string id of the package's time zone, a POSIX TZ rule
     /// ([`param_key::TIME_ZONE`]); `None`: UTC (always in format 2).
     pub time_zone: Option<u32>,
+    /// The optional attribute groups the attribute classes store (none in
+    /// format 2, and when the key is absent).
+    pub attribute_groups: crate::AttributeGroups,
 }
 
 impl PackageParams {
@@ -1115,7 +1161,7 @@ impl PackageParams {
             | TIME_ZONE
             | DRAFT_REVISION
             | REQUEST_GRID_SPACING => Some(PARAM_MUST_UNDERSTAND),
-            MODE_MASK_UNION => Some(0),
+            MODE_MASK_UNION | ATTRIBUTE_GROUPS => Some(0),
             _ => None,
         }
     }
@@ -1150,6 +1196,9 @@ impl PackageParams {
                 REQUEST_GRID_SPACING,
                 u64::from(lat) | (u64::from(lng) << 32),
             ));
+        }
+        if !self.attribute_groups.is_empty() {
+            entries.push((ATTRIBUTE_GROUPS, u64::from(self.attribute_groups.0)));
         }
         entries
             .into_iter()
@@ -1251,6 +1300,9 @@ impl PackageParams {
                     })
                 })
                 .transpose()?,
+            attribute_groups: crate::AttributeGroups(
+                values.get(&ATTRIBUTE_GROUPS).map_or(0, |bits| *bits as u32),
+            ),
         })
     }
 }
@@ -2456,6 +2508,7 @@ impl PackageFile {
                 reach_cap: word(5).unwrap_or_default(),
                 request_grid_spacing: None,
                 time_zone: None,
+                attribute_groups: crate::AttributeGroups::NONE,
             }
         };
         let profiles = if header.version >= 3 {
@@ -2500,6 +2553,11 @@ impl PackageFile {
         } else {
             None
         };
+        if !params.attribute_groups.leg_groups().is_empty() && header.leg_attrs_revision < 2 {
+            return Err(RoutingPackageError::Invalid(
+                "the package lists attribute groups its attribute classes can't hold".into(),
+            ));
+        }
         let graph = Self {
             storage,
             counts: header.counts,
@@ -2777,6 +2835,7 @@ impl PackageFile {
         self.check_twins(lone)?;
         self.check_stored_potentials()?;
         self.check_cell_directory()?;
+        self.check_segment_elevation()?;
         let pool_len = self.slice::<u32>(Section::SharedInfoRouteRefPool).len();
         let starts = self.slice::<u32>(Section::SharedInfoRouteRefStart);
         if starts.first().is_some_and(|first| *first != 0)
@@ -2913,6 +2972,29 @@ impl PackageFile {
                 "piece kinds are invalid".into(),
             ))
         }
+    }
+
+    /// [`Section::SegmentElevation`]: three words per shared info, present
+    /// exactly when the parameters list the `elevation` group, and with no
+    /// unknown grade code (every 4-bit code is one).
+    fn check_segment_elevation(&self) -> Result<(), RoutingPackageError> {
+        let words = self.slice::<u16>(Section::SegmentElevation);
+        let present = self.has_section(Section::SegmentElevation);
+        let listed = self
+            .params
+            .attribute_groups
+            .contains(crate::AttributeGroups::ELEVATION);
+        if present != listed {
+            return Err(RoutingPackageError::Invalid(
+                "the segment elevation section and the elevation attribute group disagree".into(),
+            ));
+        }
+        if present && Some(words.len()) != self.counts.shared_info_count.checked_mul(3) {
+            return Err(RoutingPackageError::Invalid(
+                "the segment elevation section does not hold three words per shared info".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The stored CCH sections (`docs/design/stored-potentials.md`): the
@@ -3710,6 +3792,7 @@ impl PackageFile {
             si_speeds: self.slice(Section::SharedInfoSpeeds),
             si_cost_tuple: self.cost_tuples(),
             si_legal_reason: self.slice(Section::SharedInfoLegalReason),
+            si_elevation: self.slice(Section::SegmentElevation),
             barrier_node: self.slice(Section::BarrierNode),
             barrier_class: self.slice(Section::BarrierClass),
             barrier_access: self.barrier_accesses(),
@@ -4293,6 +4376,10 @@ pub struct Sections<'g> {
     /// Read through [`Self::stored_cch_metric`].
     pub cch_metric: &'g [f32],
     pub cch_metric_columns: u32,
+    /// [`Section::SegmentElevation`]: three words per shared info, empty
+    /// without the `elevation` group. Read through
+    /// [`Self::segment_elevation`].
+    pub si_elevation: &'g [u16],
     pub node_count: usize,
     pub edge_count: usize,
 }
@@ -4947,6 +5034,29 @@ impl<'g> Sections<'g> {
         })
     }
 
+    /// Shared info `shared`'s elevation along its shape, `None` when the
+    /// package stores no elevation. A shared info outside the terrain reads
+    /// as [`crate::elevation::SegmentElevation::UNKNOWN`].
+    #[inline]
+    pub fn segment_elevation(&self, shared: usize) -> Option<crate::elevation::SegmentElevation> {
+        let words = self.si_elevation.get(shared * 3..shared * 3 + 3)?;
+        Some(crate::elevation::SegmentElevation::from_words([
+            words[0], words[1], words[2],
+        ]))
+    }
+
+    /// Edge `edge`'s elevation in its travel direction (the shared info's,
+    /// reversed for an edge that runs against the shape).
+    #[inline]
+    pub fn edge_elevation(&self, edge: usize) -> Option<crate::elevation::SegmentElevation> {
+        let record = self.segment_elevation(*self.edge_shared_info.get(edge)? as usize)?;
+        Some(if self.edge_flags[edge] & EDGE_FLAG_SHAPE_REVERSED != 0 {
+            record.reversed()
+        } else {
+            record
+        })
+    }
+
     /// Shared info `shared`'s row of the costing inputs (`si_cost_flags`,
     /// `si_cost_classes`, `si_speeds`).
     #[inline]
@@ -5373,6 +5483,9 @@ pub struct PackageWriter {
     cch_metric_columns: u32,
     /// The header's counts, set by [`Self::set_header`].
     counts: Option<PackageCounts>,
+    /// The attribute-class record revision the request sections were
+    /// encoded at ([`Self::set_leg_attrs_revision`]).
+    leg_attrs_revision: u32,
     /// The spill file and its length so far.
     spill: Option<(File, u64)>,
     /// The first failed spill write, reported by [`Self::write_to`].
@@ -5440,6 +5553,7 @@ impl PackageWriter {
             sections: (0..SECTION_COUNT).map(|_| None).collect(),
             cch_metric_columns: 0,
             counts: None,
+            leg_attrs_revision: LEG_ATTRS_REVISION,
             spill: spill.map(|file| (file, 0)),
             spill_error: None,
             sealed: OnceLock::new(),
@@ -5538,8 +5652,12 @@ impl PackageWriter {
     /// for `NodeLatE7` and `NodeLngE7` in format 3, not derived.
     fn writes(&self, section: Section) -> bool {
         if self.format == PackageFormat::V3 && section.format_3_presence() == Presence::Optional {
+            let put = self.sections[section as usize].is_some();
             // The stored CCH sections, by rank.
-            return self.nodes_by_rank && self.sections[section as usize].is_some();
+            return match section {
+                Section::SegmentElevation => put,
+                _ => self.nodes_by_rank && put,
+            };
         }
         section.is_written(
             self.format,
@@ -5812,10 +5930,18 @@ impl PackageWriter {
         self.read_range(section, 0..self.section_len(section as usize))
     }
 
+    /// The revision of the attribute-class records put
+    /// ([`Section::AttrClassBytes`]'s `param`): [`LEG_ATTRS_REVISION`]
+    /// unless set, 1 for records without the optional attribute groups.
+    pub fn set_leg_attrs_revision(&mut self, revision: u32) {
+        self.leg_attrs_revision = revision;
+    }
+
     /// The `param` of a format-3 table entry of `section`.
     fn param(&self, section: Section) -> u32 {
         match section {
             Section::CchMetric => self.cch_metric_columns,
+            Section::AttrClassBytes => self.leg_attrs_revision,
             _ => section.format_3_param(),
         }
     }

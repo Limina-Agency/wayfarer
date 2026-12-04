@@ -1,6 +1,6 @@
 //! The road graph container header (`.mrg`): versions, magic and inspection.
 
-pub const ROAD_GRAPH_SNAPSHOT_VERSION: u32 = 1;
+pub const ROAD_GRAPH_SNAPSHOT_VERSION: u32 = 2;
 /// The snapshot inside is encoded with `wayfarer_package::codec`
 /// (variable-length integers) after a 4-byte version.
 pub const ROAD_GRAPH_CONTAINER_VERSION: u16 = 1;

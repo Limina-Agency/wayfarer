@@ -48,6 +48,7 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
         "edgeCount": counts.edge_count,
         "sharedInfoCount": counts.shared_info_count,
         "profileColumnCount": counts.column_count,
+        "attributeGroups": package.params().attribute_groups.names(),
         "quality": {
             "status": metadata.quality.status,
             "reasons": metadata.quality.reasons,
@@ -58,6 +59,10 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
             "byteLen": section.byte_len,
         })).collect::<Vec<_>>(),
     });
+    // The terrain the `elevation` group was sampled from.
+    if let Some(elevation) = &metadata.elevation {
+        info["elevation"] = json!(elevation);
+    }
     // Format 3 states the package's region (a stand-alone package is a
     // bundle of one).
     if let Some(region) = package.region_info() {

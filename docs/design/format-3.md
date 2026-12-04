@@ -219,8 +219,10 @@ shared infos, shapes, costs, restrictions, the request (snapping) sections,
 the attribute classes, `ProfileSlots`, `PackageParams`, `RegionInfo`,
 `NodeSourceId`. Not set on the JSON metadata, on derived data (cell tree,
 cell directory, stored potentials, in-edge index) and on content sections
-that only feed features a request asks for (elevation, DEM, barriers, land
-cover). The rule: two packages with the same identity hash give every id the
+that only feed features a request asks for (DEM, barriers, land cover).
+`SegmentElevation` (512) is IDENTITY although it is optional: the bicycle and
+truck costs will read it without being asked, so it changes plain answers and
+the identity hash follows the terrain. The rule: two packages with the same identity hash give every id the
 same meaning and every plain request the same answer; a request that uses an
 optional feature may differ, so result caches key on the content hash.
 
@@ -349,7 +351,7 @@ With this, `maxlength`, `hazmat`, cycleway infrastructure, `dismount`
 (FEAT-P1, P2) and anything else per attribute class land in 1.x without a
 bump, and don't have to be ready for the format-3 release.
 
-As built (draft revision 3, `LEG_ATTRS_REVISION` = 1):
+As built (draft revision 3, `LEG_ATTRS_REVISION` = 2):
 
 - The `AttrClassBytes` entry's `param` is the revision; 0 is invalid in
   format 3, and the section appears once whatever its revision. A newer
@@ -432,6 +434,65 @@ As built (draft revision 3, `LEG_ATTRS_REVISION` = 1):
 | 60 | `has_gate` | `bool` |
 | 61 | `is_access_restricted` | `bool` |
 
+- Revision 2 (`LEG_ATTRS_REVISION` = 2) appends one field, index 62
+  `groups: Option<LegGroupAttrs>`: the attributes bicycle, truck and
+  motorcycle profiles read (from `analysis/valhalla-content.md`, items E,
+  F, I and J). No stored profile reads them yet. They are a compile
+  option, in four groups (`CompileRequest::attribute_groups`, `wayfarer
+  compile --attributes bicycle,truck,road-flags,lane-connectivity|all`),
+  off by default. A build stores only the groups it was asked for (the
+  others are cleared before classes are deduplicated, so they can't split
+  classes) and lists them in `PackageParams` key 12. A build with no
+  group writes revision 1's records and `param` 1, so it costs nothing;
+  `groups` is `None` whenever every stored value is its default, so a
+  class with none of them costs one byte. A revision-1 or format-2 record
+  reads them as their defaults, and format 2 is always written with
+  revision 1's records.
+
+  `LegGroupAttrs` is itself a struct whose fields are frozen; new
+  attributes go in a later revision's field, not in it.
+
+| `LegGroupAttrs` field | Type | Group |
+|---|---|---|
+| `bicycle_network` | `u8`: `BicycleNetwork` bits (icn, ncn, rcn, lcn, mtb), from route relations | bicycle |
+| `flags` | `u32`: `LegFlags` bits: the cycle lane code (`CycleLane`: none, shared, lane, track, separate) along the way in bits 0 to 2 and against it in bits 3 to 5, then shoulder along (6) and against (7), `bicycle=use_sidepath` (8), `bicycle=dismount` (9) (all bicycle), indoor (10), cash-only toll (11) (road flags). Unknown bits are ignored and an unknown lane code reads as none. | bicycle, road flags |
+| `max_length_cm` | `Option<u16>` (`maxlength`) | truck |
+| `hgv` | `Option<u32>`: string id of the raw `hgv` tag; `designated` is the truck network | truck |
+| `hazmat_denied` | `u16`: `Hazmat` bits (`hazmat`, `hazmat:water`, `:explosive`, `:flammable`, `:gas`, ADR tunnel categories `hazmat:B` to `:E`, each `=no`) | truck |
+| `hov` | `Option<u32>`: string id of the raw `hov` tag | road flags |
+| `lane_connectivity` | `Vec<LegLaneConnectivity>`: the `type=connectivity` relations from this way, each `to_way_id i64`, `via_node_id Option<i64>`, `via_way_ids Vec<i64>`, `connectivity u32` (string id of the raw value, such as `1:1\|2:2,3`). The element's fields are frozen. | lane connectivity |
+
+  Missing against empty: a reader checks `PackageParams` key 12 first. A
+  group not listed was not stored, so a profile that needs it fails with
+  `not_stored` (package-content.md §3.3) instead of reading the defaults
+  as "no cycle lane". A listed group with a default value is a real
+  absence in the data.
+
+  Cost per group on Małopolskie, against the same build with none
+  (230.79 MB, 58,655 classes); Kraków centre (5.94 MB, 2,953 classes) in
+  brackets:
+
+| Groups | Added bytes | Share | Added classes |
+|---|---|---|---|
+| bicycle | 595,712 (17,024) | 0.26 % (0.29 %) | 4,252 (102) |
+| truck | 72,192 (4,288) | 0.03 % | 92 (8) |
+| road flags | 64,384 (5,184) | 0.03 % | 42 (16) |
+| lane connectivity | 59,712 (3,008) | 0.03 % | 3 (0) |
+| all | 613,952 (20,352) | 0.27 % (0.34 %) | 4,384 (126) |
+
+  About 59 KB of every row is the one byte each class pays once any group
+  is on; the rest is the values and the classes they split. Cycle lanes
+  split most of the classes the bicycle group adds. All of it is in the
+  class sections (`AttrClassBytes`, `AttrClassRanges`, the strings);
+  no per-edge section grows.
+
+  Curvature (item G) is not a field: it is a property of a shared info's
+  shape, and a curvature per class would split classes by shape (63 k
+  become 133 k on Małopolskie). `wayfarer_package::curvature` computes it
+  from the stored shape. If a stored motorcycle profile needs it per edge,
+  it belongs in a per-shared-info column (1 byte, about 1.3 MB on
+  Małopolskie).
+
 - Revision 1's correlation part: `road_type` (u8 code; unknown reads
   `other`), flags (u8: service-like, destination-only, gate, access
   restricted, ferry; unknown bits ignored), `layer` (varint, 0 for none,
@@ -456,6 +517,7 @@ Scalars a query depends on, as sorted 16-byte entries `key u32, flags u32
 | 9 | ISO country code, as a string id | no |
 | 10 | retired: the draft revision development builds wrote before the release (section 12); a package with it is refused as `Outdated` | yes |
 | 11 | request grid spacing in lattice ticks: latitude in the low 32 bits, longitude in the high 32; each must divide a degree (432,000 ticks, section 9) | yes |
+| 12 | the optional attribute groups stored (`AttributeGroups` bits: bicycle 1, truck 2, road flags 4, lane connectivity 8); absent means none. A package that lists any with `AttrClassBytes` below revision 2 is refused as invalid | no |
 
 An unknown key with bit 0 set refuses the package (`TooNew`); others are
 skipped. `RequestMeta` (id 47) is retired: its node and shared-info id bases
@@ -588,7 +650,7 @@ meets fewer of them (1,724,113 entries against 1,776,124).
 | 128–191 | Layout changes of the bump: 128 `ProfileSlots`, 129 `PackageParams`, 130 `EdgeAccess` (u16), 131 `SimpleMask` (u16), 132 `ComplexMask` (u16), 133 `BarrierAccess` (u32), 134 `NodeReachSaturated` (u16), 135 `ShapeStart` (u64), 136 `AttrClassStart` (u64), 137 `StringStart` (u64), 138 `GridBlocks`, 139 `GridBlockCellStart` (block-relative u32), 140/141 `NodeSourceId`, 142 `SharedInfoCostTuple` (u32) | mandatory |
 | 256–319 | Regions: 256 `RegionInfo` (mandatory); reserved: 257 `RegionNeighbours`, 258 `NodeOwner`, 259 `PortalEdge`, 260 `PortalRef`, 261 `PortalClique` (param = column), 262 `PortalBound` (param = column), 263 `ComponentPortal` | optional |
 | 320–383 | Cells and stored potentials: 320 `CchCellTree` (written from format 3 on); 321 `CellDirectory` (written by default from 0.8, `docs/design/paged-package.md`); 322 `CchFirstUp`, 323 `CchUpHead`, 324 `CchMetric` (param = its columns, a bitmask; written by default, `docs/design/stored-potentials.md`); reserved: 325 `InEdgeIndex` (SC-4) | optional |
-| 512–639 | Feature content: reserved 517 `DirectionalDestinations` (G4b), 518 `ConditionalTurnRestrictions` (W4), 519 `SharedInfoLimits` (P2); 512–516 and 520 are terrain, kept out of format 3 (`format-4.md`) | optional |
+| 512–639 | Feature content: 512 `SegmentElevation` (the `elevation` attribute group, section 6.1); reserved 517 `DirectionalDestinations` (G4b), 518 `ConditionalTurnRestrictions` (W4), 519 `SharedInfoLimits` (P2); 513–516 and 520 are terrain, kept out of format 3 (`format-4.md`) | optional |
 | `0x8000_0000`+ | Experimental | never REQUIRED |
 
 Reserved layouts, so that the format-3 spec fixes their shape before anyone
@@ -654,6 +716,35 @@ entry and fixes what it means:
 - Optional, neither REQUIRED nor IDENTITY, `param` 0, with nodes numbered
   by rank only. Being derived data, it changes the content hash and not the
   dataset hash.
+
+### 6.1 `SegmentElevation` (512)
+
+Written only with the `elevation` attribute group (`PackageParams` key 12
+bit 4, not part of `all`), from a terrain file (`.wtr`) given at compile
+time; `wayfarer_package::elevation` holds the layout. Three u16 words per
+shared info, along its stored shape:
+
+| Word | Field |
+|---|---|
+| 0 | climb in decimetres, saturating at `0xFFFE` |
+| 1 | descent in decimetres, saturating at `0xFFFE` |
+| 2 | four 4-bit grade codes, low to high: rise (climb-weighted grade of the rising parts), fall, steepest 100 m up, steepest 100 m down |
+
+Grade code `c` stands for 0, 10, 20 … 100, 120, 140, 170, 210, 260 ‰.
+An edge that runs against its shape swaps climb with descent, rise with
+fall and the two maxima. A shared info whose shape leaves the terrain
+stores `0xFFFF` in both height words and zero codes. The section is
+IDENTITY and not REQUIRED: an engine that doesn't know it routes as
+without elevation, and the identity hash changes with the terrain. The
+check: the section is present exactly when the group is, with
+3 × shared-info-count words. The JSON metadata's `elevation` object names
+the terrain hash, its spacing, its sources and the sampler version.
+
+How heights are sampled (30 m steps, bilinear on the terrain posts, one
+chain per way, local linear smoothing with a road-class bandwidth,
+straight lines on bridges, tunnels and ferries) is the compiler's
+`package_build/elevation.rs`. On Małopolskie with the 1″ terrain the
+section is 7.7 MB (3.3 % of the package) and sampling takes about 2 s.
 
 ## 7. Profile slots and masks: what the engine changes
 
@@ -938,8 +1029,10 @@ count (edges, shared infos, restrictions) and stays u32.
 
 ## 11. What stays out of the bump
 
-- **Off-road terrain** (elevation, DEM grid, steepness, barrier lines, land
-  cover): kept for format 4 (`format-4.md`, Anton, 2026-11-24).
+- **Off-road terrain** (elevation profiles, DEM grid, steepness, barrier
+  lines, land cover): kept for format 4 (`format-4.md`, Anton, 2026-11-24).
+  Per-segment elevation (`SegmentElevation`, section 6.1) was moved into
+  format 3 as an optional section on 2026-12-03.
 - **Content sections** (directional destinations, conditional turn
   restrictions, truck limits) and
   **stored potentials and the cell directory**: optional sections, one

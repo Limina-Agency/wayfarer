@@ -2361,7 +2361,10 @@ fn penalty_option_columns_are_paged_and_read_as_costed_ones() {
                 ));
                 if expect_paged && fresh {
                     // The page table alone: no page of 8 KiB yet.
-                    assert!(derived.value_bytes() < 8 << 10, "{context}: costed before read");
+                    assert!(
+                        derived.value_bytes() < 8 << 10,
+                        "{context}: costed before read"
+                    );
                 }
                 let scanned = columns::derive_column(
                     &view,

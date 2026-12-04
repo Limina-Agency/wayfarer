@@ -12,7 +12,7 @@ use wayfarer::{
     GeoPoint, MobilityProfile, RouteMatrixRequest, RoutePackageMemoryProfile, RouteRequest,
     RoutingEngine, RoutingPackage,
 };
-use wayfarer_compiler::{CancelToken, CompileRequest, StoredPotentials, compile};
+use wayfarer_compiler::{AttributeGroups, CancelToken, CompileRequest, StoredPotentials, compile};
 use wayfarer_package::cch_order::{CELL_TREE_ENTRY_BYTES, CellTreeEntry, NO_PARENT};
 use wayfarer_package::cell_directory::{
     CELL_ENTRY_BYTES, CELL_FLAG_SUBTREE, CELL_HASH_BYTES, CellEntry, NO_TREE_NODE,
@@ -42,6 +42,21 @@ fn monaco() -> &'static (Vec<u8>, Vec<u8>) {
         });
         let v3 = std::mem::take(&mut packages[1]);
         (std::mem::take(&mut packages[0]), v3)
+    })
+}
+
+/// Monaco in format 3 with every optional attribute group, once.
+fn monaco_with_attributes() -> &'static [u8] {
+    static PACKAGE: OnceLock<Vec<u8>> = OnceLock::new();
+    PACKAGE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+        let output = dir.path().join("monaco-attributes.mrt");
+        let request = CompileRequest::new(&pbf, &output)
+            .country("MC")
+            .attribute_groups(AttributeGroups::ALL);
+        compile(&request, &CancelToken::new(), |_| {}).unwrap();
+        std::fs::read(&output).unwrap()
     })
 }
 
@@ -1203,7 +1218,11 @@ fn leg_infos(bytes: &[u8]) -> Vec<wayfarer_package::SharedEdgeInfo> {
 /// fields this build doesn't know appended, still read.
 #[test]
 fn attribute_class_records_carry_their_revision() {
-    let raw = format_3();
+    // Without attribute groups a compile writes revision 1's records.
+    let plain = format_3();
+    let at = plain.position(Section::AttrClassBytes.id()).unwrap();
+    assert_eq!(plain.sections[at].param, 1);
+    let raw = RawPackage::parse(monaco_with_attributes()).unwrap();
     let at = raw.position(Section::AttrClassBytes.id()).unwrap();
     assert_eq!(raw.sections[at].param, LEG_ATTRS_REVISION);
     let mut bad = raw.clone();
@@ -1225,7 +1244,7 @@ fn attribute_class_records_carry_their_revision() {
     );
 
     // A newer revision: three more bytes after each record's leg part.
-    let before = leg_infos(&monaco().1);
+    let before = leg_infos(monaco_with_attributes());
     let starts_at = raw.position(Section::AttrClassStart64.id()).unwrap();
     let starts: Vec<u64> = raw.sections[starts_at]
         .bytes
@@ -1250,6 +1269,84 @@ fn attribute_class_records_carry_their_revision() {
     newer.sections[at].param = LEG_ATTRS_REVISION;
     let file = open(&newer.encode()).unwrap();
     assert!(file.request_view().unwrap().leg_shared_info(0).is_none());
+}
+
+/// With every attribute group, format 3 stores revision 2's attributes
+/// (Monaco tags `cycleway:left`, `bicycle=dismount`, `maxlength`, `hazmat`
+/// and `indoor`) and lists the groups; without, it stores and lists none,
+/// and only the attribute class sections and the parameters differ.
+#[test]
+fn attribute_groups_are_stored_and_listed_when_chosen() {
+    use wayfarer_package::{CycleLane, Hazmat};
+    let with = open(monaco_with_attributes()).unwrap();
+    assert_eq!(with.params().attribute_groups, AttributeGroups::ALL);
+    let infos = leg_infos(monaco_with_attributes());
+    assert!(infos.iter().any(|info| {
+        info.cycle_lane_forward == CycleLane::Lane || info.cycle_lane_backward == CycleLane::Lane
+    }));
+    assert!(infos.iter().any(|info| info.bicycle_dismount));
+    assert!(infos.iter().any(|info| info.max_length_cm == Some(1000)));
+    assert!(infos.iter().any(|info| info.hazmat_denied == Hazmat::ALL));
+    assert!(infos.iter().any(|info| info.is_indoor));
+
+    let (v2, v3) = monaco();
+    for bytes in [v2, v3] {
+        assert!(open(bytes).unwrap().params().attribute_groups.is_empty());
+        for info in leg_infos(bytes) {
+            let mut cleared = info.clone();
+            cleared.keep_attribute_groups(AttributeGroups::NONE);
+            assert_eq!(cleared, info);
+        }
+    }
+    let (plain, with) = (
+        format_3(),
+        RawPackage::parse(monaco_with_attributes()).unwrap(),
+    );
+    let differing: Vec<_> = with
+        .sections
+        .iter()
+        .filter(|section| {
+            plain
+                .position(section.id)
+                .is_none_or(|at| plain.sections[at].bytes != section.bytes)
+        })
+        .map(|section| section.id)
+        .collect();
+    let class_sections = [
+        Section::AttrClassBytes,
+        Section::AttrClassStart64,
+        Section::SharedAttrClass,
+        Section::SharedInfoName,
+        Section::SharedInfoRef,
+        Section::SharedInfoRouteRefStart,
+        Section::SharedInfoRouteRefPool,
+        Section::StringBytes,
+        Section::StringStart64,
+        Section::ConditionalPool,
+        Section::PackageParams,
+        Section::Metadata,
+    ]
+    .map(Section::id);
+    assert!(
+        differing.iter().all(|id| class_sections.contains(id)),
+        "{differing:?}"
+    );
+
+    // A package listing groups its revision-1 classes can't hold is refused.
+    let mut lying = format_3();
+    let at = lying.position(Section::PackageParams.id()).unwrap();
+    let mut params = PackageParams::from_section(&lying.sections[at].bytes).unwrap();
+    params.attribute_groups = AttributeGroups::TRUCK;
+    lying.sections[at].bytes = params
+        .to_section()
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    assert!(
+        open_error(&lying).contains("attribute groups"),
+        "{}",
+        open_error(&lying)
+    );
 }
 
 /// Every node states its OSM node id, the reverse lookup finds it, and the
@@ -2341,4 +2438,202 @@ fn a_verified_package_opens_trusted_until_it_changes() {
     std::fs::write(&path, bytes).unwrap();
     let package = PackageFile::open_with(&path, &trusted).unwrap();
     assert_eq!(package.validation(), ValidationMode::Full);
+}
+
+/// Monaco with the `elevation` group, from a terrain that rises 2 m per arc second
+/// northward (6.5 %), once: the package and the terrain hash.
+fn monaco_with_elevation() -> &'static (Vec<u8>, [u8; 32]) {
+    use wayfarer_terrain::lattice::{BLOCK_POSTS, BlockId, Spacing};
+    use wayfarer_terrain::terrain::Terrain;
+    static PACKAGE: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
+    PACKAGE.get_or_init(|| {
+        let mut blocks = Vec::new();
+        for bi in 2458..2463 {
+            for bj in 415..421 {
+                blocks.push(BlockId { bi, bj });
+            }
+        }
+        let mut dm = Vec::new();
+        for block in &blocks {
+            for q in 0..BLOCK_POSTS {
+                dm.push(1_000 + 20 * (block.i0() + (q / 64) as i64 - 157_300) as i32);
+            }
+        }
+        let n = dm.len();
+        let terrain = Terrain::new(
+            Spacing::new(120).unwrap(),
+            blocks,
+            dm,
+            vec![0; n],
+            vec![0; n],
+            vec![0; n],
+            vec![0; n],
+        )
+        .unwrap()
+        .with_sources("DEM: synthetic plane")
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let wtr = dir.path().join("monaco.wtr");
+        std::fs::write(&wtr, terrain.write()).unwrap();
+        let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+        let output = dir.path().join("monaco-elevation.mrt");
+        let request = CompileRequest::new(&pbf, &output)
+            .country("MC")
+            .attribute_groups(AttributeGroups::ELEVATION)
+            .terrain(&wtr);
+        compile(&request, &CancelToken::new(), |_| {}).unwrap();
+        (std::fs::read(&output).unwrap(), terrain.hash())
+    })
+}
+
+/// The `elevation` group stores a record per shared info in the optional section 512,
+/// lists the group and names the terrain; nothing else changes, and on a plane that rises
+/// northward every long piece climbs the way it heads.
+#[test]
+fn elevation_is_stored_in_its_optional_section_when_chosen() {
+    use wayfarer_package::elevation::SegmentElevation;
+    let (bytes, terrain_hash) = monaco_with_elevation();
+    let file = open(bytes).unwrap();
+    assert!(
+        file.params()
+            .attribute_groups
+            .contains(AttributeGroups::ELEVATION)
+    );
+    let source = file.metadata().elevation.clone().unwrap();
+    assert_eq!(source.terrain_hash_hex, wayfarer_terrain::hex(terrain_hash));
+    assert_eq!(
+        (source.spacing_ticks, source.sources.as_str()),
+        (120, "DEM: synthetic plane")
+    );
+    let view = file.view();
+    let count = file.counts().shared_info_count;
+    assert_eq!(view.si_elevation.len(), count * 3);
+    let mut shape = Vec::new();
+    let mut checked = 0;
+    for edge in 0..file.counts().edge_count {
+        let record = view.edge_elevation(edge).unwrap();
+        assert!(record.is_known());
+        view.edge_shape(edge as u32, &mut shape);
+        let rise_m = (shape.last().unwrap().lat - shape[0].lat) * 111_200.0;
+        let shared = view.edge_shared_info[edge] as usize;
+        let info = file
+            .request_view()
+            .unwrap()
+            .leg_shared_info(shared)
+            .unwrap();
+        if rise_m.abs() > 100.0 && !info.is_bridge && !info.is_tunnel && !info.is_ferry {
+            let net = i64::from(record.climb_dm) - i64::from(record.descent_dm);
+            assert_eq!(
+                net.signum(),
+                rise_m.signum() as i64,
+                "edge {edge}: {record:?}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 100, "{checked}");
+    // The twin of an edge reads the record reversed.
+    let twin = view.edge_twin[0] as usize;
+    assert_eq!(
+        view.edge_elevation(twin).unwrap(),
+        view.edge_elevation(0).unwrap().reversed()
+    );
+
+    // Only the section, the parameters and the metadata differ from a build without it,
+    // and the plain build has none of them.
+    let plain = format_3();
+    assert!(plain.position(Section::SegmentElevation.id()).is_none());
+    assert!(
+        open(&monaco().1)
+            .unwrap()
+            .view()
+            .segment_elevation(0)
+            .is_none()
+    );
+    let with = RawPackage::parse(bytes).unwrap();
+    let differing: Vec<_> = with
+        .sections
+        .iter()
+        .filter(|section| {
+            plain
+                .position(section.id)
+                .is_none_or(|at| plain.sections[at].bytes != section.bytes)
+        })
+        .map(|section| section.id)
+        .collect();
+    assert_eq!(
+        differing,
+        [
+            Section::Metadata.id(),
+            Section::PackageParams.id(),
+            Section::SegmentElevation.id(),
+        ]
+    );
+    let at = with.position(Section::SegmentElevation.id()).unwrap();
+    assert_eq!(
+        with.sections[at].flags,
+        wayfarer_package::format::SECTION_IDENTITY
+    );
+    assert_eq!(
+        SegmentElevation::default(),
+        SegmentElevation::from_words([0; 3])
+    );
+}
+
+/// The section and the group come together: either alone is refused, and so is a section
+/// of the wrong length.
+#[test]
+fn elevation_section_and_group_must_agree() {
+    let (bytes, _) = monaco_with_elevation();
+    let with = RawPackage::parse(bytes).unwrap();
+    let params_at = with.position(Section::PackageParams.id()).unwrap();
+    let mut unlisted = with.clone();
+    let mut params = PackageParams::from_section(&unlisted.sections[params_at].bytes).unwrap();
+    params.attribute_groups = AttributeGroups::NONE;
+    unlisted.sections[params_at].bytes = params
+        .to_section()
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    assert!(
+        open_error(&unlisted).contains("elevation"),
+        "{}",
+        open_error(&unlisted)
+    );
+
+    let mut missing = with.clone();
+    missing
+        .sections
+        .remove(missing.position(Section::SegmentElevation.id()).unwrap());
+    assert!(
+        open_error(&missing).contains("elevation"),
+        "{}",
+        open_error(&missing)
+    );
+
+    let mut short = with.clone();
+    let at = short.position(Section::SegmentElevation.id()).unwrap();
+    let len = short.sections[at].bytes.len();
+    short.sections[at].bytes.truncate(len - 6);
+    assert!(
+        open_error(&short).contains("three words"),
+        "{}",
+        open_error(&short)
+    );
+}
+
+/// The group needs a terrain, and a terrain needs the group.
+#[test]
+fn elevation_requests_need_a_terrain() {
+    let dir = tempfile::tempdir().unwrap();
+    let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+    let output = dir.path().join("out.mrt");
+    let no_terrain =
+        CompileRequest::new(&pbf, &output).attribute_groups(AttributeGroups::ELEVATION);
+    let error = compile(&no_terrain, &CancelToken::new(), |_| {}).unwrap_err();
+    assert_eq!(error.code(), "invalid_request", "{error}");
+    let no_group = CompileRequest::new(&pbf, &output).terrain(dir.path().join("x.wtr"));
+    let error = compile(&no_group, &CancelToken::new(), |_| {}).unwrap_err();
+    assert_eq!(error.code(), "invalid_request", "{error}");
+    assert!(!output.exists());
 }

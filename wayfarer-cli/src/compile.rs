@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 use wayfarer_compiler::{
-    CancelToken, CompileError, CompileProgress, CompileRequest, CompileStage, MemoryProfile,
-    MobilityProfile, StoredPotential, StoredPotentialSet, StoredPotentials, compile,
+    AttributeGroups, CancelToken, CompileError, CompileProgress, CompileRequest, CompileStage,
+    MemoryProfile, MobilityProfile, StoredPotential, StoredPotentialSet, StoredPotentials, compile,
 };
 
 use crate::query::parse_profile;
@@ -102,6 +102,23 @@ pub(crate) struct CompileArgs {
         conflicts_with = "request"
     )]
     stored_potentials: Option<StoredPotentials>,
+    /// The optional attribute groups the package stores for future
+    /// bicycle, truck and lane-level features: all, none, or any of bicycle,
+    /// truck, road-flags and lane-connectivity, comma-separated. All four
+    /// add about 0.4 % to a package. `elevation` (not part of all) stores
+    /// climb, descent and grades per road segment from `--terrain`, about
+    /// 3.3 % [default: none].
+    #[arg(
+        long,
+        value_name = "GROUP,...",
+        value_parser = parse_attribute_groups,
+        conflicts_with = "request"
+    )]
+    attributes: Option<AttributeGroups>,
+    /// The terrain file (`wayfarer terrain compile`) the elevation group
+    /// samples heights from.
+    #[arg(long, value_name = "FILE", conflicts_with = "request")]
+    terrain: Option<PathBuf>,
     /// The package format to write: 3 (the default), or 2 for engines
     /// older than 0.6.
     #[arg(
@@ -140,9 +157,26 @@ impl CompileArgs {
         request.threads = self.threads.map(NonZeroUsize::get);
         request.profiles = self.profiles.clone();
         request.stored_potentials = self.stored_potentials.clone();
+        request.attribute_groups = self.attributes.unwrap_or_default();
+        request.terrain = self.terrain.clone();
         request.package_format = self.package_format.unwrap_or_default();
         Some(request)
     }
+}
+
+fn parse_attribute_groups(value: &str) -> Result<AttributeGroups, String> {
+    value
+        .split(',')
+        .try_fold(AttributeGroups::NONE, |groups, name| {
+            AttributeGroups::from_name(name)
+                .map(|group| groups.union(group))
+                .ok_or_else(|| {
+                    format!(
+                        "unknown attribute group `{name}` (all, none, or bicycle, truck, \
+                     road-flags, lane-connectivity and elevation, comma-separated)"
+                    )
+                })
+        })
 }
 
 fn parse_stored_potentials(value: &str) -> Result<StoredPotentials, String> {

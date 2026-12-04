@@ -1,5 +1,6 @@
 {
-  "byteLen": 873024,
+  "attributeGroups": [],
+  "byteLen": 872704,
   "cellDirectory": {
     "levels": [
       {
@@ -18,7 +19,7 @@
       }
     ]
   },
-  "contentHash": "19d52597c324038f254941aa9cee2ee16653f5dc95cbdf159c913e19a0537642",
+  "contentHash": "8d8d6239537c8e8e302998b16ca7edfb5db703e14f2770c8bdb9115e3f011d21",
   "costingModelVersion": 1,
   "countryCode": "MC",
   "datasetHash": "3cf80c8be60b0234d7fee0f986c386364b1b38f660e614b392093f5b0939077a",

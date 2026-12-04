@@ -3,8 +3,8 @@
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use wayfarer_package::codec;
 use wayfarer_package::request::*;
+use wayfarer_package::{AttributeGroups, codec};
 use wayfarer_road_graph::{RoadNetwork, SharedEdgeInfos};
 
 use wayfarer_package::format::{
@@ -43,6 +43,10 @@ pub(crate) struct RequestBuildInput<'a> {
     /// The package's time zone (a POSIX TZ rule), interned after every
     /// other string so it numbers none of theirs.
     pub time_zone: Option<&'a str>,
+    /// The optional attribute groups the classes store. With none, the
+    /// records are [`wayfarer_package::request::LegAttrs`] revision 1 (as
+    /// format 2's are), the bytes of a build without the groups.
+    pub attribute_groups: AttributeGroups,
 }
 
 /// Built request sections, ready for the writer.
@@ -468,7 +472,10 @@ pub(crate) fn build_request_sections(
     // function of the graph's attribute class alone, so each graph class is
     // encoded once, at its first use: `table.class` of a key it has seen adds
     // nothing, so classes and strings keep their first-use numbering.
-    let mut table = StringsAndClasses::default();
+    let mut table = StringsAndClasses {
+        leg_revision: input.attribute_groups.leg_groups().is_empty().then_some(1),
+        ..StringsAndClasses::default()
+    };
     let mut shared_attr_class = Vec::with_capacity(shared_count);
     let mut package_class_of = vec![u32::MAX; input.shared_infos.class_count()];
     let mut conditional_shared = Vec::new();
@@ -482,6 +489,9 @@ pub(crate) fn build_request_sections(
             // hierarchy (since 2026-10-08), so none is stored.
             let mut stripped = info.attrs.clone();
             stripped.hierarchy_tier = None;
+            // Classes that differ only in groups the package leaves out
+            // are one class.
+            stripped.keep_attribute_groups(input.attribute_groups);
             let leg = codec::to_vec(&stripped).map_err(|error| {
                 RoutingPackageError::Unsupported(format!("shared info encoding: {error}"))
             })?;

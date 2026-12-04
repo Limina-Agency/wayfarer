@@ -69,6 +69,7 @@ pub mod cch_order;
 pub mod cell_directory;
 #[doc(hidden)]
 pub mod codec;
+pub mod elevation;
 pub mod format;
 pub mod math;
 #[doc(hidden)]
@@ -368,6 +369,396 @@ pub struct SharedEdgeInfo {
     /// access and whether vehicles are legally denied on a drivable way.
     #[serde(default)]
     pub legal_reason: u8,
+    // Attributes for bicycle, truck and motorcycle profiles (leg attribute
+    // revision 2, `docs/design/format-3.md` section 5.3). No stored profile
+    // reads them yet.
+    /// The bicycle route networks the way belongs to, as
+    /// [`BicycleNetwork`] bits, from `route=bicycle` and `route=mtb`
+    /// relations.
+    #[serde(default)]
+    pub bicycle_network: u8,
+    /// The cycle lane along the way's digitisation direction, and against
+    /// it (`cycleway`, `cycleway:left|right|both`, resolved for the driving
+    /// side and the way's one-way direction).
+    #[serde(default)]
+    pub cycle_lane_forward: CycleLane,
+    #[serde(default)]
+    pub cycle_lane_backward: CycleLane,
+    /// A paved shoulder on the side traffic in that direction keeps to
+    /// (`shoulder=*`, resolved like the cycle lanes).
+    #[serde(default)]
+    pub has_shoulder_forward: bool,
+    #[serde(default)]
+    pub has_shoulder_backward: bool,
+    /// `bicycle=use_sidepath`: cyclists must use a parallel cycleway.
+    #[serde(default)]
+    pub bicycle_use_sidepath: bool,
+    /// `bicycle=dismount`: cyclists may push their bicycle, not ride it.
+    #[serde(default)]
+    pub bicycle_dismount: bool,
+    /// `maxlength`, the longest vehicle allowed.
+    #[serde(default)]
+    pub max_length_cm: Option<u16>,
+    /// Raw `hgv` access tag. `designated` marks the designated truck
+    /// network.
+    #[serde(default)]
+    pub hgv: Option<Arc<str>>,
+    /// The dangerous-goods classes denied on the way, as [`Hazmat`] bits
+    /// (`hazmat=no`, `hazmat:<class>=no`, ADR tunnel categories).
+    #[serde(default)]
+    pub hazmat_denied: u16,
+    /// Raw `hov` tag (high-occupancy vehicles).
+    #[serde(default)]
+    pub hov: Option<Arc<str>>,
+    /// `indoor=*` other than `no`: a corridor or room inside a building.
+    #[serde(default)]
+    pub is_indoor: bool,
+    /// A toll road that takes only cash (`payment:cash|coins|notes=yes`
+    /// and no other `payment:*=yes`).
+    #[serde(default)]
+    pub is_toll_cash_only: bool,
+    /// `type=connectivity` relations whose `from` member is this way: which
+    /// lanes lead to which lanes of the `to` way.
+    #[serde(default)]
+    pub lane_connectivity: Vec<LaneConnectivity>,
+}
+
+impl SharedEdgeInfo {
+    /// Clears the attributes of the [`AttributeGroups`] not in `keep`, for a
+    /// package that stores only `keep` (format 2 and leg attribute revision
+    /// 1 store none).
+    pub fn keep_attribute_groups(&mut self, keep: AttributeGroups) {
+        if !keep.contains(AttributeGroups::BICYCLE) {
+            self.bicycle_network = 0;
+            self.cycle_lane_forward = CycleLane::None;
+            self.cycle_lane_backward = CycleLane::None;
+            self.has_shoulder_forward = false;
+            self.has_shoulder_backward = false;
+            self.bicycle_use_sidepath = false;
+            self.bicycle_dismount = false;
+        }
+        if !keep.contains(AttributeGroups::TRUCK) {
+            self.max_length_cm = None;
+            self.hgv = None;
+            self.hazmat_denied = 0;
+        }
+        if !keep.contains(AttributeGroups::ROAD_FLAGS) {
+            self.hov = None;
+            self.is_indoor = false;
+            self.is_toll_cash_only = false;
+        }
+        if !keep.contains(AttributeGroups::LANE_CONNECTIVITY) {
+            self.lane_connectivity = Vec::new();
+        }
+    }
+}
+
+/// The optional attribute groups of leg attribute revision 2, which a
+/// compile chooses (`--attributes`) and a package lists in its parameters,
+/// so a reader can tell "not stored" from "stored, and none here".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct AttributeGroups(pub u32);
+
+impl AttributeGroups {
+    pub const NONE: Self = Self(0);
+    /// `bicycle_network`, the cycle lanes, shoulders, `use_sidepath` and
+    /// `dismount`.
+    pub const BICYCLE: Self = Self(1 << 0);
+    /// `max_length_cm`, `hgv` and `hazmat_denied`.
+    pub const TRUCK: Self = Self(1 << 1);
+    /// `hov`, `is_indoor` and `is_toll_cash_only`.
+    pub const ROAD_FLAGS: Self = Self(1 << 2);
+    /// `lane_connectivity`.
+    pub const LANE_CONNECTIVITY: Self = Self(1 << 3);
+    /// Climb, descent and grades per shared info, sampled from a terrain
+    /// file ([`crate::format::Section::SegmentElevation`]). Not in the
+    /// attribute classes, and not part of [`Self::ALL`]: it needs a terrain
+    /// file as a second input.
+    pub const ELEVATION: Self = Self(1 << 4);
+    /// The four groups read from OSM tags (`all` in a request): the groups
+    /// the attribute classes store. [`Self::ELEVATION`] is asked for by name.
+    pub const ALL: Self = Self(0b1111);
+    /// Each group with its name, in bit order.
+    pub const NAMED: [(Self, &'static str); 5] = [
+        (Self::BICYCLE, "bicycle"),
+        (Self::TRUCK, "truck"),
+        (Self::ROAD_FLAGS, "road_flags"),
+        (Self::LANE_CONNECTIVITY, "lane_connectivity"),
+        (Self::ELEVATION, "elevation"),
+    ];
+
+    /// The groups the attribute classes store ([`Self::ALL`]'s bits): the
+    /// ones that need leg attribute records of revision 2.
+    pub fn leg_groups(self) -> Self {
+        Self(self.0 & Self::ALL.0)
+    }
+
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The groups' names, in bit order; unknown bits are left out.
+    pub fn names(self) -> Vec<&'static str> {
+        Self::NAMED
+            .iter()
+            .filter(|(group, _)| self.contains(*group))
+            .map(|(_, name)| *name)
+            .collect()
+    }
+
+    /// A group by name (`road-flags` and `road_flags` both work), or `all`
+    /// and `none`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.trim().replace('-', "_");
+        match name.as_str() {
+            "all" => Some(Self::ALL),
+            "none" => Some(Self::NONE),
+            _ => Self::NAMED
+                .iter()
+                .find(|(_, known)| *known == name)
+                .map(|(group, _)| *group),
+        }
+    }
+}
+
+impl Serialize for AttributeGroups {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.names())
+    }
+}
+
+impl<'de> Deserialize<'de> for AttributeGroups {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let names = Vec::<String>::deserialize(deserializer)?;
+        names.iter().try_fold(Self::NONE, |groups, name| {
+            Self::from_name(name)
+                .map(|group| groups.union(group))
+                .ok_or_else(|| {
+                    serde::de::Error::custom(format!(
+                        "unknown attribute group {name:?} (expected bicycle, truck, road_flags, \
+                         lane_connectivity, elevation, all or none)"
+                    ))
+                })
+        })
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for AttributeGroups {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "AttributeGroups".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let _ = generator;
+        schemars::json_schema!({
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": ["bicycle", "truck", "road_flags", "lane_connectivity", "elevation", "all", "none"]
+            }
+        })
+    }
+}
+
+/// Bits of [`SharedEdgeInfo::bicycle_network`]: the `network` of a
+/// `route=bicycle` relation, or a `route=mtb` relation.
+pub struct BicycleNetwork;
+
+impl BicycleNetwork {
+    /// `network=icn`.
+    pub const INTERNATIONAL: u8 = 1 << 0;
+    /// `network=ncn`.
+    pub const NATIONAL: u8 = 1 << 1;
+    /// `network=rcn`.
+    pub const REGIONAL: u8 = 1 << 2;
+    /// `network=lcn`, or a bicycle route with no or another network.
+    pub const LOCAL: u8 = 1 << 3;
+    /// `route=mtb`, any network.
+    pub const MOUNTAIN: u8 = 1 << 4;
+
+    /// The bit a route relation sets: `None` for routes other than bicycle
+    /// and mountain bike.
+    pub fn from_route(route: &str, network: Option<&str>) -> Option<u8> {
+        match route {
+            "mtb" => Some(Self::MOUNTAIN),
+            "bicycle" => Some(match network.map(str::trim) {
+                Some("icn") => Self::INTERNATIONAL,
+                Some("ncn") => Self::NATIONAL,
+                Some("rcn") => Self::REGIONAL,
+                _ => Self::LOCAL,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Bits of [`SharedEdgeInfo::hazmat_denied`].
+pub struct Hazmat;
+
+impl Hazmat {
+    /// `hazmat=no`: every dangerous good.
+    pub const ALL: u16 = 1 << 0;
+    /// `hazmat:water=no`: goods that pollute water.
+    pub const WATER: u16 = 1 << 1;
+    /// `hazmat:explosive=no`.
+    pub const EXPLOSIVE: u16 = 1 << 2;
+    /// `hazmat:flammable=no`.
+    pub const FLAMMABLE: u16 = 1 << 3;
+    /// `hazmat:gas=no`.
+    pub const GAS: u16 = 1 << 4;
+    /// ADR tunnel categories B to E: `hazmat:B=no` denies the loads
+    /// restricted in a category B tunnel, and so on.
+    pub const ADR_B: u16 = 1 << 5;
+    pub const ADR_C: u16 = 1 << 6;
+    pub const ADR_D: u16 = 1 << 7;
+    pub const ADR_E: u16 = 1 << 8;
+
+    /// The bits a way's tags deny; `tag` looks a key up.
+    pub fn from_tags<'a>(tag: impl Fn(&str) -> Option<&'a str>) -> u16 {
+        let denies = |key: &str| matches!(tag(key).map(str::trim), Some("no"));
+        let mut bits = 0;
+        for (key, bit) in [
+            ("hazmat", Self::ALL),
+            ("hazmat:water", Self::WATER),
+            ("hazmat:explosive", Self::EXPLOSIVE),
+            ("hazmat:flammable", Self::FLAMMABLE),
+            ("hazmat:gas", Self::GAS),
+            ("hazmat:B", Self::ADR_B),
+            ("hazmat:C", Self::ADR_C),
+            ("hazmat:D", Self::ADR_D),
+            ("hazmat:E", Self::ADR_E),
+        ] {
+            if denies(key) {
+                bits |= bit;
+            }
+        }
+        bits
+    }
+}
+
+/// The cycle lane along one direction of a way, weakest to strongest
+/// separation from motor traffic.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum CycleLane {
+    #[default]
+    None = 0,
+    /// Shared with motor traffic or buses, or a shoulder cyclists use
+    /// (`shared_lane`, `share_busway`, `shoulder`).
+    Shared = 1,
+    /// A painted lane on the carriageway (`lane`, `opposite_lane`).
+    Lane = 2,
+    /// A track beside the carriageway, physically separated (`track`,
+    /// `opposite_track`).
+    Track = 3,
+    /// Mapped as its own way beside this one (`separate`).
+    Separate = 4,
+}
+
+impl CycleLane {
+    /// Inverse of `as u8`; unknown codes read as `None`.
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Shared,
+            2 => Self::Lane,
+            3 => Self::Track,
+            4 => Self::Separate,
+            _ => Self::None,
+        }
+    }
+
+    /// A `cycleway*` value, and whether it runs against a one-way
+    /// (`opposite*`); `None` for values that name no lane (`no`,
+    /// `crossing`, unknown values).
+    pub fn from_value(value: &str) -> Option<(Self, bool)> {
+        Some(match value.trim() {
+            "shared_lane" | "share_busway" | "shoulder" => (Self::Shared, false),
+            "lane" => (Self::Lane, false),
+            "track" => (Self::Track, false),
+            "separate" => (Self::Separate, false),
+            "opposite_share_busway" => (Self::Shared, true),
+            "opposite_lane" => (Self::Lane, true),
+            "opposite_track" => (Self::Track, true),
+            _ => return None,
+        })
+    }
+}
+
+/// One `type=connectivity` relation as its `from` way stores it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LaneConnectivity {
+    /// The `to` way.
+    pub to_way_id: i64,
+    /// The `via` node, when the relation names one (the junction the lanes
+    /// connect at); `None` with via ways, or when the ways meet once.
+    #[serde(default)]
+    pub via_node_id: Option<i64>,
+    /// The `via` ways in member order, for a connection over several ways.
+    #[serde(default)]
+    pub via_way_ids: Vec<i64>,
+    /// The raw `connectivity` value, `from:to` lane pairs separated by `|`,
+    /// for example `1:1|2:2,3`.
+    pub connectivity: Arc<str>,
+}
+
+/// How curvy a polyline of `(lat, lng)` points is, from 0 (straight) to 15:
+/// the total turning angle per kilometre, bucketed. Motorcycle and scenic
+/// costings read it. It is computed from a shared info's shape, not stored
+/// with the attributes: a curvature per attribute class would split classes
+/// by shape (63 k classes become 133 k on Małopolskie).
+pub fn curvature(points: impl IntoIterator<Item = (f64, f64)>) -> u8 {
+    let mut points = points.into_iter();
+    let Some(mut previous) = points.next() else {
+        return 0;
+    };
+    let mut heading = None::<f64>;
+    let mut turned_deg = 0.0;
+    let mut length_m = 0.0;
+    for point in points {
+        let (lat0, lng0) = previous;
+        let (lat1, lng1) = point;
+        let cos_lat = math::cos(((lat0 + lat1) * 0.5).to_radians());
+        let dy = (lat1 - lat0) * 111_320.0;
+        let dx = (lng1 - lng0) * 111_320.0 * cos_lat;
+        let step = (dx * dx + dy * dy).sqrt();
+        if step < 0.5 {
+            continue;
+        }
+        let bearing = math::atan2(dx, dy).to_degrees();
+        if let Some(last) = heading {
+            let mut delta = (bearing - last).abs() % 360.0;
+            if delta > 180.0 {
+                delta = 360.0 - delta;
+            }
+            turned_deg += delta;
+        }
+        heading = Some(bearing);
+        length_m += step;
+        previous = point;
+    }
+    if length_m < 1.0 {
+        return 0;
+    }
+    // Degrees turned per kilometre, over at least 200 m so that one bend in
+    // a short piece of road doesn't read as a mountain pass; 1,500 or more
+    // (a hairpin every ~120 m) is the top bucket.
+    let per_km = turned_deg * 1000.0 / length_m.max(200.0);
+    (per_km / 100.0).floor().clamp(0.0, 15.0) as u8
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -628,4 +1019,97 @@ pub fn directed_geometry(info: &SharedEdgeInfo, direction: TraversalDirection) -
         points.reverse();
     }
     points
+}
+
+#[cfg(test)]
+mod attribute_tests {
+    use super::*;
+
+    #[test]
+    fn bicycle_networks_by_route_and_network() {
+        assert_eq!(
+            BicycleNetwork::from_route("bicycle", Some("ncn")),
+            Some(BicycleNetwork::NATIONAL)
+        );
+        assert_eq!(
+            BicycleNetwork::from_route("bicycle", None),
+            Some(BicycleNetwork::LOCAL)
+        );
+        assert_eq!(
+            BicycleNetwork::from_route("mtb", Some("rcn")),
+            Some(BicycleNetwork::MOUNTAIN)
+        );
+        assert_eq!(BicycleNetwork::from_route("hiking", Some("rwn")), None);
+    }
+
+    #[test]
+    fn hazmat_bits_from_tags() {
+        let tags = [
+            ("hazmat:water", "no"),
+            ("hazmat:D", "no"),
+            ("hazmat:explosive", "yes"),
+        ];
+        let tag = |key: &str| {
+            tags.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, value)| *value)
+        };
+        assert_eq!(Hazmat::from_tags(tag), Hazmat::WATER | Hazmat::ADR_D);
+        assert_eq!(
+            Hazmat::from_tags(|key| (key == "hazmat").then_some("no")),
+            Hazmat::ALL
+        );
+        assert_eq!(Hazmat::from_tags(|_| None), 0);
+    }
+
+    #[test]
+    fn cycle_lane_values() {
+        assert_eq!(
+            CycleLane::from_value("lane"),
+            Some((CycleLane::Lane, false))
+        );
+        assert_eq!(
+            CycleLane::from_value("opposite_track"),
+            Some((CycleLane::Track, true))
+        );
+        assert_eq!(CycleLane::from_value("no"), None);
+        assert_eq!(CycleLane::from_value("crossing"), None);
+        for lane in [
+            CycleLane::None,
+            CycleLane::Shared,
+            CycleLane::Lane,
+            CycleLane::Track,
+            CycleLane::Separate,
+        ] {
+            assert_eq!(CycleLane::from_code(lane as u8), lane);
+        }
+        assert_eq!(CycleLane::from_code(9), CycleLane::None);
+    }
+
+    #[test]
+    fn curvature_grows_with_turning() {
+        // A straight kilometre east along the equator.
+        let straight = (0..=10).map(|i| (0.0, f64::from(i) * 0.0009));
+        assert_eq!(curvature(straight), 0);
+        // A zig-zag turning 90 degrees every ~140 m: 573 degrees a
+        // kilometre.
+        let zigzag = (0..=10).map(|i| {
+            let step = f64::from(i) * 0.0009;
+            (if i % 2 == 0 { 0.0 } else { 0.0009 }, step)
+        });
+        assert_eq!(curvature(zigzag), 5);
+        // Hairpins every ~50 m saturate.
+        let hairpins = (0..=10).map(|i| {
+            (
+                f64::from(i) * 0.00001,
+                if i % 2 == 0 { 0.0 } else { 0.00045 },
+            )
+        });
+        assert_eq!(curvature(hairpins), 15);
+        // One gentle bend in a short piece of road is not curvy.
+        let bend = [(0.0, 0.0), (0.0, 0.0005), (0.0001, 0.001)];
+        assert!(curvature(bend) <= 1, "{}", curvature(bend));
+        assert_eq!(curvature(std::iter::empty()), 0);
+        assert_eq!(curvature([(1.0, 1.0)]), 0);
+    }
 }

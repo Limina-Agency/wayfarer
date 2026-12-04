@@ -40,6 +40,8 @@ wayfarer-line-network = { workspace = true }
 wayfarer-road-graph = { workspace = true }
 wayfarer-costing = { workspace = true }
 wayfarer-package = { workspace = true }
+wayfarer-terrain = { workspace = true }
+libm = { workspace = true }
 osm-pbf-ingest = { workspace = true }
 
 [dev-dependencies]
