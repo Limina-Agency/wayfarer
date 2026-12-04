@@ -668,7 +668,10 @@ no package or OSM ids. Nodes the compiler makes (no OSM node: plaza
 centres and repaired crossings) are not in any dataset the map is cut from,
 so a compile gives each of them the owner of the OSM node next to it with
 the smallest id, which every compile that holds it and its edges agrees on,
-and one with no OSM node next to it the owner of its position. A chain of
+and one with no OSM node next to it the owner of its position. Next to it
+counts past such nodes that only continue a way (two neighbours, left by a
+crossing with a way one compile holds and another doesn't), so a stretch
+between two OSM nodes has one owner however many of them it holds. A chain of
 them is not followed: two compiles can hold different stretches of one (a
 proposed motorway in Turkey crosses some thirty roads without junctions)
 and would name different owners for it. A portal edge names such an end by
