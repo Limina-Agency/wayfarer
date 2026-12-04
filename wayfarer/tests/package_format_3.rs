@@ -1329,6 +1329,8 @@ fn attribute_groups_are_stored_and_listed_when_chosen() {
         Section::ConditionalPool,
         Section::PackageParams,
         Section::Metadata,
+        // Derived: its cell hashes cover the shared-info sections above.
+        Section::CellDirectory,
     ]
     .map(Section::id);
     assert!(
