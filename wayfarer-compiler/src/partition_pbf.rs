@@ -202,7 +202,7 @@ fn partition_in_pool(
     let mut report = PbfPartitionReport::default();
     let started = Instant::now();
     on_event("reading the road ways");
-    let mut ways = PackedWays::new(false);
+    let mut ways = PackedWays::new();
     let hash = std::thread::scope(|scope| {
         let hashing = scope.spawn(|| hash_file(input));
         let read = read_road_ways(input, threads, &mut ways, None, &is_cancelled);
