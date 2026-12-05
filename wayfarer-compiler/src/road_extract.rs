@@ -88,12 +88,10 @@ impl Strings {
 pub(crate) struct Way<'a> {
     pub id: i64,
     pub refs: &'a [i64],
-    /// `(key, value)` string ids; empty unless tags are kept.
-    pub tags: &'a [(u32, u32)],
 }
 
-/// Ways packed: per way its id (a delta within its block), its node refs
-/// (zigzag deltas) and, when kept, its tags.
+/// Ways packed: per way its id (a delta within its block) and its node refs
+/// (zigzag deltas); their tags, when kept, out of memory ([`WayTags`]).
 pub(crate) struct PackedWays {
     bytes: Vec<u8>,
     block_starts: Vec<u64>,
@@ -109,12 +107,108 @@ pub(crate) struct PackedWays {
     ref_count: u64,
     min_ref: i64,
     max_ref: i64,
-    keep_tags: bool,
-    pub strings: Strings,
+    tags: Option<WayTags>,
+}
+
+/// Ways' tags kept in a temporary file: per block of ways, each way's tags
+/// ([`put_tags`]), the block deflated.
+struct WayTags {
+    spill: Spill,
+    block: Vec<u8>,
+    error: Option<String>,
+}
+
+impl WayTags {
+    fn flush(&mut self) {
+        let deflated = deflate(&self.block);
+        self.block.clear();
+        if let Err(error) = self.spill.push(&deflated)
+            && self.error.is_none()
+        {
+            self.error = Some(error);
+        }
+    }
+}
+
+/// `bytes` deflated (fast), and back.
+pub(crate) fn deflate(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).expect("deflating to memory");
+    encoder.finish().expect("deflating to memory")
+}
+
+pub(crate) fn inflate(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    use std::io::Read;
+    out.clear();
+    flate2::read::DeflateDecoder::new(bytes)
+        .read_to_end(out)
+        .map(|_| ())
+        .map_err(|error| format!("a temporary file: {error}"))
+}
+
+/// Appends a way's tags: their count, then each key and value with its
+/// length.
+fn put_tags<'t>(bytes: &mut Vec<u8>, tags: impl Iterator<Item = (&'t str, &'t str)>) {
+    let at = bytes.len();
+    bytes.push(0);
+    let mut count = 0u64;
+    for (key, value) in tags {
+        for text in [key, value] {
+            put_varint(bytes, text.len() as u64);
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        count += 1;
+    }
+    if count < 0x80 {
+        bytes[at] = count as u8;
+    } else {
+        let mut head = Vec::new();
+        put_varint(&mut head, count);
+        bytes.splice(at..at + 1, head);
+    }
+}
+
+/// The end of the way's tags that start at `at` in `bytes` ([`put_tags`]).
+pub(crate) fn tags_end(bytes: &[u8], mut at: usize) -> usize {
+    let count = get_varint(bytes, &mut at);
+    for _ in 0..count * 2 {
+        let len = get_varint(bytes, &mut at) as usize;
+        at += len;
+    }
+    at
+}
+
+/// The tags of every way in `bytes` ([`put_tags`], one after another),
+/// into `out` (cleared) as `(key, value)`, and each way's end in `out`.
+pub(crate) fn read_tags<'b>(
+    bytes: &'b [u8],
+    out: &mut Vec<(&'b str, &'b str)>,
+    ends: &mut Vec<usize>,
+) {
+    out.clear();
+    ends.clear();
+    let text = |at: &mut usize| -> &'b str {
+        let len = get_varint(bytes, at) as usize;
+        let start = *at;
+        *at += len;
+        std::str::from_utf8(&bytes[start..*at]).expect("tags written from strings")
+    };
+    let mut at = 0;
+    while at < bytes.len() {
+        let count = get_varint(bytes, &mut at);
+        for _ in 0..count {
+            let key = text(&mut at);
+            let value = text(&mut at);
+            out.push((key, value));
+        }
+        ends.push(out.len());
+    }
 }
 
 impl PackedWays {
-    pub(crate) fn new(keep_tags: bool) -> Self {
+    /// Ways without their tags.
+    pub(crate) fn new() -> Self {
         Self {
             bytes: Vec::new(),
             block_starts: Vec::new(),
@@ -127,9 +221,20 @@ impl PackedWays {
             ref_count: 0,
             min_ref: i64::MAX,
             max_ref: i64::MIN,
-            keep_tags,
-            strings: Strings::default(),
+            tags: None,
         }
+    }
+
+    /// Ways with their tags, kept in a temporary file in `dir`.
+    pub(crate) fn with_tags(dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            tags: Some(WayTags {
+                spill: Spill::new(dir, "way-tags")?,
+                block: Vec::new(),
+                error: None,
+            }),
+            ..Self::new()
+        })
     }
 
     pub(crate) fn push<'t>(
@@ -148,6 +253,11 @@ impl PackedWays {
         }
         self.previous_id = Some(id);
         if self.count.is_multiple_of(WAYS_PER_BLOCK) {
+            if self.count > 0
+                && let Some(tags) = &mut self.tags
+            {
+                tags.flush();
+            }
             self.block_starts.push(self.bytes.len() as u64);
             self.ref_starts.push(self.ref_count);
             self.last_id = 0;
@@ -164,22 +274,35 @@ impl PackedWays {
             self.max_ref = self.max_ref.max(*node);
         }
         self.ref_count += refs.len() as u64;
-        if self.keep_tags {
-            let pairs: Vec<(u32, u32)> = tags
-                .map(|(key, value)| (self.strings.id(key), self.strings.id(value)))
-                .collect();
-            put_varint(&mut self.bytes, pairs.len() as u64);
-            for (key, value) in pairs {
-                put_varint(&mut self.bytes, u64::from(key));
-                put_varint(&mut self.bytes, u64::from(value));
-            }
+        if let Some(kept) = &mut self.tags {
+            put_tags(&mut kept.block, tags);
         }
     }
 
-    /// Done pushing: the strings by id.
-    pub(crate) fn finish(&mut self) {
-        self.strings.finish();
+    /// Done pushing.
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
         self.bytes.shrink_to_fit();
+        match &mut self.tags {
+            Some(tags) => {
+                if self.count > 0 {
+                    tags.flush();
+                }
+                tags.error.take().map_or(Ok(()), Err)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The tags of block `block`'s ways into `out` ([`put_tags`], one after
+    /// another); nothing when the tags aren't kept.
+    pub(crate) fn block_tags(&self, block: usize, out: &mut Vec<u8>) -> Result<(), String> {
+        out.clear();
+        let Some(tags) = &self.tags else {
+            return Ok(());
+        };
+        let mut deflated = Vec::new();
+        tags.spill.read(block, &mut deflated)?;
+        inflate(&deflated, out)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -210,7 +333,7 @@ impl PackedWays {
         let mut at = self.block_starts[block] as usize;
         let first = block * WAYS_PER_BLOCK;
         let end = (first + WAYS_PER_BLOCK).min(self.count);
-        let (mut refs, mut tags) = (Vec::new(), Vec::new());
+        let mut refs = Vec::new();
         let mut last_id = 0i64;
         for index in first..end {
             let id = last_id.wrapping_add(unzigzag(get_varint(&self.bytes, &mut at)));
@@ -222,23 +345,7 @@ impl PackedWays {
                 last = last.wrapping_add(unzigzag(get_varint(&self.bytes, &mut at)));
                 refs.push(last);
             }
-            tags.clear();
-            if self.keep_tags {
-                let count = get_varint(&self.bytes, &mut at);
-                for _ in 0..count {
-                    let key = get_varint(&self.bytes, &mut at) as u32;
-                    let value = get_varint(&self.bytes, &mut at) as u32;
-                    tags.push((key, value));
-                }
-            }
-            each(
-                index,
-                Way {
-                    id,
-                    refs: &refs,
-                    tags: &tags,
-                },
-            );
+            each(index, Way { id, refs: &refs });
         }
     }
 
@@ -317,8 +424,7 @@ pub(crate) fn read_road_ways(
         |_| {},
         cancelled,
     )?;
-    ways.finish();
-    Ok(())
+    ways.finish()
 }
 
 /// The distinct node ids of a set of ways, ascending, two bytes each: the
@@ -891,8 +997,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn way_tags_kept_in_a_temporary_file_read_back_by_block() {
+        let dir = std::env::temp_dir();
+        let mut ways = PackedWays::with_tags(&dir).expect("a temporary file");
+        let tags_of = |way: usize| -> Vec<(String, String)> {
+            (0..[0, 1, 3, 130][way % 4])
+                .map(|at| (format!("k{at}"), format!("v{way}-{at}é")))
+                .collect()
+        };
+        for way in 0..2500usize {
+            let tags = tags_of(way);
+            ways.push(
+                way as i64 + 1,
+                &[1, 2],
+                tags.iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            );
+        }
+        ways.finish().expect("the tags written");
+        assert_eq!(ways.block_count(), 3);
+        let (mut bytes, mut ends) = (Vec::new(), Vec::new());
+        let mut way = 0;
+        for block in 0..ways.block_count() {
+            ways.block_tags(block, &mut bytes).expect("the tags read");
+            let mut tags = Vec::new();
+            let mut at = 0;
+            read_tags(&bytes, &mut tags, &mut ends);
+            let mut start = 0;
+            for end in &ends {
+                let want = tags_of(way);
+                let got: Vec<(String, String)> = tags[start..*end]
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect();
+                assert_eq!(got, want, "way {way}");
+                at = tags_end(&bytes, at);
+                start = *end;
+                way += 1;
+            }
+            assert_eq!(at, bytes.len());
+        }
+        assert_eq!(way, 2500);
+    }
+
+    #[test]
     fn packed_ways_and_their_node_ids_read_back() {
-        let mut ways = PackedWays::new(false);
+        let mut ways = PackedWays::new();
         let refs: Vec<Vec<i64>> = (0..3000)
             .map(|way| {
                 (0..(way % 7) as i64)
@@ -903,7 +1053,7 @@ mod tests {
         for (way, refs) in refs.iter().enumerate() {
             ways.push(10 + way as i64 * 3, refs, std::iter::empty());
         }
-        ways.finish();
+        ways.finish().expect("no tags kept");
         let mut seen = 0;
         for block in 0..ways.block_count() {
             ways.each_in_block(block, &mut |index, way| {
