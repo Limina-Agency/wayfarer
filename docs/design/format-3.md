@@ -763,10 +763,16 @@ the compiler splits with nodes of its own) keep their ends together. Every
 other road node takes the container of the skeleton node before it on its
 way, so a cut stretch is cut at its last segment. The dataset hash is the
 extract's BLAKE3. The ways are held packed (varint refs, 2 bytes per road
-node id under a directory of 65,536-id buckets) and the road nodes'
-locations in a temporary file (`--temp-dir`, 8 bytes per node), located
-in passes of `--nodes-per-pass` (by default as many nodes as six tenths of
-the memory available holds, about 20 bytes a node while a pass reads). A skeleton of more than `--part-edges`
+node id under a directory of 65,536-id buckets), and the locations of
+their refs in a temporary file in way order (`--temp-dir`, 8 bytes per
+ref), filled in passes of `--nodes-per-pass` (by default as many nodes as
+six tenths of the memory available holds, about 20 bytes a node while a
+pass reads), each pass located and then swept into the file in way order,
+so that the file is never read at random. One more sweep leaves the
+skeleton nodes' locations and pairs, and every other road node's location
+and skeleton node before it (varint deltas in a second temporary file);
+the ways, the node ids and the locations file are then dropped before the
+dissection, which holds only the skeleton. A skeleton of more than `--part-edges`
 edges (two per pair, default 40 M, about 1.5 Polands) is first cut into
 parts: its nodes are grouped by a 0.02° grid, the graph of the groups is
 dissected and cut as the skeleton would be, and each boundary between two

@@ -96,8 +96,9 @@ pub(crate) struct PartitionArgs {
     /// available holds).
     #[arg(long, value_name = "N")]
     nodes_per_pass: Option<usize>,
-    /// For an extract: where the road nodes' locations are kept while it is
-    /// cut, 8 bytes per node (default: the map's directory).
+    /// For an extract: where its refs' locations are kept while it is cut,
+    /// 8 bytes per ref, and its other road nodes' after (default: the map's
+    /// directory).
     #[arg(long, value_name = "DIR")]
     temp_dir: Option<PathBuf>,
     /// For an extract: the coarse grid's side for the cut into parts, in
