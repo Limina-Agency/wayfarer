@@ -2233,6 +2233,14 @@
           "default": null,
           "minimum": 0
         },
+        "osmWayId": {
+          "description": "The OpenStreetMap way the edge lies on, where the package records one (none where\nthe compiler joined ways into one edge): what a map names the road by, so a route\ncan be drawn on that road's own surface or deck rather than found by position.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
         "refName": {
           "type": [
             "string",

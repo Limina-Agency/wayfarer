@@ -1535,6 +1535,7 @@ mod tests {
         RouteEdgeAttribution {
             edge_id,
             shared_edge_info_id: edge_id,
+            osm_way_id: None,
             road_type: RoadType::Primary,
             name: Some(name.to_string()),
             ref_name: None,
