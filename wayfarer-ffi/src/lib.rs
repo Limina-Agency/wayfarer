@@ -55,8 +55,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wayfarer::{
-    CancelToken, MapMatchRequest, NavigationPositionSample, NearestRequest, PackageQualityStatus,
-    PreparedNavigationRoute, ProjectRequest, RouteCancellation, RouteError, RouteIsochroneRequest,
+    CancelToken, MapMatchRequest, NavigationPositionSample, NearestRequest, OptimizeTripRequest,
+    PackageQualityStatus, PackageValidation, PreparedNavigationRoute, ProjectRequest,
+    RouteAreaIsochroneRequest, RouteCancellation, RouteError, RouteIsochroneRequest,
     RouteMatrixRequest, RouteNavigationInput, RouteNavigationProgress,
     RouteNavigationProgressOptions, RoutePackageMemoryProfile, RouteResult, RoutingEngine,
     RoutingPackage, RoutingPackageError, SnapRequest, limits,
@@ -141,6 +142,30 @@ struct OpenOptions {
     memory_profile: RoutePackageMemoryProfile,
     /// Start the background warm-up ([`RoutingPackage::warm_up_in_background`]).
     warm_up: bool,
+    /// The dirty memory kept between requests at most
+    /// ([`RoutingPackage::set_memory_budget`]); absent or null: the memory
+    /// profile's default (unbounded on desktop, 64 MiB on mobile).
+    memory_budget_bytes: Option<u64>,
+    /// `"full"` (the default) or `{"trusted": "<token>"}`, a `trustToken`
+    /// from `wayfarer_verify` of the same file ([`PackageValidation`]).
+    validation: OpenValidation,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+enum OpenValidation {
+    #[default]
+    Full,
+    Trusted(String),
+}
+
+impl From<OpenValidation> for PackageValidation {
+    fn from(validation: OpenValidation) -> Self {
+        match validation {
+            OpenValidation::Full => Self::Full,
+            OpenValidation::Trusted(token) => Self::Trusted(token),
+        }
+    }
 }
 
 struct Failure {
@@ -358,6 +383,8 @@ fn package_info(package: &RoutingPackage) -> Value {
         "nodeCount": counts.node_count,
         "edgeCount": counts.edge_count,
         "memoryProfile": package.memory_profile(),
+        "validation": package.validation(),
+        "memory": package.memory_stats(),
         "quality": {
             "status": metadata.quality.status,
             "reasons": metadata.quality.reasons,
@@ -396,9 +423,17 @@ pub extern "C" fn wayfarer_versions() -> *mut c_char {
 }
 
 /// Opens the routing package at `path` (UTF-8). `options_json` is null or
-/// `{"memoryProfile": "desktop" | "mobile", "warmUp": bool}`. On success
+/// `{"memoryProfile": "desktop" | "mobile", "warmUp": bool, "validation":
+/// "full" | {"trusted": "<token>"}, "memoryBudgetBytes": number}`. On success
 /// `*package` is the new handle and `*out_json` (if `out_json` is not null)
 /// the package info.
+///
+/// `"validation": {"trusted": token}` with the `trustToken` of a
+/// `wayfarer_verify` of the same file skips the checks the verify ran: the
+/// open reads the header, the section table and the cell directory, not the
+/// whole file. A token that no longer matches (the file changed, or another
+/// library version verified it) opens with every check. The info's
+/// `"validation"` says which checks ran: `"full"` or `"trusted"`.
 ///
 /// With `"warmUp": true` the call returns at once and a thread of the
 /// library's builds what a first drive needs (the CCH potentials, the drive
@@ -470,8 +505,12 @@ unsafe fn open_package(
     } else {
         unsafe { read_json(options_json, "options") }?
     };
-    let opened = RoutingPackage::open_with_profile(path, options.memory_profile)
-        .map_err(Failure::package)?;
+    let opened =
+        RoutingPackage::open_with(path, options.memory_profile, &options.validation.into())
+            .map_err(Failure::package)?;
+    if let Some(budget) = options.memory_budget_bytes {
+        opened.set_memory_budget(Some(usize::try_from(budget).unwrap_or(usize::MAX)));
+    }
     let info = package_info(&opened);
     let opened = Arc::new(opened);
     if options.warm_up {
@@ -513,7 +552,9 @@ pub unsafe extern "C" fn wayfarer_info(
 }
 
 /// Checks a package file end to end (every section against its checksum).
-/// On success `*out_json` holds the dataset hash, length and sections.
+/// On success `*out_json` holds the dataset hash, length and sections, and
+/// the `trustToken` for `wayfarer_open`'s `"validation"` option (null when
+/// the file changed during the check).
 /// `path` is UTF-8, as for [`wayfarer_open`].
 ///
 /// # Safety
@@ -552,6 +593,7 @@ fn verify_package(path: &Path) -> Result<Value, Failure> {
         "datasetHash": verification.dataset_hash,
         "contentHash": verification.content_hash,
         "byteLen": verification.byte_len,
+        "trustToken": verification.trust_token,
         "sections": verification.sections.iter().map(|section| json!({
             "name": section.name,
             "byteLen": section.byte_len,
@@ -696,6 +738,45 @@ pub unsafe extern "C" fn wayfarer_isochrone_with_cancel(
     }
 }
 
+/// Answers `request_json` (a `RouteAreaIsochroneRequest`: an isochrone whose
+/// origin is a polygon) with a `RouteAreaIsochroneResult`. An area no road
+/// of the profile enters fails with code `no_candidate`.
+///
+/// # Safety
+/// As for [`wayfarer_route`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_area_isochrone(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe { wayfarer_area_isochrone_with_cancel(package, request_json, ptr::null(), out_json) }
+}
+
+/// [`wayfarer_area_isochrone`], stopped by `cancel` (null: never) with
+/// [`WAYFARER_CANCELLED`].
+///
+/// # Safety
+/// As for [`wayfarer_route`]; `cancel` is null or a live token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_area_isochrone_with_cancel(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    cancel: *const WayfarerCancelToken,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        respond(out_json, || {
+            let engine = engine(package)?;
+            let mut request: RouteAreaIsochroneRequest = read_json(request_json, "request")?;
+            request.options.cancellation = cancellation(cancel);
+            engine
+                .area_isochrone(request)
+                .map_err(|error| Failure::route(&error))
+        })
+    }
+}
+
 /// Matches `request_json` (`{"samples": [NavigationPositionSample],
 /// "profile", "options": MapMatchOptions}`) to the road network with a
 /// `MapMatchResult`. A trace with no matchable sample fails with code
@@ -750,6 +831,37 @@ pub unsafe extern "C" fn wayfarer_nearest(
             request.options.cancellation = cancellation(cancel);
             engine
                 .nearest(request)
+                .map_err(|error| Failure::route(&error))
+        })
+    }
+}
+
+/// Answers `request_json` (an `OptimizeTripRequest`: `{"stops",
+/// "profile", "start", "end", "metric", "options"}`) with an
+/// `OptimizeTripResult`: the order to visit the stops in that costs least
+/// over the matrix between them (exact, ties to the smallest order), with
+/// each leg's cell. A request beyond [`OptimizeTripRequest::validate`]'s
+/// limits fails with `request_too_large` or `invalid_request`, a stop off
+/// the network with `no_candidate`, one with no order whose every leg is
+/// reachable with `disconnected` or `no_path`, and a cancelled one with
+/// [`WAYFARER_CANCELLED`].
+///
+/// # Safety
+/// As for [`wayfarer_route`]; `cancel` is null or a live token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_optimize_trip(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    cancel: *const WayfarerCancelToken,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        respond(out_json, || {
+            let engine = engine(package)?;
+            let mut request: OptimizeTripRequest = read_json(request_json, "request")?;
+            request.options.cancellation = cancellation(cancel);
+            engine
+                .optimize_trip(request)
                 .map_err(|error| Failure::route(&error))
         })
     }

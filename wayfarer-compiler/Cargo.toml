@@ -29,7 +29,6 @@ road-graph-snapshot = ["wayfarer-road-graph/snapshot"]
 
 [dependencies]
 schemars = { workspace = true, optional = true }
-petgraph = { workspace = true }
 flate2 = { workspace = true }
 blake3 = { workspace = true }
 rustc-hash = "2"
@@ -43,6 +42,8 @@ wayfarer-line-network = { workspace = true }
 wayfarer-road-graph = { workspace = true }
 wayfarer-costing = { workspace = true }
 wayfarer-package = { workspace = true }
+wayfarer-terrain = { workspace = true }
+libm = { workspace = true }
 osm-pbf-ingest = { workspace = true }
 
 [dev-dependencies]

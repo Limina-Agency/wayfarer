@@ -192,12 +192,37 @@ pub fn split_by_map(
     out_dir: &Path,
     threads: usize,
 ) -> Result<SplitReport, String> {
+    split_by_map_with(input, map, halo_m, out_dir, threads, None, &|_| {})
+}
+
+/// [`split_by_map`], locating at most `nodes_per_pass` road nodes per read
+/// of the extract (`None`: as many as the memory available holds), and
+/// naming each step to `on_event` as it starts.
+pub fn split_by_map_with(
+    input: &Path,
+    map: &ContainerMap,
+    halo_m: u32,
+    out_dir: &Path,
+    threads: usize,
+    nodes_per_pass: Option<usize>,
+    on_event: &(dyn Fn(&str) + Sync),
+) -> Result<SplitReport, String> {
     let threads = threads.max(1);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
         .map_err(|error| error.to_string())?;
-    pool.install(|| split_in_pool(input, map, halo_m, out_dir, threads))
+    pool.install(|| {
+        split_in_pool(
+            input,
+            map,
+            halo_m,
+            out_dir,
+            threads,
+            nodes_per_pass,
+            on_event,
+        )
+    })
 }
 
 fn split_in_pool(
@@ -206,8 +231,11 @@ fn split_in_pool(
     halo_m: u32,
     out_dir: &Path,
     threads: usize,
+    nodes_per_pass: Option<usize>,
+    on_event: &(dyn Fn(&str) + Sync),
 ) -> Result<SplitReport, String> {
     let started = Instant::now();
+    on_event("reading the road ways");
     let mut ways = PackedWays::new(true);
     let mut relations = PackedRelations::default();
     let mut on_relations = |batch: RelationBatch| {
@@ -237,19 +265,21 @@ fn split_in_pool(
     let collect_ms = started.elapsed().as_millis();
 
     let located_at = Instant::now();
+    on_event("locating the road nodes");
     std::fs::create_dir_all(out_dir).map_err(|error| format!("{}: {error}", out_dir.display()))?;
     let (coords, tagged) = locate_road_nodes(
         input,
         &ids,
         threads,
         out_dir,
-        None,
+        nodes_per_pass,
         Some(|tags| is_kept_node(tags)),
         &|| false,
     )?;
     let locate_ms = located_at.elapsed().as_millis();
 
     let written_at = Instant::now();
+    on_event("writing the inputs");
     let index = CellIndex::new(map, f64::from(halo_m));
     let count = map.containers.len();
     // The ids of the ways relations name, to find their containers.

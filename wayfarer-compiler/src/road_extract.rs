@@ -509,20 +509,12 @@ const LOCATE_BYTES_PER_NODE: u64 = 20;
 /// Road nodes a pass sized by the memory available locates at least.
 const MIN_NODES_PER_PASS: usize = 16 << 20;
 
-/// The road nodes a pass can locate in the memory the system has
-/// available (Linux `MemAvailable`, which counts the page cache the system
-/// can reclaim, such as the locations file's): six tenths of it.
+/// The road nodes a pass can locate in the memory this process can still
+/// take ([`crate::memory::memory_available`], which counts the page cache
+/// the system can reclaim, such as the locations file's): six tenths of it.
 fn nodes_per_pass_available() -> Option<usize> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kib: u64 = text
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .ok()?;
-    let nodes = kib * 1024 / 10 * 6 / LOCATE_BYTES_PER_NODE;
+    let bytes = crate::memory::memory_available()?;
+    let nodes = bytes / 10 * 6 / LOCATE_BYTES_PER_NODE;
     Some((nodes as usize).max(MIN_NODES_PER_PASS))
 }
 

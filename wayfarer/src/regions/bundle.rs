@@ -529,7 +529,7 @@ impl Bundle {
         let mut guides = Vec::with_capacity(self.regions.len());
         let mut column = None;
         for (at, (handle, view)) in handles.iter().zip(&views).enumerate() {
-            let side = bundle_search::Side::new(*view, handle, profile);
+            let side = bundle_search::Side::new(view, handle, profile);
             let potentials = view.cch.ok_or(SeamError::NoPotentials)?;
             let stored = match (handle, side.column.potential) {
                 (ColumnHandle::Stored { .. }, Some((PotentialBase::Stored(stored), _))) => {

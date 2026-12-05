@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use wayfarer_package::{RoadType, SharedEdgeInfo};
 
 use crate::graph_view::PackageGraphView;
-use crate::package::request::{CorrelationEdge, ReachCounter};
 use crate::types::{
     CorrelatedLocation, CorrelationMode, CorrelationPolicy, CorrelationRejectReason,
     CorrelationScoreBreakdown, CorrelationSide, GeoPoint, MobilityProfile, PreferredRoadSide,
     RejectedCorrelationCandidate, RouteEndpointOptions, RouteError,
 };
+use wayfarer_package::request::{CorrelationEdge, ReachCounter};
 
 const MAX_CONFIDENCE: f64 = 1.0;
 const MIN_CONFIDENCE: f64 = 0.0;
@@ -57,11 +57,46 @@ impl<'a> Correlator<'a> {
         policy: &CorrelationPolicy,
         endpoint_options: &RouteEndpointOptions,
     ) -> CandidateSearch {
+        self.search_with(point, profile, policy, endpoint_options, false)
+    }
+
+    /// [`Self::search`]; with `access_barriers`, an edge whose straight line
+    /// from `point` crosses an access barrier (`RequestView::is_access_barrier`)
+    /// is rejected as [`CorrelationRejectReason::AccessCrossesBarrier`]
+    /// (FEAT-X2a, `crate::access`).
+    fn search_with(
+        &self,
+        point: GeoPoint,
+        profile: MobilityProfile,
+        policy: &CorrelationPolicy,
+        endpoint_options: &RouteEndpointOptions,
+        access_barriers: bool,
+    ) -> CandidateSearch {
         let request_view = self.access.request();
         let file = self.access.routing_package().file();
         let sections = file.view();
         let sar = policy.sar_open.map(crate::sar::SarOpenEdges::relaxations);
         let edges = request_view.correlation_edges_sar(point, policy.max_distance_m, profile, sar);
+        // Every edge in the window is listed, the inaccessible ones too, and
+        // the window covers the radius around the point, so it holds every
+        // barrier a stretch to a candidate within the radius could cross.
+        let barriers = if access_barriers {
+            let mut classes = wayfarer_package::request::AccessBarrierClasses::default();
+            crate::access::AccessBarriers::new(
+                point,
+                edges
+                    .iter()
+                    .filter(|edge| request_view.is_access_barrier(edge.edge(), &mut classes))
+                    .map(|edge| {
+                        (
+                            sections.edge_shared_info[edge.edge() as usize],
+                            edge.geometry.as_slice(),
+                        )
+                    }),
+            )
+        } else {
+            crate::access::AccessBarriers::default()
+        };
         let mut reach = ReachCounter::new(file, profile, DEFAULT_REACH_EDGE_LIMIT).with_sar(sar);
         let mut reach_counts = |edge: u32| -> ReachCounts {
             // The routing package answers the reach question without
@@ -195,6 +230,15 @@ impl<'a> Correlator<'a> {
             {
                 reject(
                     CorrelationRejectReason::LevelMismatch,
+                    distance_m,
+                    heading_delta_deg,
+                    (None, None),
+                );
+                continue;
+            }
+            if barriers.crossed(snap.point, sections.edge_shared_info[edge.edge() as usize]) {
+                reject(
+                    CorrelationRejectReason::AccessCrossesBarrier,
                     distance_m,
                     heading_delta_deg,
                     (None, None),
@@ -381,14 +425,25 @@ impl<'a> Correlator<'a> {
         if let Some(access) = &policy.access {
             let resolved = access.resolve(profile);
             let Some(pricer) = &access.pricer else {
-                return self.search_access(point, profile, policy, endpoint_options, resolved);
+                return self.search_access(
+                    point,
+                    profile,
+                    policy,
+                    endpoint_options,
+                    resolved,
+                    true,
+                );
             };
             // The pricer chooses among more candidates than the endpoint keeps.
             let wide = crate::access::AccessPolicy {
                 candidate_limit: crate::access::ACCESS_MAX_CANDIDATES,
                 ..resolved
             };
-            let mut search = self.search_access(point, profile, policy, endpoint_options, wide);
+            // A pricer finds its own way to each candidate (a terrain search can
+            // pass under a motorway bridge), so straight-line barriers don't
+            // apply.
+            let mut search =
+                self.search_access(point, profile, policy, endpoint_options, wide, false);
             let candidates = std::mem::take(&mut search.candidates);
             search.candidates = pricer.0.price(crate::access::AccessQuery {
                 point,
@@ -438,7 +493,10 @@ impl<'a> Correlator<'a> {
     /// `point`. The connectivity rule of [`Self::search_expanding`] holds
     /// within the radius: when no candidate is connected, the connected
     /// ones within it are searched for and take at least half the slots.
-    /// Nothing widens beyond the radius.
+    /// Nothing widens beyond the radius. With `barriers` (no pricer), a
+    /// candidate whose straight stretch crosses a motorway or a trunk
+    /// motorroad is rejected (FEAT-X2a), before the candidate count is cut,
+    /// so the nearest candidates on the point's own side are kept.
     fn search_access(
         &self,
         point: GeoPoint,
@@ -446,6 +504,7 @@ impl<'a> Correlator<'a> {
         policy: &CorrelationPolicy,
         endpoint_options: &RouteEndpointOptions,
         access: crate::access::AccessPolicy,
+        barriers: bool,
     ) -> CandidateSearch {
         let within = CorrelationPolicy {
             max_distance_m: access.radius_whole_m(),
@@ -454,13 +513,14 @@ impl<'a> Correlator<'a> {
             sar_open: policy.sar_open,
             access: None,
         };
-        let mut search = self.search(point, profile, &within, endpoint_options);
+        let mut search = self.search_with(point, profile, &within, endpoint_options, barriers);
         if !search.candidates.is_empty() && !search.candidates.iter().any(connected) {
-            let reachable = self.search(
+            let reachable = self.search_with(
                 point,
                 profile,
                 &within,
                 &connected_options(endpoint_options),
+                barriers,
             );
             if !reachable.candidates.is_empty() {
                 search = with_islands(search, reachable, within.candidate_limit);

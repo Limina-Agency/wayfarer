@@ -859,9 +859,11 @@ dependencies = [
 name = "wayfarer-compiler"
 version = "0.7.0"
 dependencies = [
+ "blake3",
+ "flate2",
+ "libm",
  "memmap2",
  "osm-pbf-ingest",
- "petgraph",
  "rayon",
  "rustc-hash",
  "serde",
@@ -871,6 +873,7 @@ dependencies = [
  "wayfarer-line-network",
  "wayfarer-package",
  "wayfarer-road-graph",
+ "wayfarer-terrain",
 ]
 
 [[package]]
@@ -900,7 +903,6 @@ dependencies = [
 name = "wayfarer-fuzz"
 version = "0.0.0"
 dependencies = [
- "blake3",
  "libfuzzer-sys",
  "serde_json",
  "tempfile",
@@ -910,6 +912,15 @@ dependencies = [
  "wayfarer-package",
  "wayfarer-road-graph",
  "wayfarer-service",
+]
+
+[[package]]
+name = "wayfarer-layer"
+version = "0.7.0"
+dependencies = [
+ "blake3",
+ "flate2",
+ "thiserror",
 ]
 
 [[package]]
@@ -958,6 +969,17 @@ dependencies = [
  "serde_json",
  "thiserror",
  "wayfarer",
+]
+
+[[package]]
+name = "wayfarer-terrain"
+version = "0.7.0"
+dependencies = [
+ "blake3",
+ "libm",
+ "rayon",
+ "wayfarer-costing",
+ "wayfarer-layer",
 ]
 
 [[package]]

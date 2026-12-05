@@ -218,11 +218,12 @@ fn partition_extract(args: &PartitionArgs) -> Result<(), Failure> {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
         });
+    let started = std::time::Instant::now();
     let (map, report) = wayfarer_compiler::partition_pbf::partition_pbf(
         &args.package,
         &options,
         &wayfarer_package::CancelToken::new(),
-        &|line| eprintln!("{line}"),
+        &|line| eprintln!("{:8.1} s  {line}", started.elapsed().as_secs_f64()),
     )
     .map_err(|error| Failure::new(format!("{}: {error}", args.package.display())))?;
     let output = &args.output;
@@ -314,6 +315,7 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
         "costingModelVersion": metadata.costing_model_version,
         "graphId": metadata.graph_id,
         "countryCode": metadata.country_code,
+        "timeZone": package.time_zone_rule(),
         "datasetHash": package.dataset_hash(),
         "contentHash": package.content_hash(),
         "byteLen": package.byte_len(),
@@ -321,6 +323,7 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
         "edgeCount": counts.edge_count,
         "sharedInfoCount": counts.shared_info_count,
         "profileColumnCount": counts.column_count,
+        "attributeGroups": package.params().attribute_groups.names(),
         "quality": {
             "status": metadata.quality.status,
             "reasons": metadata.quality.reasons,
@@ -331,6 +334,10 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
             "byteLen": section.byte_len,
         })).collect::<Vec<_>>(),
     });
+    // The terrain the `elevation` group was sampled from.
+    if let Some(elevation) = &metadata.elevation {
+        info["elevation"] = json!(elevation);
+    }
     // Format 3 states the package's region (a stand-alone package is a
     // bundle of one).
     if let Some(region) = package.region_info() {
@@ -389,6 +396,30 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
             );
         }
     }
+    // The cell directory, per level: how many cells and top runs, and the
+    // node counts of the cells.
+    if let Some(directory) = package.cell_directory() {
+        let levels = (0..directory.level_count())
+            .map(|level| {
+                let entries = directory.level(level);
+                let cell_nodes = (0..entries.len())
+                    .filter(|index| entries[*index].is_cell())
+                    .map(|index| {
+                        let nodes = directory.ranges(level, index).nodes;
+                        nodes.end - nodes.start
+                    })
+                    .collect::<Vec<_>>();
+                json!({
+                    "level": level,
+                    "cells": cell_nodes.len(),
+                    "topRuns": entries.len() - cell_nodes.len(),
+                    "cellNodes": cell_nodes.iter().sum::<u64>(),
+                    "largestCellNodes": cell_nodes.iter().max().copied().unwrap_or(0),
+                })
+            })
+            .collect::<Vec<_>>();
+        info["cellDirectory"] = json!({ "levels": levels });
+    }
     print_json(&info)
 }
 
@@ -400,6 +431,7 @@ pub(crate) fn verify(args: VerifyArgs) -> Result<(), Failure> {
         "datasetHash": verification.dataset_hash,
         "contentHash": verification.content_hash,
         "byteLen": verification.byte_len,
+        "trustToken": verification.trust_token,
         "sections": verification.sections.iter().map(|section| json!({
             "name": section.name,
             "id": section.id,

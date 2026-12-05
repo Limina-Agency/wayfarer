@@ -117,7 +117,9 @@ details and the migration notes).
   nodes, 60.4 M edges, a 4.3 GiB package) in 11 minutes at a 10.2 GiB peak,
   Małopolskie in about 20 s at 0.5 GiB. Search state is paged, and in 0.4
   the first route on Poland takes 6–7 s and 1.5 GiB of heap (0.2.0: 9.2 s,
-  2.3 GiB).
+  2.3 GiB). Since #130 to #132 the package stores the CCH topology and the
+  drive metric, and the first drive on Poland takes about 0.5 s and keeps
+  46 MiB of heap.
 - **Speed.** Leg building (PERF-13, #43), alternatives (PERF-14, #38: p95
   with two alternatives 96 → 41 ms), pairwise matrices (#39, #40), open to
   first route (PERF-16, #72: 0.8 s → 0.36 s on Małopolskie), and release
@@ -928,7 +930,7 @@ Format 4 freezes the layouts X14 writes.
 
 | Id | Item | Pri | Depends on |
 |---|---|---|---|
-| FEAT-W0 | One evaluation time in local time: `departure_at_ms` drives conditionals, package `timeZone` (POSIX rule) or a request offset, per-leg departure; parser fixes (`;` in parentheses, `AND`, `24:00`). Parser fixes done in 0.3 (#28); local time per D3: one time zone per package plus a request offset | P0 | — |
+| FEAT-W0 | One evaluation time in local time: `departure_at_ms` drives conditionals, package `timeZone` (POSIX rule) or a request offset, per-leg departure; parser fixes (`;` in parentheses, `AND`, `24:00`). Parser fixes done in 0.3 (#28). One time zone per package (`--time-zone`, defaulted from `--country`), `departure_at_ms` driving conditionals and no wall clock in the engine done after 0.7; a request offset for multi-zone extracts and per-leg departure remain | P0 | — |
 | FEAT-W1 | Depart-at with restrictions and overlay windows evaluated along the route | P1 | FEAT-W0, API-7a |
 | FEAT-W2 | Arrive-by | P1 | FEAT-W1 |
 | FEAT-W3 | Bulk speed layer (engine-level derived column) for traffic and historical speeds | P2 | API-6 |
@@ -940,12 +942,12 @@ Format 4 freezes the layouts X14 writes.
 |---|---|---|---|
 | FEAT-A1 | Isochrone polygons as GeoJSON (marching squares on a scalar grid); after A2 so multi-origin polygons ship once | P1 | — |
 | FEAT-A2 | Multi-origin isochrones (team coverage): core S, offsets and attribution M. Core on `main` (#85) | P1 | — |
-| FEAT-A3 | Reverse isochrones (arrive-at) | P1 | — |
+| FEAT-A3 | Reverse isochrones (arrive-at). Built on `feat/reverse-isochrones`: `direction: reverse` on isochrone requests, package and overlay searches, polygons, CLI `--reverse` | P1 | — |
 | FEAT-A4 | Nearest-k targets by travel time. **Done in 0.4** (#74); CLI command on `main` (#84) | P1 | — |
 | FEAT-A5 | Trip optimization, exact for small N (Held-Karp to 13 stops) | P1 | — |
 | FEAT-A6 | Trip optimization, heuristic for larger N | P2 | FEAT-A5, PERF-15 |
 | FEAT-A7 | Map matching attributes per sample. **Done in 0.4** (#73) | P2 | — |
-| FEAT-A8 | Polygon reachability (time to reach an area, coverage of an area) | P1 | FEAT-A2, FEAT-A4 |
+| FEAT-A8 | Polygon reachability (time to reach an area, coverage of an area). Time to reach an area built on `feat/reverse-isochrones`: `area_isochrone` (C ABI `wayfarer_area_isochrone`, CLI `--area`), forward and reverse; coverage of an area open | P1 | FEAT-A2, FEAT-A4 |
 | FEAT-A9 | Distance contours. **Done in 0.4** (#77); CLI flag on `main` (#84) | P1 | — |
 | FEAT-A10 | Fastest-time (duration-ordered) isochrones as an option. On `main` (#91) | P1 | FEAT-A2 |
 | FEAT-A11 | Overlays on matrix and isochrone requests. **Done in 0.4** (#77) | P1 | — |
@@ -979,7 +981,7 @@ Design in 6.7. Hooks before 1.0; bundles, cells and the server in 1.x.
 
 | Id | Item | Pri | Depends on |
 |---|---|---|---|
-| REG-1 | Country scale measured: Poland compiled on a cloud runner (time, peak memory, package size, open and customize time, potentials memory); was PERF-12. **Measured on 0.2.0**: 7 min, 10.8 GiB peak, 1.97 GB, 1.6 GiB potentials heap. **On 0.3.0**: about 4 min, 4.5 GiB peak; Germany 11 min, 10.2 GiB. First route on Poland in 0.4: 6–7 s, 1.5 GiB | P1 | FEAT-D1 |
+| REG-1 | Country scale measured: Poland compiled on a cloud runner (time, peak memory, package size, open and customize time, potentials memory); was PERF-12. **Measured on 0.2.0**: 7 min, 10.8 GiB peak, 1.97 GB, 1.6 GiB potentials heap. **On 0.3.0**: about 4 min, 4.5 GiB peak; Germany 11 min, 10.2 GiB. First route on Poland in 0.4: 6–7 s, 1.5 GiB. **With stored potentials (#130 to #132)**: Poland 4.6 min, 4.7 GiB peak, 2.36 GiB package, first drive 0.5 s and 46 MiB of heap; Germany 12 min, 11.7 GiB peak, 5.49 GiB package, first drive 2 s and 87 MiB | P1 | FEAT-D1 |
 | REG-2 | Compile headroom at country scale: faster node order (40 % of Poland's compile, about n^1.5), slimmer build graph and streamed shared infos. **Done in 0.3** (#45 to #67); more headroom on `main` (#81) | P1 | REG-1 |
 | REG-3 | Format 3 hooks: tagged section table (id, REQUIRED and IDENTITY flags, element size), identity hash separate from the content hash, a required `RegionInfo`, reserved ids for `PortalEdge`, `PortalRef`, `NodeOwner`, `PortalClique`, `PortalBound`, `ComponentPortal`, `CellDirectory`, `CchUp`, `CchMetric`; `CchCellTree` written; in the one format-3 bump (7.12). Designed (#69); section table behind an off-by-default switch on `main` (#82) | P0 | API-5, EXP-5b |
 | REG-4 | Region-ready references: `(region, edge)` in results, overlay sets bound per region, connectors and endpoint candidates region-qualified, a defined form for synthetic ways and repaired crossings, `region_missing` error code, C ABI 2 open taking a source | P0 | API-5, FFI-4 |
@@ -988,11 +990,11 @@ Design in 6.7. Hooks before 1.0; bundles, cells and the server in 1.x.
 | REG-6 | Rebuild one region and refresh the bundle index | P2 (1.x) | REG-5a |
 | REG-7 | Multi-level cells from a continent build, one overlay per level | P2 (1.x) | REG-5a |
 | REG-8 | `wayfarer-server`: JSON API over bundles with a cell cache, and an immutable cell endpoint | P2 (1.x) | REG-5a, EXP-4 |
-| REG-9 | Device cell cache: fetch by area or corridor, check by hash, byte budget, route over the cells held; the cells are REG-13's byte ranges as hash-named blobs | P2 (1.x) | REG-7, REG-8, REG-13 |
+| REG-9 | Device cell cache: fetch by area or corridor, check by hash, byte budget, route over the cells held; the cells are REG-13's byte ranges as hash-named blobs. Staged as presence and sparse packages with `region_missing` (PG-7, REG-9a), streamable global sections (PG-8), then area downloads (PG-9, REG-9b); corridors wait for the portal overlay (REG-5b) | P2 (1.x) | REG-7, REG-8, REG-13 |
 | REG-10 | Stored potentials: CCH topology and stored-column metrics as optional mapped sections, derived arrays built per cell (open without the 8 s preparation on Poland) | P1 (1.x) | REG-3 |
 | REG-11 | One global lattice for the DEM grid and rasters (FEAT-T4, X3a, X7 to X9). Designed (#69) | P1 | before format 3 |
 | REG-12 | Search state sized by what a search touches: paged edge labels, node bounds and potential slots; floor-scaled stored metrics instead of own metrics on the mobile profile. No format change; removes 0.9 GiB of Poland's 2.5 GiB first-route heap. **Done in 0.3** (#44) | P1 | — |
-| REG-13 | Paged package: cell-major numbering in the format-3 compiler (hook), then `CellDirectory` with per-cell hashes, lazy per-cell validation and `memoryBudgetBytes` (1.x). Target: Poland on a phone with tens of MB resident | P1 | REG-3, REG-10 |
+| REG-13 | Paged package (`docs/design/paged-package.md`): cell-major numbering in the format-3 compiler (hook, done), then `CellDirectory` with per-cell hashes (PG-1), range-local validation (PG-2), verify once at install and trusted open (PG-3), cell-local first use of derived columns and destination pockets (PG-4), `memoryBudgetBytes` (PG-5) and a paged probe with a CI gate (PG-6). Search on dissection cells, not lat/lng tiles. Target: Poland on a phone with tens of MB resident | P1 | REG-3, REG-10 |
 
 ### 7.9 Lane: Quality and safety (`QA`)
 
@@ -1112,14 +1114,14 @@ functions. One thread per lane, one PR in flight per lane.
 
 | Thread lane | Owns | First packages | Release |
 |---|---|---|---|
-| Request safety | `limits.rs`, `queries.rs`, `correlator.rs`, request validation in `trip.rs`, `matrix.rs` and `isochrone.rs` | QA-9 request limits; isochrone origin fixes; two-phase snapping | 0.3, 0.4 |
+| Request safety | `limits.rs`, `queries.rs`, `correlator.rs`, `trip/validate.rs`, request validation in `matrix.rs` and `isochrone/` | QA-9 request limits; isochrone origin fixes; two-phase snapping | 0.3, 0.4 |
 | Profiles, access, time | road-graph tags, types and restriction resolution, `wayfarer-costing`, restriction masks in the compiler and `graph_access.rs` | FEAT-P0c, then P0b and the parser fixes; P0a/P0d; W0 | 0.3, 0.4 |
-| Legs, guidance, output | `guidance.rs`, `route_leg.rs`, `navigation.rs`, result assembly in `trip.rs`, polyline code | FEAT-G3 and multi-leg maneuvers; PERF-13; FFI-6 with `include`; G0 and G4a | 0.3, 0.4 |
-| Search core and memory | `package/search.rs`, `search/patch.rs`, `package/cch.rs`, `package/mod.rs` open path, `reference.rs` | REG-12; PERF-14 to PERF-16; approach offsets; FEAT-X1 | 0.4, 0.6 |
+| Legs, guidance, output | `guidance.rs`, `route_leg.rs`, `navigation.rs`, `trip/assemble.rs`, polyline code | FEAT-G3 and multi-leg maneuvers; PERF-13; FFI-6 with `include`; G0 and G4a | 0.3, 0.4 |
+| Search core and memory | `package/search.rs`, `search/patch.rs`, `package/cch.rs`, `package/mod.rs` open path, `reference/` | REG-12; PERF-14 to PERF-16; approach offsets; FEAT-X1 | 0.4, 0.6 |
 | First route | the CCH topology build, open-time checks, warm-up, stored potentials | parallel topology (#98) and checks (#102); background warm-up; stored topology and metrics in format 3 | 0.6, 0.7 |
 | Terrain (exploration) | `exp/terrain-*` branches, sidecar terrain files, experiment notes | DEM and land-cover readers, pace calibration, cost surfaces, switching rules, the ML layer contract | until format 4 |
 | Search and rescue planning | `wayfarer-sar` | reach prediction, team plans, coverage, CLI and C entry points | 0.6 (#111) |
-| Analysis tools | `isochrone.rs`, `types/analysis.rs`, new trip and polygon modules | FEAT-A4, A9, A11, A7; A2; A10, A1, A3, A8, A5 | 0.4 – 0.8 |
+| Analysis tools | `isochrone/`, `types/analysis.rs`, new trip and polygon modules | FEAT-A4, A9, A11, A7; A2; A10, A1, A3, A8, A5 | 0.4 – 0.8 |
 | Compiler options and data | compiler way collection, `CompileRequest`, CLI compile | input fixes; `#[non_exhaustive]` and baked profiles; D2; D3 | 0.4 – 0.7 |
 | Regions and scale | new `regions` module behind `experimental-regions`, `cch_order.rs`, design docs | EXP-5b step 1; REG-2; the format-3 design; EXP-5b step 2 | 0.5 – 0.11 |
 | CI, gates, docs | workflows, gate scripts, READMEs | macOS and MSRV jobs; API diffs; nightly Małopolskie gate and scheduled fuzzing; DOC-1 | 0.3, 0.4 |

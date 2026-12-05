@@ -1,0 +1,185 @@
+name: Mobile
+
+# The release's Apple and Android packages, built and used the way an app
+# would use them, on the Monaco fixture. Called by the nightly workflow
+# (nightly.yml), and by hand (Actions > Mobile > Run workflow).
+# - apple: scripts/apple-xcframework.sh; a Monaco route from the C example
+#   in an iOS simulator, linked against the XCFramework's simulator slice;
+#   and from Swift on macOS, through a SwiftPM binary target on the zip.
+# - android: scripts/android-aar.sh; a Monaco route from the C example in an
+#   x86_64 Android emulator, against the AAR's library.
+# The packages are kept as a 14-day artifact of each run.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  WAYFARER_SKIP_NOTICES: "1"
+  # The CLI's package is the same bytes on every platform: compiled on the
+  # runner, opened on the device.
+  FROM: "43.7397 7.4275"
+  TO: "43.7290 7.4160"
+
+jobs:
+  apple:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios \
+            aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-apple
+      - name: Build the XCFramework
+        run: scripts/apple-xcframework.sh nightly "$RUNNER_TEMP/dist"
+      - name: Compile the Monaco package
+        run: |
+          cargo build --locked -p wayfarer-cli
+          target/debug/wayfarer compile fixtures/monaco.osm.pbf -o "$RUNNER_TEMP/monaco.mrt" \
+            --country MC --graph-id monaco >/dev/null
+
+      - name: Route in the iOS simulator
+        run: |
+          work="$RUNNER_TEMP/ios"
+          mkdir -p "$work"
+          ditto -x -k "$RUNNER_TEMP/dist/WayfarerFFI-nightly.xcframework.zip" "$work"
+          slice="$work/WayfarerFFI.xcframework/ios-arm64_x86_64-simulator"
+          xcrun --sdk iphonesimulator clang -target arm64-apple-ios13.0-simulator \
+            -std=c11 -Wall -Wextra -Werror wayfarer-ffi/examples/route.c \
+            -I"$slice/Headers/WayfarerFFI" "$slice/libwayfarer_ffi.a" \
+            -framework CoreFoundation -o "$work/route"
+          # The newest iPhone simulator the runner has.
+          udid="$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          runtimes = sorted((r for r in devices if ".iOS-" in r),
+                            key=lambda r: [int(p) for p in r.rsplit(".iOS-", 1)[1].split("-")])
+          print(next(d["udid"] for d in devices[runtimes[-1]] if d["name"].startswith("iPhone")))
+          ')"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid"
+          # The simulator sees the Mac's file system, so the package and the
+          # program stay where they are.
+          xcrun simctl spawn "$udid" "$work/route" "$RUNNER_TEMP/monaco.mrt" $FROM $TO >"$work/route.json"
+          xcrun simctl shutdown "$udid"
+          python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); assert r["distanceM"] > 0, r' "$work/route.json"
+          head -c 300 "$work/route.json"; echo
+
+      - name: Route from Swift through the XCFramework
+        run: |
+          work="$RUNNER_TEMP/swift"
+          mkdir -p "$work/Sources/smoke"
+          cp "$RUNNER_TEMP/dist/WayfarerFFI-nightly.xcframework.zip" "$work/WayfarerFFI.xcframework.zip"
+          cat >"$work/Package.swift" <<'EOF'
+          // swift-tools-version:5.9
+          import PackageDescription
+
+          let package = Package(
+              name: "smoke",
+              platforms: [.macOS(.v11)],
+              targets: [
+                  .binaryTarget(name: "WayfarerFFI", path: "WayfarerFFI.xcframework.zip"),
+                  .executableTarget(name: "smoke", dependencies: ["WayfarerFFI"]),
+              ]
+          )
+          EOF
+          cat >"$work/Sources/smoke/main.swift" <<'EOF'
+          import Foundation
+          import WayfarerFFI
+
+          let args = CommandLine.arguments
+          var package: OpaquePointer?
+          var text: UnsafeMutablePointer<CChar>?
+          guard wayfarer_open(args[1], nil, &package, &text) == WAYFARER_OK else {
+              fatalError("open failed: \(String(cString: text!))")
+          }
+          wayfarer_string_free(text)
+          let request = """
+              {"locations": [{"point": {"lat": \(args[2]), "lng": \(args[3])}},
+                             {"point": {"lat": \(args[4]), "lng": \(args[5])}}],
+               "profile": "wheeled"}
+              """
+          let status = wayfarer_route(package, request, &text)
+          print(String(cString: text!))
+          wayfarer_string_free(text)
+          wayfarer_close(package)
+          exit(status == WAYFARER_OK ? 0 : 1)
+          EOF
+          cd "$work"
+          swift run -c release smoke "$RUNNER_TEMP/monaco.mrt" $FROM $TO >route.json
+          python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); assert r["distanceM"] > 0, r' route.json
+          head -c 300 route.json; echo
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apple
+          path: ${{ runner.temp }}/dist
+          retention-days: 14
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-android
+      - run: cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build the AAR
+        run: scripts/android-aar.sh nightly "$RUNNER_TEMP/dist"
+      - name: Compile the Monaco package and the C example
+        run: |
+          cargo build --locked -p wayfarer-cli
+          target/debug/wayfarer compile fixtures/monaco.osm.pbf -o "$RUNNER_TEMP/device/monaco.mrt" \
+            --country MC --graph-id monaco >/dev/null
+          unzip -q "$RUNNER_TEMP/dist/wayfarer-ffi-nightly.aar" 'jni/x86_64/*' -d "$RUNNER_TEMP/aar"
+          cp "$RUNNER_TEMP/aar/jni/x86_64/libwayfarer_ffi.so" "$RUNNER_TEMP/device/"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android21-clang" \
+            -std=c11 -Wall -Wextra -Werror wayfarer-ffi/examples/route.c -Iwayfarer-ffi/include \
+            -L"$RUNNER_TEMP/device" -lwayfarer_ffi -o "$RUNNER_TEMP/device/route"
+          cat >"$RUNNER_TEMP/device/run.sh" <<EOF
+          cd /data/local/tmp/wayfarer && chmod 755 route && LD_LIBRARY_PATH=. ./route monaco.mrt $FROM $TO
+          EOF
+      # The emulator needs KVM, which the runner has but doesn't open to the
+      # runner's user.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Route in the Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swiftshader_indirect
+          script: |
+            adb push "$RUNNER_TEMP/device" /data/local/tmp/wayfarer
+            adb shell sh /data/local/tmp/wayfarer/run.sh > "$RUNNER_TEMP/route.json"
+      - name: Check the route
+        run: |
+          python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); assert r["distanceM"] > 0, r' "$RUNNER_TEMP/route.json"
+          head -c 300 "$RUNNER_TEMP/route.json"; echo
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: ${{ runner.temp }}/dist
+          retention-days: 14

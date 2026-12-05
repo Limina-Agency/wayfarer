@@ -75,6 +75,20 @@ judged: shared runners are too noisy for a threshold, so compare trends. The
 same workflow fuzzes every target (30 minutes each by default) with overflow
 checks (`scripts/fuzz-nightly.sh`) on corpora kept in the Actions cache.
 
+The memory of a cold open and of the first request is judged, since those
+counts repeat run to run. `examples/paged_probe` opens the gate's package
+with the mobile profile, after dropping its pages from the page cache and
+with readahead off. For each corpus request it reports the package file
+pages it brings in (`mincore`) and the heap it grows (`RssAnon`). The
+nightly fails when the open's file pages, the first request's file pages or
+the first request's heap pass the region's bound (set in `nightly.sh`;
+`PROBE_BOUNDS` overrides them). It runs on Linux only:
+
+```sh
+cargo run --release -p wayfarer --example paged_probe -- routing.mrt \
+  benchmarks/gates/malopolskie-corpus.json --cold --mobile
+```
+
 The Małopolskie gate stays a run on a cloud machine with the extract:
 
 ```sh

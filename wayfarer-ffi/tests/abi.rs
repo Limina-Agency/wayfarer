@@ -3,7 +3,7 @@
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use wayfarer_ffi::*;
 
 fn fixture() -> CString {
@@ -80,6 +80,17 @@ fn routes_matrices_and_isochrones_round_trip_as_json() {
         r#"{"origin": {"lat": 52.0, "lng": 21.0002}, "profile": "wheeled", "contours": [{"contour": 60.0, "metric": "time_seconds"}]}"#,
     );
     assert_eq!(status, WAYFARER_OK, "{isochrone}");
+
+    let (status, area) = call(wayfarer_area_isochrone, package, AREA_ISOCHRONE);
+    assert_eq!(status, WAYFARER_OK, "{area}");
+    assert_eq!(area["areaEdgeCount"], 2, "{area}");
+    let (status, error) = call(
+        wayfarer_area_isochrone,
+        package,
+        r#"{"area": [{"lat": 52.001, "lng": 21.0005}, {"lat": 52.001, "lng": 21.001}, {"lat": 52.0015, "lng": 21.001}], "profile": "wheeled", "contours": [{"contour": 60.0, "metric": "time_seconds"}]}"#,
+    );
+    assert_eq!(status, WAYFARER_ROUTE_ERROR, "{error}");
+    assert_eq!(error["code"], "no_candidate", "{error}");
 
     let mut out = ptr::null_mut();
     assert_eq!(unsafe { wayfarer_info(package, &mut out) }, WAYFARER_OK);
@@ -185,6 +196,41 @@ fn a_warmed_up_open_routes_as_a_plain_one() {
     unsafe { wayfarer_close(package) };
 }
 
+/// The memory budget comes from the memory profile unless the open sets
+/// it, and the info reports it with what the package holds.
+#[test]
+fn the_open_sets_the_memory_budget() {
+    let path = fixture();
+    for (options, budget) in [
+        ("{}", Value::Null),
+        (r#"{"memoryProfile": "mobile"}"#, Value::from(64u64 << 20)),
+        (
+            r#"{"memoryProfile": "mobile", "memoryBudgetBytes": 0}"#,
+            Value::from(0),
+        ),
+        (r#"{"memoryBudgetBytes": 1048576}"#, Value::from(1u64 << 20)),
+    ] {
+        let options_c = CString::new(options).unwrap();
+        let mut package = ptr::null_mut();
+        let mut out = ptr::null_mut();
+        let status =
+            unsafe { wayfarer_open(path.as_ptr(), options_c.as_ptr(), &mut package, &mut out) };
+        let info = take(out);
+        assert_eq!(status, WAYFARER_OK, "{info}");
+        assert_eq!(info["memory"]["budgetBytes"], budget, "{options}");
+        let (status, route) = call(wayfarer_route, package, ROUTE);
+        assert_eq!(status, WAYFARER_OK, "{route}");
+        let mut out = ptr::null_mut();
+        assert_eq!(unsafe { wayfarer_info(package, &mut out) }, WAYFARER_OK);
+        let info = take(out);
+        assert!(info["memory"]["totalBytes"].is_u64(), "{info}");
+        if budget == 0 {
+            assert_eq!(info["memory"]["budgetedBytes"], 0, "{info}");
+        }
+        unsafe { wayfarer_close(package) };
+    }
+}
+
 #[test]
 fn verify_hashes_every_section() {
     let path = fixture();
@@ -193,6 +239,52 @@ fn verify_hashes_every_section() {
     let verification = take(out);
     assert_eq!(status, WAYFARER_OK, "{verification}");
     assert!(verification["sections"].as_array().unwrap().len() > 50);
+}
+
+/// A verify's trust token opens the same file with a trusted open; a token
+/// that doesn't match opens with every check, and a malformed option is an
+/// invalid argument.
+#[test]
+fn a_verified_package_opens_trusted() {
+    let path = fixture();
+    let mut out = ptr::null_mut();
+    let status = unsafe { wayfarer_verify(path.as_ptr(), &mut out) };
+    let verification = take(out);
+    assert_eq!(status, WAYFARER_OK, "{verification}");
+    let token = verification["trustToken"].as_str().unwrap().to_string();
+    let open_with = |options: Value| {
+        let options = CString::new(options.to_string()).unwrap();
+        let mut package = ptr::null_mut();
+        let mut out = ptr::null_mut();
+        let status =
+            unsafe { wayfarer_open(path.as_ptr(), options.as_ptr(), &mut package, &mut out) };
+        let info = take(out);
+        if status == WAYFARER_OK {
+            unsafe { wayfarer_close(package) };
+        }
+        (status, info)
+    };
+    for (options, validation) in [
+        (json!({}), "full"),
+        (json!({"validation": "full"}), "full"),
+        (json!({"validation": {"trusted": token}}), "trusted"),
+        (
+            json!({"validation": {"trusted": format!("{token}0")}}),
+            "full",
+        ),
+    ] {
+        let (status, info) = open_with(options.clone());
+        assert_eq!(status, WAYFARER_OK, "{info}");
+        assert_eq!(info["validation"], validation, "{options}");
+    }
+    for options in [
+        json!({"validation": "trusted"}),
+        json!({"validation": {"trusted": 7}}),
+        json!({"validation": {"partial": token}}),
+    ] {
+        let (status, error) = open_with(options.clone());
+        assert_eq!(status, WAYFARER_INVALID_ARGUMENT, "{options}: {error}");
+    }
 }
 
 /// A package under a path that is not ASCII opens and verifies from its
@@ -244,6 +336,7 @@ fn packages_open_from_non_ascii_paths() {
 const ROUTE: &str = r#"{"locations": [{"point": {"lat": 52.0, "lng": 21.0002}}, {"point": {"lat": 52.0, "lng": 21.0018}}], "profile": "wheeled"}"#;
 const MATRIX: &str = r#"{"sources": [{"lat": 52.0, "lng": 21.0002}], "targets": [{"lat": 52.0, "lng": 21.0018}], "profile": "wheeled"}"#;
 const ISOCHRONE: &str = r#"{"origin": {"lat": 52.0, "lng": 21.0002}, "profile": "wheeled", "contours": [{"contour": 60.0, "metric": "time_seconds"}]}"#;
+const AREA_ISOCHRONE: &str = r#"{"area": [{"lat": 51.9995, "lng": 21.0005}, {"lat": 51.9995, "lng": 21.001}, {"lat": 52.0005, "lng": 21.001}, {"lat": 52.0005, "lng": 21.0005}], "profile": "wheeled", "direction": "reverse", "contours": [{"contour": 60.0, "metric": "time_seconds"}]}"#;
 const WORKFLOW: &str = r#"{"locations": [{"point": {"lat": 52.0, "lng": 21.0002}}, {"point": {"lat": 52.00004, "lng": 21.0006}}, {"point": {"lat": 52.0, "lng": 21.0018}}], "legs": ["routed", "routed"], "profile": "wheeled", "options": {"maxCorrelationDistanceM": 25}}"#;
 const MAP_MATCH: &str = r#"{"samples": [{"position": {"lat": 52.0, "lng": 21.0003}}, {"position": {"lat": 52.0, "lng": 21.0009}}, {"position": {"lat": 52.0, "lng": 21.0015}}], "profile": "wheeled"}"#;
 
@@ -268,13 +361,21 @@ fn call_with_cancel(
 
 const NEAREST: &str = r#"{"source": {"lat": 52.0, "lng": 21.0002}, "targets": [{"lat": 52.0, "lng": 21.0018}, {"lat": 52.0, "lng": 21.0009}], "k": 1, "profile": "wheeled"}"#;
 
-const CANCELLABLE: [(&str, CancellableCall, &str); 6] = [
+const OPTIMIZE_TRIP: &str = r#"{"stops": [{"lat": 52.0, "lng": 21.0002}, {"lat": 52.0, "lng": 21.0018}, {"lat": 52.0, "lng": 21.0009}], "profile": "wheeled", "end": "any"}"#;
+
+const CANCELLABLE: [(&str, CancellableCall, &str); 8] = [
     ("route", wayfarer_route_with_cancel, ROUTE),
     ("matrix", wayfarer_matrix_with_cancel, MATRIX),
     ("isochrone", wayfarer_isochrone_with_cancel, ISOCHRONE),
+    (
+        "area isochrone",
+        wayfarer_area_isochrone_with_cancel,
+        AREA_ISOCHRONE,
+    ),
     ("workflow", wayfarer_route_with_cancel, WORKFLOW),
     ("map match", wayfarer_map_match, MAP_MATCH),
     ("nearest", wayfarer_nearest, NEAREST),
+    ("optimize trip", wayfarer_optimize_trip, OPTIMIZE_TRIP),
 ];
 
 #[test]

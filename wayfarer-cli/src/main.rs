@@ -62,6 +62,7 @@ enum Command {
     Route(query::RouteArgs),
     Matrix(query::MatrixArgs),
     Nearest(query::NearestArgs),
+    Trip(query::TripArgs),
     Isochrone(query::IsochroneArgs),
     #[command(name = "match")]
     Match(query::MatchArgs),
@@ -115,6 +116,7 @@ fn main() {
         Command::Route(args) => query::route(args),
         Command::Matrix(args) => query::matrix(args),
         Command::Nearest(args) => query::nearest(args),
+        Command::Trip(args) => query::trip(args),
         Command::Isochrone(args) => query::isochrone(args),
         Command::Match(args) => query::map_match(args),
         Command::Snap(args) => query::snap(args),
@@ -244,6 +246,24 @@ mod tests {
             ])
             .is_err()
         );
+        assert!(
+            parse(&[
+                "trip",
+                "a.mrt",
+                "--stop",
+                "1,1",
+                "--stop",
+                "2,2",
+                "--stop",
+                "3,3",
+                "--end",
+                "return_to_start"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["trip", "a.mrt", "--request", "trip.json"]).is_ok());
+        assert!(parse(&["trip", "a.mrt"]).is_err());
+        assert!(parse(&["trip", "a.mrt", "--stop", "1,1", "--metric", "fuel"]).is_err());
         assert!(parse(&["snap", "a.mrt", "--at", "1,1"]).is_ok());
         assert!(parse(&["match", "a.mrt", "--request", "trace.json"]).is_ok());
         assert!(parse(&["match", "a.mrt"]).is_err());

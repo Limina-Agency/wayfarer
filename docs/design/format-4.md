@@ -50,19 +50,20 @@ its draft layout version and a reader refuses another.
 
 ## 2. Ids
 
-Ids 512 to 639 are for feature content, and format 3 writes none of them
-(format-3.md section 6). The terrain sections take these:
+Ids 512 to 639 are for feature content (format-3.md section 6). Format 3
+writes only 512 `SegmentElevation`, optionally (format-3.md section 6.1,
+moved there on 2026-12-03). The terrain sections take these:
 
 | Id | Section | Item | What |
 |---|---|---|---|
-| 512 | `SegmentElevation` | T1 | heights per shared info, read by `cost_inputs` |
+| 512 | `SegmentElevation` | T1 | climb, descent and grades per shared info; written by format 3 (format-3.md section 6.1) |
 | 513 | `ElevationProfile` | T1 | elevation profiles along shapes |
 | 514 | `DemGrid` | T4 | the DEM on the lattice (section 3) |
 | 515 | `BarrierLines` | X2 | linear features (section 5) |
 | 516 | `LandCover` | X3a | 4-bit land-cover classes on the lattice (section 3) |
 | 520 | `SteepnessMax` | T4 | steepest full-resolution slope per DEM post (section 4) |
 
-`SegmentElevation` and `ElevationProfile` get their layouts with T1.
+`ElevationProfile` gets its layout with T1.
 
 ## 3. Containers and grids
 
@@ -153,7 +154,7 @@ can afford. A coarse grid for access legs only (FEAT-T4 at 3″) would do with
 whole metres, but one unit at every spacing keeps one reader and one rule,
 so it stores decimetres too.
 
-`SegmentElevation` (512) uses the same unit when it gets its layout.
+`SegmentElevation` (512) uses the same unit.
 
 ### 3.2 `LandCover` and its confidence bit
 

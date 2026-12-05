@@ -48,7 +48,7 @@ cmd_build() {
     cargo build --release -p wayfarer-cli --bin wayfarer &&
     cargo build --release -p wayfarer --examples --all-features)
   cp "$CARGO_TARGET_DIR/release/wayfarer" "$bin/"
-  for example in route_response_dump analysis_parity route_parity; do
+  for example in route_response_dump analysis_parity route_parity paged_probe; do
     [[ -x "$CARGO_TARGET_DIR/release/examples/$example" ]] &&
       cp "$CARGO_TARGET_DIR/release/examples/$example" "$bin/"
   done

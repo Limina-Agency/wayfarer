@@ -519,6 +519,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn heights_reader_keeps_the_asked_blocks_and_checks_the_hash() {
+        let ids = [
+            BlockId { bi: 0, bj: 0 },
+            BlockId { bi: 0, bj: 1 },
+            BlockId { bi: 3, bj: -2 },
+        ];
+        let t = sample(&ids).with_sources("DEM: test").unwrap();
+        let file = t.write();
+        let kept = TerrainHeights::read(&file, |b| b.bj != 1).unwrap();
+        assert_eq!(kept.hash(), t.hash());
+        assert_eq!(kept.sources(), "DEM: test");
+        assert_eq!(kept.blocks(), &[ids[0], ids[2]]);
+        for &id in &ids {
+            let k = t.block_index(id).unwrap();
+            for q in [0usize, 5, 63, 64, 4095] {
+                let (i, j) = (id.i0() + (q / 64) as i64, id.j0() + (q % 64) as i64);
+                let want = t.dm(k)[q];
+                let got = kept.post(i, j);
+                if id.bj == 1 {
+                    assert_eq!(got, None);
+                } else {
+                    assert_eq!(got, (want != DEM_NONE).then_some(want), "{id:?} {q}");
+                }
+            }
+        }
+        // A changed byte in a payload breaks the hash (or the payload).
+        let mut bad = file.clone();
+        let at = bad.len() - 40;
+        bad[at] ^= 1;
+        assert!(TerrainHeights::read(&bad, |_| true).is_err());
+    }
+
+    #[test]
     fn sources_and_per_block_hash() {
         let ids = [
             BlockId { bi: 0, bj: 0 },
@@ -656,5 +689,149 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+/// The heights of a terrain file's blocks that a reader asked for, and the file's identity:
+/// what a road compile samples elevation from ([`TerrainHeights::read`]).
+#[derive(Clone, Debug)]
+pub struct TerrainHeights {
+    spacing: Spacing,
+    /// Kept blocks, in key order.
+    blocks: Vec<BlockId>,
+    /// Their height planes, block-major.
+    dm: Vec<i32>,
+    sources: String,
+    hash: [u8; 32],
+}
+
+impl TerrainHeights {
+    /// Reads a terrain file and keeps the height plane of each block `keep` accepts. Every
+    /// block is still decoded and hashed, so the terrain hash is verified as in
+    /// [`Terrain::read`]; only the kept heights stay in memory (16 KiB per block).
+    pub fn read(b: &[u8], keep: impl Fn(BlockId) -> bool + Sync) -> Result<TerrainHeights> {
+        use rayon::prelude::*;
+        let mut r = Reader::new(b, 0, "terrain file");
+        if r.take(4).map_err(|_| Error::Magic("terrain file"))? != MAGIC {
+            return Err(Error::Magic("terrain file"));
+        }
+        let major = r.u16()?;
+        if major != MAJOR {
+            return Err(Error::Version {
+                what: "terrain file",
+                found: major,
+                known: MAJOR,
+            });
+        }
+        let _minor = r.u16()?;
+        let spacing = Spacing::new(r.u32()? as i64)?;
+        let n = r.u32()? as usize;
+        let ns = r.len()?;
+        if ns > MAX_SOURCES {
+            return Err(Error::invalid(
+                "the sources text is longer than 65,535 bytes",
+            ));
+        }
+        let sources = std::str::from_utf8(r.take(ns)?)
+            .map_err(|_| Error::invalid("the sources text is not UTF-8"))?
+            .to_string();
+        if n > b.len() / 12 {
+            return Err(Error::Truncated("terrain file"));
+        }
+        let mut index = Vec::with_capacity(n);
+        for _ in 0..n {
+            index.push((BlockId::from_key(r.u64()?), r.u32()? as usize));
+        }
+        if index.windows(2).any(|w| w[0].0.key() >= w[1].0.key()) {
+            return Err(Error::invalid(
+                "terrain blocks are not sorted by key or repeat one",
+            ));
+        }
+        let mut payloads = Vec::with_capacity(n);
+        for &(id, len) in &index {
+            payloads.push((id, r.take(len)?));
+        }
+        let stored = r.h32()?;
+        r.end()?;
+        let decoded = payloads
+            .par_iter()
+            .map(|&(id, p)| -> Result<([u8; 32], Option<Vec<i32>>)> {
+                let bad = || Error::invalid(format!("bad payload in terrain block {id:?}"));
+                let mut pr = Reader::new(p, 0, "terrain block");
+                let mut plane = || -> Result<&[u8]> {
+                    let l = pr.len()?;
+                    pr.take(l)
+                };
+                let dm = dem_decode(plane()?).ok_or_else(bad)?;
+                let steep: Vec<u8> = codec::plane_decode(plane()?, false)
+                    .ok_or_else(bad)?
+                    .into_iter()
+                    .map(|x| x as u8)
+                    .collect();
+                let (mut cover, mut conf) = (Vec::new(), Vec::new());
+                for x in codec::plane_decode(plane()?, false).ok_or_else(bad)? {
+                    cover.push((x & 15) as u8);
+                    conf.push((x >> 4) as u8);
+                }
+                let lines = codec::plane_decode(plane()?, true).ok_or_else(bad)?;
+                pr.end()?;
+                if [dm.len(), steep.len(), cover.len(), lines.len()] != [BLOCK_POSTS; 4] {
+                    return Err(bad());
+                }
+                let hash = block_hash(id, &dm, &steep, &cover, &conf, &lines);
+                Ok((hash, keep(id).then_some(dm)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let hashes: Vec<[u8; 32]> = decoded.iter().map(|(h, _)| *h).collect();
+        let hash = terrain_hash(spacing, &hashes);
+        if hash != stored {
+            return Err(Error::Hash("terrain"));
+        }
+        let mut blocks = Vec::new();
+        let mut dm = Vec::new();
+        for ((id, _), (_, kept)) in index.iter().zip(decoded) {
+            if let Some(plane) = kept {
+                blocks.push(*id);
+                dm.extend(plane);
+            }
+        }
+        Ok(TerrainHeights {
+            spacing,
+            blocks,
+            dm,
+            sources,
+            hash,
+        })
+    }
+
+    pub fn spacing(&self) -> Spacing {
+        self.spacing
+    }
+
+    /// The terrain hash of the whole file (not only the kept blocks).
+    pub fn hash(&self) -> [u8; 32] {
+        self.hash
+    }
+
+    pub fn sources(&self) -> &str {
+        &self.sources
+    }
+
+    /// The kept blocks, in key order.
+    pub fn blocks(&self) -> &[BlockId] {
+        &self.blocks
+    }
+
+    /// The height of post `(i, j)` in decimetres: `None` outside the kept blocks or where
+    /// the file has no height.
+    #[inline]
+    pub fn post(&self, i: i64, j: i64) -> Option<i32> {
+        let (b, q) = BlockId::of_post(i, j);
+        let k = self
+            .blocks
+            .binary_search_by_key(&b.key(), |id| id.key())
+            .ok()?;
+        let v = self.dm[k * BLOCK_POSTS + q];
+        (v != DEM_NONE).then_some(v)
     }
 }

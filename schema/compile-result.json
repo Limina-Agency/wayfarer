@@ -56,6 +56,13 @@
     "report": {
       "description": "What the package build stored (restrictions, shapes, pieces, ...)\nand its timings.",
       "$ref": "#/$defs/PackageBuildReport"
+    },
+    "timeZone": {
+      "description": "The package's time zone, as the request or its country named it\n(`\"Europe/Warsaw\"`); `None`: UTC. See\n[`CompileRequest::time_zone`](#structfield.time_zone).",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "required": [
@@ -187,6 +194,68 @@
         "portalBoundsMs"
       ]
     },
+    "ElevationReport": {
+      "description": "What the `elevation` group stored.",
+      "type": "object",
+      "properties": {
+        "byteLen": {
+          "description": "Bytes of `Section::SegmentElevation`.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "ms": {
+          "description": "Wall time of reading the terrain and sampling, in milliseconds.",
+          "type": "integer",
+          "format": "uint128",
+          "default": 0,
+          "minimum": 0
+        },
+        "sampleCount": {
+          "description": "Height samples taken (30 m steps and shape points).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "terrainBlockCount": {
+          "description": "Terrain blocks the shapes touch (16 KiB of heights each in memory).",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "terrainHash": {
+          "description": "The terrain file's hash, in hex.",
+          "type": "string",
+          "default": ""
+        },
+        "totalClimbM": {
+          "description": "Climb summed over every shared info along its shape, in metres.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "unknownCount": {
+          "description": "Shared infos with a sample outside the terrain (no elevation stored).",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "byteLen",
+        "unknownCount",
+        "totalClimbM",
+        "sampleCount",
+        "terrainBlockCount",
+        "terrainHash",
+        "ms"
+      ]
+    },
     "MobilityProfile": {
       "oneOf": [
         {
@@ -280,6 +349,17 @@
           "format": "uint",
           "default": 0,
           "minimum": 0
+        },
+        "elevation": {
+          "description": "The `elevation` group, when it was asked for.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ElevationReport"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "heuristicCostPerM": {
           "type": "array",

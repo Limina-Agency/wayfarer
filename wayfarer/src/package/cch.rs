@@ -271,6 +271,30 @@ impl CchPotentials {
 }
 
 impl CchPotentials {
+    /// Bytes held by the own metrics kept: their costs and customized
+    /// weights.
+    pub(crate) fn own_metric_bytes(&self) -> usize {
+        self.own.lock().map_or(0, |own| {
+            own.iter()
+                .map(|(_, own)| {
+                    own.costs.len() * 4 + own.metric.up.heap_bytes() + own.metric.down.heap_bytes()
+                })
+                .sum()
+        })
+    }
+
+    /// Drops the least recently used own metric; false when none is kept.
+    /// A search still using it keeps it until it ends.
+    pub(crate) fn evict_own_metric(&self) -> bool {
+        self.own.lock().is_ok_and(|mut own| {
+            let any = !own.is_empty();
+            if any {
+                own.remove(0);
+            }
+            any
+        })
+    }
+
     /// The metric of `key`, customized from `costs()` on a miss.
     pub(crate) fn own_metric(
         &self,
@@ -326,6 +350,11 @@ impl CchCache {
             ready: OnceLock::new(),
             keep_customization,
         }
+    }
+
+    /// The potentials if they have been built (never builds them).
+    pub(crate) fn built(&self) -> Option<&Arc<CchPotentials>> {
+        self.ready.get().and_then(Option::as_ref)
     }
 
     /// Builds the topology on the first call; later calls return it. Each
@@ -1113,7 +1142,6 @@ pub(crate) struct GatedPotential<'a> {
 }
 
 impl<'a> GatedPotential<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         topology: &'a CchTopology,
         metric: &'a CchMetric,
@@ -1524,7 +1552,6 @@ pub(crate) struct ViaTrees {
 /// plateau cannot catch (both trees may leave a short branch at its ends),
 /// [`via_singles`] lists single edges from the returned trees, which are
 /// `None` when the target cannot be reached.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn via_plateaus(
     g: &Sections<'_>,
     topology: &CchTopology,
@@ -1776,7 +1803,6 @@ impl CchTopology {
 /// The plateaus of [`via_plateaus`] followed by every candidate of
 /// [`via_singles`].
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn via_candidates_reference(
     g: &Sections<'_>,
     topology: &CchTopology,

@@ -389,6 +389,7 @@
       "type": "object",
       "properties": {
         "edgeId": {
+          "description": "The edge the contour crosses: it is reached from `start` (at\n`startFraction`, where the path's value is `startMetric`) to `end`\n(at `endFraction`, where it reaches the contour, `endMetric`). In a\nreverse isochrone `endFraction` is below `startFraction`.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0

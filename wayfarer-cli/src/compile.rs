@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 use wayfarer_compiler::{
-    CancelToken, CompileError, CompileProgress, CompileRequest, CompileStage, MemoryProfile,
-    MobilityProfile, StoredPotential, StoredPotentialSet, StoredPotentials, compile,
+    AttributeGroups, CancelToken, CompileError, CompileProgress, CompileRequest, CompileStage,
+    MemoryProfile, MobilityProfile, StoredPotential, StoredPotentialSet, StoredPotentials, compile,
 };
 
 use crate::query::parse_profile;
@@ -30,7 +30,7 @@ pub(crate) const CANCELLED_STATUS: i32 = 130;
 /// status 130.
 ///
 /// Instead of paths and flags, `--request` takes the compile as JSON
-/// ({"input", "output", "scratchDir", "graphId", "country", "memory":
+/// ({"input", "output", "scratchDir", "graphId", "country", "timeZone", "memory":
 /// "standard"|"low", "threads", "profiles", "storedPotentials", "container"}), the same
 /// JSON the C ABI takes.
 /// With `--protocol` the command speaks the host protocol (version 1): JSON
@@ -57,6 +57,11 @@ pub(crate) struct CompileArgs {
     /// The ISO country code recorded in the package.
     #[arg(long, value_name = "CC", conflicts_with = "request")]
     country: Option<String>,
+    /// The package's time zone, the local time of its conditional
+    /// restrictions: an IANA zone (Europe/Warsaw) or a POSIX TZ rule
+    /// [default: the country's zone when it has one rule, else UTC].
+    #[arg(long, value_name = "ZONE", conflicts_with = "request")]
+    time_zone: Option<String>,
     /// The package's graph id [default: the input's name without .osm.pbf].
     #[arg(long, value_name = "ID", conflicts_with = "request")]
     graph_id: Option<String>,
@@ -97,6 +102,23 @@ pub(crate) struct CompileArgs {
         conflicts_with = "request"
     )]
     stored_potentials: Option<StoredPotentials>,
+    /// The optional attribute groups the package stores for future
+    /// bicycle, truck and lane-level features: all, none, or any of bicycle,
+    /// truck, road-flags and lane-connectivity, comma-separated. All four
+    /// add about 0.4 % to a package. `elevation` (not part of all) stores
+    /// climb, descent and grades per road segment from `--terrain`, about
+    /// 3.3 % [default: none].
+    #[arg(
+        long,
+        value_name = "GROUP,...",
+        value_parser = parse_attribute_groups,
+        conflicts_with = "request"
+    )]
+    attributes: Option<AttributeGroups>,
+    /// The terrain file (`wayfarer terrain compile`) the elevation group
+    /// samples heights from.
+    #[arg(long, value_name = "FILE", conflicts_with = "request")]
+    terrain: Option<PathBuf>,
     /// The package format to write: 3 (the default), or 2 for engines
     /// older than 0.6.
     #[arg(
@@ -135,6 +157,7 @@ impl CompileArgs {
         request.scratch_dir = self.scratch_dir.clone();
         request.graph_id = self.graph_id.clone();
         request.country = self.country.clone();
+        request.time_zone = self.time_zone.clone();
         request.memory = if self.low_memory {
             MemoryProfile::Low
         } else {
@@ -143,6 +166,8 @@ impl CompileArgs {
         request.threads = self.threads.map(NonZeroUsize::get);
         request.profiles = self.profiles.clone();
         request.stored_potentials = self.stored_potentials.clone();
+        request.attribute_groups = self.attributes.unwrap_or_default();
+        request.terrain = self.terrain.clone();
         request.package_format = self.package_format.unwrap_or_default();
         if let Some(path) = &self.container {
             let spec = std::fs::read_to_string(path)
@@ -158,6 +183,21 @@ impl CompileArgs {
         }
         Some(Ok(request))
     }
+}
+
+fn parse_attribute_groups(value: &str) -> Result<AttributeGroups, String> {
+    value
+        .split(',')
+        .try_fold(AttributeGroups::NONE, |groups, name| {
+            AttributeGroups::from_name(name)
+                .map(|group| groups.union(group))
+                .ok_or_else(|| {
+                    format!(
+                        "unknown attribute group `{name}` (all, none, or bicycle, truck, \
+                     road-flags, lane-connectivity and elevation, comma-separated)"
+                    )
+                })
+        })
 }
 
 fn parse_stored_potentials(value: &str) -> Result<StoredPotentials, String> {

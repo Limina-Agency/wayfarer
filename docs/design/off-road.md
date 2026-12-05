@@ -119,6 +119,35 @@ second search for connected candidates only fills the slots, with islands in
 at most half of them. There is no widening ladder: a point with nothing within
 the radius has no candidate, which is `NoCandidate` as usual.
 
+### Motorway barriers (FEAT-X2a)
+
+A stretch is a straight line, so it must not cross a road nobody may walk or
+drive across. The correlator drops a candidate whose stretch from the point
+crosses a motorway, a motorway link or a trunk road tagged `motorroad=yes` at
+ground level, and lists it among the rejected candidates as
+`access_crosses_barrier`. The barriers come from the package as it is, with no
+format change: the correlation window already lists every edge around the
+point, the inaccessible ones too, and each edge's attribute class says whether
+it is a barrier (`RequestView::is_access_barrier`: a motorway-class road whose
+`highway` starts with `motorway` or that is a motorroad, and is neither a
+bridge nor a tunnel; each class decoded once per search). The test runs on a
+plane tangent at the point, before the candidate count is cut, so the nearest
+candidates on the point's own side fill the slots.
+
+- **Its own road is no barrier.** A candidate on a motorway (a car may join
+  one) is not blocked by that road's own shape, both directions included. A
+  stretch may start or end on a barrier: a crossing within 1 m of either end
+  (`ACCESS_BARRIER_END_TOLERANCE_M`) doesn't count, for a car on the hard
+  shoulder or a candidate where a slip road meets its street.
+- **Bridges and tunnels are no barriers.** Open ground passes under the one
+  and over the other.
+- **Not with a pricer.** A pricer (portals) finds its own way to each
+  candidate, which can pass under a motorway bridge, so it gets every
+  candidate as before.
+- **Nothing falls back.** When every candidate within the radius is across a
+  barrier, the point has none, which is `NoCandidate` as for a point with
+  nothing in reach; a larger radius finds a road on its own side.
+
 ## 4. Searches
 
 The searches already did what X1 needs. Each one seeds an origin candidate at
@@ -219,7 +248,7 @@ is unchanged.
 
 ## 6. Oracle and tests
 
-`reference.rs` has the access formula written out (`access_of`), its own
+`reference/mod.rs` has the access formula written out (`access_of`), its own
 approach costs, and adds the stretch in its own path building for routes,
 matrices (`PlainPath::matrix_path`, `OverlayPath`) and isochrone seeds. It
 shares the correlator, which is acceptable because correlation is not what the
@@ -237,6 +266,7 @@ centres:
 | `access_legs_pass_through_off_network_waypoints` | a three-point trip, no waypoint gap, geometry through the waypoint |
 | `costed_sar_off_network_legs_are_in_the_totals` | X6: totals, `addedCostS`, geometry |
 | `access_leg_options_are_validated` | every bound, routes, trips, matrices, isochrones |
+| `access_legs_do_not_cross_motorways` | X2a: a motorway, motorway link or trunk motorroad blocks a stretch, a bridge, tunnel or plain trunk doesn't; engine vs oracle, route vs matrix cell; the rejected candidates |
 
 ## 7. Measurements and unchanged results
 
@@ -288,10 +318,12 @@ access fix (#97) changes the Małopolskie package a little):
 - **Host origin connectors still win.** With a host origin-endpoint connector
   the patch search drops candidate seeds (B5), so access candidates do not
   compete with it. The lane analysis proposes that both compete.
-- **No barriers.** A stretch is a straight line and crosses buildings, yards,
-  rail and water. X2-lite (motorway barriers from edges) is next, then X2 with
-  format 3 barrier sections. Until then the cost factor is what keeps walkers
-  on streets.
+- **Only motorway barriers.** A stretch doesn't cross a motorway or a trunk
+  motorroad (X2a, section 3), but still crosses buildings, yards, rail and
+  water: X2 needs barrier lines in format 4. Until then the cost factor is
+  what keeps walkers on streets.
+- **Joining a motorway.** A vehicle's stretch may still end on a motorway
+  (portals forbid that exit; X1 never did).
 - **No cap per shared info.** The analysis suggests at most 2 directed
   candidates per shared info. Today the k nearest directed edges are kept,
   which in a city is about k/2 roads anyway.
@@ -303,7 +335,7 @@ access fix (#97) changes the Małopolskie package a little):
 - **No matrix cell access fields.** `sourceAccessM` and `targetAccessM` were
   optional in the analysis and are left out.
 - **Not on by default.** Open question 11 (walkers on by default with a small
-  radius) waits for X2-lite.
+  radius) was waiting for X2-lite, which is in.
 - **Follow-ups:** X1b (automatic leg mode: a direct leg when it is faster than
   the routed leg with its stretches), the X6 default flip in the API window,
   and terrain-aware pace (X3) on format 4.

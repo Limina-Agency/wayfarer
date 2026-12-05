@@ -559,3 +559,81 @@ fn the_profiles_option_is_camel_case_json_and_never_empty() {
     );
     assert_eq!(tree(dir.path()), ["fixture.osm.pbf"]);
 }
+
+#[test]
+fn every_tzdata_zone_has_a_rule_the_engine_reads() {
+    let mut count = 0;
+    for (zone, rule) in crate::time_zones::zones() {
+        assert!(
+            wayfarer_package::time_zone::PosixTimeZone::parse(rule).is_some(),
+            "{zone}: {rule}"
+        );
+        count += 1;
+    }
+    assert!(count > 500, "{count} zones");
+    assert_eq!(
+        crate::time_zones::zone_rule("Europe/Warsaw"),
+        Some("CET-1CEST,M3.5.0,M10.5.0/3")
+    );
+    assert_eq!(crate::time_zones::country_zone("PL"), Some("Europe/Warsaw"));
+    // Several rules (mainland and the Canaries; four mainland zones): no
+    // default.
+    assert_eq!(crate::time_zones::country_zone("ES"), None);
+    assert_eq!(crate::time_zones::country_zone("US"), None);
+}
+
+#[test]
+fn the_time_zone_comes_from_the_request_or_its_country() {
+    let request = CompileRequest::new("in.osm.pbf", "out.mrt");
+    let resolved = |request: &CompileRequest| request.resolved_time_zone().unwrap();
+    assert_eq!(resolved(&request), None);
+    assert_eq!(
+        resolved(&request.clone().country("pl")),
+        Some((
+            "Europe/Warsaw".to_string(),
+            "CET-1CEST,M3.5.0,M10.5.0/3".to_string()
+        ))
+    );
+    assert_eq!(resolved(&request.clone().country("US")), None);
+    assert_eq!(
+        resolved(&request.clone().country("US").time_zone("America/Denver")),
+        Some((
+            "America/Denver".to_string(),
+            "MST7MDT,M3.2.0,M11.1.0".to_string()
+        ))
+    );
+    assert_eq!(
+        resolved(&request.clone().time_zone("<+03>-3")),
+        Some(("<+03>-3".to_string(), "<+03>-3".to_string()))
+    );
+    for unknown in ["Europe/Atlantis", "europe/warsaw", ""] {
+        assert!(matches!(
+            request.clone().time_zone(unknown).resolved_time_zone(),
+            Err(CompileError::InvalidRequest(_))
+        ));
+    }
+}
+
+#[test]
+fn the_package_stores_its_time_zone() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = fixture(dir.path(), Some(2)).country("PL");
+    let result = compile(&request, &CancelToken::new(), |_| {}).unwrap();
+    assert_eq!(result.time_zone.as_deref(), Some("Europe/Warsaw"));
+    let json = serde_json::to_value(&result).unwrap();
+    assert_eq!(json["timeZone"], "Europe/Warsaw");
+    let package = wayfarer_package::format::PackageFile::open(&request.output).unwrap();
+    assert_eq!(package.time_zone_rule(), Some("CET-1CEST,M3.5.0,M10.5.0/3"));
+
+    let utc = fixture(dir.path(), Some(2));
+    let result = compile(&utc, &CancelToken::new(), |_| {}).unwrap();
+    assert_eq!(result.time_zone, None);
+    let package = wayfarer_package::format::PackageFile::open(&utc.output).unwrap();
+    assert_eq!(package.time_zone_rule(), None);
+
+    let unknown = fixture(dir.path(), Some(2)).time_zone("Mars/Olympus");
+    assert!(matches!(
+        compile(&unknown, &CancelToken::new(), |_| {}),
+        Err(CompileError::InvalidRequest(_))
+    ));
+}

@@ -359,6 +359,50 @@ pub struct RoadWayFacts {
     pub has_gate: bool,
     #[serde(default)]
     pub is_access_restricted: bool,
+    /// Raw `cycleway`, `cycleway:both`, `cycleway:left`, `cycleway:right`,
+    /// `cycleway:left:oneway` and `cycleway:right:oneway`.
+    #[serde(default)]
+    pub cycleway: Option<String>,
+    #[serde(default)]
+    pub cycleway_both: Option<String>,
+    #[serde(default)]
+    pub cycleway_left: Option<String>,
+    #[serde(default)]
+    pub cycleway_right: Option<String>,
+    #[serde(default)]
+    pub cycleway_left_oneway: Option<String>,
+    #[serde(default)]
+    pub cycleway_right_oneway: Option<String>,
+    #[serde(default)]
+    pub shoulder: Option<String>,
+    #[serde(default)]
+    pub maxlength: Option<String>,
+    #[serde(default)]
+    pub hgv: Option<String>,
+    #[serde(default)]
+    pub hov: Option<String>,
+    #[serde(default)]
+    pub indoor: Option<String>,
+    /// [`wayfarer_package::Hazmat`] bits, from the way's `hazmat*` tags.
+    #[serde(default)]
+    pub hazmat_denied: u16,
+    #[serde(default)]
+    pub is_toll_cash_only: bool,
+}
+
+/// A `type=connectivity` relation: which lanes of `from_way_id` lead to
+/// which lanes of `to_way_id`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoadLaneConnectivity {
+    pub relation_id: i64,
+    pub from_way_id: i64,
+    pub to_way_id: i64,
+    #[serde(default)]
+    pub via_node_id: Option<i64>,
+    #[serde(default)]
+    pub via_way_ids: Vec<i64>,
+    pub connectivity: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

@@ -36,7 +36,6 @@ pub(crate) mod cch;
 pub(crate) mod columns;
 pub(crate) mod destination;
 pub(crate) mod paged;
-pub(crate) mod request;
 pub(crate) mod restrictions;
 pub(crate) mod search;
 #[cfg(test)]
@@ -44,6 +43,7 @@ mod tests;
 
 use std::ops::Deref;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -57,13 +57,15 @@ pub(crate) use wayfarer_package::format::*;
 /// u16 mask.
 const AUTOMATA_SLOTS: usize = 16;
 pub use wayfarer_package::format::{
-    PackageCounts, PackageQuality, PackageQualityStatus, ROUTING_PACKAGE_FORMAT_VERSION,
-    RoutingPackageError, RoutingPackageMetadata, RoutingPackageSection, RoutingPackageVerification,
+    PackageCounts, PackageQuality, PackageQualityStatus, PackageValidation,
+    ROUTING_PACKAGE_FORMAT_VERSION, RoutingPackageError, RoutingPackageMetadata,
+    RoutingPackageSection, RoutingPackageVerification, ValidationMode,
 };
 
 /// How much memory a package keeps for queries. Desktop keeps a search state
-/// per core (at least four), six derived cost columns and runs matrix cells
-/// on every core; mobile bounds each to the minimum a request needs.
+/// per core (at least four) and runs matrix cells on every core; mobile
+/// keeps what a request needs and bounds what it keeps between requests by
+/// a memory budget (64 MiB, see [`RoutingPackage::set_memory_budget`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -107,12 +109,11 @@ impl RoutePackageMemoryProfile {
         self == Self::Mobile || node_count > DENSE_MAX_NODES
     }
 
-    /// Derived cost columns kept in the LRU (8 bytes per edge each).
+    /// Derived cost columns kept in the LRU (up to 8 bytes per edge each:
+    /// a paged column holds only the pages read). Mobile bounds them by its
+    /// memory budget ([`Self::default_memory_budget`]) rather than by count.
     pub fn derived_column_capacity(self) -> usize {
-        match self {
-            Self::Desktop => 6,
-            Self::Mobile => 1,
-        }
+        6
     }
 
     /// Whether the CCH potentials keep the arrays only customization reads
@@ -125,6 +126,16 @@ impl RoutePackageMemoryProfile {
         self == Self::Desktop
     }
 
+    /// The dirty memory a package keeps between requests by default (see
+    /// [`RoutingPackage::set_memory_budget`]): unbounded on desktop, 64 MiB
+    /// on mobile.
+    pub fn default_memory_budget(self) -> Option<usize> {
+        match self {
+            Self::Desktop => None,
+            Self::Mobile => Some(64 << 20),
+        }
+    }
+
     /// Threads a matrix searches its cells on; `None` uses the global pool.
     pub fn matrix_threads(self) -> Option<usize> {
         match self {
@@ -132,6 +143,36 @@ impl RoutePackageMemoryProfile {
             Self::Mobile => Some(2),
         }
     }
+}
+
+/// The memory a package holds for queries beside its mapped file, which
+/// the system reclaims on its own (clean pages). These are dirty: an app is
+/// charged for them until the package drops them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutePackageMemoryStats {
+    /// What is kept between requests at most (`None`: unbounded); see
+    /// [`RoutingPackage::set_memory_budget`].
+    pub budget_bytes: Option<usize>,
+    /// The sum of the parts below.
+    pub total_bytes: usize,
+    /// What the budget bounds: the total less `potential_bytes`.
+    pub budgeted_bytes: usize,
+    /// Per-edge, per-node and per-rank slot pages of the pooled search
+    /// states.
+    pub search_state_bytes: usize,
+    /// Derived cost columns kept: every edge's costs for a column costed up
+    /// front, the pages read so far for a paged one.
+    pub derived_column_bytes: usize,
+    /// Profiles' own metrics kept for CCH potentials: their costs and
+    /// customized weights.
+    pub own_metric_bytes: usize,
+    /// The CCH topology and the stored columns' metrics held in memory (not
+    /// mapped from the package): every search needs them, so they are
+    /// never dropped and the budget doesn't count them.
+    pub potential_bytes: usize,
+    /// Destination-only pockets walked so far.
+    pub pocket_bytes: usize,
 }
 
 /// A warm-up started by [`RoutingPackage::warm_up_in_background`]. Dropping
@@ -176,6 +217,8 @@ pub struct RoutingPackage {
     /// CCH lower-bound potentials, built on first use (or by
     /// [`RoutingPackage::prepare_potentials`]).
     cch: cch::CchCache,
+    /// See [`RoutingPackage::set_memory_budget`]; `usize::MAX`: unbounded.
+    memory_budget: AtomicUsize,
 }
 
 impl std::fmt::Debug for RoutingPackage {
@@ -273,6 +316,23 @@ impl RoutingPackage {
         Self::with_runtime(PackageFile::open(path)?, memory)
     }
 
+    /// Opens a package with the checks `validation` names: a trust token
+    /// from [`Self::verify`] of the same file skips the checks the verify
+    /// ran (see [`PackageFile::open_with`]); [`Self::validation`] says
+    /// which checks ran.
+    pub fn open_with(
+        path: &Path,
+        memory: RoutePackageMemoryProfile,
+        validation: &PackageValidation,
+    ) -> Result<Self, RoutingPackageError> {
+        Self::with_runtime(PackageFile::open_with(path, validation)?, memory)
+    }
+
+    /// The checks the open ran: every check, or a trusted open's.
+    pub fn validation(&self) -> ValidationMode {
+        self.file.validation()
+    }
+
     /// Opens a package held in memory (desktop memory profile).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, RoutingPackageError> {
         Self::with_runtime(
@@ -314,6 +374,7 @@ impl RoutingPackage {
             recost: model < wayfarer_costing::COSTING_MODEL_VERSION,
             destination_pockets: Default::default(),
             cch: cch::CchCache::new(memory.keeps_customization_arrays()),
+            memory_budget: AtomicUsize::new(memory.default_memory_budget().unwrap_or(usize::MAX)),
         })
     }
 
@@ -325,6 +386,90 @@ impl RoutingPackage {
 
     pub fn memory_profile(&self) -> RoutePackageMemoryProfile {
         self.memory
+    }
+
+    /// The dirty memory the package keeps between requests at most
+    /// (`None`: unbounded). See [`Self::set_memory_budget`].
+    pub fn memory_budget(&self) -> Option<usize> {
+        match self.memory_budget.load(Ordering::Relaxed) {
+            usize::MAX => None,
+            budget => Some(budget),
+        }
+    }
+
+    /// Bounds the dirty memory the package keeps between requests
+    /// ([`Self::memory_stats`]); `None` lifts the bound. The memory
+    /// profile sets the default ([`RoutePackageMemoryProfile::
+    /// default_memory_budget`]).
+    ///
+    /// When a search ends over the budget, the package drops, until it is
+    /// under or nothing is left to drop: the pooled search states' slot
+    /// pages, then derived columns and then profiles' own metrics, least
+    /// recently used first, then the walked destination-only pockets.
+    /// Requests that need them again build them again. A request that
+    /// needs more than the budget still runs (the budget bounds what is
+    /// kept, not what a request may use), and a search still using what is
+    /// dropped keeps it until it ends. The CCH topology and stored metrics
+    /// are neither counted nor dropped.
+    pub fn set_memory_budget(&self, budget: Option<usize>) {
+        self.memory_budget
+            .store(budget.unwrap_or(usize::MAX), Ordering::Relaxed);
+        self.enforce_memory_budget();
+    }
+
+    /// The dirty memory the package holds for queries now, by part.
+    pub fn memory_stats(&self) -> RoutePackageMemoryStats {
+        let search_state_bytes = self.state_pool.lock().map_or(0, |pool| {
+            pool.iter().map(SearchState::page_bytes).sum::<usize>()
+        });
+        let derived_column_bytes = self.derived_columns.value_bytes();
+        let potentials = self.cch.built();
+        let own_metric_bytes = potentials.map_or(0, |potentials| potentials.own_metric_bytes());
+        let potential_bytes = potentials.map_or(0, |potentials| potentials.stats().heap_bytes);
+        let pocket_bytes = self
+            .destination_pockets
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(destination::DestinationPockets::heap_bytes)
+            .sum::<usize>();
+        let budgeted_bytes =
+            search_state_bytes + derived_column_bytes + own_metric_bytes + pocket_bytes;
+        RoutePackageMemoryStats {
+            budget_bytes: self.memory_budget(),
+            total_bytes: budgeted_bytes + potential_bytes,
+            budgeted_bytes,
+            search_state_bytes,
+            derived_column_bytes,
+            own_metric_bytes,
+            potential_bytes,
+            pocket_bytes,
+        }
+    }
+
+    /// Drops what the package keeps until it is within its memory budget
+    /// (see [`Self::set_memory_budget`]).
+    fn enforce_memory_budget(&self) {
+        let Some(budget) = self.memory_budget() else {
+            return;
+        };
+        let over = || self.memory_stats().budgeted_bytes > budget;
+        if !over() {
+            return;
+        }
+        if let Ok(mut pool) = self.state_pool.lock() {
+            pool.iter_mut()
+                .for_each(|state| state.release_pages_over(0));
+        }
+        while over() && self.derived_columns.evict_oldest() {}
+        if let Some(potentials) = self.cch.built() {
+            while over() && potentials.evict_own_metric() {}
+        }
+        if over() {
+            self.destination_pockets
+                .iter()
+                .filter_map(OnceLock::get)
+                .for_each(destination::DestinationPockets::forget);
+        }
     }
 
     /// Does the work a default drive's first request would otherwise do,
@@ -437,6 +582,7 @@ impl RoutingPackage {
         {
             pool.push(state);
         }
+        self.enforce_memory_budget();
     }
 
     /// Runs `work` on the matrix thread pool of the memory profile (the

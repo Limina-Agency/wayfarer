@@ -805,6 +805,20 @@ fn class_hash(info: &SharedEdgeInfo) -> u64 {
         has_gate,
         is_access_restricted,
         legal_reason,
+        bicycle_network,
+        cycle_lane_forward,
+        cycle_lane_backward,
+        has_shoulder_forward,
+        has_shoulder_backward,
+        bicycle_use_sidepath,
+        bicycle_dismount,
+        max_length_cm,
+        hgv,
+        hazmat_denied,
+        hov,
+        is_indoor,
+        is_toll_cash_only,
+        lane_connectivity,
     } = info;
     let mut hasher = FxHasher::default();
     let h = &mut hasher;
@@ -878,8 +892,24 @@ fn class_hash(info: &SharedEdgeInfo) -> u64 {
         is_ferry,
         has_gate,
         is_access_restricted,
+        has_shoulder_forward,
+        has_shoulder_backward,
+        bicycle_use_sidepath,
+        bicycle_dismount,
+        is_indoor,
+        is_toll_cash_only,
     ]
     .hash(h);
+    (
+        bicycle_network,
+        cycle_lane_forward,
+        cycle_lane_backward,
+        max_length_cm,
+        hazmat_denied,
+    )
+        .hash(h);
+    (hgv.as_deref(), hov.as_deref()).hash(h);
+    lane_connectivity.hash(h);
     hasher.finish()
 }
 
@@ -954,6 +984,20 @@ fn class_eq(left: &SharedEdgeInfo, right: &SharedEdgeInfo) -> bool {
         has_gate,
         is_access_restricted,
         legal_reason,
+        bicycle_network,
+        cycle_lane_forward,
+        cycle_lane_backward,
+        has_shoulder_forward,
+        has_shoulder_backward,
+        bicycle_use_sidepath,
+        bicycle_dismount,
+        max_length_cm,
+        hgv,
+        hazmat_denied,
+        hov,
+        is_indoor,
+        is_toll_cash_only,
+        lane_connectivity,
     } = left;
     let r = right;
     *road_type == r.road_type
@@ -1019,6 +1063,20 @@ fn class_eq(left: &SharedEdgeInfo, right: &SharedEdgeInfo) -> bool {
         && *is_ferry == r.is_ferry
         && *has_gate == r.has_gate
         && *is_access_restricted == r.is_access_restricted
+        && *bicycle_network == r.bicycle_network
+        && *cycle_lane_forward == r.cycle_lane_forward
+        && *cycle_lane_backward == r.cycle_lane_backward
+        && *has_shoulder_forward == r.has_shoulder_forward
+        && *has_shoulder_backward == r.has_shoulder_backward
+        && *bicycle_use_sidepath == r.bicycle_use_sidepath
+        && *bicycle_dismount == r.bicycle_dismount
+        && *max_length_cm == r.max_length_cm
+        && hgv == &r.hgv
+        && *hazmat_denied == r.hazmat_denied
+        && hov == &r.hov
+        && *is_indoor == r.is_indoor
+        && *is_toll_cash_only == r.is_toll_cash_only
+        && lane_connectivity == &r.lane_connectivity
 }
 
 /// A pool position as stored; a pool holds fewer than 2^32 points.

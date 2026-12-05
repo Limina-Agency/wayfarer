@@ -15,9 +15,11 @@ pub struct RouteMatrixRequest {
     /// a route applies them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<crate::RouteOverlay>,
-    /// The time overlay windows are evaluated at (UTC ms), unless the
-    /// costing options set `conditional_restriction_eval_at_ms`; absent
-    /// both, the time of the request.
+    /// The time overlay windows and conditional restrictions (read in the
+    /// package's local time) are evaluated at (UTC ms), unless the costing
+    /// options set `conditional_restriction_eval_at_ms`. Absent both, no
+    /// conditional restriction applies and an overlay with a time window is
+    /// refused: the engine doesn't read the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
     /// `false` leaves out the cells' `edge_ids` (the search is the same; the
@@ -141,6 +143,30 @@ impl RouteIsochroneOrder {
     }
 }
 
+/// Which way an isochrone measures travel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RouteIsochroneDirection {
+    /// From the origins: each edge at the cost, time or distance of getting
+    /// there from the nearest origin.
+    #[default]
+    Forward,
+    /// To the origins (arrive-at, "where could they have come from"): each
+    /// edge at the cost, time or distance of getting from it to the nearest
+    /// origin, along one-way streets and turn restrictions as a route there
+    /// would go. Each origin snaps as a route destination does, its costed
+    /// access stretch is the last of the trip, and a `startOffsetS` is added
+    /// to that origin's values as time still to come after arriving.
+    Reverse,
+}
+
+impl RouteIsochroneDirection {
+    fn is_forward(&self) -> bool {
+        *self == Self::Forward
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -178,9 +204,11 @@ pub struct RouteIsochroneRequest {
     /// a route applies them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<crate::RouteOverlay>,
-    /// The time overlay windows are evaluated at (UTC ms), unless the
-    /// costing options set `conditional_restriction_eval_at_ms`; absent
-    /// both, the time of the request.
+    /// The time overlay windows and conditional restrictions (read in the
+    /// package's local time) are evaluated at (UTC ms), unless the costing
+    /// options set `conditional_restriction_eval_at_ms`. Absent both, no
+    /// conditional restriction applies and an overlay with a time window is
+    /// refused: the engine doesn't read the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
     /// `false` leaves out the buckets' `edge_ids`; boundary fragments keep
@@ -202,6 +230,14 @@ pub struct RouteIsochroneRequest {
     /// (the default), buckets carry no polygon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polygons: Option<RouteIsochronePolygonOptions>,
+    /// `reverse` measures travel to the origins instead of from them (see
+    /// [`RouteIsochroneDirection`]); every other field keeps its meaning,
+    /// with an edge's value taken at its start (the whole edge is still to
+    /// travel). A boundary fragment then runs against the edge's direction:
+    /// from `startFraction` (at `startMetric`, nearer the origin) back to
+    /// the lower `endFraction`, where the contour is reached.
+    #[serde(default, skip_serializing_if = "RouteIsochroneDirection::is_forward")]
+    pub direction: RouteIsochroneDirection,
 }
 
 /// How an isochrone draws its buckets as polygons (see
@@ -280,6 +316,7 @@ impl RouteIsochroneRequest {
             order: RouteIsochroneOrder::Cost,
             include_origins: false,
             polygons: None,
+            direction: RouteIsochroneDirection::Forward,
         }
     }
 }
@@ -308,6 +345,10 @@ pub struct RouteIsochroneBucket {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RouteIsochroneBoundaryFragment {
+    /// The edge the contour crosses: it is reached from `start` (at
+    /// `startFraction`, where the path's value is `startMetric`) to `end`
+    /// (at `endFraction`, where it reaches the contour, `endMetric`). In a
+    /// reverse isochrone `endFraction` is below `startFraction`.
     pub edge_id: u64,
     pub start: GeoPoint,
     pub end: GeoPoint,
@@ -343,6 +384,87 @@ pub struct RouteIsochroneResult {
     pub polygons: Option<RouteIsochronePolygonOptions>,
 }
 
+/// An isochrone whose origin is an area (polygon reachability): every road
+/// with a stretch inside the polygon starts at zero, so the buckets say how
+/// far one gets from anywhere in the area (`forward`) or, with `reverse`,
+/// how soon one reaches the area from anywhere (how fast any team can reach
+/// a search area). A road is covered at no cost over its stretch inside;
+/// forward, it is left from where its last stretch inside ends, and in
+/// reverse it is arrived at up to where its first stretch inside starts.
+/// Every other field means what it does on [`RouteIsochroneRequest`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RouteAreaIsochroneRequest {
+    /// The area: a ring of 3 to 4096 points
+    /// (`limits::MAX_REQUEST_DYNAMIC_GEOMETRY_POINTS`), closed or not, that
+    /// spans some area. A ring that crosses itself counts by the even-odd
+    /// rule. A request whose area no road of the profile enters fails with
+    /// `no_candidate` for endpoint `area`.
+    pub area: Vec<GeoPoint>,
+    pub profile: MobilityProfile,
+    pub contours: Vec<RouteIsochroneContour>,
+    /// `reverse` measures travel to the area instead of from it.
+    #[serde(default, skip_serializing_if = "RouteIsochroneDirection::is_forward")]
+    pub direction: RouteIsochroneDirection,
+    #[serde(default)]
+    pub options: RouteOptions,
+    #[serde(default)]
+    pub max_expansion_edge_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<crate::RouteOverlay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub departure_at_ms: Option<i64>,
+    #[serde(default = "include_edge_ids", skip_serializing_if = "is_true")]
+    pub include_edge_ids: bool,
+    #[serde(default, skip_serializing_if = "RouteIsochroneOrder::is_cost")]
+    pub order: RouteIsochroneOrder,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polygons: Option<RouteIsochronePolygonOptions>,
+}
+
+impl RouteAreaIsochroneRequest {
+    /// A forward request with default options.
+    pub fn new(
+        area: Vec<GeoPoint>,
+        profile: MobilityProfile,
+        contours: Vec<RouteIsochroneContour>,
+    ) -> Self {
+        Self {
+            area,
+            profile,
+            contours,
+            direction: RouteIsochroneDirection::Forward,
+            options: RouteOptions::default(),
+            max_expansion_edge_count: None,
+            overlays: Vec::new(),
+            departure_at_ms: None,
+            include_edge_ids: true,
+            order: RouteIsochroneOrder::Cost,
+            polygons: None,
+        }
+    }
+}
+
+/// An area isochrone's buckets (see [`RouteAreaIsochroneRequest`]). A road
+/// wholly inside the area is in every bucket, at zero, and carries no
+/// boundary fragment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RouteAreaIsochroneResult {
+    /// How many directed edges the profile may use have a stretch inside the
+    /// area (the expansion's seeds).
+    pub area_edge_count: usize,
+    pub buckets: Vec<RouteIsochroneBucket>,
+    pub visited_edge_count: usize,
+    pub settled_node_count: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polygons: Option<RouteIsochronePolygonOptions>,
+}
+
 /// Which way a nearest-targets request measures travel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -374,9 +496,11 @@ pub struct NearestRequest {
     /// a route applies them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<crate::RouteOverlay>,
-    /// The time overlay windows are evaluated at (UTC ms), unless the
-    /// costing options set `conditional_restriction_eval_at_ms`; absent
-    /// both, the time of the request.
+    /// The time overlay windows and conditional restrictions (read in the
+    /// package's local time) are evaluated at (UTC ms), unless the costing
+    /// options set `conditional_restriction_eval_at_ms`. Absent both, no
+    /// conditional restriction applies and an overlay with a time window is
+    /// refused: the engine doesn't read the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
     /// `false` leaves out the hits' `edge_ids` (the search is the same; the

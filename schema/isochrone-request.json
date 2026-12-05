@@ -10,12 +10,16 @@
       }
     },
     "departureAtMs": {
-      "description": "The time overlay windows are evaluated at (UTC ms), unless the\ncosting options set `conditional_restriction_eval_at_ms`; absent\nboth, the time of the request.",
+      "description": "The time overlay windows and conditional restrictions (read in the\npackage's local time) are evaluated at (UTC ms), unless the costing\noptions set `conditional_restriction_eval_at_ms`. Absent both, no\nconditional restriction applies and an overlay with a time window is\nrefused: the engine doesn't read the clock.",
       "type": [
         "integer",
         "null"
       ],
       "format": "int64"
+    },
+    "direction": {
+      "description": "`reverse` measures travel to the origins instead of from them (see\n[`RouteIsochroneDirection`]); every other field keeps its meaning,\nwith an edge's value taken at its start (the whole edge is still to\ntravel). A boundary fragment then runs against the edge's direction:\nfrom `startFraction` (at `startMetric`, nearer the origin) back to\nthe lower `endFraction`, where the contour is reached.",
+      "$ref": "#/$defs/RouteIsochroneDirection"
     },
     "includeEdgeIds": {
       "description": "`false` leaves out the buckets' `edge_ids`; boundary fragments keep\ntheirs (the search is the same; the output is smaller).",
@@ -244,6 +248,7 @@
           "default": 0.0
         },
         "conditionalRestrictionEvalAtMs": {
+          "description": "When `*:conditional` tags are evaluated (UTC ms); `None`: never, so\nnone applies. The engine sets it from the request's\n`departure_at_ms` when it is absent.",
           "type": [
             "integer",
             "null"
@@ -654,6 +659,21 @@
       "required": [
         "contour",
         "metric"
+      ]
+    },
+    "RouteIsochroneDirection": {
+      "description": "Which way an isochrone measures travel.",
+      "oneOf": [
+        {
+          "description": "From the origins: each edge at the cost, time or distance of getting\nthere from the nearest origin.",
+          "type": "string",
+          "const": "forward"
+        },
+        {
+          "description": "To the origins (arrive-at, \"where could they have come from\"): each\nedge at the cost, time or distance of getting from it to the nearest\norigin, along one-way streets and turn restrictions as a route there\nwould go. Each origin snaps as a route destination does, its costed\naccess stretch is the last of the trip, and a `startOffsetS` is added\nto that origin's values as time still to come after arriving.",
+          "type": "string",
+          "const": "reverse"
+        }
       ]
     },
     "RouteIsochroneMetric": {

@@ -1136,6 +1136,7 @@ version = "0.7.0"
 dependencies = [
  "blake3",
  "chrono",
+ "libc",
  "petgraph",
  "rayon",
  "rstar 0.13.0",
@@ -1178,9 +1179,9 @@ version = "0.7.0"
 dependencies = [
  "blake3",
  "flate2",
+ "libm",
  "memmap2",
  "osm-pbf-ingest",
- "petgraph",
  "rayon",
  "rustc-hash",
  "schemars",
@@ -1193,6 +1194,7 @@ dependencies = [
  "wayfarer-line-network",
  "wayfarer-package",
  "wayfarer-road-graph",
+ "wayfarer-terrain",
 ]
 
 [[package]]
@@ -1316,10 +1318,8 @@ name = "wayfarer-terrain"
 version = "0.7.0"
 dependencies = [
  "blake3",
- "flate2",
  "libm",
  "rayon",
- "thiserror",
  "wayfarer-costing",
  "wayfarer-layer",
 ]
@@ -1328,7 +1328,6 @@ dependencies = [
 name = "wayfarer-terrain-compiler"
 version = "0.7.0"
 dependencies = [
- "blake3",
  "flate2",
  "libm",
  "osm-pbf-ingest",

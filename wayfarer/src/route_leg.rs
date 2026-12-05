@@ -168,7 +168,7 @@ pub(crate) fn build_route_result(
 
 /// The package views leg building reads per edge, built once per leg.
 struct LegViews<'a> {
-    request: crate::package::request::RequestView<'a>,
+    request: wayfarer_package::request::RequestView<'a>,
     sections: wayfarer_package::format::Sections<'a>,
 }
 
@@ -435,7 +435,6 @@ fn build_route_result_from_steps(
 /// a graph edge. `previous` is the graph edge the route arrived on, when it
 /// came through a junction (not across an overlay connector): it sets the
 /// turn penalty and the junction counts.
-#[allow(clippy::too_many_arguments)]
 fn edge_attribution(
     access: &PackageGraphView,
     ctx: &LegViews<'_>,
@@ -1356,7 +1355,7 @@ fn clipped_directed_geometry(
     end_fraction: f64,
 ) -> ClippedGeometry {
     let directed =
-        crate::spatial::directed_geometry(&record.shared_info, record.edge.traversal_direction);
+        wayfarer_package::directed_geometry(&record.shared_info, record.edge.traversal_direction);
     if directed.len() < 2 {
         return ClippedGeometry {
             points: directed,

@@ -28,6 +28,10 @@
 //! - isochrones: reach starts at each candidate's access cost, time and
 //!   distance.
 //!
+//! A straight stretch doesn't cross a motorway or a trunk motorroad at ground
+//! level (FEAT-X2a, `AccessBarriers`): the correlator rejects such a
+//! candidate, unless a pricer finds its own way.
+//!
 //! Everything is query time: no package and no costing-model version
 //! changes. The default pricing is [`wayfarer_costing::profile_access`]
 //! (decision D4: the profile's off-road pace, a cost factor of 2 for walkers
@@ -761,6 +765,125 @@ pub(crate) fn is_off_graph_segment(segment: &RouteShapeSegment) -> bool {
 /// the duration the totals add.
 pub const SAR_OFF_NETWORK_COST_FACTOR: f64 = 1.0;
 
+/// How close to either end of an access stretch a barrier may touch it
+/// without counting as crossed, metres. A stretch can start on a motorway (a
+/// car on its hard shoulder) and end where a barrier meets the candidate's
+/// road (a slip road at a junction).
+pub const ACCESS_BARRIER_END_TOLERANCE_M: f64 = 1.0;
+
+/// The access barriers around a requested point (FEAT-X2a): the motorways
+/// and trunk motorroads at ground level in its correlation window
+/// (`RequestView::is_access_barrier`), each shape once, in metres on a plane
+/// tangent at the point. Within the 10 km radius cap the plane's distortion
+/// is far below the end tolerance.
+#[derive(Default)]
+pub(crate) struct AccessBarriers {
+    origin: Option<GeoPoint>,
+    metres_per_deg_lng: f64,
+    lines: Vec<BarrierLine>,
+}
+
+struct BarrierLine {
+    /// The shared info the shape belongs to: both directions of a road share
+    /// it, and a candidate's own road is never a barrier to it.
+    shared: u32,
+    min: (f64, f64),
+    max: (f64, f64),
+    points: Vec<(f64, f64)>,
+}
+
+const METRES_PER_DEG_LAT: f64 =
+    wayfarer_package::format::EARTH_RADIUS_M * std::f64::consts::PI / 180.0;
+
+impl AccessBarriers {
+    /// The barriers among `lines` (shared info, shape) around `origin`.
+    pub(crate) fn new<'g>(
+        origin: GeoPoint,
+        lines: impl IntoIterator<Item = (u32, &'g [GeoPoint])>,
+    ) -> Self {
+        let mut barriers = Self {
+            origin: Some(origin),
+            metres_per_deg_lng: METRES_PER_DEG_LAT * origin.lat.to_radians().cos(),
+            lines: Vec::new(),
+        };
+        let mut seen = std::collections::HashSet::new();
+        for (shared, shape) in lines {
+            if shape.len() < 2 || !seen.insert(shared) {
+                continue;
+            }
+            let points = shape
+                .iter()
+                .map(|point| barriers.project(*point))
+                .collect::<Vec<_>>();
+            let (mut min, mut max) = (points[0], points[0]);
+            for &(x, y) in &points {
+                min = (min.0.min(x), min.1.min(y));
+                max = (max.0.max(x), max.1.max(y));
+            }
+            barriers.lines.push(BarrierLine {
+                shared,
+                min,
+                max,
+                points,
+            });
+        }
+        barriers
+    }
+
+    fn project(&self, point: GeoPoint) -> (f64, f64) {
+        let origin = self.origin.unwrap_or(point);
+        (
+            (point.lng - origin.lng) * self.metres_per_deg_lng,
+            (point.lat - origin.lat) * METRES_PER_DEG_LAT,
+        )
+    }
+
+    /// Whether the straight stretch from the origin to `join` crosses a
+    /// barrier other than the candidate's own road (`own_shared`), further
+    /// than [`ACCESS_BARRIER_END_TOLERANCE_M`] from either end.
+    pub(crate) fn crossed(&self, join: GeoPoint, own_shared: u32) -> bool {
+        if self.lines.is_empty() {
+            return false;
+        }
+        let end = self.project(join);
+        let length = end.0.hypot(end.1);
+        if length <= 2.0 * ACCESS_BARRIER_END_TOLERANCE_M {
+            return false;
+        }
+        let margin = ACCESS_BARRIER_END_TOLERANCE_M / length;
+        let (min, max) = (
+            (end.0.min(0.0), end.1.min(0.0)),
+            (end.0.max(0.0), end.1.max(0.0)),
+        );
+        self.lines.iter().any(|line| {
+            line.shared != own_shared
+                && line.min.0 <= max.0
+                && line.max.0 >= min.0
+                && line.min.1 <= max.1
+                && line.max.1 >= min.1
+                && line.points.windows(2).any(|window| {
+                    segment_crossing(end, window[0], window[1])
+                        .is_some_and(|t| t > margin && t < 1.0 - margin)
+                })
+        })
+    }
+}
+
+/// Where the segment from the plane's origin to `end` meets the segment
+/// `p`–`q`, as a fraction of the first; `None` when they don't meet or are
+/// parallel.
+fn segment_crossing(end: (f64, f64), p: (f64, f64), q: (f64, f64)) -> Option<f64> {
+    let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
+    let along = (q.0 - p.0, q.1 - p.1);
+    let denominator = cross(end, along);
+    if denominator.abs() < 1e-12 {
+        return None;
+    }
+    let t = cross(p, along) / denominator;
+    let u = cross(p, end) / denominator;
+    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
+}
+
 /// A request's access legs: its `off_network` option, else a costed SAR
 /// `off_network` (X6) as access legs within the SAR reach, at the profile's
 /// off-road pace and [`SAR_OFF_NETWORK_COST_FACTOR`].
@@ -778,4 +901,63 @@ pub(crate) fn request_access(
                 ..RouteOffNetworkOptions::default()
             })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A road running east-west 0.0005° (about 55 m) north of the origin.
+    fn east_west(shared: u32) -> (u32, Vec<GeoPoint>) {
+        (
+            shared,
+            vec![GeoPoint::new(0.0005, -0.01), GeoPoint::new(0.0005, 0.01)],
+        )
+    }
+
+    fn barriers(lines: &[(u32, Vec<GeoPoint>)]) -> AccessBarriers {
+        AccessBarriers::new(
+            GeoPoint::new(0.0, 0.0),
+            lines
+                .iter()
+                .map(|(shared, shape)| (*shared, shape.as_slice())),
+        )
+    }
+
+    #[test]
+    fn a_stretch_across_a_barrier_is_crossed() {
+        let road = barriers(&[east_west(7)]);
+        assert!(road.crossed(GeoPoint::new(0.001, 0.0), 1));
+        assert!(road.crossed(GeoPoint::new(0.001, 0.0008), 1));
+        // On the origin's own side, or short of the road.
+        assert!(!road.crossed(GeoPoint::new(-0.001, 0.0), 1));
+        assert!(!road.crossed(GeoPoint::new(0.0004, 0.0), 1));
+        // Past the road's end.
+        assert!(!road.crossed(GeoPoint::new(0.001, 0.03), 1));
+        // A candidate on the barrier's own road (either direction).
+        assert!(!road.crossed(GeoPoint::new(0.001, 0.0), 7));
+        // No barriers.
+        assert!(!AccessBarriers::default().crossed(GeoPoint::new(0.001, 0.0), 1));
+    }
+
+    #[test]
+    fn a_barrier_touching_a_stretch_end_is_not_crossed() {
+        let road = barriers(&[east_west(7)]);
+        // Ending on the barrier (a candidate where a slip road meets its road).
+        assert!(!road.crossed(GeoPoint::new(0.0005, 0.0), 1));
+        // Starting on it (a car on the hard shoulder), half a metre off.
+        let shoulder = AccessBarriers::new(
+            GeoPoint::new(0.0005 - 0.5 / METRES_PER_DEG_LAT, 0.0),
+            [(7, east_west(7).1.as_slice())],
+        );
+        assert!(!shoulder.crossed(GeoPoint::new(0.002, 0.0), 1));
+        // Parallel to it.
+        assert!(!road.crossed(GeoPoint::new(0.0, 0.005), 1));
+    }
+
+    #[test]
+    fn each_shared_shape_is_kept_once() {
+        let road = barriers(&[east_west(7), east_west(7), east_west(8)]);
+        assert_eq!(road.lines.len(), 2);
+    }
 }

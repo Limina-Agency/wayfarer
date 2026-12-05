@@ -29,15 +29,17 @@ pub(super) struct Side<'a> {
 }
 
 impl<'a> Side<'a> {
+    /// A side reading `g`, which the column borrows (a derived column's
+    /// pages are costed from it).
     pub(super) fn new(
-        g: SearchGraph<'a>,
+        g: &'a SearchGraph<'a>,
         handle: &'a ColumnHandle,
         profile: MobilityProfile,
     ) -> Self {
         let profile_bit = g.profile_bit(profile);
         Self {
-            g,
-            column: handle.column(&g),
+            g: *g,
+            column: handle.column(g),
             profile_bit,
             automata: g.complex_automata(profile_bit),
         }
@@ -303,7 +305,6 @@ impl<P: Fn(usize, u32) -> f64> Run<'_, '_, '_, P> {
 
     /// Pushes a label for `edge` of `region` (whose source `region` owns),
     /// in `state` after it, in the neighbour when the edge leads to a stub.
-    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         region: usize,
