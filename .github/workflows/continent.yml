@@ -43,11 +43,11 @@ jobs:
             nodes_per_pass: "67108864"
             memory_max: ""
             memory_gib: ""
-          # Everything under 8 GB.
-          - variant: cap8
-            nodes_per_pass: ""
-            memory_max: 8G
-            memory_gib: "5"
+          # Everything under 8 GB (off while another run measures it).
+          # - variant: cap8
+          #   nodes_per_pass: ""
+          #   memory_max: 8G
+          #   memory_gib: "5"
     env:
       EXTRACT: ${{ inputs.extract || 'https://download.openstreetmap.fr/extracts/europe-latest.osm.pbf' }}
       CONTAINER_EDGES: ${{ inputs.container_edges || '2000000' }}
@@ -85,7 +85,7 @@ jobs:
       - name: Download the extract
         run: |
           start=$(date +%s)
-          curl -fsSL --retry 5 --retry-delay 30 -o "$WORK/extract.osm.pbf" "$EXTRACT"
+          curl -fsSL --http1.1 --retry 8 --retry-delay 30 --retry-all-errors -C - -o "$WORK/extract.osm.pbf" "$EXTRACT"
           echo "download_s=$(( $(date +%s) - start ))" >> "$WORK/steps.env"
           ls -l "$WORK/extract.osm.pbf"
           df -h /mnt
