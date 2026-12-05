@@ -374,7 +374,12 @@ pub fn build_map(
             neighbours: Vec::new(),
         })
         .collect();
-    let mut votes: FxHashMap<(u64, u32), u32> = FxHashMap::default();
+    // Each occupied cell's container and node count while it has one; a
+    // cell of two or more (rare) is marked `MIXED` and counted by container
+    // in `mixed`. A continent has tens of millions of cells.
+    const MIXED: u32 = u32::MAX;
+    let mut owner: FxHashMap<u64, (u32, u32)> = FxHashMap::default();
+    let mut mixed: FxHashMap<(u64, u32), u32> = FxHashMap::default();
     nodes.visit(&mut |lat, lng, own, edges| {
         let container = &mut containers[own as usize];
         if let Some(edges) = edges {
@@ -389,7 +394,16 @@ pub fn build_map(
             box_[3].max(lng),
         ];
         let key = cell_key(lat.div_euclid(cell_e7), lng.div_euclid(cell_e7));
-        *votes.entry((key, own)).or_default() += 1;
+        let entry = owner.entry(key).or_insert((own, 0));
+        if entry.0 == own {
+            entry.1 += 1;
+        } else {
+            if entry.0 != MIXED {
+                mixed.insert((key, entry.0), entry.1);
+                *entry = (MIXED, 0);
+            }
+            *mixed.entry((key, own)).or_default() += 1;
+        }
     });
     for (container, mut set) in containers.iter_mut().zip(neighbours) {
         if container.extent_e7[0] > container.extent_e7[2] {
@@ -400,21 +414,17 @@ pub fn build_map(
         container.neighbours = set;
     }
     // Each cell's owner: the most nodes, then the lower container.
-    let mut owner: FxHashMap<u64, (u32, u32)> = FxHashMap::default();
-    let mut labels_per_cell: FxHashMap<u64, u32> = FxHashMap::default();
-    for ((key, own), votes) in votes {
-        *labels_per_cell.entry(key).or_default() += 1;
-        let entry = owner.entry(key).or_insert((own, votes));
-        if (votes, std::cmp::Reverse(own)) > (entry.1, std::cmp::Reverse(entry.0)) {
+    report.mixed_cells = 0;
+    for ((key, own), votes) in mixed {
+        let entry = owner.get_mut(&key).expect("a mixed cell");
+        if entry.0 == MIXED {
+            report.mixed_cells += 1;
+            *entry = (own, votes);
+        } else if (votes, std::cmp::Reverse(own)) > (entry.1, std::cmp::Reverse(entry.0)) {
             *entry = (own, votes);
         }
     }
     report.occupied_cells = owner.len();
-    report.mixed_cells = labels_per_cell
-        .values()
-        .filter(|labels| **labels > 1)
-        .count();
-    drop(labels_per_cell);
     let mut exceptions: Vec<[i32; 3]> = Vec::new();
     nodes.visit(&mut |lat, lng, own, _| {
         let key = cell_key(lat.div_euclid(cell_e7), lng.div_euclid(cell_e7));
