@@ -610,17 +610,22 @@ fn set_slot(slot: &mut [u8], lat: i32, lng: i32) {
 }
 
 /// Bytes a road node takes while a pass locates it, about (its id, its
-/// location and the lookup's share), with a margin.
+/// location and the lookup's share), with a margin: Europe's partition
+/// measured 17.
 const LOCATE_BYTES_PER_NODE: u64 = 20;
+/// The same when the pass keeps tagged nodes too (their tags, decoded,
+/// until the pass ends): Europe's split measured 28.
+const LOCATE_TAGGED_BYTES_PER_NODE: u64 = 36;
 /// Road nodes a pass sized by the memory available locates at least.
 const MIN_NODES_PER_PASS: usize = 16 << 20;
 
 /// The road nodes a pass can locate in the memory this process can still
 /// take ([`crate::memory::memory_available`], which counts the page cache
-/// the system can reclaim, such as the locations file's): six tenths of it.
-fn nodes_per_pass_available() -> Option<usize> {
+/// the system can reclaim, such as the locations file's): six tenths of it,
+/// at `bytes_per_node`.
+fn nodes_per_pass_available(bytes_per_node: u64) -> Option<usize> {
     let bytes = crate::memory::memory_available()?;
-    let nodes = bytes / 10 * 6 / LOCATE_BYTES_PER_NODE;
+    let nodes = bytes / 10 * 6 / bytes_per_node;
     Some((nodes as usize).max(MIN_NODES_PER_PASS))
 }
 
@@ -695,10 +700,15 @@ pub(crate) fn locate_way_refs(
         slots: TempSlots::new(ways.ref_count() as usize, dir, "refs")?,
     };
     let mut tagged = TaggedNodes::default();
+    let bytes_per_node = if keep_nodes.is_some() {
+        LOCATE_TAGGED_BYTES_PER_NODE
+    } else {
+        LOCATE_BYTES_PER_NODE
+    };
     let mut start = 0;
     while start < ids.len() {
         let per_pass = nodes_per_pass
-            .or_else(nodes_per_pass_available)
+            .or_else(|| nodes_per_pass_available(bytes_per_node))
             .unwrap_or(DEFAULT_NODES_PER_PASS)
             .max(1);
         let end = (start + per_pass).min(ids.len());
