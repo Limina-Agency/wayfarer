@@ -38,16 +38,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Small passes, no cap: each step's floor.
-          - variant: floor
-            nodes_per_pass: "67108864"
+          # No cap, passes sized by the memory available.
+          - variant: free
+            nodes_per_pass: ""
             memory_max: ""
             memory_gib: ""
-          # Everything under 8 GB (off while another run measures it).
-          # - variant: cap8
-          #   nodes_per_pass: ""
-          #   memory_max: 8G
-          #   memory_gib: "5"
+          # Everything under 8 GB.
+          - variant: cap8
+            nodes_per_pass: ""
+            memory_max: 8G
+            memory_gib: "5"
     env:
       EXTRACT: ${{ inputs.extract || 'https://download.openstreetmap.fr/extracts/europe-latest.osm.pbf' }}
       CONTAINER_EDGES: ${{ inputs.container_edges || '2000000' }}
