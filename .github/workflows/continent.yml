@@ -38,11 +38,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # No cap, passes sized by the memory available.
-          - variant: free
-            nodes_per_pass: ""
-            memory_max: ""
-            memory_gib: ""
+          # No cap, passes sized by the memory available (off while
+          # another run measures it).
+          # - variant: free
+          #   nodes_per_pass: ""
+          #   memory_max: ""
+          #   memory_gib: ""
           # Everything under 8 GB.
           - variant: cap8
             nodes_per_pass: ""
