@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use osm_pbf_ingest::{
     IngestBuildProfile, LocateOptions, NodeBatch, NormalizedRelation, Pass2Options, Pass2Sink,
-    RelationBatch, RelationMemberType, TagsRef, WayBatch, locate_nodes, run_pass2_with_options,
+    RelationBatch, RelationMemberType, WayBatch, locate_nodes, run_pass2_with_options,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -613,19 +613,15 @@ fn set_slot(slot: &mut [u8], lat: i32, lng: i32) {
 /// location and the lookup's share), with a margin: Europe's partition
 /// measured 17.
 const LOCATE_BYTES_PER_NODE: u64 = 20;
-/// The same when the pass keeps tagged nodes too (their tags, decoded,
-/// until the pass ends): Europe's split measured 28.
-const LOCATE_TAGGED_BYTES_PER_NODE: u64 = 36;
 /// Road nodes a pass sized by the memory available locates at least.
 const MIN_NODES_PER_PASS: usize = 16 << 20;
 
 /// The road nodes a pass can locate in the memory this process can still
 /// take ([`crate::memory::memory_available`], which counts the page cache
-/// the system can reclaim, such as the locations file's): six tenths of it,
-/// at `bytes_per_node`.
-fn nodes_per_pass_available(bytes_per_node: u64) -> Option<usize> {
+/// the system can reclaim, such as the locations file's): six tenths of it.
+fn nodes_per_pass_available() -> Option<usize> {
     let bytes = crate::memory::memory_available()?;
-    let nodes = bytes / 10 * 6 / bytes_per_node;
+    let nodes = bytes / 10 * 6 / LOCATE_BYTES_PER_NODE;
     Some((nodes as usize).max(MIN_NODES_PER_PASS))
 }
 
@@ -681,11 +677,10 @@ impl WayCoords {
 }
 
 /// Locates the refs of `ways` (whose distinct nodes are `ids`) in `input`
-/// into a [`WayCoords`] in `dir`, and the tagged nodes `keep_nodes` accepts
-/// among them. Each pass reads the extract's node blocks for at most
-/// `nodes_per_pass` nodes (`None`: as many as the memory available then
-/// holds), then fills those nodes' refs in one pass over the ways, which
-/// writes the file in order.
+/// into a [`WayCoords`] in `dir`. Each pass reads the extract's node blocks
+/// for at most `nodes_per_pass` nodes (`None`: as many as the memory
+/// available then holds), then fills those nodes' refs in one pass over the
+/// ways, which writes the file in order.
 pub(crate) fn locate_way_refs(
     input: &Path,
     ids: &NodeIds,
@@ -693,43 +688,31 @@ pub(crate) fn locate_way_refs(
     threads: usize,
     dir: &Path,
     nodes_per_pass: Option<usize>,
-    keep_nodes: Option<fn(&TagsRef<'_>) -> bool>,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(WayCoords, TaggedNodes), String> {
+) -> Result<WayCoords, String> {
     let mut coords = WayCoords {
         slots: TempSlots::new(ways.ref_count() as usize, dir, "refs")?,
-    };
-    let mut tagged = TaggedNodes::default();
-    let bytes_per_node = if keep_nodes.is_some() {
-        LOCATE_TAGGED_BYTES_PER_NODE
-    } else {
-        LOCATE_BYTES_PER_NODE
     };
     let mut start = 0;
     while start < ids.len() {
         let per_pass = nodes_per_pass
-            .or_else(|| nodes_per_pass_available(bytes_per_node))
+            .or_else(nodes_per_pass_available)
             .unwrap_or(DEFAULT_NODES_PER_PASS)
             .max(1);
         let end = (start + per_pass).min(ids.len());
         let pass_ids = ids.ids(start..end);
         let (low, high) = (pass_ids[0], pass_ids[pass_ids.len() - 1]);
-        let mut options = LocateOptions::new().worker_threads(threads);
-        if let Some(keep_nodes) = keep_nodes {
-            options = options.keep_nodes(keep_nodes);
-        }
         let located = locate_nodes(
             input,
             IngestBuildProfile::DesktopFull,
             pass_ids,
-            options,
+            LocateOptions::new().worker_threads(threads),
             |_| {},
             cancelled,
         )?;
         if cancelled() {
             return Err("cancelled".into());
         }
-        tagged.push_found(ids, located.tagged_nodes);
         let locations = &located.locations;
         let mut rest: &mut [u8] = &mut coords.slots.map;
         let mut blocks = Vec::with_capacity(ways.block_count());
@@ -757,8 +740,62 @@ pub(crate) fn locate_way_refs(
             });
         start = end;
     }
-    tagged.strings.finish();
-    Ok((coords, tagged))
+    Ok(coords)
+}
+
+/// The tagged road nodes (among `ids`) that `keep` accepts, in one read of
+/// `input`'s nodes, streamed: a node pass keeping tagged nodes would hold
+/// every one the extract has (2.3 GiB for Europe) until it ends.
+pub(crate) fn read_tagged_road_nodes(
+    input: &Path,
+    ids: &NodeIds,
+    threads: usize,
+    keep: fn(&osm_pbf_ingest::Tags) -> bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<TaggedNodes, String> {
+    struct Sink<'a> {
+        ids: &'a NodeIds,
+        keep: fn(&osm_pbf_ingest::Tags) -> bool,
+        tagged: TaggedNodes,
+    }
+    impl Pass2Sink for Sink<'_> {
+        fn on_relation_batch(&mut self, _batch: RelationBatch) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_way_batch(&mut self, _batch: WayBatch) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_node_batch(&mut self, batch: NodeBatch) -> Result<(), String> {
+            for node in &batch.nodes {
+                if !node.tags.is_empty()
+                    && (self.keep)(&node.tags)
+                    && let Some(at) = self.ids.index_of(node.node_id)
+                {
+                    self.tagged.push(at, node.tags.iter());
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut sink = Sink {
+        ids,
+        keep,
+        tagged: TaggedNodes::default(),
+    };
+    run_pass2_with_options(
+        input,
+        IngestBuildProfile::DesktopFull,
+        Pass2Options::new()
+            .worker_threads(threads)
+            .skip_relations()
+            .keep_ways(|_| false),
+        &mut sink,
+        |_| {},
+        cancelled,
+    )?;
+    let mut tagged = sink.tagged;
+    tagged.finish();
+    Ok(tagged)
 }
 
 /// Blocks of bytes written in order to a temporary file in a directory and
@@ -876,18 +913,15 @@ impl TaggedNodes {
         }
     }
 
-    /// A pass's tagged nodes, kept by their positions in `ids` (each once,
-    /// after the passes before, whose positions are all lower).
-    fn push_found(&mut self, ids: &NodeIds, nodes: Vec<osm_pbf_ingest::NormalizedNode>) {
-        let mut found: Vec<(usize, osm_pbf_ingest::Tags)> = nodes
-            .into_iter()
-            .filter_map(|node| ids.index_of(node.node_id).map(|at| (at, node.tags)))
-            .collect();
-        found.sort_by_key(|(at, _)| *at);
-        found.dedup_by_key(|(at, _)| *at);
-        for (at, tags) in found {
-            self.push(at, tags.iter());
-        }
+    /// Done pushing: the nodes by position, the first of a repeated one
+    /// kept, and the strings by id.
+    fn finish(&mut self) {
+        let mut order: Vec<u32> = (0..self.at.len() as u32).collect();
+        order.sort_by_key(|at| self.at[*at as usize]);
+        order.dedup_by_key(|at| self.at[*at as usize]);
+        self.at = order.iter().map(|at| self.at[*at as usize]).collect();
+        self.starts = order.iter().map(|at| self.starts[*at as usize]).collect();
+        self.strings.finish();
     }
 
     /// The tags of the node at `at`, into `out` (cleared); false when it

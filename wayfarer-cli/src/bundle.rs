@@ -34,8 +34,8 @@ pub(crate) struct SplitArgs {
     /// Worker threads (default: every core).
     #[arg(long, value_name = "N")]
     threads: Option<NonZeroUsize>,
-    /// Road nodes located per read of the extract's nodes (about 30 bytes
-    /// each while read, with their tags; default: as many as six tenths of the memory
+    /// Road nodes located per read of the extract's nodes (about 20 bytes
+    /// each while read; default: as many as six tenths of the memory
     /// available holds).
     #[arg(long, value_name = "N")]
     nodes_per_pass: Option<usize>,
