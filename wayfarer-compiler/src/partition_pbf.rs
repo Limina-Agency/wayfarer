@@ -219,14 +219,13 @@ fn partition_in_pool(
 
     let located_at = Instant::now();
     on_event("locating the road nodes");
-    let (coords, _) = locate_way_refs(
+    let coords = locate_way_refs(
         input,
         &ids,
         &ways,
         threads,
         &options.temp_dir,
         options.nodes_per_pass,
-        None,
         &is_cancelled,
     )?;
     let node_count = ids.len();

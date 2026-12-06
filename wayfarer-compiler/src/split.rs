@@ -33,8 +33,8 @@ use wayfarer_package::container_map::ContainerMap;
 use crate::is_kept_node;
 use crate::road_extract::{
     NodeIds, PackedRelations, PackedWays, Relation, Spill, TaggedNodes, deflate, get_varint,
-    inflate, locate_way_refs, put_varint, read_road_ways, read_tags, road_node_ids, slot_location,
-    tags_end, unzigzag, zigzag,
+    inflate, locate_way_refs, put_varint, read_road_ways, read_tagged_road_nodes, read_tags,
+    road_node_ids, slot_location, tags_end, unzigzag, zigzag,
 };
 
 /// Blocks of ways whose containers are found at once, their nodes then
@@ -280,14 +280,14 @@ fn split_in_pool(
 
     let located_at = Instant::now();
     on_event("locating the road nodes");
-    let (coords, tagged) = locate_way_refs(
+    let tagged = read_tagged_road_nodes(input, &ids, threads, is_kept_node, &|| false)?;
+    let coords = locate_way_refs(
         input,
         &ids,
         &ways,
         threads,
         out_dir,
         nodes_per_pass,
-        Some(|tags| is_kept_node(tags)),
         &|| false,
     )?;
     let locate_ms = located_at.elapsed().as_millis();
