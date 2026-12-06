@@ -44,11 +44,13 @@ jobs:
           #   nodes_per_pass: ""
           #   memory_max: ""
           #   memory_gib: ""
-          # Everything under 8 GB.
+          # Everything under 8 GB, the containers compiled one at a time
+          # (a budget below every prediction; the predictions from the
+          # map's edge counts run up to 7 times low).
           - variant: cap8
             nodes_per_pass: ""
             memory_max: 8G
-            memory_gib: "5"
+            memory_gib: "1"
     env:
       EXTRACT: ${{ inputs.extract || 'https://download.openstreetmap.fr/extracts/europe-latest.osm.pbf' }}
       CONTAINER_EDGES: ${{ inputs.container_edges || '2000000' }}
