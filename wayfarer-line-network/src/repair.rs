@@ -68,6 +68,36 @@ fn segment_cell_count(a: PointKey, b: PointKey) -> usize {
     span(a.lat.min(b.lat), a.lat.max(b.lat)) * span(a.lng.min(b.lng), a.lng.max(b.lng))
 }
 
+/// Segments whose bounding box covers more cells than this are kept out of the
+/// occupancies and tested on their own. A ferry across a sea spans some
+/// 10° by 12°, 120 million cells: two gigabytes of occupancies for one segment.
+const LONG_SEGMENT_CELLS: usize = 4096;
+
+fn is_long_segment(a: PointKey, b: PointKey) -> bool {
+    segment_cell_count(a, b) > LONG_SEGMENT_CELLS
+}
+
+/// A segment read back from its line.
+fn repair_segment(raw_lines: &[RawLine], segment: SegmentRef) -> RepairSegment {
+    let SegmentRef { line, segment } = segment;
+    let points = &raw_lines[line as usize].points;
+    RepairSegment {
+        line_index: line,
+        segment_index: segment,
+        a: e7(points[segment as usize].key()),
+        b: e7(points[segment as usize + 1].key()),
+    }
+}
+
+/// Lowest and highest cell of a segment's bounding box.
+fn segment_cell_rect(segment: &RepairSegment) -> (Cell, Cell) {
+    let (a, b) = (segment.a(), segment.b());
+    (
+        segment_min_cell(a, b),
+        (grid_cell(a.lat.max(b.lat)), grid_cell(a.lng.max(b.lng))),
+    )
+}
+
 pub(crate) fn repair_road_crossings(raw_lines: &mut [RawLine], stats: &mut SharedLineNetworkStats) {
     stats.topology_repair_input_road_lines += raw_lines.len();
     let line_count = u32::try_from(raw_lines.len()).expect("road line count fits in u32");
@@ -83,15 +113,18 @@ pub(crate) fn repair_road_crossings(raw_lines: &mut [RawLine], stats: &mut Share
             line: line as u32,
             segment: u32::try_from(segment_index).expect("a line's segment count fits in u32"),
         };
-        line_segments(&raw_lines[line]).flat_map(move |(segment_index, a, b)| {
-            let segment = segment_ref(segment_index);
-            segment_grid_cells(a, b).map(move |cell| Occupancy { cell, segment })
-        })
+        line_segments(&raw_lines[line])
+            .filter(|&(_, a, b)| !is_long_segment(a, b))
+            .flat_map(move |(segment_index, a, b)| {
+                let segment = segment_ref(segment_index);
+                segment_grid_cells(a, b).map(move |cell| Occupancy { cell, segment })
+            })
     };
     let group_lens = line_groups(raw_lines.len())
         .map(|lines| {
             lines
                 .flat_map(|line| line_segments(&raw_lines[line]))
+                .filter(|&(_, a, b)| !is_long_segment(a, b))
                 .map(|(_, a, b)| segment_cell_count(a, b))
                 .sum::<usize>()
         })
@@ -107,17 +140,76 @@ pub(crate) fn repair_road_crossings(raw_lines: &mut [RawLine], stats: &mut Share
         return;
     }
     occupancy.par_sort_unstable();
+    // The long segments, in segment order.
+    let mut long = raw_lines
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(line, points)| {
+            line_segments(points)
+                .filter(|&(_, a, b)| is_long_segment(a, b))
+                .map(move |(segment, _, _)| SegmentRef {
+                    line: line as u32,
+                    segment: segment as u32,
+                })
+        })
+        .map(|segment| repair_segment(raw_lines, segment))
+        .collect::<Vec<_>>();
 
     // Cells are tested in parallel. Each pair is tested in exactly one cell,
     // the counters only add up, and the insertions land in sets, so neither
     // depends on the order cells are visited in.
-    let tally = occupancy
+    let mut tally = occupancy
         .par_chunk_by(|left, right| left.cell == right.cell)
         .fold(RepairTally::default, |mut tally, cell| {
             tally.test_cell(cell, raw_lines);
             tally
         })
         .reduce(RepairTally::default, RepairTally::merge);
+
+    // A long segment against the others: the occupancies of each row of its
+    // cell rectangle, a pair tested in the one cell it would have been tested
+    // in had the long segment occupied its cells, so every pair is still tested
+    // once and in the same order.
+    for long_segment in &long {
+        let ((low_lat, low_lng), (high_lat, high_lng)) = segment_cell_rect(long_segment);
+        let row_tally = (low_lat..=high_lat)
+            .into_par_iter()
+            .fold(RepairTally::default, |mut tally, row| {
+                let start = occupancy.partition_point(|o| o.cell < (row, low_lng));
+                let end = occupancy.partition_point(|o| o.cell <= (row, high_lng));
+                for occupant in &occupancy[start..end] {
+                    let other = repair_segment(raw_lines, occupant.segment);
+                    if occupant.cell != canonical_pair_cell(long_segment, &other) {
+                        continue;
+                    }
+                    tally.test_ordered_pair(*long_segment, other, raw_lines);
+                }
+                tally
+            })
+            .reduce(RepairTally::default, RepairTally::merge);
+        tally = tally.merge(row_tally);
+    }
+    // Long segments against each other: those whose cell rectangles meet,
+    // found by sweeping them by their lowest row.
+    long.sort_by_key(|segment| segment_cell_rect(segment).0);
+    let long_tally = (0..long.len())
+        .into_par_iter()
+        .fold(RepairTally::default, |mut tally, at| {
+            let (low, high) = segment_cell_rect(&long[at]);
+            for other in &long[at + 1..] {
+                let (other_low, other_high) = segment_cell_rect(other);
+                if other_low.0 > high.0 {
+                    break;
+                }
+                if other_low.1 <= high.1 && low.1 <= other_high.1 {
+                    tally.test_ordered_pair(long[at], *other, raw_lines);
+                }
+            }
+            tally
+        })
+        .reduce(RepairTally::default, RepairTally::merge);
+    tally = tally.merge(long_tally);
+    drop(long);
     stats.topology_repair_checked_segment_pairs += tally.checked_segment_pairs;
     stats.topology_repair_skipped_same_feature += tally.skipped_same_feature;
     stats.topology_repair_skipped_incompatible_plane += tally.skipped_incompatible_plane;
@@ -209,21 +301,13 @@ impl RepairTally {
         // as the occupancies are.
         let mut segments = std::mem::take(&mut self.scratch);
         segments.clear();
-        segments.extend(cell_segments.iter().map(|occupancy| {
-            let SegmentRef { line, segment } = occupancy.segment;
-            let points = &raw_lines[line as usize].points;
-            RepairSegment {
-                line_index: line,
-                segment_index: segment,
-                a: e7(points[segment as usize].key()),
-                b: e7(points[segment as usize + 1].key()),
-            }
-        }));
+        segments.extend(
+            cell_segments
+                .iter()
+                .map(|occupancy| repair_segment(raw_lines, occupancy.segment)),
+        );
         for left_pos in 0..segments.len() {
             for right_pos in (left_pos + 1)..segments.len() {
-                // Occupancies are in segment order, so `left_pos` is the
-                // earlier segment of the pair.
-                let pair = (left_pos, right_pos);
                 // A segment occupies every cell of its bounding box, so a pair
                 // surfaces in each cell they share. Testing it only in the
                 // lexicographically smallest shared cell keeps the work at one
@@ -232,48 +316,65 @@ impl RepairTally {
                 // region. The shared cells are the intersection of two cell
                 // rectangles, so that smallest cell is the corner below, and it
                 // is always in both segments' own rectangles.
-                if cell != canonical_pair_cell(&segments[pair.0], &segments[pair.1]) {
+                if cell != canonical_pair_cell(&segments[left_pos], &segments[right_pos]) {
                     continue;
                 }
-                self.checked_segment_pairs += 1;
-
-                let left = segments[pair.0];
-                let right = segments[pair.1];
-                let left_line = &raw_lines[left.line_index as usize];
-                let right_line = &raw_lines[right.line_index as usize];
-                let (left_a, left_b, right_a, right_b) = (left.a(), left.b(), right.a(), right.b());
-                if left_line.feature_id == right_line.feature_id
-                    || left.line_index == right.line_index
-                {
-                    if proper_segment_intersection(left_a, left_b, right_a, right_b).is_some() {
-                        self.skipped_same_feature += 1;
-                    }
-                    continue;
-                }
-                if left_line.snap_compat != right_line.snap_compat
-                    || left_line.snap_compat.brunnel == BrunnelKind::Ferry
-                {
-                    if proper_segment_intersection(left_a, left_b, right_a, right_b).is_some() {
-                        self.skipped_incompatible_plane += 1;
-                    }
-                    continue;
-                }
-                let Some(intersection) =
-                    proper_segment_intersection(left_a, left_b, right_a, right_b)
-                else {
-                    if segment_endpoint_touch(left_a, left_b, right_a, right_b) {
-                        self.skipped_endpoint_touches += 1;
-                    }
-                    continue;
-                };
-                self.insertions
-                    .push((left.line_index, left.segment_index, intersection));
-                self.insertions
-                    .push((right.line_index, right.segment_index, intersection));
-                self.repaired_crossings += 1;
+                // Occupancies are in segment order, so `left_pos` is the
+                // earlier segment of the pair.
+                self.test_pair(segments[left_pos], segments[right_pos], raw_lines);
             }
         }
         self.scratch = segments;
+    }
+
+    /// Tests a pair given in either order: the earlier segment goes first.
+    fn test_ordered_pair(
+        &mut self,
+        one: RepairSegment,
+        other: RepairSegment,
+        raw_lines: &[RawLine],
+    ) {
+        let key = |segment: &RepairSegment| (segment.line_index, segment.segment_index);
+        if key(&one) < key(&other) {
+            self.test_pair(one, other, raw_lines);
+        } else {
+            self.test_pair(other, one, raw_lines);
+        }
+    }
+
+    /// Tests a pair of segments whose cell rectangles meet, the earlier
+    /// segment (by line, then segment within it) on the left.
+    fn test_pair(&mut self, left: RepairSegment, right: RepairSegment, raw_lines: &[RawLine]) {
+        self.checked_segment_pairs += 1;
+        let left_line = &raw_lines[left.line_index as usize];
+        let right_line = &raw_lines[right.line_index as usize];
+        let (left_a, left_b, right_a, right_b) = (left.a(), left.b(), right.a(), right.b());
+        if left_line.feature_id == right_line.feature_id || left.line_index == right.line_index {
+            if proper_segment_intersection(left_a, left_b, right_a, right_b).is_some() {
+                self.skipped_same_feature += 1;
+            }
+            return;
+        }
+        if left_line.snap_compat != right_line.snap_compat
+            || left_line.snap_compat.brunnel == BrunnelKind::Ferry
+        {
+            if proper_segment_intersection(left_a, left_b, right_a, right_b).is_some() {
+                self.skipped_incompatible_plane += 1;
+            }
+            return;
+        }
+        let Some(intersection) = proper_segment_intersection(left_a, left_b, right_a, right_b)
+        else {
+            if segment_endpoint_touch(left_a, left_b, right_a, right_b) {
+                self.skipped_endpoint_touches += 1;
+            }
+            return;
+        };
+        self.insertions
+            .push((left.line_index, left.segment_index, intersection));
+        self.insertions
+            .push((right.line_index, right.segment_index, intersection));
+        self.repaired_crossings += 1;
     }
 
     fn merge(mut self, mut other: Self) -> Self {
