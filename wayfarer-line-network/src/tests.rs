@@ -1209,3 +1209,93 @@ fn permute_in_place_applies_the_order() {
     permute_in_place(&mut items, &order);
     assert_eq!(items, expected);
 }
+
+/// Roads, a few of them long enough to be tested apart from the cell grid
+/// (and two ferries among them), crossing short roads, each other and
+/// themselves: the crossings repaired, skipped and counted as when every
+/// segment occupied its cells.
+#[test]
+fn long_segments_cross_like_short_ones() {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut inputs = Vec::new();
+    let mut node = 1_000_i64;
+    let mut chain = |len: usize| {
+        node += len as i64;
+        (node - len as i64..node).collect::<Vec<_>>()
+    };
+    for feature in 0..1200_i64 {
+        let (lat, lng) = (50.0 + next() * 0.4, 19.0 + next() * 0.4);
+        let geometry = vec![
+            (lat, lng),
+            (lat + (next() - 0.5) * 0.004, lng + (next() - 0.5) * 0.004),
+            (lat + (next() - 0.5) * 0.004, lng + (next() - 0.5) * 0.004),
+        ];
+        let class = if feature % 7 == 0 {
+            "bridge"
+        } else {
+            "residential"
+        };
+        let mut tags = vec![("class", class)];
+        if class == "bridge" {
+            tags.push(("bridge", "yes"));
+        }
+        inputs.push(road_input(feature, geometry, chain(3), attrs(&tags)));
+    }
+    let long = [
+        (vec![(50.0, 19.0), (50.4, 19.4)], &[][..]),
+        (vec![(50.4, 19.0), (50.0, 19.4), (50.0, 19.0)], &[][..]),
+        (
+            vec![(50.1, 19.05), (50.35, 19.38)],
+            &[("bridge", "yes")][..],
+        ),
+        (
+            vec![(50.02, 19.3), (50.38, 19.1)],
+            &[("route", "ferry")][..],
+        ),
+        (vec![(50.2, 19.0), (50.2, 19.4)], &[("route", "ferry")][..]),
+        (vec![(50.0, 19.2), (50.4, 19.2), (50.3, 19.01)], &[][..]),
+    ];
+    for (index, (geometry, extra)) in long.into_iter().enumerate() {
+        let mut tags = vec![("class", "primary")];
+        tags.extend_from_slice(extra);
+        let len = geometry.len();
+        inputs.push(road_input(
+            10_000 + index as i64,
+            geometry,
+            chain(len),
+            attrs(&tags),
+        ));
+    }
+    // The same feature as a long road above, crossing it.
+    inputs.push(road_input(
+        10_000,
+        vec![(50.0, 19.4), (50.4, 19.0)],
+        chain(2),
+        attrs(&[("class", "primary")]),
+    ));
+    let mut builder = SharedLineNetworkBuilder::default();
+    builder.extend_inputs(inputs);
+    let network = builder.finish();
+    let stats = &network.stats;
+    // As measured before long segments were tested apart.
+    assert_eq!(
+        (
+            stats.topology_repair_checked_segment_pairs,
+            stats.topology_repair_repaired_crossings,
+            stats.topology_repair_inserted_topology_nodes,
+            stats.topology_repair_split_edges,
+            stats.topology_repair_skipped_endpoint_touches,
+            stats.topology_repair_skipped_same_feature,
+            stats.topology_repair_skipped_incompatible_plane,
+        ),
+        (11241, 78, 59, 136, 3, 1, 51)
+    );
+    assert_eq!(network.topology.road_segments().count(), 1344);
+    assert_eq!(network.topology.nodes.len(), 2471);
+}
