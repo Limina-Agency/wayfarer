@@ -1,0 +1,158 @@
+name: Continent bundle
+
+# A continent's extract cut into containers, split and compiled as a bundle
+# on a GitHub-hosted runner (4 cores, 16 GB), with each step's wall time and
+# peak memory in the job summary (resident anonymous and file-backed memory
+# apart, the file-backed being the node locations' temporary file, and a
+# series of both every 10 s): the R5 gate of the dataset architecture plan.
+# Each variant may cap the steps' memory (a systemd scope with MemoryMax and
+# no swap) and fix the node-location pass size. By hand (Actions >
+# Continent bundle > Run workflow) with a choice of extract, or on a push to
+# ci/bundle-memory-estimate (Europe). The extract and the packages stay on the
+# runner; the map and the reports are kept as a 90-day artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      extract:
+        description: The extract's URL
+        default: https://download.openstreetmap.fr/extracts/europe-latest.osm.pbf
+      container_edges:
+        description: The most edges a container holds
+        default: "2000000"
+  push:
+    branches: [ci/bundle-memory-estimate]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # No cap, passes sized by the memory available (off while
+          # another run measures it).
+          # - variant: free
+          #   nodes_per_pass: ""
+          #   memory_max: ""
+          #   memory_gib: ""
+          # Everything under 8 GB, the compiles admitted by the default
+          # budget (three quarters of the cap) on peaks predicted from
+          # their inputs.
+          - variant: cap8
+            nodes_per_pass: ""
+            memory_max: 8G
+            memory_gib: ""
+    env:
+      EXTRACT: ${{ inputs.extract || 'https://download.openstreetmap.fr/extracts/europe-latest.osm.pbf' }}
+      CONTAINER_EDGES: ${{ inputs.container_edges || '2000000' }}
+      NODES_PER_PASS: ${{ matrix.nodes_per_pass }}
+      MEMORY_MAX: ${{ matrix.memory_max }}
+      MEMORY_GIB: ${{ matrix.memory_gib }}
+      WORK: /mnt/work
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/local/.ghcup /usr/share/swift
+          sudo docker image prune --all --force >/dev/null || true
+          sudo apt-get install -y time >/dev/null
+          sudo mkdir -p "$WORK" && sudo chown "$USER" "$WORK"
+          df -h / /mnt
+          free -g
+          nproc
+          echo "variant=${{ matrix.variant }} nodes_per_pass=$NODES_PER_PASS memory_max=$MEMORY_MAX memory_gib=$MEMORY_GIB" >> "$WORK/steps.env"
+          # run CMD...: CMD, under the variant's memory cap if it has one.
+          {
+            echo 'run() {'
+            echo '  if [ -n "$MEMORY_MAX" ]; then'
+            echo '    sudo systemd-run --scope --quiet -p MemoryMax="$MEMORY_MAX" -p MemorySwapMax=0 -- sudo -u "$USER" -- "$@"'
+            echo '  else "$@"; fi'
+            echo '}'
+            echo 'passes() { [ -n "$NODES_PER_PASS" ] && echo --nodes-per-pass "$NODES_PER_PASS"; true; }'
+          } > "$WORK/run.sh"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: continent
+      - run: cargo build --release --locked -p wayfarer-cli
+      - name: Download the extract
+        run: |
+          start=$(date +%s)
+          curl -fsSL --http1.1 --retry 8 --retry-delay 30 --retry-all-errors -C - -o "$WORK/extract.osm.pbf" "$EXTRACT"
+          echo "download_s=$(( $(date +%s) - start ))" >> "$WORK/steps.env"
+          ls -l "$WORK/extract.osm.pbf"
+          df -h /mnt
+      - name: Partition
+        run: |
+          source "$WORK/run.sh"
+          bash scripts/peak-sample.sh "$WORK/partition.peak" wayfarer &
+          trap "kill $!" EXIT
+          run /usr/bin/time -v -o "$WORK/partition.time" target/release/wayfarer partition \
+            "$WORK/extract.osm.pbf" -o "$WORK/map.json" --container-edges "$CONTAINER_EDGES" \
+            --temp-dir "$WORK" $(passes) > "$WORK/partition.json" 2> >(tee "$WORK/partition.err" >&2)
+          tail -n 25 "$WORK/partition.time"
+      - name: Split
+        run: |
+          source "$WORK/run.sh"
+          bash scripts/peak-sample.sh "$WORK/split.peak" wayfarer &
+          trap "kill $!" EXIT
+          run /usr/bin/time -v -o "$WORK/split.time" target/release/wayfarer split \
+            "$WORK/extract.osm.pbf" --map "$WORK/map.json" -o "$WORK/inputs" $(passes) \
+            > "$WORK/split.json" 2> >(tee "$WORK/split.err" >&2)
+          tail -n 25 "$WORK/split.time"
+          rm "$WORK/extract.osm.pbf"
+          du -sh "$WORK/inputs"
+          df -h /mnt
+      - name: Compile the bundle
+        run: |
+          source "$WORK/run.sh"
+          # The packages go where most space is left (a continent's take
+          # about 1.6 times its single package).
+          free_kib() { df --output=avail -k "$1" | tail -n 1; }
+          if [ "$(free_kib /)" -gt "$(free_kib /mnt)" ]; then bundle="$HOME/bundle"; else bundle="$WORK/bundle"; fi
+          echo "bundle=$bundle" >> "$WORK/steps.env"
+          budget=()
+          [ -n "$MEMORY_GIB" ] && budget=(--memory-gib "$MEMORY_GIB")
+          bash scripts/peak-sample.sh "$WORK/compile.peak" wayfarer &
+          trap "kill $!" EXIT
+          if ! run /usr/bin/time -v -o "$WORK/compile.time" target/release/wayfarer compile-bundle \
+            --inputs "$WORK/inputs" --map "$WORK/map.json" -o "$bundle" "${budget[@]}" \
+            > "$WORK/compile.json" 2> >(tee "$WORK/compile.err" >&2); then
+            # Killed over the cap: keep the evidence, and compile one at a
+            # time so that the packages can still be compared.
+            echo "compile_failed=1" >> "$WORK/steps.env"
+            for f in time json err; do mv "$WORK/compile.$f" "$WORK/compile-failed.$f"; done
+            cp "$WORK/compile.peak" "$WORK/compile-failed.peak" || true
+            run /usr/bin/time -v -o "$WORK/compile.time" target/release/wayfarer compile-bundle \
+              --inputs "$WORK/inputs" --map "$WORK/map.json" -o "$bundle" --memory-gib 1 \
+              > "$WORK/compile.json" 2> >(tee "$WORK/compile.err" >&2)
+          fi
+          tail -n 25 "$WORK/compile.time"
+          cp "$bundle/manifest.json" "$WORK/manifest.json"
+          du -sh "$bundle"
+          df -h / /mnt
+      - name: Summary
+        if: always()
+        run: python3 scripts/continent-summary.py "$WORK" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: continent-bundle-${{ matrix.variant }}
+          retention-days: 90
+          path: |
+            /mnt/work/*.json
+            /mnt/work/*.time
+            /mnt/work/*.peak
+            /mnt/work/*.series
+            /mnt/work/*.err
+            /mnt/work/steps.env
