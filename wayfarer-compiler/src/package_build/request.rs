@@ -4,7 +4,7 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use wayfarer_package::request::*;
-use wayfarer_package::{AttributeGroups, codec};
+use wayfarer_package::{AttributeGroups, GeoPoint, codec};
 use wayfarer_road_graph::{RoadNetwork, SharedEdgeInfos};
 
 use wayfarer_package::format::{
@@ -210,8 +210,77 @@ type CellsOf<'a> = dyn Fn((f64, f64), (f64, f64)) -> (std::ops::RangeInclusive<i
     + Sync
     + 'a;
 
-/// (cell, edge) for every cell each entry edge's shape segments meet,
-/// sorted, with cells numbered by `cell_key` from `cells_of`'s (row, col).
+/// How far past a detail cell's edges [`segment_boxes`] reaches, in
+/// degrees: well above the rounding of the cell's bounds (about 1e-13°), so
+/// a box that meets the cell meets its part of the segment's box.
+const DETAIL_CELL_SLACK_DEG: f64 = 1e-9;
+
+/// Calls `visit` with the boxes, as (low, high), whose grid cells must list a
+/// shape segment `a`–`b` for the correlation lookup to find it: its bounding
+/// box cut to each detail cell (`DETAIL_TILE_DEG`) it crosses, in either
+/// direction.
+///
+/// The lookup (`RequestView::correlation_edges`) keeps a segment whose box
+/// meets the query envelope and which crosses one of the envelope's detail
+/// cells. The envelope, the segment's box and that cell then pairwise meet,
+/// so, being boxes, all three meet: some point of the envelope lies in the
+/// segment's box within a crossed cell, and its grid cell lists the segment.
+/// The whole box (as before) also holds that, but a sea ferry's spans
+/// millions of cells it never comes near.
+fn segment_boxes(a: (f64, f64), b: (f64, f64), mut visit: impl FnMut((f64, f64), (f64, f64))) {
+    let low = (a.0.min(b.0), a.1.min(b.1));
+    let high = (a.0.max(b.0), a.1.max(b.1));
+    // (x, y) is (longitude, latitude), as `detail_tile_xy` gives them.
+    let (x0, y0) = detail_tile_xy(low.0, low.1);
+    let (x1, y1) = detail_tile_xy(high.0, high.1);
+    if (x0, y0) == (x1, y1) {
+        visit(low, high);
+        return;
+    }
+    let (start, end) = (GeoPoint::new(a.0, a.1), GeoPoint::new(b.0, b.1));
+    let crosses = |x: i32, y: i32| {
+        segment_intersects_detail_tile(start, end, x, y)
+            || segment_intersects_detail_tile(end, start, x, y)
+    };
+    // The rows each column may hold, from the segment's latitudes at the
+    // column's edges, one row of margin each way; `crosses` decides.
+    let (dlat, dlng) = (b.0 - a.0, b.1 - a.1);
+    for x in x0..=x1 {
+        let (rows_from, rows_to) = if x0 == x1 || dlng == 0.0 {
+            (y0, y1)
+        } else {
+            let west = f64::from(x) * DETAIL_TILE_DEG - 180.0;
+            let lat_at = |lng: f64| a.0 + dlat * ((lng - a.1) / dlng).clamp(0.0, 1.0);
+            let (p, q) = (lat_at(west), lat_at(west + DETAIL_TILE_DEG));
+            (
+                (detail_tile_xy(p.min(q), 0.0).1 - 1).max(y0),
+                (detail_tile_xy(p.max(q), 0.0).1 + 1).min(y1),
+            )
+        };
+        for y in rows_from..=rows_to {
+            if !crosses(x, y) {
+                continue;
+            }
+            let south = f64::from(y) * DETAIL_TILE_DEG - 90.0;
+            let west = f64::from(x) * DETAIL_TILE_DEG - 180.0;
+            let cut_low = (
+                (south - DETAIL_CELL_SLACK_DEG).max(low.0),
+                (west - DETAIL_CELL_SLACK_DEG).max(low.1),
+            );
+            let cut_high = (
+                (south + DETAIL_TILE_DEG + DETAIL_CELL_SLACK_DEG).min(high.0),
+                (west + DETAIL_TILE_DEG + DETAIL_CELL_SLACK_DEG).min(high.1),
+            );
+            if cut_low.0 <= cut_high.0 && cut_low.1 <= cut_high.1 {
+                visit(cut_low, cut_high);
+            }
+        }
+    }
+}
+
+/// (cell, edge) for every cell each entry edge's shape segments must list
+/// ([`segment_boxes`]), sorted, with cells numbered by `cell_key` from
+/// `cells_of`'s (row, col).
 fn grid_pairs<'s, K: Ord + Send + Copy>(
     entry_edges: &[(u32, u32)],
     shared_info: &(dyn Fn(usize) -> wayfarer_road_graph::SharedInfoRef<'s> + Sync),
@@ -224,14 +293,14 @@ fn grid_pairs<'s, K: Ord + Send + Copy>(
             let mut cells = Vec::new();
             let points = shared_info(*shared as usize).geometry;
             for index in 1..points.len() {
-                let (a, b) = (points.get(index - 1), points.get(index));
-                let (rows, cols) =
-                    cells_of((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)));
-                for row in rows {
-                    for col in cols.clone() {
-                        cells.push(cell_key(row, col));
+                segment_boxes(points.get(index - 1), points.get(index), |low, high| {
+                    let (rows, cols) = cells_of(low, high);
+                    for row in rows {
+                        for col in cols.clone() {
+                            cells.push(cell_key(row, col));
+                        }
                     }
-                }
+                });
             }
             cells.sort_unstable();
             cells.dedup();
@@ -852,3 +921,131 @@ fn large_component_nodes(input: &RequestBuildInput<'_>, bit: u8, min_edges: usiz
 // ---------------------------------------------------------------------------
 // Query
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::{DETAIL_TILE_DEG, Envelope, GeoPoint, segment_boxes};
+    use wayfarer_package::format::{REQUEST_GRID_SPACING_TICKS, lattice_cell};
+
+    type CellBox = ((i32, i32), (i32, i32));
+
+    /// The lattice cells of each box `segment_boxes` gives for `a`–`b`.
+    fn cell_boxes(a: (f64, f64), b: (f64, f64)) -> Vec<CellBox> {
+        let cell = |deg| lattice_cell(deg, REQUEST_GRID_SPACING_TICKS);
+        let mut boxes = Vec::new();
+        segment_boxes(a, b, |low, high| {
+            boxes.push(((cell(low.0), cell(low.1)), (cell(high.0), cell(high.1))));
+        });
+        boxes
+    }
+
+    fn cell_count(boxes: &[CellBox]) -> i64 {
+        let mut cells = Vec::new();
+        for ((i0, j0), (i1, j1)) in boxes {
+            for i in *i0..=*i1 {
+                for j in *j0..=*j1 {
+                    cells.push((i, j));
+                }
+            }
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        cells.len() as i64
+    }
+
+    /// xorshift64*.
+    fn next(state: &mut u64) -> f64 {
+        *state ^= *state >> 12;
+        *state ^= *state << 25;
+        *state ^= *state >> 27;
+        (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    #[test]
+    fn a_segment_within_one_detail_cell_keeps_its_whole_box() {
+        let (a, b) = ((50.0012, 19.9411), (50.0187, 19.9425));
+        let boxes = cell_boxes(a, b);
+        let cell = |deg| lattice_cell(deg, REQUEST_GRID_SPACING_TICKS);
+        assert_eq!(boxes, [((cell(a.0), cell(a.1)), (cell(b.0), cell(b.1)))]);
+    }
+
+    #[test]
+    fn a_sea_ferry_lists_the_cells_along_it_not_its_box() {
+        // Monaco to 35° N 5° W: 8.7° by 12.4°, 9.8 million cells in its box.
+        let (a, b) = ((43.735, 7.426), (35.0, -5.0));
+        let cells = cell_count(&cell_boxes(a, b));
+        let whole = (lattice_cell(a.0, REQUEST_GRID_SPACING_TICKS)
+            - lattice_cell(b.0, REQUEST_GRID_SPACING_TICKS)
+            + 1) as i64
+            * (lattice_cell(a.1, REQUEST_GRID_SPACING_TICKS)
+                - lattice_cell(b.1, REQUEST_GRID_SPACING_TICKS)
+                + 1) as i64;
+        assert!(whole > 9_700_000, "{whole}");
+        // About 1,060 detail cells crossed, 36 to 64 lattice cells each.
+        assert!(cells < 60_000, "{cells}");
+    }
+
+    /// Whenever the correlation lookup keeps a segment for an envelope
+    /// (`Envelope::selects`), a box of the segment shares a lattice cell
+    /// with the envelope, so the grid finds it.
+    #[test]
+    fn every_envelope_that_selects_a_segment_meets_one_of_its_boxes() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let cell = |deg| lattice_cell(deg, REQUEST_GRID_SPACING_TICKS);
+        let mut selected = 0;
+        for round in 0..20_000 {
+            let scale = [0.001, 0.03, 0.2, 3.0][round % 4];
+            // Some ends on detail cell corners and edges.
+            let snap = |deg: f64, state: &mut u64| {
+                if next(state) < 0.3 {
+                    (deg / DETAIL_TILE_DEG).round() * DETAIL_TILE_DEG
+                } else {
+                    deg
+                }
+            };
+            let a = (
+                snap(50.0 + next(&mut state) * 0.1, &mut state),
+                snap(20.0 + next(&mut state) * 0.1, &mut state),
+            );
+            let b = if round % 7 == 0 {
+                (
+                    a.0,
+                    snap(a.1 + (next(&mut state) - 0.5) * scale, &mut state),
+                )
+            } else {
+                (
+                    snap(a.0 + (next(&mut state) - 0.5) * scale, &mut state),
+                    snap(a.1 + (next(&mut state) - 0.5) * scale, &mut state),
+                )
+            };
+            let boxes = cell_boxes(a, b);
+            let (low, high) = ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)));
+            for _ in 0..8 {
+                let at = next(&mut state);
+                let reach = [0.0, 0.005, 0.03][(next(&mut state) * 3.0) as usize];
+                let half = [0.00001, 0.0005, 0.004, 0.03][(next(&mut state) * 4.0) as usize];
+                let lat = low.0 + (high.0 - low.0) * at + (next(&mut state) - 0.5) * reach;
+                let lng = low.1 + (high.1 - low.1) * at + (next(&mut state) - 0.5) * reach;
+                let envelope = Envelope::new(lat - half, lng - half, lat + half, lng + half);
+                let selects = envelope.selects(GeoPoint::new(a.0, a.1), GeoPoint::new(b.0, b.1))
+                    || envelope.selects(GeoPoint::new(b.0, b.1), GeoPoint::new(a.0, a.1));
+                if !selects {
+                    continue;
+                }
+                selected += 1;
+                let (e0, e1) = (
+                    (cell(envelope.min_lat), cell(envelope.min_lng)),
+                    (cell(envelope.max_lat), cell(envelope.max_lng)),
+                );
+                assert!(
+                    boxes.iter().any(|((i0, j0), (i1, j1))| {
+                        *i0 <= e1.0 && e0.0 <= *i1 && *j0 <= e1.1 && e0.1 <= *j1
+                    }),
+                    "{a:?}-{b:?} {:?}",
+                    (lat - half, lng - half, lat + half, lng + half)
+                );
+            }
+        }
+        assert!(selected > 40_000, "{selected}");
+    }
+}
