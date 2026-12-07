@@ -1207,7 +1207,11 @@ the bases run from 0 without gaps, and the last block ends at the entry
 count. A lookup binary-searches the blocks a box meets. Both the compiler and
 the engine place a coordinate with `lattice_cell`, the floor of its degrees
 times the cells per degree. An entry covers the cells its shape segments'
-boxes meet, as in format 2. The open checks refuse unsorted or repeated
+boxes meet, as in format 2, except that a segment crossing more than one
+0.02° detail cell covers only its box's cells within the detail cells it
+crosses: the lookup keeps a segment only if it crosses one of the query
+envelope's detail cells, so it finds the same edges, and a sea ferry no
+longer covers millions of cells of open sea. The open checks refuse unsorted or repeated
 keys, bases with gaps, starts that fall, don't start at 0 or don't come
 4,097 to a block, a last block that misses the entry count, and a spacing
 that is missing or doesn't divide a degree.
