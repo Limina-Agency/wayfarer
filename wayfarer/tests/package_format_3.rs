@@ -3559,7 +3559,7 @@ fn a_container_map_cuts_a_package_into_containers_that_route_as_it() {
 #[test]
 fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
     use wayfarer::regions::Bundle;
-    use wayfarer_compiler::bundle_compile::{BundleCompile, compile_bundle};
+    use wayfarer_compiler::bundle_compile::{BundleCompile, compile_bundle, predicted_peak_bytes};
     use wayfarer_package::container_map::partition;
 
     let plain_file = open(&monaco().1).unwrap();
@@ -3582,9 +3582,20 @@ fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
     };
     let report = compile_bundle(&job, &CancelToken::new(), &|_| {}).unwrap();
     assert_eq!(report.containers.len(), map.containers.len());
-    for (built, entry) in report.containers.iter().zip(&map.containers) {
+    for ((built, entry), input) in report
+        .containers
+        .iter()
+        .zip(&map.containers)
+        .zip(&report.split.containers)
+    {
         assert_eq!(built.owned_node_count as u64, entry.node_count);
         assert_eq!(built.neighbour_count, entry.neighbours.len());
+        // Each compile is predicted from the input it reads.
+        assert_eq!(built.input_bytes, input.byte_len);
+        assert_eq!(
+            built.predicted_peak_bytes,
+            predicted_peak_bytes(input.byte_len)
+        );
     }
     // Monaco is small for a 500 m halo, but some inputs hold less than the
     // whole extract.
