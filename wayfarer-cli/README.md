@@ -140,8 +140,9 @@ whole, with its nodes and relations. `wayfarer compile-bundle <input.osm.pbf>
 --map map.json -o DIR [--halo-m M] [--threads N] [--memory-gib G]
 [--country CC] [--keep-inputs] [--inputs DIR]` splits the extract that way
 (or takes the inputs `wayfarer split` wrote in `DIR`), compiles every
-container by the map (biggest first, as many at once as their predicted peak
-memory fits `G`, default three quarters of the machine's), and writes
+container by the map (biggest input first, as many at once as their peak
+memory predicted from their inputs fits `G`, default three quarters of the
+machine's), and writes
 `DIR/c{index}.mrt` and `DIR/manifest.json`; it prints a report of the split
 and each compile as JSON.
 
