@@ -20,11 +20,16 @@
 //! skeleton would be, and each part is then dissected and cut on its own, so
 //! that no dissection holds more than about one part. Containers never span
 //! two parts. The extract's ways and road nodes are held compactly
-//! (`road_extract`), the nodes' locations in a temporary file.
+//! (`road_extract`), the locations of the ways' refs in a temporary file in
+//! way order, filled by sweeps over the ways and never read at random. One
+//! more sweep leaves the skeleton (its nodes' locations and edges, and its
+//! pairs) and every other road node (its location and the skeleton node
+//! before it, in a second temporary file), and the ways, the node ids and
+//! the locations are dropped before the dissection.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -39,7 +44,8 @@ use wayfarer_package::container_map::{
 use wayfarer_package::format::{fixed_xyz, unit_xyz};
 
 use crate::road_extract::{
-    NodeCoords, NodeIds, PackedWays, fold_ways, locate_road_nodes, read_road_ways, road_node_ids,
+    NodeIds, PackedWays, Spill, get_varint, locate_way_refs, put_varint, read_road_ways,
+    road_node_ids, slot_location, unzigzag, zigzag,
 };
 
 /// The side of the coarse grid that groups skeleton nodes before a big
@@ -65,7 +71,8 @@ pub struct PbfPartitionOptions {
     /// about 17 bytes while it is read); `None`: as many as six tenths of
     /// the memory available holds.
     pub nodes_per_pass: Option<usize>,
-    /// Where the road nodes' locations are kept while the extract is cut.
+    /// Where the refs' locations (8 bytes a ref), the skeleton pairs and the
+    /// other road nodes are kept while the extract is cut.
     pub temp_dir: PathBuf,
     /// The coarse grid's side for the cut into parts, in 1e-7 degrees.
     pub coarse_cell_e7: i32,
@@ -147,81 +154,32 @@ impl Skeleton {
             self.rank_before[at / 64] + below.count_ones()
         })
     }
-
-    /// `each` of every skeleton node's road node, in skeleton order.
-    fn map_nodes<T: Send>(&self, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
-        self.bits
-            .par_iter()
-            .enumerate()
-            .fold(Vec::new, |mut found, (word, bits)| {
-                let mut rest = *bits;
-                while rest != 0 {
-                    found.push(each(word * 64 + rest.trailing_zeros() as usize));
-                    rest &= rest - 1;
-                }
-                found
-            })
-            .reduce(Vec::new, append)
-    }
-
-    /// Each skeleton node's road node, in skeleton order, for those `keep`
-    /// accepts (by skeleton index).
-    fn road_nodes(&self, keep: impl Fn(u32) -> bool + Sync) -> Vec<(u32, u32)> {
-        self.bits
-            .par_iter()
-            .enumerate()
-            .fold(Vec::new, |mut found, (word, bits)| {
-                let mut rest = *bits;
-                let mut index = self.rank_before[word];
-                while rest != 0 {
-                    let offset = rest.trailing_zeros() as usize;
-                    if keep(index) {
-                        found.push((index, (word * 64 + offset) as u32));
-                    }
-                    index += 1;
-                    rest &= rest - 1;
-                }
-                found
-            })
-            .reduce(Vec::new, append)
-    }
 }
 
 /// The road nodes of a way's refs that the extract locates, as positions in
-/// `ids`.
-fn located(ids: &NodeIds, coords: &NodeCoords, refs: &[i64], out: &mut Vec<u32>) {
+/// `ids` with their locations, from the way's slots of a [`WayCoords`].
+fn located(ids: &NodeIds, refs: &[i64], slots: &[u8], out: &mut Vec<(u32, (i32, i32))>) {
     out.clear();
     out.extend(
         refs.iter()
-            .filter_map(|id| ids.index_of(*id))
-            .filter(|at| coords.get(*at).is_some())
-            .map(|at| at as u32),
+            .zip(slots.as_chunks::<8>().0)
+            .filter_map(|(id, slot)| {
+                let position = slot_location(slot)?;
+                Some((ids.index_of(*id).expect("a road node") as u32, position))
+            }),
     );
 }
 
-/// Calls `each` with every skeleton pair of a way (skeleton indexes,
-/// smaller first): consecutive skeleton nodes, unless the same.
-fn way_pairs(skeleton: &Skeleton, nodes: &[u32], mut each: impl FnMut(u32, u32)) {
-    let mut previous: Option<u32> = None;
-    for at in nodes {
-        let Some(node) = skeleton.index(*at as usize) else {
-            continue;
-        };
-        if let Some(before) = previous
-            && before != node
-        {
-            each(before.min(node), before.max(node));
-        }
-        previous = Some(node);
-    }
+/// A location packed in a `u64` (latitude high), and back.
+fn pack((lat, lng): (i32, i32)) -> u64 {
+    (u64::from(lat as u32) << 32) | u64::from(lng as u32)
+}
+
+fn unpack(packed: u64) -> (i32, i32) {
+    ((packed >> 32) as u32 as i32, packed as u32 as i32)
 }
 
 type Pairs = Vec<(u32, u32)>;
-
-fn append<T>(mut a: Vec<T>, mut b: Vec<T>) -> Vec<T> {
-    a.append(&mut b);
-    a
-}
 
 fn cell_of((lat, lng): (i32, i32), side: i32) -> u64 {
     (u64::from(lat.div_euclid(side) as u32) << 32) | u64::from(lng.div_euclid(side) as u32)
@@ -244,7 +202,7 @@ fn partition_in_pool(
     let mut report = PbfPartitionReport::default();
     let started = Instant::now();
     on_event("reading the road ways");
-    let mut ways = PackedWays::new(false);
+    let mut ways = PackedWays::new();
     let hash = std::thread::scope(|scope| {
         let hashing = scope.spawn(|| hash_file(input));
         let read = read_road_ways(input, threads, &mut ways, None, &is_cancelled);
@@ -261,51 +219,59 @@ fn partition_in_pool(
 
     let located_at = Instant::now();
     on_event("locating the road nodes");
-    let (coords, _) = locate_road_nodes(
+    let coords = locate_way_refs(
         input,
         &ids,
+        &ways,
         threads,
         &options.temp_dir,
         options.nodes_per_pass,
-        None,
         &is_cancelled,
     )?;
     let node_count = ids.len();
     report.node_count = node_count;
-    report.missing_node_count = (0..node_count)
-        .into_par_iter()
-        .filter(|at| coords.get(*at).is_none())
-        .count();
-    let position = |at: u32| coords.get(at as usize).expect("a located node");
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
     // Skeleton nodes: shared, or the first or last located node of a way;
     // located either way.
-    let mut bits = shared;
-    let ends = fold_ways(
+    let atomic_bits =
+        |bits: Vec<u64>| -> Vec<AtomicU64> { bits.into_iter().map(AtomicU64::new).collect() };
+    let set = |bits: &[AtomicU64], at: u32| {
+        bits[at as usize / 64].fetch_or(1 << (at % 64), Ordering::Relaxed);
+    };
+    let skeleton_bits = atomic_bits(shared);
+    let located_bits = atomic_bits(vec![0u64; node_count.div_ceil(64)]);
+    coords.fold(
         &ways,
-        || (Vec::new(), Vec::new()),
-        |(ends, buffer): &mut (Vec<u32>, Vec<u32>), way| {
-            located(&ids, &coords, way.refs, buffer);
+        Vec::new,
+        |buffer: &mut Vec<(u32, (i32, i32))>, way, slots| {
+            located(&ids, way.refs, slots, buffer);
+            for (at, _) in buffer.iter() {
+                set(&located_bits, *at);
+            }
             if let (Some(first), Some(last)) = (buffer.first(), buffer.last()) {
-                ends.push(*first);
-                ends.push(*last);
+                set(&skeleton_bits, first.0);
+                set(&skeleton_bits, last.0);
             }
         },
-        |a, b| (append(a.0, b.0), Vec::new()),
-    )
-    .0;
-    for at in ends {
-        bits[at as usize / 64] |= 1 << (at % 64);
-    }
-    bits.par_iter_mut().enumerate().for_each(|(word, bits)| {
-        let mut rest = *bits;
-        while rest != 0 {
-            let offset = rest.trailing_zeros() as usize;
-            if coords.get(word * 64 + offset).is_none() {
-                *bits &= !(1 << offset);
-            }
-            rest &= rest - 1;
-        }
-    });
+        |a, _| a,
+    );
+    let located_bits: Vec<u64> = located_bits
+        .into_iter()
+        .map(AtomicU64::into_inner)
+        .collect();
+    report.missing_node_count = node_count
+        - located_bits
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum::<usize>();
+    let bits: Vec<u64> = skeleton_bits
+        .into_iter()
+        .zip(&located_bits)
+        .map(|(word, located)| word.into_inner() & located)
+        .collect();
+    drop(located_bits);
     let mut rank_before = Vec::with_capacity(bits.len());
     let mut skeleton_count = 0u32;
     for word in &bits {
@@ -318,32 +284,86 @@ fn partition_in_pool(
         count: skeleton_count as usize,
     };
     report.skeleton_node_count = skeleton.count;
-    // Pairs per skeleton node (repeats counted), the size of containers.
+
+    // One pass over the ways leaves what the rest needs, so that the ways,
+    // the node ids and the refs' locations can go: each skeleton node's
+    // location and pairs (repeats counted, the size of containers), the
+    // skeleton pairs in way order, and every other located node with its
+    // location and the skeleton node before it on its way.
+    let positions: Vec<AtomicU64> = (0..skeleton.count).map(|_| AtomicU64::new(0)).collect();
     let edges: Vec<AtomicU16> = (0..skeleton.count).map(|_| AtomicU16::new(0)).collect();
-    let pair_count = fold_ways(
-        &ways,
-        || (0usize, Vec::new()),
-        |(count, buffer): &mut (usize, Vec<u32>), way| {
-            located(&ids, &coords, way.refs, buffer);
-            way_pairs(&skeleton, buffer, |a, b| {
-                *count += 1;
-                for node in [a, b] {
-                    let _ = edges[node as usize].try_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |edges| edges.checked_add(1),
-                    );
-                }
-            });
-        },
-        |a, b| (a.0 + b.0, Vec::new()),
-    )
-    .0;
+    let mut pair_spill = Spill::new(&options.temp_dir, "pairs")?;
+    let mut interiors = Spill::new(&options.temp_dir, "interiors")?;
+    let mut pair_count = 0usize;
+    let blocks = ways.block_count();
+    for first in (0..blocks).step_by(VISIT_BLOCKS) {
+        let batch: Vec<(Vec<u8>, Vec<u8>, usize)> = (first..(first + VISIT_BLOCKS).min(blocks))
+            .into_par_iter()
+            .map(|block| {
+                let (mut pairs, mut inner, mut count) = (Vec::new(), Vec::new(), 0usize);
+                let mut buffer = Vec::new();
+                let mut last = (0i64, 0i64, 0i64);
+                coords.each_in_block(&ways, block, &mut |_, way, slots| {
+                    located(&ids, way.refs, slots, &mut buffer);
+                    let mut previous: Option<u32> = None;
+                    for (node, position) in &buffer {
+                        let Some(index) = skeleton.index(*node as usize) else {
+                            let before = previous.map_or(i64::from(u32::MAX), i64::from);
+                            let (lat, lng) = (i64::from(position.0), i64::from(position.1));
+                            put_varint(&mut inner, zigzag(before - last.0));
+                            put_varint(&mut inner, zigzag(lat - last.1));
+                            put_varint(&mut inner, zigzag(lng - last.2));
+                            last = (before, lat, lng);
+                            continue;
+                        };
+                        positions[index as usize].store(pack(*position), Ordering::Relaxed);
+                        if let Some(before) = previous
+                            && before != index
+                        {
+                            let (a, b) = (before.min(index), before.max(index));
+                            pairs.extend_from_slice(&a.to_le_bytes());
+                            pairs.extend_from_slice(&b.to_le_bytes());
+                            count += 1;
+                            for node in [a, b] {
+                                let _ = edges[node as usize].try_update(
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                    |edges| edges.checked_add(1),
+                                );
+                            }
+                        }
+                        previous = Some(index);
+                    }
+                });
+                (pairs, inner, count)
+            })
+            .collect();
+        for (pairs, inner, count) in batch {
+            pair_spill.push(&pairs)?;
+            interiors.push(&inner)?;
+            pair_count += count;
+        }
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+    }
+    drop((coords, ids, ways));
+    let positions: Vec<u64> = positions.into_iter().map(AtomicU64::into_inner).collect();
     let edges: Vec<u16> = edges.into_iter().map(AtomicU16::into_inner).collect();
     report.skeleton_pair_count = pair_count;
-    if cancel.is_cancelled() {
-        return Err(cancelled());
+    let mut pairs: Pairs = Vec::with_capacity(pair_count);
+    let mut bytes = Vec::new();
+    for block in 0..pair_spill.block_count() {
+        pair_spill.read(block, &mut bytes)?;
+        pairs.extend(bytes.as_chunks::<8>().0.iter().map(|pair| {
+            (
+                u32::from_le_bytes(pair[0..4].try_into().expect("four bytes")),
+                u32::from_le_bytes(pair[4..8].try_into().expect("four bytes")),
+            )
+        }));
     }
+    drop((pair_spill, bytes));
+    let position = |index: u32| unpack(positions[index as usize]);
 
     // Each skeleton node's part, marked, until its part is cut.
     let total_edges: u64 = edges.par_iter().map(|edges| u64::from(*edges)).sum();
@@ -351,10 +371,8 @@ fn partition_in_pool(
     let part_count = if total_edges > options.part_edges.max(container_edges) {
         on_event("cutting the skeleton into parts");
         let (parts, cells) = cut_into_parts(
-            &ways,
-            &ids,
-            &coords,
-            &skeleton,
+            &pairs,
+            &positions,
             &edges,
             options.part_edges,
             options.coarse_cell_e7.max(1),
@@ -383,47 +401,37 @@ fn partition_in_pool(
             on_event("dissecting the road skeleton");
         }
         let mark = PART_BIT | part;
-        let members = skeleton.road_nodes(|index| label[index as usize] == mark);
-        let local = |index: u32| -> Option<u32> {
-            members
-                .binary_search_by_key(&index, |(index, _)| *index)
-                .ok()
-                .map(|at| at as u32)
-        };
-        let label_ref = &label;
-        let mut pairs = fold_ways(
-            &ways,
-            || (Vec::new(), Vec::new()),
-            |(pairs, buffer): &mut (Vec<(u32, u32)>, Vec<u32>), way| {
-                located(&ids, &coords, way.refs, buffer);
-                way_pairs(&skeleton, buffer, |a, b| {
-                    if label_ref[a as usize] == mark && label_ref[b as usize] == mark {
-                        let (a, b) = (local(a).expect("a member"), local(b).expect("a member"));
-                        pairs.push((a.min(b), a.max(b)));
-                    }
-                });
-            },
-            |a, b| (append(a.0, b.0), Vec::new()),
-        )
-        .0;
-        pairs.par_sort_unstable();
+        let members: Vec<u32> = (0..skeleton.count as u32)
+            .into_par_iter()
+            .filter(|index| label[*index as usize] == mark)
+            .collect();
+        let local = |index: u32| -> u32 { members.binary_search(&index).expect("a member") as u32 };
+        let mut part_pairs: Pairs = pairs
+            .par_iter()
+            .filter(|(a, b)| label[*a as usize] == mark && label[*b as usize] == mark)
+            .map(|(a, b)| {
+                let (a, b) = (local(*a), local(*b));
+                (a.min(b), a.max(b))
+            })
+            .collect();
+        part_pairs.par_sort_unstable();
         // Two stretches joining one pair: the compiler splits them with
         // nodes of its own, which can't end a cut pair.
-        let glue: Vec<(u32, u32)> = pairs
+        let glue: Vec<(u32, u32)> = part_pairs
             .chunk_by(|a, b| a == b)
             .filter(|run| run.len() > 1)
             .map(|run| run[0])
             .collect();
-        let graph = NodeGraph::from_pairs(members.len(), pairs);
+        let graph = NodeGraph::from_pairs(members.len(), part_pairs);
         let xyz: Vec<i32> = members
             .par_iter()
-            .flat_map_iter(|(_, at)| xyz_of(position(*at)))
+            .flat_map_iter(|index| xyz_of(position(*index)))
             .collect();
         let (order, tree, _) =
             cell_major_order_until(&graph, &xyz, &is_cancelled).ok_or_else(cancelled)?;
         drop(xyz);
-        let edges_of = |node: u32| u64::from(edges[members[node as usize].0 as usize]);
-        let position_of = |node: u32| position(members[node as usize].1);
+        let edges_of = |node: u32| u64::from(edges[members[node as usize] as usize]);
+        let position_of = |node: u32| position(members[node as usize]);
         let (part_label, part_containers) = partition_graph(
             &DissectedGraph {
                 graph: &graph,
@@ -438,7 +446,7 @@ fn partition_in_pool(
             &mut partition_report,
         );
         drop((order, tree, graph));
-        for ((index, _), own) in members.iter().zip(part_label) {
+        for (index, own) in members.iter().zip(part_label) {
             label[*index as usize] = count + own;
         }
         count += part_containers as u32;
@@ -460,26 +468,28 @@ fn partition_in_pool(
     drop(number);
     let count = count as usize;
     // Neighbours: containers that share a pair.
-    let (neighbour_pairs, cut_pairs) = fold_ways(
-        &ways,
-        || (FxHashSet::default(), 0usize, Vec::new()),
-        |(found, cut, buffer): &mut (FxHashSet<(u32, u32)>, usize, Vec<u32>), way| {
-            located(&ids, &coords, way.refs, buffer);
-            way_pairs(&skeleton, buffer, |a, b| {
-                let (own, other) = (label[a as usize], label[b as usize]);
+    let (neighbour_pairs, cut_pairs) = pairs
+        .par_iter()
+        .fold(
+            || (FxHashSet::default(), 0usize),
+            |(mut found, mut cut), (a, b)| {
+                let (own, other) = (label[*a as usize], label[*b as usize]);
                 if own != other {
-                    *cut += 1;
+                    cut += 1;
                     found.insert((own, other));
                     found.insert((other, own));
                 }
-            });
-        },
-        |mut a, b| {
-            a.0.extend(b.0);
-            (a.0, a.1 + b.1, Vec::new())
-        },
-    )
-    .into_split();
+                (found, cut)
+            },
+        )
+        .reduce(
+            || (FxHashSet::default(), 0usize),
+            |(mut a, cut_a), (b, cut_b)| {
+                a.extend(b);
+                (a, cut_a + cut_b)
+            },
+        );
+    drop(pairs);
     let mut neighbours = vec![Vec::new(); count];
     for (own, other) in neighbour_pairs {
         neighbours[own as usize].push(other);
@@ -493,12 +503,10 @@ fn partition_in_pool(
     on_event("writing the map");
     let map = build_map(
         &Nodes {
-            ways: &ways,
-            ids: &ids,
-            coords: &coords,
-            skeleton: &skeleton,
+            positions: &positions,
             label: &label,
             edges: &edges,
+            interiors: &interiors,
         },
         count,
         neighbours,
@@ -520,65 +528,52 @@ fn partition_in_pool(
     Ok((map, report))
 }
 
-trait IntoSplit<A, B> {
-    fn into_split(self) -> (A, B);
-}
-
-impl<A, B, C> IntoSplit<A, B> for (A, B, C) {
-    fn into_split(self) -> (A, B) {
-        (self.0, self.1)
-    }
-}
-
 /// Every road node for [`build_map`]: the skeleton nodes with their edges,
-/// then every other located road node with the container of the skeleton
-/// node before it on its way.
+/// then every other located road node, in way order, with the container of
+/// the skeleton node before it on its way (from the interiors spill).
 struct Nodes<'a> {
-    ways: &'a PackedWays,
-    ids: &'a NodeIds,
-    coords: &'a NodeCoords,
-    skeleton: &'a Skeleton,
+    positions: &'a [u64],
     label: &'a [u32],
     edges: &'a [u16],
+    interiors: &'a Spill,
 }
 
-/// Blocks of ways decoded at once while the map's nodes are visited.
+/// Blocks of ways (or of their spills) decoded at once.
 const VISIT_BLOCKS: usize = 256;
 
 impl MapNodes for Nodes<'_> {
     fn visit(&self, each: &mut dyn FnMut(i32, i32, u32, Option<u64>)) {
-        for (word, bits) in self.skeleton.bits.iter().enumerate() {
-            let mut rest = *bits;
-            let mut index = self.skeleton.rank_before[word];
-            while rest != 0 {
-                let at = word * 64 + rest.trailing_zeros() as usize;
-                let (lat, lng) = self.coords.get(at).expect("a located node");
-                let edges = u64::from(self.edges[index as usize]);
-                each(lat, lng, self.label[index as usize], Some(edges));
-                index += 1;
-                rest &= rest - 1;
-            }
+        for (index, packed) in self.positions.iter().enumerate() {
+            let (lat, lng) = unpack(*packed);
+            each(
+                lat,
+                lng,
+                self.label[index],
+                Some(u64::from(self.edges[index])),
+            );
         }
-        let blocks = self.ways.block_count();
+        let blocks = self.interiors.block_count();
         for first in (0..blocks).step_by(VISIT_BLOCKS) {
             let found: Vec<Vec<(i32, i32, u32)>> = (first..(first + VISIT_BLOCKS).min(blocks))
                 .into_par_iter()
                 .map(|block| {
-                    let (mut found, mut buffer) = (Vec::new(), Vec::new());
-                    self.ways.each_in_block(block, &mut |_, way| {
-                        located(self.ids, self.coords, way.refs, &mut buffer);
-                        let mut current = u32::MAX;
-                        for at in &buffer {
-                            match self.skeleton.index(*at as usize) {
-                                Some(node) => current = self.label[node as usize],
-                                None => {
-                                    let (lat, lng) =
-                                        self.coords.get(*at as usize).expect("a located node");
-                                    found.push((lat, lng, current));
-                                }
-                            }
-                        }
-                    });
+                    let mut bytes = Vec::new();
+                    self.interiors
+                        .read(block, &mut bytes)
+                        .expect("the interiors' temporary file");
+                    let (mut found, mut at, mut last) = (Vec::new(), 0, (0i64, 0i64, 0i64));
+                    while at < bytes.len() {
+                        let before = last.0 + unzigzag(get_varint(&bytes, &mut at));
+                        let lat = last.1 + unzigzag(get_varint(&bytes, &mut at));
+                        let lng = last.2 + unzigzag(get_varint(&bytes, &mut at));
+                        last = (before, lat, lng);
+                        let own = if before == i64::from(u32::MAX) {
+                            u32::MAX
+                        } else {
+                            self.label[before as usize]
+                        };
+                        found.push((lat as i32, lng as i32, own));
+                    }
                     found
                 })
                 .collect();
@@ -593,29 +588,19 @@ impl MapNodes for Nodes<'_> {
 /// graph of its nodes' coarse grid cells (see the module docs), and marks
 /// each node's part in `label`: the part count and the cells.
 fn cut_into_parts(
-    ways: &PackedWays,
-    ids: &NodeIds,
-    coords: &NodeCoords,
-    skeleton: &Skeleton,
+    pairs: &[(u32, u32)],
+    positions: &[u64],
     edges: &[u16],
     part_edges: u64,
     side: i32,
     label: &mut [u32],
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<(usize, usize)> {
-    let position = |at: usize| coords.get(at).expect("a located node");
     // The cells, in key order, and each skeleton node's.
-    let mut keys: Vec<u64> = skeleton
-        .bits
+    let mut keys: Vec<u64> = positions
         .par_iter()
-        .enumerate()
-        .fold(FxHashSet::default, |mut found, (word, bits)| {
-            let mut rest = *bits;
-            while rest != 0 {
-                let at = word * 64 + rest.trailing_zeros() as usize;
-                found.insert(cell_of(position(at), side));
-                rest &= rest - 1;
-            }
+        .fold(FxHashSet::default, |mut found, packed| {
+            found.insert(cell_of(unpack(*packed), side));
             found
         })
         .reduce(FxHashSet::default, |mut a, b| {
@@ -625,32 +610,31 @@ fn cut_into_parts(
         .into_iter()
         .collect();
     keys.par_sort_unstable();
-    let node_cell: Vec<u32> = skeleton.map_nodes(|at| {
-        keys.binary_search(&cell_of(position(at), side))
-            .expect("a cell") as u32
-    });
+    let node_cell: Vec<u32> = positions
+        .par_iter()
+        .map(|packed| {
+            keys.binary_search(&cell_of(unpack(*packed), side))
+                .expect("a cell") as u32
+        })
+        .collect();
     let mut weight = vec![0u64; keys.len()];
     for (index, cell) in node_cell.iter().enumerate() {
         weight[*cell as usize] += u64::from(edges[index]);
     }
-    // Pairs between cells, and the skeleton pairs that join two cells
-    // (their repeats are glued below).
-    let (cell_pairs, crossing) = fold_ways(
-        ways,
-        || (Vec::new(), Vec::new(), Vec::new()),
-        |(cell_pairs, crossing, buffer): &mut (Pairs, Pairs, Vec<u32>), way| {
-            located(ids, coords, way.refs, buffer);
-            way_pairs(skeleton, buffer, |a, b| {
-                let (from, to) = (node_cell[a as usize], node_cell[b as usize]);
-                if from != to {
-                    cell_pairs.push((from.min(to), from.max(to)));
-                    crossing.push((a, b));
-                }
-            });
-        },
-        |a, b| (append(a.0, b.0), append(a.1, b.1), Vec::new()),
-    )
-    .into_split();
+    // The skeleton pairs that join two cells (their repeats are glued
+    // below), and the pairs of cells they join.
+    let crossing: Pairs = pairs
+        .par_iter()
+        .copied()
+        .filter(|(a, b)| node_cell[*a as usize] != node_cell[*b as usize])
+        .collect();
+    let cell_pairs: Pairs = crossing
+        .par_iter()
+        .map(|(a, b)| {
+            let (from, to) = (node_cell[*a as usize], node_cell[*b as usize]);
+            (from.min(to), from.max(to))
+        })
+        .collect();
     if is_cancelled() {
         return None;
     }
@@ -684,9 +668,7 @@ fn cut_into_parts(
     if is_cancelled() {
         return None;
     }
-    refine_parts(
-        ways, ids, coords, skeleton, &node_cell, &graph, &part, label,
-    );
+    refine_parts(pairs, &node_cell, &graph, &part, label);
     // A pair two stretches join is split by nodes the compiler makes, so
     // its ends go to one part: each group of glued nodes to its smallest
     // node's.
@@ -733,10 +715,7 @@ const REFINE_DEPTH: usize = 2;
 /// nodes to those next to the second's, every pair one unit (a repeated
 /// pair, glued, never cut).
 fn refine_parts(
-    ways: &PackedWays,
-    ids: &NodeIds,
-    coords: &NodeCoords,
-    skeleton: &Skeleton,
+    pairs: &[(u32, u32)],
     node_cell: &[u32],
     graph: &NodeGraph,
     cell_part: &[u32],
@@ -801,22 +780,13 @@ fn refine_parts(
         }
     }
     // Every skeleton pair with an end in a band, repeats kept.
-    let mut pairs = fold_ways(
-        ways,
-        || (Vec::new(), Vec::new()),
-        |(pairs, buffer): &mut (Vec<(u32, u32)>, Vec<u32>), way| {
-            located(ids, coords, way.refs, buffer);
-            way_pairs(skeleton, buffer, |a, b| {
-                if in_band[node_cell[a as usize] as usize]
-                    || in_band[node_cell[b as usize] as usize]
-                {
-                    pairs.push((a, b));
-                }
-            });
-        },
-        |a, b| (append(a.0, b.0), Vec::new()),
-    )
-    .0;
+    let mut pairs: Pairs = pairs
+        .par_iter()
+        .copied()
+        .filter(|(a, b)| {
+            in_band[node_cell[*a as usize] as usize] || in_band[node_cell[*b as usize] as usize]
+        })
+        .collect();
     pairs.par_sort_unstable();
     let runs: Vec<((u32, u32), u32)> = pairs
         .chunk_by(|a, b| a == b)

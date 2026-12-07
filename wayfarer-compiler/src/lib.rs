@@ -31,6 +31,7 @@
 //! every platform, build profile, memory profile and thread count.
 
 pub mod bundle_compile;
+pub mod memory;
 pub mod package_build;
 pub mod partition_pbf;
 mod road_extract;

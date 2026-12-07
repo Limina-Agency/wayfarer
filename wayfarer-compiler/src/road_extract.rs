@@ -5,16 +5,12 @@
 //! buckets, and its location in a memory-mapped temporary file that the
 //! system pages out while other passes need the memory.
 
-// The split reads ways with their ids and tags too; until it does, the
-// partition alone uses this module.
-#![allow(dead_code)]
-
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use osm_pbf_ingest::{
     IngestBuildProfile, LocateOptions, NodeBatch, NormalizedRelation, Pass2Options, Pass2Sink,
-    RelationBatch, RelationMemberType, TagsRef, WayBatch, locate_nodes, run_pass2_with_options,
+    RelationBatch, RelationMemberType, WayBatch, locate_nodes, run_pass2_with_options,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -27,7 +23,7 @@ const WAYS_PER_BLOCK: usize = 1024;
 /// Refs sorted at once while [`NodeIds`] is built, at most about.
 const REFS_PER_PASS: u64 = 64 << 20;
 
-fn put_varint(bytes: &mut Vec<u8>, mut value: u64) {
+pub(crate) fn put_varint(bytes: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         bytes.push(value as u8 | 0x80);
         value >>= 7;
@@ -35,7 +31,7 @@ fn put_varint(bytes: &mut Vec<u8>, mut value: u64) {
     bytes.push(value as u8);
 }
 
-fn get_varint(bytes: &[u8], at: &mut usize) -> u64 {
+pub(crate) fn get_varint(bytes: &[u8], at: &mut usize) -> u64 {
     let mut value = 0u64;
     let mut shift = 0;
     loop {
@@ -49,11 +45,11 @@ fn get_varint(bytes: &[u8], at: &mut usize) -> u64 {
     }
 }
 
-fn zigzag(value: i64) -> u64 {
+pub(crate) fn zigzag(value: i64) -> u64 {
     ((value << 1) ^ (value >> 63)) as u64
 }
 
-fn unzigzag(value: u64) -> i64 {
+pub(crate) fn unzigzag(value: u64) -> i64 {
     (value >> 1) as i64 ^ -((value & 1) as i64)
 }
 
@@ -92,15 +88,15 @@ impl Strings {
 pub(crate) struct Way<'a> {
     pub id: i64,
     pub refs: &'a [i64],
-    /// `(key, value)` string ids; empty unless tags are kept.
-    pub tags: &'a [(u32, u32)],
 }
 
-/// Ways packed: per way its id (a delta within its block), its node refs
-/// (zigzag deltas) and, when kept, its tags.
+/// Ways packed: per way its id (a delta within its block) and its node refs
+/// (zigzag deltas); their tags, when kept, out of memory ([`WayTags`]).
 pub(crate) struct PackedWays {
     bytes: Vec<u8>,
     block_starts: Vec<u64>,
+    /// The refs before each block, for [`WayCoords`].
+    ref_starts: Vec<u64>,
     count: usize,
     last_id: i64,
     /// The last way's id, whether the ids came ascending, and the repeats
@@ -111,15 +107,112 @@ pub(crate) struct PackedWays {
     ref_count: u64,
     min_ref: i64,
     max_ref: i64,
-    keep_tags: bool,
-    pub strings: Strings,
+    tags: Option<WayTags>,
+}
+
+/// Ways' tags kept in a temporary file: per block of ways, each way's tags
+/// ([`put_tags`]), the block deflated.
+struct WayTags {
+    spill: Spill,
+    block: Vec<u8>,
+    error: Option<String>,
+}
+
+impl WayTags {
+    fn flush(&mut self) {
+        let deflated = deflate(&self.block);
+        self.block.clear();
+        if let Err(error) = self.spill.push(&deflated)
+            && self.error.is_none()
+        {
+            self.error = Some(error);
+        }
+    }
+}
+
+/// `bytes` deflated (fast), and back.
+pub(crate) fn deflate(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).expect("deflating to memory");
+    encoder.finish().expect("deflating to memory")
+}
+
+pub(crate) fn inflate(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    use std::io::Read;
+    out.clear();
+    flate2::read::DeflateDecoder::new(bytes)
+        .read_to_end(out)
+        .map(|_| ())
+        .map_err(|error| format!("a temporary file: {error}"))
+}
+
+/// Appends a way's tags: their count, then each key and value with its
+/// length.
+fn put_tags<'t>(bytes: &mut Vec<u8>, tags: impl Iterator<Item = (&'t str, &'t str)>) {
+    let at = bytes.len();
+    bytes.push(0);
+    let mut count = 0u64;
+    for (key, value) in tags {
+        for text in [key, value] {
+            put_varint(bytes, text.len() as u64);
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        count += 1;
+    }
+    if count < 0x80 {
+        bytes[at] = count as u8;
+    } else {
+        let mut head = Vec::new();
+        put_varint(&mut head, count);
+        bytes.splice(at..at + 1, head);
+    }
+}
+
+/// The end of the way's tags that start at `at` in `bytes` ([`put_tags`]).
+pub(crate) fn tags_end(bytes: &[u8], mut at: usize) -> usize {
+    let count = get_varint(bytes, &mut at);
+    for _ in 0..count * 2 {
+        let len = get_varint(bytes, &mut at) as usize;
+        at += len;
+    }
+    at
+}
+
+/// The tags of every way in `bytes` ([`put_tags`], one after another),
+/// into `out` (cleared) as `(key, value)`, and each way's end in `out`.
+pub(crate) fn read_tags<'b>(
+    bytes: &'b [u8],
+    out: &mut Vec<(&'b str, &'b str)>,
+    ends: &mut Vec<usize>,
+) {
+    out.clear();
+    ends.clear();
+    let text = |at: &mut usize| -> &'b str {
+        let len = get_varint(bytes, at) as usize;
+        let start = *at;
+        *at += len;
+        std::str::from_utf8(&bytes[start..*at]).expect("tags written from strings")
+    };
+    let mut at = 0;
+    while at < bytes.len() {
+        let count = get_varint(bytes, &mut at);
+        for _ in 0..count {
+            let key = text(&mut at);
+            let value = text(&mut at);
+            out.push((key, value));
+        }
+        ends.push(out.len());
+    }
 }
 
 impl PackedWays {
-    pub(crate) fn new(keep_tags: bool) -> Self {
+    /// Ways without their tags.
+    pub(crate) fn new() -> Self {
         Self {
             bytes: Vec::new(),
             block_starts: Vec::new(),
+            ref_starts: Vec::new(),
             count: 0,
             last_id: 0,
             previous_id: None,
@@ -128,9 +221,20 @@ impl PackedWays {
             ref_count: 0,
             min_ref: i64::MAX,
             max_ref: i64::MIN,
-            keep_tags,
-            strings: Strings::default(),
+            tags: None,
         }
+    }
+
+    /// Ways with their tags, kept in a temporary file in `dir`.
+    pub(crate) fn with_tags(dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            tags: Some(WayTags {
+                spill: Spill::new(dir, "way-tags")?,
+                block: Vec::new(),
+                error: None,
+            }),
+            ..Self::new()
+        })
     }
 
     pub(crate) fn push<'t>(
@@ -149,7 +253,13 @@ impl PackedWays {
         }
         self.previous_id = Some(id);
         if self.count.is_multiple_of(WAYS_PER_BLOCK) {
+            if self.count > 0
+                && let Some(tags) = &mut self.tags
+            {
+                tags.flush();
+            }
             self.block_starts.push(self.bytes.len() as u64);
+            self.ref_starts.push(self.ref_count);
             self.last_id = 0;
         }
         self.count += 1;
@@ -164,22 +274,35 @@ impl PackedWays {
             self.max_ref = self.max_ref.max(*node);
         }
         self.ref_count += refs.len() as u64;
-        if self.keep_tags {
-            let pairs: Vec<(u32, u32)> = tags
-                .map(|(key, value)| (self.strings.id(key), self.strings.id(value)))
-                .collect();
-            put_varint(&mut self.bytes, pairs.len() as u64);
-            for (key, value) in pairs {
-                put_varint(&mut self.bytes, u64::from(key));
-                put_varint(&mut self.bytes, u64::from(value));
-            }
+        if let Some(kept) = &mut self.tags {
+            put_tags(&mut kept.block, tags);
         }
     }
 
-    /// Done pushing: the strings by id.
-    pub(crate) fn finish(&mut self) {
-        self.strings.finish();
+    /// Done pushing.
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
         self.bytes.shrink_to_fit();
+        match &mut self.tags {
+            Some(tags) => {
+                if self.count > 0 {
+                    tags.flush();
+                }
+                tags.error.take().map_or(Ok(()), Err)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The tags of block `block`'s ways into `out` ([`put_tags`], one after
+    /// another); nothing when the tags aren't kept.
+    pub(crate) fn block_tags(&self, block: usize, out: &mut Vec<u8>) -> Result<(), String> {
+        out.clear();
+        let Some(tags) = &self.tags else {
+            return Ok(());
+        };
+        let mut deflated = Vec::new();
+        tags.spill.read(block, &mut deflated)?;
+        inflate(&deflated, out)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -190,12 +313,27 @@ impl PackedWays {
         self.block_starts.len()
     }
 
+    /// Every way's refs in all.
+    pub(crate) fn ref_count(&self) -> u64 {
+        self.ref_count
+    }
+
+    /// The positions of block `block`'s refs among every way's, in order.
+    pub(crate) fn block_refs(&self, block: usize) -> std::ops::Range<usize> {
+        let end = self
+            .ref_starts
+            .get(block + 1)
+            .copied()
+            .unwrap_or(self.ref_count);
+        self.ref_starts[block] as usize..end as usize
+    }
+
     /// The ways of block `block` in order, with their indices.
     pub(crate) fn each_in_block(&self, block: usize, each: &mut dyn FnMut(usize, Way<'_>)) {
         let mut at = self.block_starts[block] as usize;
         let first = block * WAYS_PER_BLOCK;
         let end = (first + WAYS_PER_BLOCK).min(self.count);
-        let (mut refs, mut tags) = (Vec::new(), Vec::new());
+        let mut refs = Vec::new();
         let mut last_id = 0i64;
         for index in first..end {
             let id = last_id.wrapping_add(unzigzag(get_varint(&self.bytes, &mut at)));
@@ -207,23 +345,7 @@ impl PackedWays {
                 last = last.wrapping_add(unzigzag(get_varint(&self.bytes, &mut at)));
                 refs.push(last);
             }
-            tags.clear();
-            if self.keep_tags {
-                let count = get_varint(&self.bytes, &mut at);
-                for _ in 0..count {
-                    let key = get_varint(&self.bytes, &mut at) as u32;
-                    let value = get_varint(&self.bytes, &mut at) as u32;
-                    tags.push((key, value));
-                }
-            }
-            each(
-                index,
-                Way {
-                    id,
-                    refs: &refs,
-                    tags: &tags,
-                },
-            );
+            each(index, Way { id, refs: &refs });
         }
     }
 
@@ -246,23 +368,6 @@ impl PackedWays {
             at = end;
         }
     }
-}
-
-/// Folds every way of `ways` in parallel, one fold per block, the folds
-/// merged in block order.
-pub(crate) fn fold_ways<T: Send>(
-    ways: &PackedWays,
-    init: impl Fn() -> T + Sync + Send,
-    each: impl Fn(&mut T, &Way<'_>) + Sync + Send,
-    merge: impl Fn(T, T) -> T + Sync + Send,
-) -> T {
-    (0..ways.block_count())
-        .into_par_iter()
-        .fold(&init, |mut acc, block| {
-            ways.each_in_block(block, &mut |_, way| each(&mut acc, &way));
-            acc
-        })
-        .reduce(&init, &merge)
 }
 
 /// A [`Pass2Sink`] that packs the ways it is given.
@@ -319,8 +424,7 @@ pub(crate) fn read_road_ways(
         |_| {},
         cancelled,
     )?;
-    ways.finish();
-    Ok(())
+    ways.finish()
 }
 
 /// The distinct node ids of a set of ways, ascending, two bytes each: the
@@ -434,14 +538,6 @@ pub(crate) fn road_node_ids(ways: &PackedWays) -> (NodeIds, Vec<u64>) {
     (ids, shared)
 }
 
-/// Road node locations by position in [`NodeIds`], in a memory-mapped
-/// temporary file (removed when dropped).
-pub(crate) struct NodeCoords {
-    map: memmap2::MmapMut,
-    path: PathBuf,
-    _file: File,
-}
-
 const MISSING_BYTES: [u8; 8] = {
     let missing = i32::MIN.to_le_bytes();
     [
@@ -450,13 +546,21 @@ const MISSING_BYTES: [u8; 8] = {
     ]
 };
 
-impl NodeCoords {
-    pub(crate) fn new(len: usize, dir: &Path) -> Result<Self, String> {
+/// A temporary file of `len` eight-byte location slots in `dir`, every
+/// one missing, memory-mapped; removed when its [`TempSlots`] is dropped.
+struct TempSlots {
+    map: memmap2::MmapMut,
+    path: PathBuf,
+    _file: File,
+}
+
+impl TempSlots {
+    fn new(len: usize, dir: &Path, name: &str) -> Result<Self, String> {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
         let path = dir.join(format!(
-            "wayfarer-nodes-{}-{unique}.tmp",
+            "wayfarer-{name}-{}-{unique}.tmp",
             std::process::id()
         ));
         let failed = |error: std::io::Error| format!("{}: {error}", path.display());
@@ -470,77 +574,125 @@ impl NodeCoords {
         // SAFETY: the file is this process's own, created above, and nothing
         // else maps or resizes it.
         let mut map = unsafe { memmap2::MmapMut::map_mut(&file) }.map_err(failed)?;
-        map.par_chunks_mut(8)
-            .for_each(|slot| slot.copy_from_slice(&MISSING_BYTES));
+        map.par_chunks_mut(1 << 20).for_each(|chunk| {
+            for slot in chunk.chunks_mut(8) {
+                slot.copy_from_slice(&MISSING_BYTES);
+            }
+        });
         Ok(Self {
             map,
             path,
             _file: file,
         })
     }
-
-    /// The location of the node at `index` in 1e-7 degrees, `None` when the
-    /// extract holds none.
-    pub(crate) fn get(&self, index: usize) -> Option<(i32, i32)> {
-        let slot = &self.map[index * 8..index * 8 + 8];
-        if slot == MISSING_BYTES {
-            return None;
-        }
-        let lat = i32::from_le_bytes(slot[0..4].try_into().expect("four bytes"));
-        let lng = i32::from_le_bytes(slot[4..8].try_into().expect("four bytes"));
-        Some((lat, lng))
-    }
-
-    fn set(slot: &mut [u8], lat: i32, lng: i32) {
-        slot[0..4].copy_from_slice(&lat.to_le_bytes());
-        slot[4..8].copy_from_slice(&lng.to_le_bytes());
-    }
 }
 
-impl Drop for NodeCoords {
+impl Drop for TempSlots {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
+/// The location in a slot of [`TempSlots`], `None` when missing.
+pub(crate) fn slot_location(slot: &[u8]) -> Option<(i32, i32)> {
+    if slot == MISSING_BYTES {
+        return None;
+    }
+    let lat = i32::from_le_bytes(slot[0..4].try_into().expect("four bytes"));
+    let lng = i32::from_le_bytes(slot[4..8].try_into().expect("four bytes"));
+    Some((lat, lng))
+}
+
+/// Writes a location into a slot of [`TempSlots`].
+fn set_slot(slot: &mut [u8], lat: i32, lng: i32) {
+    slot[0..4].copy_from_slice(&lat.to_le_bytes());
+    slot[4..8].copy_from_slice(&lng.to_le_bytes());
+}
+
 /// Bytes a road node takes while a pass locates it, about (its id, its
-/// location and the lookup's share), with a margin.
+/// location and the lookup's share), with a margin: Europe's partition
+/// measured 17.
 const LOCATE_BYTES_PER_NODE: u64 = 20;
 /// Road nodes a pass sized by the memory available locates at least.
 const MIN_NODES_PER_PASS: usize = 16 << 20;
 
-/// The road nodes a pass can locate in the memory the system has
-/// available (Linux `MemAvailable`, which counts the page cache the system
-/// can reclaim, such as the locations file's): six tenths of it.
+/// The road nodes a pass can locate in the memory this process can still
+/// take ([`crate::memory::memory_available`], which counts the page cache
+/// the system can reclaim, such as the locations file's): six tenths of it.
 fn nodes_per_pass_available() -> Option<usize> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kib: u64 = text
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .ok()?;
-    let nodes = kib * 1024 / 10 * 6 / LOCATE_BYTES_PER_NODE;
+    let bytes = crate::memory::memory_available()?;
+    let nodes = bytes / 10 * 6 / LOCATE_BYTES_PER_NODE;
     Some((nodes as usize).max(MIN_NODES_PER_PASS))
 }
 
-/// Locates the road nodes `ids` in `input` into a temporary file in `dir`,
-/// and the tagged nodes `keep_nodes` accepts among them. Each pass reads
-/// the extract's node blocks and locates at most `nodes_per_pass` nodes, or
-/// when that is `None`, as many as the memory available then holds.
-pub(crate) fn locate_road_nodes(
+/// Every way's refs' locations, in the order of [`PackedWays`]' refs, in a
+/// memory-mapped temporary file (8 bytes a ref): read in step with the ways,
+/// never by node, so that a pass over the ways reads it in order.
+pub(crate) struct WayCoords {
+    slots: TempSlots,
+}
+
+impl WayCoords {
+    /// The slots of block `block` of `ways`, one per ref
+    /// ([`slot_location`]).
+    pub(crate) fn block<'s>(&'s self, ways: &PackedWays, block: usize) -> &'s [u8] {
+        let refs = ways.block_refs(block);
+        &self.slots.map[refs.start * 8..refs.end * 8]
+    }
+
+    /// Calls `each` with every way of block `block` of `ways` (its index,
+    /// the way, and its refs' slots), in order.
+    pub(crate) fn each_in_block(
+        &self,
+        ways: &PackedWays,
+        block: usize,
+        each: &mut dyn FnMut(usize, Way<'_>, &[u8]),
+    ) {
+        let slots = self.block(ways, block);
+        let mut at = 0;
+        ways.each_in_block(block, &mut |index, way| {
+            let end = at + way.refs.len() * 8;
+            each(index, way, &slots[at..end]);
+            at = end;
+        });
+    }
+
+    /// Every way of `ways` with its refs' slots, folded in parallel by
+    /// block and merged in block order.
+    pub(crate) fn fold<T: Send>(
+        &self,
+        ways: &PackedWays,
+        init: impl Fn() -> T + Sync + Send,
+        each: impl Fn(&mut T, Way<'_>, &[u8]) + Sync + Send,
+        merge: impl Fn(T, T) -> T + Sync + Send,
+    ) -> T {
+        (0..ways.block_count())
+            .into_par_iter()
+            .fold(&init, |mut acc, block| {
+                self.each_in_block(ways, block, &mut |_, way, slots| each(&mut acc, way, slots));
+                acc
+            })
+            .reduce(&init, &merge)
+    }
+}
+
+/// Locates the refs of `ways` (whose distinct nodes are `ids`) in `input`
+/// into a [`WayCoords`] in `dir`. Each pass reads the extract's node blocks
+/// for at most `nodes_per_pass` nodes (`None`: as many as the memory
+/// available then holds), then fills those nodes' refs in one pass over the
+/// ways, which writes the file in order.
+pub(crate) fn locate_way_refs(
     input: &Path,
     ids: &NodeIds,
+    ways: &PackedWays,
     threads: usize,
     dir: &Path,
     nodes_per_pass: Option<usize>,
-    keep_nodes: Option<fn(&TagsRef<'_>) -> bool>,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(NodeCoords, TaggedNodes), String> {
-    let mut coords = NodeCoords::new(ids.len(), dir)?;
-    let mut tagged = TaggedNodes::default();
+) -> Result<WayCoords, String> {
+    let mut coords = WayCoords {
+        slots: TempSlots::new(ways.ref_count() as usize, dir, "refs")?,
+    };
     let mut start = 0;
     while start < ids.len() {
         let per_pass = nodes_per_pass
@@ -548,41 +700,193 @@ pub(crate) fn locate_road_nodes(
             .unwrap_or(DEFAULT_NODES_PER_PASS)
             .max(1);
         let end = (start + per_pass).min(ids.len());
-        let mut options = LocateOptions::new().worker_threads(threads);
-        if let Some(keep_nodes) = keep_nodes {
-            options = options.keep_nodes(keep_nodes);
-        }
+        let pass_ids = ids.ids(start..end);
+        let (low, high) = (pass_ids[0], pass_ids[pass_ids.len() - 1]);
         let located = locate_nodes(
             input,
             IngestBuildProfile::DesktopFull,
-            ids.ids(start..end),
-            options,
+            pass_ids,
+            LocateOptions::new().worker_threads(threads),
             |_| {},
             cancelled,
         )?;
-        let locations = &located.locations;
-        coords.map[start * 8..end * 8]
-            .par_chunks_mut(8)
-            .zip(locations.node_ids().par_iter())
-            .for_each(|(slot, id)| {
-                if let Some((lat, lng)) = locations.get_decimicro(*id) {
-                    NodeCoords::set(slot, lat, lng);
-                }
-            });
-        let mut found: Vec<(usize, osm_pbf_ingest::Tags)> = located
-            .tagged_nodes
-            .into_iter()
-            .filter_map(|node| ids.index_of(node.node_id).map(|at| (at, node.tags)))
-            .collect();
-        found.sort_by_key(|(at, _)| *at);
-        found.dedup_by_key(|(at, _)| *at);
-        for (at, tags) in found {
-            tagged.push(at, tags.iter());
+        if cancelled() {
+            return Err("cancelled".into());
         }
+        let locations = &located.locations;
+        let mut rest: &mut [u8] = &mut coords.slots.map;
+        let mut blocks = Vec::with_capacity(ways.block_count());
+        for block in 0..ways.block_count() {
+            let (head, tail) =
+                std::mem::take(&mut rest).split_at_mut(ways.block_refs(block).len() * 8);
+            blocks.push(head);
+            rest = tail;
+        }
+        blocks
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(block, slots)| {
+                let mut at = 0;
+                ways.each_in_block(block, &mut |_, way| {
+                    for id in way.refs {
+                        if (low..=high).contains(id)
+                            && let Some((lat, lng)) = locations.get_decimicro(*id)
+                        {
+                            set_slot(&mut slots[at..at + 8], lat, lng);
+                        }
+                        at += 8;
+                    }
+                });
+            });
         start = end;
     }
-    tagged.strings.finish();
-    Ok((coords, tagged))
+    Ok(coords)
+}
+
+/// The tagged road nodes (among `ids`) that `keep` accepts, in one read of
+/// `input`'s nodes, streamed: a node pass keeping tagged nodes would hold
+/// every one the extract has (2.3 GiB for Europe) until it ends.
+pub(crate) fn read_tagged_road_nodes(
+    input: &Path,
+    ids: &NodeIds,
+    threads: usize,
+    keep: fn(&osm_pbf_ingest::Tags) -> bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<TaggedNodes, String> {
+    struct Sink<'a> {
+        ids: &'a NodeIds,
+        keep: fn(&osm_pbf_ingest::Tags) -> bool,
+        tagged: TaggedNodes,
+    }
+    impl Pass2Sink for Sink<'_> {
+        fn on_relation_batch(&mut self, _batch: RelationBatch) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_way_batch(&mut self, _batch: WayBatch) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_node_batch(&mut self, batch: NodeBatch) -> Result<(), String> {
+            for node in &batch.nodes {
+                if !node.tags.is_empty()
+                    && (self.keep)(&node.tags)
+                    && let Some(at) = self.ids.index_of(node.node_id)
+                {
+                    self.tagged.push(at, node.tags.iter());
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut sink = Sink {
+        ids,
+        keep,
+        tagged: TaggedNodes::default(),
+    };
+    run_pass2_with_options(
+        input,
+        IngestBuildProfile::DesktopFull,
+        Pass2Options::new()
+            .worker_threads(threads)
+            .skip_relations()
+            .keep_ways(|_| false),
+        &mut sink,
+        |_| {},
+        cancelled,
+    )?;
+    let mut tagged = sink.tagged;
+    tagged.finish();
+    Ok(tagged)
+}
+
+/// Blocks of bytes written in order to a temporary file in a directory and
+/// read back by block (removed when dropped): what a pass over the ways
+/// leaves for a later one, out of memory.
+pub(crate) struct Spill {
+    file: File,
+    path: PathBuf,
+    starts: Vec<u64>,
+    len: u64,
+}
+
+impl Spill {
+    pub(crate) fn new(dir: &Path, name: &str) -> Result<Self, String> {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let path = dir.join(format!(
+            "wayfarer-{name}-{}-{unique}.tmp",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(Self {
+            file,
+            path,
+            starts: Vec::new(),
+            len: 0,
+        })
+    }
+
+    /// Appends the next block.
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        self.starts.push(self.len);
+        (&self.file)
+            .write_all(bytes)
+            .map_err(|error| format!("{}: {error}", self.path.display()))?;
+        self.len += bytes.len() as u64;
+        Ok(())
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// Block `block`'s bytes into `out`.
+    pub(crate) fn read(&self, block: usize, out: &mut Vec<u8>) -> Result<(), String> {
+        let start = self.starts[block];
+        let end = self.starts.get(block + 1).copied().unwrap_or(self.len);
+        out.clear();
+        out.resize((end - start) as usize, 0);
+        read_at(&self.file, out, start).map_err(|error| format!("{}: {error}", self.path.display()))
+    }
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buffer.is_empty() {
+        let read = file.seek_read(buffer, offset)?;
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buffer = &mut buffer[read..];
+        offset += read as u64;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = file;
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buffer)
+}
+
+impl Drop for Spill {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Tagged road nodes, by position in [`NodeIds`] (ascending), their tags
@@ -609,8 +913,15 @@ impl TaggedNodes {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.at.len()
+    /// Done pushing: the nodes by position, the first of a repeated one
+    /// kept, and the strings by id.
+    fn finish(&mut self) {
+        let mut order: Vec<u32> = (0..self.at.len() as u32).collect();
+        order.sort_by_key(|at| self.at[*at as usize]);
+        order.dedup_by_key(|at| self.at[*at as usize]);
+        self.at = order.iter().map(|at| self.at[*at as usize]).collect();
+        self.starts = order.iter().map(|at| self.starts[*at as usize]).collect();
+        self.strings.finish();
     }
 
     /// The tags of the node at `at`, into `out` (cleared); false when it
@@ -730,8 +1041,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn way_tags_kept_in_a_temporary_file_read_back_by_block() {
+        let dir = std::env::temp_dir();
+        let mut ways = PackedWays::with_tags(&dir).expect("a temporary file");
+        let tags_of = |way: usize| -> Vec<(String, String)> {
+            (0..[0, 1, 3, 130][way % 4])
+                .map(|at| (format!("k{at}"), format!("v{way}-{at}é")))
+                .collect()
+        };
+        for way in 0..2500usize {
+            let tags = tags_of(way);
+            ways.push(
+                way as i64 + 1,
+                &[1, 2],
+                tags.iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            );
+        }
+        ways.finish().expect("the tags written");
+        assert_eq!(ways.block_count(), 3);
+        let (mut bytes, mut ends) = (Vec::new(), Vec::new());
+        let mut way = 0;
+        for block in 0..ways.block_count() {
+            ways.block_tags(block, &mut bytes).expect("the tags read");
+            let mut tags = Vec::new();
+            let mut at = 0;
+            read_tags(&bytes, &mut tags, &mut ends);
+            let mut start = 0;
+            for end in &ends {
+                let want = tags_of(way);
+                let got: Vec<(String, String)> = tags[start..*end]
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect();
+                assert_eq!(got, want, "way {way}");
+                at = tags_end(&bytes, at);
+                start = *end;
+                way += 1;
+            }
+            assert_eq!(at, bytes.len());
+        }
+        assert_eq!(way, 2500);
+    }
+
+    #[test]
     fn packed_ways_and_their_node_ids_read_back() {
-        let mut ways = PackedWays::new(false);
+        let mut ways = PackedWays::new();
         let refs: Vec<Vec<i64>> = (0..3000)
             .map(|way| {
                 (0..(way % 7) as i64)
@@ -742,7 +1097,7 @@ mod tests {
         for (way, refs) in refs.iter().enumerate() {
             ways.push(10 + way as i64 * 3, refs, std::iter::empty());
         }
-        ways.finish();
+        ways.finish().expect("no tags kept");
         let mut seen = 0;
         for block in 0..ways.block_count() {
             ways.each_in_block(block, &mut |index, way| {

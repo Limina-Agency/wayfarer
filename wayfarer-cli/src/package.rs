@@ -96,8 +96,9 @@ pub(crate) struct PartitionArgs {
     /// available holds).
     #[arg(long, value_name = "N")]
     nodes_per_pass: Option<usize>,
-    /// For an extract: where the road nodes' locations are kept while it is
-    /// cut, 8 bytes per node (default: the map's directory).
+    /// For an extract: where its refs' locations are kept while it is cut,
+    /// 8 bytes per ref, and its other road nodes' after (default: the map's
+    /// directory).
     #[arg(long, value_name = "DIR")]
     temp_dir: Option<PathBuf>,
     /// For an extract: the coarse grid's side for the cut into parts, in
@@ -218,11 +219,12 @@ fn partition_extract(args: &PartitionArgs) -> Result<(), Failure> {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
         });
+    let started = std::time::Instant::now();
     let (map, report) = wayfarer_compiler::partition_pbf::partition_pbf(
         &args.package,
         &options,
         &wayfarer_package::CancelToken::new(),
-        &|line| eprintln!("{line}"),
+        &|line| eprintln!("{:8.1} s  {line}", started.elapsed().as_secs_f64()),
     )
     .map_err(|error| Failure::new(format!("{}: {error}", args.package.display())))?;
     let output = &args.output;

@@ -34,6 +34,11 @@ pub(crate) struct SplitArgs {
     /// Worker threads (default: every core).
     #[arg(long, value_name = "N")]
     threads: Option<NonZeroUsize>,
+    /// Road nodes located per read of the extract's nodes (about 20 bytes
+    /// each while read; default: as many as six tenths of the memory
+    /// available holds).
+    #[arg(long, value_name = "N")]
+    nodes_per_pass: Option<usize>,
 }
 
 /// Compile every container of a container map from one extract: split it
@@ -82,22 +87,10 @@ fn threads(requested: Option<NonZeroUsize>) -> usize {
     )
 }
 
-/// The machine's memory in bytes (Linux; 8 GiB elsewhere).
+/// The memory this process may use, in bytes: the machine's, or a control
+/// group's limit when lower (8 GiB when it can't be read).
 fn machine_memory() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find_map(|line| line.strip_prefix("MemTotal:"))
-                .and_then(|rest| {
-                    rest.trim()
-                        .trim_end_matches("kB")
-                        .trim()
-                        .parse::<u64>()
-                        .ok()
-                })
-        })
-        .map_or(8 << 30, |kib| kib * 1024)
+    wayfarer_compiler::memory::memory_total_or_default()
 }
 
 fn read_map(path: &PathBuf) -> Result<ContainerMap, Failure> {
@@ -109,12 +102,15 @@ fn read_map(path: &PathBuf) -> Result<ContainerMap, Failure> {
 
 pub(crate) fn split(args: SplitArgs) -> Result<(), Failure> {
     let map = read_map(&args.map)?;
-    let report = wayfarer_compiler::split::split_by_map(
+    let started = std::time::Instant::now();
+    let report = wayfarer_compiler::split::split_by_map_with(
         &args.input,
         &map,
         args.halo_m,
         &args.output,
         threads(args.threads),
+        args.nodes_per_pass,
+        &|line| eprintln!("{:8.1} s  {line}", started.elapsed().as_secs_f64()),
     )
     .map_err(|error| Failure::new(format!("{}: {error}", args.input.display())))?;
     print_json(&report)
