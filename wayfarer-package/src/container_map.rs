@@ -21,7 +21,9 @@
 //! edges is a container, a bigger one gives way to its children, and the
 //! separators and chains of the cells that were split go to the container
 //! they first reach. Containers far below the target are merged into the
-//! neighbour they share the most node pairs with.
+//! neighbour they share the most node pairs with, and a piece that shares
+//! none (a road not joined to the network) into the container holding the
+//! most nodes nearest it.
 //!
 //! [`map_seam`] cuts a container's package by the map: the nodes the map
 //! gives the container are its own, every other node is a stub, and a portal
@@ -666,11 +668,16 @@ pub fn partition_graph(
     }
     // Merge containers below a quarter of the target, smallest first, into
     // the neighbour they share the most pairs with (an isolated one into the
-    // nearest by extent).
+    // container holding the most nodes nearest it, or with no container big
+    // from the start, the nearest by extent).
     let mut merged_into: Vec<u32> = (0..count as u32).collect();
+    let size_at_start = size.clone();
     let mut alive = count;
     let is_small = |size: u64| size * 4 < container_edges;
     let mut big: Vec<usize> = (0..count).filter(|at| !is_small(size[*at])).collect();
+    // Where the containers big from the start hold their nodes, built when
+    // the first piece with no pairs to another container is merged.
+    let mut near: Option<NearestCells> = None;
     let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize)>> = (0..count)
         .filter(|at| is_small(size[*at]))
         .map(|at| std::cmp::Reverse((size[at], at)))
@@ -689,6 +696,19 @@ pub fn partition_graph(
             .unwrap_or_else(|| {
                 let [a, b, c, d] = extent[small].unwrap_or_default();
                 let (lat, lng) = ((a as i64 + c as i64) / 2, (b as i64 + d as i64) / 2);
+                // The container holding the most nodes in the cell nearest
+                // the piece, of those big from the start: a container's
+                // extent can span a sea (a ferry's), and pieces far from
+                // its nodes would join it.
+                let near = near.get_or_insert_with(|| {
+                    NearestCells::new(node_count, &|node| {
+                        let own = label[node as usize] as usize;
+                        (!is_small(size_at_start[own])).then(|| (position(node), own as u32))
+                    })
+                });
+                if let Some(target) = near.nearest((lat as i32, lng as i32)) {
+                    return target as usize;
+                }
                 let gap = |box_: [i32; 4]| {
                     let dy = (box_[0] as i64 - lat).max(lat - box_[2] as i64).max(0);
                     let dx = (box_[1] as i64 - lng).max(lng - box_[3] as i64).max(0);
@@ -750,6 +770,116 @@ pub fn partition_graph(
         *own = number[at as usize];
     }
     (label, next as usize)
+}
+
+/// [`NearestCells`]' cell side, in 1e-7 degrees: 0.02°.
+const NEAREST_CELL_E7: i32 = 200_000;
+
+/// The container holding the most nodes in each occupied cell of a grid
+/// ([`NEAREST_CELL_E7`]), for the merge of pieces no container shares a
+/// pair with.
+struct NearestCells {
+    /// (row, column) → container, ties to the smallest.
+    cells: FxHashMap<(i32, i32), u32>,
+    /// The occupied rows and columns, min and max.
+    bounds: [i32; 4],
+}
+
+impl NearestCells {
+    /// The cells of the nodes `of` gives a position and container
+    /// (`None`: left out).
+    fn new(node_count: usize, of: &dyn Fn(u32) -> Option<((i32, i32), u32)>) -> Self {
+        let mut counts: FxHashMap<(i32, i32, u32), u32> = FxHashMap::default();
+        for node in 0..node_count as u32 {
+            if let Some(((lat, lng), own)) = of(node) {
+                let (row, column) = (
+                    lat.div_euclid(NEAREST_CELL_E7),
+                    lng.div_euclid(NEAREST_CELL_E7),
+                );
+                *counts.entry((row, column, own)).or_default() += 1;
+            }
+        }
+        let mut best: FxHashMap<(i32, i32), (u32, u32)> = FxHashMap::default();
+        for ((row, column, own), nodes) in counts {
+            let slot = best.entry((row, column)).or_insert((own, nodes));
+            if (nodes, std::cmp::Reverse(own)) > (slot.1, std::cmp::Reverse(slot.0)) {
+                *slot = (own, nodes);
+            }
+        }
+        let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+        for (row, column) in best.keys() {
+            bounds = [
+                bounds[0].min(*row),
+                bounds[1].min(*column),
+                bounds[2].max(*row),
+                bounds[3].max(*column),
+            ];
+        }
+        Self {
+            cells: best
+                .into_iter()
+                .map(|(cell, (own, _))| (cell, own))
+                .collect(),
+            bounds,
+        }
+    }
+
+    /// The container of the occupied cell whose centre is nearest `point`
+    /// (1e-7 degrees; longitude scaled by the point's latitude), ties to the
+    /// smallest container; `None` when no cell is occupied.
+    fn nearest(&self, (lat, lng): (i32, i32)) -> Option<u32> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let scale = crate::math::cos((f64::from(lat) * 1e-7).to_radians()).max(0.01);
+        let side = f64::from(NEAREST_CELL_E7);
+        let (row, column) = (
+            lat.div_euclid(NEAREST_CELL_E7),
+            lng.div_euclid(NEAREST_CELL_E7),
+        );
+        let distance = |(r, c): (i32, i32)| {
+            let dy = (f64::from(r) + 0.5) * side - f64::from(lat);
+            let dx = ((f64::from(c) + 0.5) * side - f64::from(lng)) * scale;
+            dy * dy + dx * dx
+        };
+        // Rings of cells around the point's, until no farther ring can hold
+        // a nearer centre than the best found.
+        let reach = (row - self.bounds[0])
+            .abs()
+            .max((row - self.bounds[2]).abs())
+            .max((column - self.bounds[1]).abs())
+            .max((column - self.bounds[3]).abs());
+        let mut best: Option<(f64, u32)> = None;
+        for ring in 0..=reach {
+            let nearest_possible = (f64::from(ring) - 1.0).max(0.0) * side * scale;
+            if best.is_some_and(|(found, _)| nearest_possible * nearest_possible > found) {
+                break;
+            }
+            let mut visit = |r: i32, c: i32| {
+                if let Some(own) = self.cells.get(&(r, c)) {
+                    let candidate = (distance((r, c)), *own);
+                    if best.is_none_or(|found| {
+                        candidate.0 < found.0 || (candidate.0 == found.0 && candidate.1 < found.1)
+                    }) {
+                        best = Some(candidate);
+                    }
+                }
+            };
+            if ring == 0 {
+                visit(row, column);
+                continue;
+            }
+            for c in column - ring..=column + ring {
+                visit(row - ring, c);
+                visit(row + ring, c);
+            }
+            for r in row - ring + 1..row + ring {
+                visit(r, column - ring);
+                visit(r, column + ring);
+            }
+        }
+        best.map(|(_, own)| own)
+    }
 }
 
 /// The containers each container shares a node pair of `graph` with, and
@@ -1079,6 +1209,53 @@ mod tests {
         // Left of every run in row 0.
         assert_eq!(map.owner(0, -30), (0, OwnerSource::Nearest));
         assert_eq!(map.container_cells(1), vec![[0, 0, 0], [0, 5, 9]]);
+    }
+
+    #[test]
+    fn an_isolated_piece_joins_the_container_nearest_its_nodes() {
+        // West: ten nodes on the equator and a ferry from the last to
+        // 0.5° N 20° E, so that West's extent spans 20°. East: ten nodes at
+        // 1° N 10° E. A road joined to neither at 0.45° N 10° E lies in
+        // West's extent but 0.55° from East's nodes.
+        let e7 = |degrees: f64| (degrees * 1e7).round() as i32;
+        let mut positions: Vec<(i32, i32)> = (0..10).map(|at| (0, at * 10_000)).collect();
+        positions.push((e7(0.5), e7(20.0)));
+        positions.extend((0..10).map(|at| (e7(1.0), e7(10.0) + at * 10_000)));
+        positions.extend([(e7(0.45), e7(10.0)), (e7(0.45), e7(10.001))]);
+        let mut pairs: Vec<(u32, u32)> = (0..10).map(|at| (at, at + 1)).collect();
+        pairs.extend((11..20).map(|at| (at, at + 1)));
+        pairs.push((21, 22));
+        let graph = NodeGraph::from_pairs(positions.len(), pairs);
+        let entry = |parent, first_rank, end_rank| CellTreeEntry {
+            parent,
+            first_rank,
+            chains_end: first_rank,
+            separator_start: end_rank,
+            end_rank,
+        };
+        // Post-order: the two cells, then the root, whose chains hold the
+        // piece.
+        let tree = [entry(2, 0, 11), entry(2, 11, 21), entry(NO_PARENT, 0, 23)];
+        let edges = |node: u32| graph.neighbours(node).len() as u64;
+        let position = |node: u32| positions[node as usize];
+        let mut report = PartitionReport::default();
+        let (label, count) = partition_graph(
+            &DissectedGraph {
+                graph: &graph,
+                tree: &tree,
+                order: None,
+                edges: &edges,
+                position: &position,
+                synthetic: &|_| false,
+                glue: &[],
+            },
+            20,
+            &mut report,
+        );
+        assert_eq!((count, report.merged), (2, 1));
+        assert_ne!(label[0], label[11]);
+        assert_eq!(label[21], label[11]);
+        assert_eq!(label[22], label[11]);
     }
 
     struct Points(Vec<(i32, i32, u32, u64)>);
