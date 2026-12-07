@@ -15,12 +15,14 @@ use wayfarer_package::format::PackageFile;
 use crate::split::{SplitReport, split_by_map};
 use crate::{CompileError, CompileRequest, ContainerSpec, compile};
 
-/// Predicted peak bytes per edge of a container's package (stubs
-/// included), from the measured 179–210 bytes per edge of country compiles.
-const PREDICTED_BYTES_PER_EDGE: u64 = 210;
-/// A container's input reaches past it: its predicted edges are the map's
-/// count times this, in percent.
-const PREDICTED_EDGES_WITH_HALO_PERCENT: u64 = 140;
+/// Predicted peak bytes per byte of a container's input
+/// (`c{index}.osm.pbf`), over [`PREDICTED_BASE_BYTES`]. The input is what a
+/// compile reads: the halo, the ways through and every piece the map gives
+/// the container, where the map's edge count is the container's own edges
+/// only (Europe's ran up to 7 times low by it). Italy's and Poland's 39
+/// containers, compiled alone with 4 threads, peaked at 0.42–1.10 times
+/// this prediction, the highest a container with sea ferries.
+const PREDICTED_BYTES_PER_INPUT_BYTE: u64 = 28;
 /// Every compile's fixed share, in bytes.
 const PREDICTED_BASE_BYTES: u64 = 256 << 20;
 
@@ -96,6 +98,9 @@ pub struct UnmatchedPortal {
 #[serde(rename_all = "camelCase")]
 pub struct BundleContainerReport {
     pub package: PathBuf,
+    /// The bytes of the container's input, which its predicted peak memory
+    /// is made from ([`predicted_peak_bytes`]).
+    pub input_bytes: u64,
     pub predicted_peak_bytes: u64,
     pub node_count: u64,
     pub edge_count: u64,
@@ -107,10 +112,9 @@ pub struct BundleContainerReport {
     pub ms: u128,
 }
 
-/// A container's predicted peak memory, from the map's edge count.
-pub fn predicted_peak_bytes(map_edge_count: u64) -> u64 {
-    PREDICTED_BASE_BYTES
-        + map_edge_count * PREDICTED_EDGES_WITH_HALO_PERCENT / 100 * PREDICTED_BYTES_PER_EDGE
+/// A container's predicted peak memory, from the bytes of its input.
+pub fn predicted_peak_bytes(input_bytes: u64) -> u64 {
+    PREDICTED_BASE_BYTES + input_bytes.saturating_mul(PREDICTED_BYTES_PER_INPUT_BYTE)
 }
 
 /// Splits, compiles every container and writes the manifest (see the module
@@ -159,10 +163,17 @@ pub fn compile_bundle(
 
     let compiled_at = Instant::now();
     let count = map.containers.len();
-    let predicted: Vec<u64> = map
-        .containers
+    let input_bytes: Vec<u64> = (0..count)
+        .map(|at| {
+            let input = inputs.join(format!("c{at}.osm.pbf"));
+            std::fs::metadata(&input)
+                .map(|metadata| metadata.len())
+                .map_err(|error| failed(format!("{}: {error}", input.display())))
+        })
+        .collect::<Result<_, _>>()?;
+    let predicted: Vec<u64> = input_bytes
         .iter()
-        .map(|container| predicted_peak_bytes(container.edge_count))
+        .map(|bytes| predicted_peak_bytes(*bytes))
         .collect();
     // Biggest first, so the small ones fill in at the end.
     let mut order: Vec<usize> = (0..count).collect();
@@ -220,7 +231,7 @@ pub fn compile_bundle(
                         &inputs,
                         at,
                         threads_per_compile,
-                        predicted[at],
+                        (input_bytes[at], predicted[at]),
                         cancel,
                     );
                     if remove_inputs && outcome.is_ok() {
@@ -355,7 +366,7 @@ fn compile_container(
     inputs: &Path,
     at: usize,
     threads: usize,
-    predicted_peak_bytes: u64,
+    (input_bytes, predicted_peak_bytes): (u64, u64),
     cancel: &CancelToken,
 ) -> Result<BundleContainerReport, CompileError> {
     let started = Instant::now();
@@ -373,6 +384,7 @@ fn compile_container(
     let cut = result.report.container.clone().unwrap_or_default();
     Ok(BundleContainerReport {
         package,
+        input_bytes,
         predicted_peak_bytes,
         node_count: result.node_count,
         edge_count: result.edge_count,
