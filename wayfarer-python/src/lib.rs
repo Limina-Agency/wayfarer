@@ -1104,6 +1104,14 @@ fn compile_inner(
     {
         return Err(Failure::compile(&CompileError::Cancelled).into());
     }
+    // A deadline that has already passed fails at once, as a request's does:
+    // a small extract can otherwise finish inside the first poll below.
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(Failure::route(&RouteError::Cancelled {
+            deadline_exceeded: true,
+        })
+        .into());
+    }
     purge_freed_memory_at_once();
     let job = CompileJob::start(request, token.clone());
     let mut last: Option<Value> = None;
