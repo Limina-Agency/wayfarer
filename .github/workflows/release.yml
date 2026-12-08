@@ -5,7 +5,8 @@ name: Release
 # archives per target, a universal macOS archive, an XCFramework for iOS, the
 # iOS simulator and macOS (scripts/apple-xcframework.sh) and an AAR for
 # Android (scripts/android-aar.sh). Each archive carries the JSON Schemas
-# (schema/), LICENSE, NOTICE, README and THIRD_PARTY_LICENSES.txt.
+# (schema/), LICENSE, NOTICE, README and THIRD_PARTY_LICENSES.txt. The QGIS
+# plugin zip (wayfarer-qgis/) bundles the library for every target.
 # SHA256SUMS.txt lists the SHA-256 of every file the release has.
 
 on:
@@ -96,9 +97,58 @@ jobs:
               -o "$out/THIRD_PARTY_LICENSES.txt"
             tar czf "$out.tar.gz" "$out"
           done
+      - name: Build the QGIS plugin's library
+        # The library with the compiler and SAR calls, for the plugin zip
+        # the qgis-plugin job assembles from every target.
+        if: startsWith(github.ref_name, 'wayfarer-v')
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p wayfarer-ffi --features compiler,sar
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-gnu) tag=linux-x86_64 lib=libwayfarer_ffi.so ;;
+            aarch64-unknown-linux-gnu) tag=linux-aarch64 lib=libwayfarer_ffi.so ;;
+            x86_64-pc-windows-msvc) tag=windows-x86_64 lib=wayfarer_ffi.dll ;;
+            aarch64-apple-darwin) tag=macos-arm64 lib=libwayfarer_ffi.dylib ;;
+          esac
+          mkdir -p "qgis-lib/$tag"
+          cp "target/${{ matrix.target }}/release/$lib" "qgis-lib/$tag/"
+          cargo about generate --fail -m wayfarer-ffi/Cargo.toml --features compiler,sar about.hbs \
+            -o "qgis-lib/THIRD_PARTY_LICENSES-$tag.txt"
+      - if: startsWith(github.ref_name, 'wayfarer-v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: qgis-lib-${{ matrix.target }}
+          path: qgis-lib/
       - uses: softprops/action-gh-release@v2
         with:
           files: "*.tar.gz"
+
+  qgis-plugin:
+    # The QGIS plugin zip (wayfarer-qgis-<version>.zip): the plugin with the
+    # library for every target the build job made.
+    needs: [build]
+    if: startsWith(github.ref_name, 'wayfarer-v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: qgis-lib-*
+          path: qgis-lib
+          merge-multiple: true
+      - name: Assemble the plugin zip
+        run: |
+          version="${GITHUB_REF_NAME#wayfarer-v}"
+          libs=()
+          for dir in qgis-lib/*/; do
+            tag="$(basename "$dir")"
+            libs+=("$tag=$(ls "$dir"* | head -n 1)")
+          done
+          # One notices file: the crates are the same on every target.
+          wayfarer-qgis/scripts/package.sh "dist/wayfarer-qgis-$version.zip" "${libs[@]}" \
+            --notices "$(ls qgis-lib/THIRD_PARTY_LICENSES-*.txt | head -n 1)" --version "$version"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
 
   apple:
     # The XCFramework (WayfarerFFI[-compiler]-<version>.xcframework.zip, the
@@ -149,7 +199,7 @@ jobs:
   checksums:
     # Once every build has attached its files (the apple and android jobs
     # are skipped on compiler tags).
-    needs: [build, apple, android]
+    needs: [build, apple, android, qgis-plugin]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-24.04
     env:

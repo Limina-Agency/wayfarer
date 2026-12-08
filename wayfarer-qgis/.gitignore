@@ -1,0 +1,3 @@
+/wayfarer_routing/lib/*
+!/wayfarer_routing/lib/README.md
+.pytest_cache/

@@ -57,6 +57,40 @@ jobs:
       - run: cargo "+$MSRV" check --workspace --all-targets --locked
       - run: cargo "+$MSRV" check --workspace --all-targets --all-features --locked
 
+  qgis-plugin:
+    # The QGIS plugin (wayfarer-qgis/) headless in QGIS 3.34 from Ubuntu: the
+    # ctypes binding, every Processing algorithm and the routing panel, on a
+    # package compiled from the Monaco fixture through the plugin's own
+    # compile call. The plugin zip, with this library bundled, is kept as
+    # an artifact to install by hand.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: qgis-plugin
+      - run: cargo build --release --locked -p wayfarer-ffi --features compiler,sar
+      - name: Install QGIS
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            python3-qgis qgis-providers python3-pyqt5.sip python3-pytest
+      - name: Plugin tests
+        working-directory: wayfarer-qgis
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          WAYFARER_LIBRARY="$GITHUB_WORKSPACE/target/release/libwayfarer_ffi.so" \
+            /usr/bin/python3 -m pytest -q tests
+      - run: |
+          wayfarer-qgis/scripts/package.sh dist/wayfarer-qgis-linux-x86_64.zip \
+            linux-x86_64=target/release/libwayfarer_ffi.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wayfarer-qgis-linux-x86_64
+          path: dist/wayfarer-qgis-linux-x86_64.zip
+
   check-windows:
     # The workspace tests, the C library's compile calls and the Monaco
     # package on Windows: packages must be the same bytes there.
