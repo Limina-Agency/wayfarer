@@ -60,6 +60,7 @@ def test_provider_lists_every_algorithm(qgis_app):
         "service_areas",
         "area_reach",
         "hazard_impact",
+        "critical_roads",
         "map_match",
         "snap_points",
         "sar_reach",
@@ -331,6 +332,81 @@ def test_hazard_impact(run, points):
     cover = features(layer_of(result, "COVERAGE_OUT"))
     scenarios = {f["scenario"] for f in cover}
     assert {"before", "after"} <= scenarios
+
+
+def test_hazard_impact_without_the_scenario_call(run, points, monkeypatch):
+    # Libraries before wayfarer_scenario: two runs compared in Python, same
+    # outputs and fields.
+    from wayfarer_routing import native
+
+    monkeypatch.setattr(native.Package, "can_scenario", property(lambda self: False))
+    test_hazard_impact(run, points)
+
+
+def test_hazard_impact_matches_without_the_scenario_call(run, library, points, monkeypatch):
+    if not hasattr(library._lib, "wayfarer_scenario"):
+        pytest.skip("library without scenarios")
+    from wayfarer_routing import native
+
+    lat, lng = points[2]
+    d = 0.0015
+    ring = [(lat - d, lng - d), (lat - d, lng + d), (lat + d, lng + d), (lat + d, lng - d), (lat - d, lng - d)]
+    params = {
+        "OVERLAYS": polygon_layer([ring]),
+        "FACILITIES": point_layer(points[:2]),
+        "PLACES": point_layer(points[2:]),
+        "PLACE_ID": "name",
+        "CONTOURS": "",
+        "PLACES_OUT": "memory:",
+    }
+
+    def rows():
+        result = run("hazard_impact", dict(params))
+        return {
+            f["placeId"]: (f["status"], f["beforeFacilityId"], f["afterFacilityId"], f["facilityChanged"])
+            for f in features(layer_of(result, "PLACES_OUT"))
+        }
+
+    native_rows = rows()
+    monkeypatch.setattr(native.Package, "can_scenario", property(lambda self: False))
+    assert rows() == native_rows
+
+
+def test_critical_roads(run, library, points):
+    if not hasattr(library._lib, "wayfarer_criticality"):
+        pytest.skip("library without the criticality scan")
+    lat, lng = points[2]
+    d = 0.0008
+    slope = polygon_layer(
+        [[(lat - d, lng - d), (lat - d, lng + d), (lat + d, lng + d), (lat + d, lng - d), (lat - d, lng - d)]]
+    )
+    result = run(
+        "critical_roads",
+        {
+            "FROM": point_layer(points[1:]),
+            "TO": point_layer(points[:1]),
+            "AUTO": [0, 1],
+            "CANDIDATES": slope,
+            "LIMIT": 5,
+            "OUTPUT": "memory:",
+        },
+    )
+    rows = features(layer_of(result, "OUTPUT"))
+    assert 1 <= len(rows) <= 5
+    assert [f["rank"] for f in rows] == list(range(1, len(rows) + 1))
+    assert all(f["source"] in ("bridge", "tunnel", "geometry") for f in rows)
+    top = rows[0]
+    assert top["cutOffTrips"] > 0 or top["totalExtraMinutes"] > 0
+    assert any(f.hasGeometry() for f in rows)
+
+
+def test_critical_roads_needs_a_new_library(run, library, points):
+    if hasattr(library._lib, "wayfarer_criticality"):
+        pytest.skip("library has the criticality scan")
+    from qgis.core import QgsProcessingException
+
+    with pytest.raises(QgsProcessingException):
+        run("critical_roads", {"FROM": point_layer(points[1:]), "TO": point_layer(points[:1]), "OUTPUT": "memory:"})
 
 
 def test_sar_reach(run, library, points):

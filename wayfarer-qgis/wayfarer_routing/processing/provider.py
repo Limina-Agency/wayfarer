@@ -2,6 +2,7 @@
 
 from qgis.core import QgsProcessingProvider
 
+from .alg_criticality import CriticalRoads
 from .alg_analysis import AreaReach, NearestFacilities, OdMatrix, OptimizeTrip, ServiceAreas
 from .alg_network import ExportNetwork
 from .alg_package import CompilePackage, PackageInfo
@@ -21,6 +22,7 @@ ALGORITHMS = [
     ServiceAreas,
     AreaReach,
     HazardImpact,
+    CriticalRoads,
     MapMatch,
     SnapPoints,
     SarReach,

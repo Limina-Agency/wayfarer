@@ -197,6 +197,8 @@ class Library:
             "wayfarer_sar_reach",
             "wayfarer_sar_plan_teams",
             "wayfarer_export_network",
+            "wayfarer_scenario",
+            "wayfarer_criticality",
         ):
             if hasattr(lib, name):
                 fn = getattr(lib, name)
@@ -468,6 +470,26 @@ class Package:
     @property
     def can_export_network(self):
         return hasattr(self._library._lib, "wayfarer_export_network")
+
+    def scenario(self, request, cancel=None):
+        """Runs a base matrix, nearest or isochrone request without and with
+        the request's overlays; the comparison. Libraries without the call
+        raise ``unsupported``."""
+        return self._call_cancel("wayfarer_scenario", request, cancel)
+
+    @property
+    def can_scenario(self):
+        return hasattr(self._library._lib, "wayfarer_scenario")
+
+    def criticality(self, request, cancel=None):
+        """Closes each candidate road in turn and ranks them by what that
+        costs the request's trips. Libraries without the call raise
+        ``unsupported``."""
+        return self._call_cancel("wayfarer_criticality", request, cancel)
+
+    @property
+    def can_criticality(self):
+        return hasattr(self._library._lib, "wayfarer_criticality")
 
     def sar_reach(self, request, cancel=None):
         return self._call_cancel("wayfarer_sar_reach", request, cancel)

@@ -26,6 +26,7 @@ from .base import (
     double_field,
     fields_of,
     id_field_like,
+    int_field,
     minutes,
     parse_number_list,
     string_field,
@@ -41,13 +42,15 @@ class HazardImpact(WayfarerAlgorithm):
         "extent, fire perimeter, landslide, collapsed bridges) and reports what "
         "changed. The hazard closes the roads it covers for this run only, "
         "with no recompile.\n\n"
-        "Places (villages, care homes, addresses): the nearest facility and "
-        "travel time before and after, the extra minutes, and a status: "
-        "unchanged, slower, faster, cut_off (reachable before, not after) or "
-        "unreachable (not even before). Places inside the hazard itself are "
-        "reported as cut_off only when their roads are closed.\n\n"
+        "Places (villages, care homes, addresses): the nearest facility (by "
+        "route cost) and travel time before and after, the extra minutes, "
+        "whether the nearest facility changed, and a status: unchanged, "
+        "slower, faster, cut_off (reachable before, not after), reconnected "
+        "(the reverse, when the layer opens roads) or unreachable (in neither "
+        "run). Places inside the hazard itself are reported as cut_off only "
+        "when their roads are closed.\n\n"
         "Coverage: with contours given, the area within reach of any facility "
-        "before and after, and the area lost.\n\n"
+        "before and after, the area lost and any area gained.\n\n"
         "The hazard layer's features can carry a 'policy' field (no_go, "
         "slow_go, warning) to grade them; without one they close the roads."
     )
@@ -147,16 +150,76 @@ class HazardImpact(WayfarerAlgorithm):
         )
 
     # -- access to the nearest facility -----------------------------------
+    #
+    # Both paths give, per place, (before, after, status) where before and
+    # after are (facility index, durationS, distanceM) of the nearest
+    # facility by route cost, or None.
 
-    def _nearest_times(self, feedback, package, base, facilities, places, from_facility):
+    def _places_scenario(self, feedback, package, base, hazard, facilities, places, from_facility, threshold_s):
+        """The library's scenario call: one nearest-facility comparison per
+        chunk of places (a chunk's places by facilities stay within the
+        matrix limit)."""
+        rows = []
+        facility_points = [p for _, p, _ in facilities]
+        per_request = max(1, MAX_MATRIX_CELLS // max(1, len(facilities)))
+        edge_count = 0
+        for _, chunk in geo.chunks(places, per_request):
+            nearest = dict(base)
+            nearest.pop("overlays", None)
+            nearest["places"] = [p for _, p, _ in chunk]
+            nearest["facilities"] = facility_points
+            nearest["k"] = 1
+            nearest["direction"] = "to_source" if from_facility else "from_source"
+            request = {"base": {"nearest": nearest}, "overlays": hazard, "minChangeS": threshold_s}
+            result = self.must_call(feedback, package.scenario, request)
+            edge_count = max(edge_count, result.get("overlayEdgeCount") or 0)
+            by_index = {place["placeIndex"]: place for place in result["nearest"]["places"]}
+            for index in range(len(chunk)):
+                place = by_index.get(index) or {}
+                rows.append(
+                    (
+                        _first_facility(place.get("before")),
+                        _first_facility(place.get("after")),
+                        place.get("status", "unreachable"),
+                    )
+                )
+        if edge_count == 0:
+            feedback.pushWarning(self.tr("The hazard covers no road of the network: check its extent and CRS."))
+        return rows
+
+    def _places_matrix(self, feedback, package, before_base, after_base, facilities, places, from_facility, threshold_s):
+        """Without the scenario call: two matrices, compared here."""
+        before = self._nearest_by_cost(feedback, package, before_base, facilities, places, from_facility)
+        feedback.setProgress(25)
+        feedback.setProgressText(self.tr("Access with the hazard"))
+        after = self._nearest_by_cost(feedback, package, after_base, facilities, places, from_facility)
+        rows = []
+        for b, a in zip(before, after):
+            if b is None:
+                status = "reconnected" if a is not None else "unreachable"
+            elif a is None:
+                status = "cut_off"
+            else:
+                delta = a[1] - b[1]
+                if delta >= threshold_s and delta > 0:
+                    status = "slower"
+                elif -delta >= threshold_s and delta < 0:
+                    status = "faster"
+                else:
+                    status = "unchanged"
+            rows.append((b, a, status))
+        return rows
+
+    def _nearest_by_cost(self, feedback, package, base, facilities, places, from_facility):
         """For each place, (facility index, durationS, distanceM) of the
-        cheapest reachable facility by duration, or None."""
+        cheapest reachable facility, or None."""
         best = [None] * len(places)
+        cost = [None] * len(places)
         per_request = max(1, MAX_MATRIX_CELLS // max(1, len(facilities)))
         facility_points = [p for _, p, _ in facilities]
         for offset, chunk in geo.chunks(places, per_request):
             chunk_points = [p for _, p, _ in chunk]
-            request = dict(base)
+            request = dict(base, includeEdgeIds=False)
             if from_facility:
                 request["sources"], request["targets"] = facility_points, chunk_points
             else:
@@ -169,33 +232,86 @@ class HazardImpact(WayfarerAlgorithm):
                     place, facility = offset + cell["targetIndex"], cell["sourceIndex"]
                 else:
                     place, facility = offset + cell["sourceIndex"], cell["targetIndex"]
-                current = best[place]
-                if current is None or cell["durationS"] < current[1]:
+                key = (cell.get("cost", cell["durationS"]), facility)
+                if cost[place] is None or key < cost[place]:
+                    cost[place] = key
                     best[place] = (facility, cell["durationS"], cell["distanceM"])
         return best
 
     # -- coverage ---------------------------------------------------------
+    #
+    # Both paths give {contour seconds: {"before"|"after"|"lost"|"gained":
+    # QgsGeometry}}.
 
-    def _coverage(self, feedback, package, base, facilities, contours_s, direction):
-        merged = {}
-        for _, group in geo.chunks(facilities, MAX_ISOCHRONE_ORIGINS):
-            request = dict(base)
-            request["origin"] = group[0][1]
-            if len(group) > 1:
-                request["origins"] = [{"point": p} for _, p, _ in group[1:]]
-            request["contours"] = [{"contour": c, "metric": "time_seconds"} for c in contours_s]
-            request["order"] = "time"
-            request["direction"] = direction
-            request["includeEdgeIds"] = False
-            result = self.must_call(feedback, package.isochrone, request)
-            for bucket in result.get("buckets") or []:
+    def _isochrone_request(self, base, group, contours_s, direction):
+        request = dict(base)
+        request["origin"] = group[0][1]
+        if len(group) > 1:
+            request["origins"] = [{"point": p} for _, p, _ in group[1:]]
+        request["contours"] = [{"contour": c, "metric": "time_seconds"} for c in contours_s]
+        request["order"] = "time"
+        request["direction"] = direction
+        request["includeEdgeIds"] = False
+        return request
+
+    def _coverage_scenario(self, feedback, package, base, hazard, facilities, contours_s, direction):
+        """The library's scenario call: both runs and their difference drawn
+        on one grid, for up to 64 facilities."""
+        isochrone = self._isochrone_request(base, facilities, contours_s, direction)
+        isochrone.pop("overlays", None)
+        request = {"base": {"isochrone": isochrone}, "overlays": hazard}
+        result = self.must_call(feedback, package.scenario, request)
+        if not result.get("overlayEdgeCount"):
+            feedback.pushWarning(self.tr("The hazard covers no road of the network: check its extent and CRS."))
+        comparison = result["isochrone"]
+        cover = {}
+        for scenario in ("before", "after"):
+            for bucket in (comparison.get(scenario) or {}).get("buckets") or []:
                 geometry = geo.multipolygon_geometry(bucket.get("polygon"))
                 if geometry is not None:
-                    merged.setdefault(float(bucket["contour"]), []).append(geometry)
-        return {
-            contour: (parts[0] if len(parts) == 1 else QgsGeometry.unaryUnion(parts))
-            for contour, parts in merged.items()
-        }
+                    cover.setdefault(float(bucket["contour"]), {})[scenario] = geometry
+        for contour in comparison.get("contours") or []:
+            for scenario, key in (("lost", "lostPolygon"), ("gained", "gainedPolygon")):
+                geometry = geo.multipolygon_geometry(contour.get(key))
+                if geometry is not None:
+                    cover.setdefault(float(contour["contour"]), {})[scenario] = geometry
+        return cover
+
+    def _coverage_union(self, feedback, package, before_base, after_base, facilities, contours_s, direction, gains):
+        """Without the scenario call (or past 64 facilities): each run's
+        areas, unioned over groups of 64 facilities, compared here."""
+        runs = {}
+        for scenario, base in (("before", before_base), ("after", after_base)):
+            feedback.setProgressText(
+                self.tr("Coverage before the hazard") if scenario == "before" else self.tr("Coverage with the hazard")
+            )
+            merged = {}
+            for _, group in geo.chunks(facilities, MAX_ISOCHRONE_ORIGINS):
+                request = self._isochrone_request(base, group, contours_s, direction)
+                result = self.must_call(feedback, package.isochrone, request)
+                for bucket in result.get("buckets") or []:
+                    geometry = geo.multipolygon_geometry(bucket.get("polygon"))
+                    if geometry is not None:
+                        merged.setdefault(float(bucket["contour"]), []).append(geometry)
+            runs[scenario] = {
+                contour: (parts[0] if len(parts) == 1 else QgsGeometry.unaryUnion(parts))
+                for contour, parts in merged.items()
+            }
+        cover = {}
+        for contour in set(runs["before"]) | set(runs["after"]):
+            b = runs["before"].get(contour)
+            a = runs["after"].get(contour)
+            entry = cover.setdefault(contour, {})
+            if b is not None:
+                entry["before"] = b
+                entry["lost"] = b.difference(a) if a is not None else QgsGeometry(b)
+            if a is not None:
+                entry["after"] = a
+                # Closures and slow going only take area away: a "gained"
+                # part would be the two runs' polygons not lining up.
+                if gains:
+                    entry["gained"] = a.difference(b) if b is not None else QgsGeometry(a)
+        return cover
 
     def processAlgorithm(self, parameters, context, feedback):
         package = self.package(parameters, context)
@@ -219,13 +335,16 @@ class HazardImpact(WayfarerAlgorithm):
 
         if places_src is not None and self.PLACES_OUT in parameters and parameters[self.PLACES_OUT] is not None:
             places = geo.read_points(places_src, context, place_id, feedback)
-            matrix_base_before = dict(before_base, includeEdgeIds=False)
-            matrix_base_after = dict(after_base, includeEdgeIds=False)
-            feedback.setProgressText(self.tr("Access before the hazard"))
-            before = self._nearest_times(feedback, package, matrix_base_before, facilities, places, from_facility)
-            feedback.setProgress(25)
-            feedback.setProgressText(self.tr("Access with the hazard"))
-            after = self._nearest_times(feedback, package, matrix_base_after, facilities, places, from_facility)
+            feedback.setProgressText(self.tr("Access before and with the hazard"))
+            if package.can_scenario:
+                rows = self._places_scenario(
+                    feedback, package, before_base, hazard, facilities, places, from_facility, threshold_s
+                )
+            else:
+                feedback.setProgressText(self.tr("Access before the hazard"))
+                rows = self._places_matrix(
+                    feedback, package, before_base, after_base, facilities, places, from_facility, threshold_s
+                )
             feedback.setProgress(50)
             fields = fields_of(
                 id_field_like(places_src, place_id, "placeId"),
@@ -236,11 +355,12 @@ class HazardImpact(WayfarerAlgorithm):
                 double_field("afterMinutes"),
                 double_field("afterDistanceM"),
                 double_field("extraMinutes"),
+                int_field("facilityChanged"),
                 string_field("status"),
             )
             sink, places_dest = self.sink(parameters, self.PLACES_OUT, context, fields, QgsWkbTypes.Point)
             counts = {}
-            for (pid, point, _), b, a in zip(places, before, after):
+            for (pid, point, _), (b, a, status) in zip(places, rows):
                 feature = QgsFeature(fields)
                 feature["placeId"] = pid
                 if b is not None:
@@ -251,19 +371,10 @@ class HazardImpact(WayfarerAlgorithm):
                     feature["afterFacilityId"] = facilities[a[0]][0]
                     feature["afterMinutes"] = minutes(a[1])
                     feature["afterDistanceM"] = round(a[2], 1)
-                if b is None:
-                    status = "unreachable"
-                elif a is None:
-                    status = "cut_off"
-                else:
-                    delta = a[1] - b[1]
-                    feature["extraMinutes"] = minutes(delta)
-                    if delta > threshold_s:
-                        status = "slower"
-                    elif delta < -threshold_s:
-                        status = "faster"
-                    else:
-                        status = "unchanged"
+                if a is not None and b is not None:
+                    feature["extraMinutes"] = minutes(a[1] - b[1])
+                if a is not None or b is not None:
+                    feature["facilityChanged"] = int(a is None or b is None or a[0] != b[0])
                 feature["status"] = status
                 counts[status] = counts.get(status, 0) + 1
                 feature.setGeometry(QgsGeometry.fromPointXY(geo.qgs_point(point)))
@@ -278,13 +389,18 @@ class HazardImpact(WayfarerAlgorithm):
             contours_min = parse_number_list(contour_text, self.tr("Contour"))
             contours_s = [round(c * 60.0, 3) for c in contours_min]
             direction = "reverse" if not from_facility else "forward"
-            iso_base_before = dict(before_base, polygons=polygon_options(self, parameters, context))
-            iso_base_after = dict(after_base, polygons=polygon_options(self, parameters, context))
-            feedback.setProgressText(self.tr("Coverage before the hazard"))
-            cover_before = self._coverage(feedback, package, iso_base_before, facilities, contours_s, direction)
-            feedback.setProgress(75)
-            feedback.setProgressText(self.tr("Coverage with the hazard"))
-            cover_after = self._coverage(feedback, package, iso_base_after, facilities, contours_s, direction)
+            polygons = polygon_options(self, parameters, context)
+            iso_before = dict(before_base, polygons=polygons)
+            iso_after = dict(after_base, polygons=polygons)
+            if package.can_scenario and len(facilities) <= MAX_ISOCHRONE_ORIGINS:
+                feedback.setProgressText(self.tr("Coverage before and with the hazard"))
+                cover = self._coverage_scenario(feedback, package, iso_before, hazard, facilities, contours_s, direction)
+            else:
+                gains = any(item.get("policy") in ("open", "discount") for item in hazard)
+                cover = self._coverage_union(
+                    feedback, package, iso_before, iso_after, facilities, contours_s, direction, gains
+                )
+            feedback.setProgress(90)
             fields = fields_of(
                 string_field("scenario"),
                 double_field("minutes"),
@@ -296,13 +412,9 @@ class HazardImpact(WayfarerAlgorithm):
             area_calc = QgsDistanceArea()
             area_calc.setSourceCrs(geo.wgs84(), context.transformContext())
             area_calc.setEllipsoid("WGS84")
-            for contour in sorted(set(cover_before) | set(cover_after), reverse=True):
-                b = cover_before.get(contour)
-                a = cover_after.get(contour)
-                lost = None
-                if b is not None:
-                    lost = b.difference(a) if a is not None else QgsGeometry(b)
-                for scenario, geometry in (("before", b), ("after", a), ("lost", lost)):
+            for contour in sorted(cover, reverse=True):
+                for scenario in ("before", "after", "lost", "gained"):
+                    geometry = cover[contour].get(scenario)
                     if geometry is None or geometry.isEmpty():
                         continue
                     feature = QgsFeature(fields)
@@ -320,3 +432,12 @@ class HazardImpact(WayfarerAlgorithm):
                 self.tr("Nothing to do: give places to check, coverage contours, or both.")
             )
         return results
+
+
+def _first_facility(facilities):
+    """(facility index, durationS, distanceM) of a scenario place's nearest
+    facility, or None."""
+    if not facilities:
+        return None
+    first = facilities[0]
+    return (first["facilityIndex"], first["durationS"], first["distanceM"])

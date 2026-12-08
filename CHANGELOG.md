@@ -219,8 +219,11 @@ costing model and the C ABI version a release reads or writes.
   between layers, best order to visit stops, OD matrix, nearest facilities,
   service areas from points or polygons, map matching, snapping, hazard
   impact on access (nearest facility and coverage with and without a hazard
-  layer), missing person reach and, with a library that has
-  `wayfarer_export_network`, the road network and data-quality layers. A
+  layer, through `wayfarer_scenario` when the library has it), critical
+  roads (a criticality scan of bridges, tunnels, fords or a layer's
+  features, with a library that has `wayfarer_criticality`), missing person
+  reach and, with a library that has `wayfarer_export_network`, the road
+  network and data-quality layers. A
   routing panel computes routes with
   turn-by-turn directions and service areas from clicks on the map. Any
   layer can be closures or other overlays. The plugin calls the C library
