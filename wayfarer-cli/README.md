@@ -199,6 +199,8 @@ wayfarer match <routing.mrt> (--request <trace.json | -> | --track FILE [--profi
 Every command also takes `--profile P`, `--format json|geojson|csv` (or
 `--geojson`) and `-o FILE`; every command but `snap` and `match` takes
 `--closures FILE`. See [GIS files in and out](#gis-files-in-and-out).
+The same commands take `--speeds FILE` and `--depart-at TIME`: see
+[Time-of-day speeds](#time-of-day-speeds).
 
 Each prints the engine's result as JSON on stdout (keys camelCase, as the C
 ABI returns them). `route --geojson` prints a GeoJSON FeatureCollection
@@ -327,6 +329,32 @@ GPX `<time>`, a GeoJSON line's `coordTimes`, or a point's `time`,
 `timestamp`, `datetime` or `sampled_at` property (`--time-field` names
 another), as ISO 8601 or epoch seconds or milliseconds; `heading` or
 `course`, `speed` (m/s) and `accuracy` (m) properties are read too.
+
+## Time-of-day speeds
+
+`route`, `matrix`, `nearest`, `trip` and `isochrone` take a traffic speeds
+document and a departure time:
+
+```sh
+# The morning-peak and mid-morning 15-minute catchments of a hospital
+wayfarer isochrone malopolskie.mrt --from 50.0790,19.9100 --minutes 15 \
+    --speeds peak.csv --depart-at 2026-12-08T08:00 -o peak.geojson
+wayfarer isochrone malopolskie.mrt --from 50.0790,19.9100 --minutes 15 \
+    --speeds peak.csv --depart-at 2026-12-08T11:00 -o offpeak.geojson
+```
+
+`--speeds FILE` reads a JSON document or a CSV of rules (`.csv` as CSV,
+`.json` as JSON, any other name by its first character), binds it to the
+package once and reports on stderr how many edges its rules select and which
+selectors did not resolve (an edge id or OSM way not in the package, a rule
+that selects nothing). `--depart-at` is ISO 8601: `2026-12-08T08:00` (or
+with a space and seconds) is local time in the package's time zone, and
+`…Z` or `…+01:00` an instant. Each command notes on stderr which rules hold
+at the departure. Both flags override the `trafficSpeeds` and
+`departureAtMs` of a `--request`. A document with time bands needs a
+departure time. The format, the semantics and the limits (one evaluation
+time per request, no live feed) are in
+[`docs/time-of-day.md`](../docs/time-of-day.md).
 
 ## Walking pace: `wayfarer pace`
 

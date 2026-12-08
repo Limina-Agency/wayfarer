@@ -114,10 +114,11 @@ overlap 0.97.
   costed. A host that cares can add cost overlays.
 - **SAR is for vehicles.** The SAR relaxations apply to the `Default`,
   `Wheeled`, `Tracked` and `Emergency` profiles, not `OnFoot` or `Legged`.
-- **Packages are compiled whole**: no incremental updates, no
-  traffic data and no departure-time routing (conditional restrictions, in
-  the package's local time, and overlay time windows are evaluated at one
-  time per request).
+- **Packages are compiled whole**: no incremental updates and no live
+  traffic feed. Time-of-day speeds come per request instead (traffic
+  speeds, below), and a request is evaluated at one time: its departure.
+  Conditional restrictions (in the package's local time), overlay windows
+  and traffic speeds don't change along the route.
 - **Replacing an open package on FAT32 or exFAT leaves a file for a while.**
   Where Windows can't rename with POSIX semantics (FAT32, exFAT, some
   network shares), the open package is renamed aside to
@@ -205,6 +206,23 @@ target/release/wayfarer isochrone routing.mrt --origins stations.geojson --each 
 
 See [`wayfarer-cli`](wayfarer-cli/README.md#gis-files-in-and-out) for every
 format, flag and output property.
+
+## Time-of-day speeds
+
+A traffic speeds document (JSON or CSV) gives roads a speed or a factor of
+their speed by road class, area, edge or OSM way, in weekly time bands of
+the package's local time, so the same package answers a peak-hour and an
+off-peak question:
+
+```sh
+target/release/wayfarer isochrone routing.mrt --from 50.0614,19.9366 --minutes 15 \
+    --speeds peak.json --depart-at 2026-12-08T08:00
+```
+
+Route, matrix, nearest, trip and isochrone requests take it
+(`trafficSpeeds` in JSON, `with_traffic_speeds` in Rust), exact with the
+CCH potentials. See [`docs/time-of-day.md`](docs/time-of-day.md) for a peak
+versus off-peak study, the format and the limits.
 
 ## Route from Rust
 

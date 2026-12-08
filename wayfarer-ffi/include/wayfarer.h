@@ -188,7 +188,9 @@ int32_t wayfarer_verify_w(const wchar_t *path, char **out_json);
  * RouteEndpointOptions (optional)}, ...] (2 to 34), "profile", "options":
  * RouteOptions, "legs": ["routed" | "direct", ...] (optional, one per pair
  * of locations), "overlays": [RouteOverlay] (closures and other overlays as
- * geometry or edges), "departureAtMs", "overlaySets", "mobility"} gives a
+ * geometry or edges), "departureAtMs", "trafficSpeeds" (TrafficSpeeds,
+ * schema/traffic-speeds.json: time-banded speeds evaluated at
+ * "departureAtMs"), "overlaySets", "mobility"} gives a
  * RouteResult: "segments" (one per leg), "locationMatches", "geometry",
  * "maneuvers", "distanceM", "durationS", "cost", "overlayUses",
  * "explanations", ..., with "sourceId" (the graph id) and "revision" (the
@@ -202,8 +204,8 @@ int32_t wayfarer_route(const WayfarerPackage *package,
  * request of more than 250,000 cells, or with invalid coordinates,
  * overlays or options, fails with "request_too_large" or
  * "invalid_request". "overlays" (as a route's, windows evaluated at
- * "departureAtMs") and "includeEdgeIds": false are optional, here and on
- * isochrone requests. */
+ * "departureAtMs"), "trafficSpeeds" (as a route's) and "includeEdgeIds":
+ * false are optional, here and on isochrone requests. */
 int32_t wayfarer_matrix(const WayfarerPackage *package,
                                 const char *request_json,
                                 char **out_json);
@@ -270,7 +272,7 @@ int32_t wayfarer_map_match(const WayfarerPackage *package,
 /* The k targets cheapest to travel to from a source, cheapest first:
  * {"source", "targets", "k", "profile", "direction": "from_source" (default)
  * | "to_source", "options": RouteOptions, "overlays", "departureAtMs",
- * "includeEdgeIds" (all optional)} gives a NearestResult,
+ * "trafficSpeeds", "includeEdgeIds" (all optional)} gives a NearestResult,
  * {"targetCount", "hits": [{"targetIndex", "cost", "distanceM",
  * "durationS", "edgeIds"}], "noCandidateTargetIndexes", ...}: the cheapest
  * reachable cells of the matrix between the source and every target. More
@@ -287,7 +289,7 @@ int32_t wayfarer_nearest(const WayfarerPackage *package,
  * "profile", "start": "first" (default) | "any", "end": "last" (default) |
  * "any" | "return_to_start", "metric": "cost" (default) | "time_seconds" |
  * "distance_m", "options": RouteOptions, "overlays", "departureAtMs",
- * "includeEdgeIds" (all optional)} gives an OptimizeTripResult,
+ * "trafficSpeeds", "includeEdgeIds" (all optional)} gives an OptimizeTripResult,
  * {"stopCount", "order", "legs": [{"fromIndex", "toIndex", "cost",
  * "distanceM", "durationS", "edgeIds"}], "cost", "distanceM", "durationS",
  * ...}: exact over the matrix between the stops, ties to the smallest order.

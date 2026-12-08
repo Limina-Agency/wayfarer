@@ -98,6 +98,43 @@ fn routes_matrices_and_isochrones_round_trip_as_json() {
     unsafe { wayfarer_close(package) };
 }
 
+/// Traffic speeds ride a JSON request inline, evaluated at its
+/// `departureAtMs` in the package's local time.
+#[test]
+fn requests_carry_traffic_speeds_inline() {
+    let package = open();
+    let route = |extra: &str| {
+        call(
+            wayfarer_route,
+            package,
+            &format!(
+                r#"{{"locations": [{{"point": {{"lat": 52.0, "lng": 21.0002}}}}, {{"point": {{"lat": 52.0, "lng": 21.0018}}}}], "profile": "wheeled"{extra}}}"#
+            ),
+        )
+    };
+    let speeds = r#", "trafficSpeeds": {"rules": [{"roadClasses": ["motorway", "primary", "secondary", "tertiary", "residential", "track", "path", "other"], "speedKph": 5, "times": [{"days": "Mo-Fr", "start": "07:00", "end": "09:00"}]}]}"#;
+    let (status, free) = route("");
+    assert_eq!(status, WAYFARER_OK, "{free}");
+    // Tuesday 2026-12-08, 08:00 and 12:00 UTC (the package has no zone).
+    let (status, peak) = route(&format!(r#"{speeds}, "departureAtMs": 1796716800000"#));
+    assert_eq!(status, WAYFARER_OK, "{peak}");
+    let (status, noon) = route(&format!(r#"{speeds}, "departureAtMs": 1796731200000"#));
+    assert_eq!(status, WAYFARER_OK, "{noon}");
+    assert!(peak["durationS"].as_f64() > free["durationS"].as_f64());
+    assert_eq!(noon["durationS"], free["durationS"]);
+    // Bands without a time, and a rule without a selector, are refused.
+    let (status, error) = route(speeds);
+    assert_ne!(status, WAYFARER_OK, "{error}");
+    assert_eq!(error["code"], "invalid_request", "{error}");
+    let (status, error) = route(r#", "trafficSpeeds": {"rules": [{"factor": 0.5}]}"#);
+    assert_ne!(status, WAYFARER_OK, "{error}");
+    assert!(
+        error["message"].as_str().unwrap().contains("selector"),
+        "{error}"
+    );
+    unsafe { wayfarer_close(package) };
+}
+
 #[test]
 fn failures_carry_a_status_and_a_code() {
     let package = open();

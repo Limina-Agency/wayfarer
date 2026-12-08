@@ -92,6 +92,17 @@
       "items": {
         "$ref": "#/$defs/GeoPoint"
       }
+    },
+    "trafficSpeeds": {
+      "description": "Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by\nroad class, area, edge or OSM way, in weekly time bands of the\npackage's local time, evaluated once at the request's evaluation time\n(`departure_at_ms`). Absent: the profile's own speeds.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TrafficSpeeds"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -256,6 +267,19 @@
           "type": "string",
           "const": "truck"
         }
+      ]
+    },
+    "RoadType": {
+      "type": "string",
+      "enum": [
+        "motorway",
+        "primary",
+        "secondary",
+        "tertiary",
+        "residential",
+        "track",
+        "path",
+        "other"
       ]
     },
     "RouteAlternativePolicy": {
@@ -1401,6 +1425,216 @@
           "default": 2.0
         }
       }
+    },
+    "TrafficDirection": {
+      "description": "Which way along its OSM way an edge must run (see\n[`TrafficSpeedRule::direction`]).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "both"
+          ]
+        },
+        {
+          "description": "Along the way's drawing direction.",
+          "type": "string",
+          "const": "forward"
+        },
+        {
+          "description": "Against it.",
+          "type": "string",
+          "const": "backward"
+        }
+      ]
+    },
+    "TrafficSpeedGeometry": {
+      "description": "A rule's area or line (see [`TrafficSpeedRule::geometry`]).",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/RouteOverlayGeometryKind"
+        },
+        "points": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GeoPoint"
+          }
+        },
+        "projectionDistanceM": {
+          "description": "How far from a point or line an edge may lie, metres (default 20;\na polygon selects the edges inside or crossing it).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 20,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "points"
+      ]
+    },
+    "TrafficSpeedRule": {
+      "description": "One rule: which edges, what speed, and when.",
+      "type": "object",
+      "properties": {
+        "direction": {
+          "description": "Only edges running this way along their OSM way's drawing direction.",
+          "$ref": "#/$defs/TrafficDirection"
+        },
+        "edgeIds": {
+          "description": "These package edges (see [`TrafficSpeeds::dataset_hash`]).",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "factor": {
+          "description": "The speed as a factor of the speed the request's profile would\notherwise drive on each edge (0.5: half as fast; above 1: faster, up\nto 10, and never above 300 km/h).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "geometry": {
+          "description": "Edges an area or line covers, projected as an overlay's geometry is.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrafficSpeedGeometry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "highways": {
+          "description": "Edges whose OSM `highway` value is one of these (`trunk`,\n`primary_link`, …).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "description": "A label for reports.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "osmWayIds": {
+          "description": "Edges on these OSM ways.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "profiles": {
+          "description": "The profiles the rule applies to; empty: the motor vehicles\n(`default`, `wheeled`, `tracked`, `emergency`, `truck`).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MobilityProfile"
+          }
+        },
+        "roadClasses": {
+          "description": "Edges of these road classes.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoadType"
+          }
+        },
+        "speedKph": {
+          "description": "The speed on the selected edges, km/h (up to 300). Exactly one of\n`speedKph` and `factor`.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "times": {
+          "description": "When the rule holds, in the package's local time; empty: always.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TrafficTimeBand"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "TrafficSpeeds": {
+      "description": "A traffic speeds document (see the [module docs](self)).",
+      "type": "object",
+      "properties": {
+        "datasetHash": {
+          "description": "The dataset hash of the package the rules' `edgeIds` name: on another\npackage they are not applied. Absent: edge ids apply on any package.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "description": "[`TRAFFIC_SPEEDS_FORMAT`] when present.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "formatVersion": {
+          "description": "[`TRAFFIC_SPEEDS_FORMAT_VERSION`] when present.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "name": {
+          "description": "A label for reports.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TrafficSpeedRule"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "rules"
+      ]
+    },
+    "TrafficTimeBand": {
+      "description": "A weekly time band in the package's local time (see the\n[module docs](self)).",
+      "type": "object",
+      "properties": {
+        "days": {
+          "description": "Weekdays the band starts on, OSM style: `Mo-Fr`, `Sa,Su`, `Mo,We-Fr`.\nAbsent: every day.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "end": {
+          "description": "`HH:MM`, from `00:00` to `24:00`; not after `start`: the band runs\npast midnight into the next day.",
+          "type": "string"
+        },
+        "start": {
+          "description": "`HH:MM`, from `00:00` to `23:59`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "start",
+        "end"
+      ]
     },
     "TruckOptions": {
       "description": "The truck profile's request options: the vehicle's dimensions, weights\nand load. The defaults are a 40 t articulated lorry.",

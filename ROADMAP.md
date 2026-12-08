@@ -199,7 +199,7 @@ RoutingKit/CCH (customizable contraction hierarchies).
 | Per-request dynamic costing | limited | ✓ | ✓ custom models | ✓ overlays + options | ✓, one unified model |
 | Elevation | – | ✓ | ✓ | – | ✓ (P1) |
 | Time-dependent / departure / arrive-by | – | ✓ | partial | one evaluation time | departure + arrive-by (P1) |
-| Traffic / historical speeds | ✓ (CSV) | ✓ | ✓ | – | speed overlay input (P2) |
+| Traffic / historical speeds | ✓ (CSV) | ✓ | ✓ | traffic speeds per request (time bands, one evaluation time) | speed overlay input (P2) |
 | Bicycle / truck / motorcycle | ✓ (Lua) | ✓ | ✓ | – | bicycle + truck (P1) |
 | Custom profiles | Lua at build | JSON costing | custom model | closed enum + options | parametric profiles (P1) |
 | Localized guidance, voice, lanes, signs | ✓ | ✓ rich | ✓ | English text, lanes stored | localization + lanes + signs (P1) |
@@ -477,6 +477,12 @@ PERF-13, PERF-14 and PERF-16 landed in 0.3 and 0.4 (2.2); what is left is in
   SAR end.
 - **Traffic input (P2).** Speed overlays already exist; a bulk speed-file
   input would cover live or historical traffic without a recompile.
+  **Done after 0.7** (`docs/time-of-day.md`): traffic speeds documents (JSON
+  or CSV) select edges by road class, `highway`, geometry, edge id or OSM
+  way, set a speed or a factor in weekly time bands of the package's local
+  time, and apply to route, matrix, nearest, trip and isochrone requests at
+  their one evaluation time, bound once per package for a study. A live
+  feed stays the host's; evaluation along the route is FEAT-W1.
 
 #### 6.2.1 Off-network legs blended with the network (`FEAT-X`)
 
@@ -934,7 +940,7 @@ Format 4 freezes the layouts X14 writes.
 | FEAT-W0 | One evaluation time in local time: `departure_at_ms` drives conditionals, package `timeZone` (POSIX rule) or a request offset, per-leg departure; parser fixes (`;` in parentheses, `AND`, `24:00`). Parser fixes done in 0.3 (#28). One time zone per package (`--time-zone`, defaulted from `--country`), `departure_at_ms` driving conditionals and no wall clock in the engine done after 0.7; a request offset for multi-zone extracts and per-leg departure remain | P0 | — |
 | FEAT-W1 | Depart-at with restrictions and overlay windows evaluated along the route | P1 | FEAT-W0, API-7a |
 | FEAT-W2 | Arrive-by | P1 | FEAT-W1 |
-| FEAT-W3 | Bulk speed layer (engine-level derived column) for traffic and historical speeds | P2 | API-6 |
+| FEAT-W3 | Bulk speed layer (engine-level derived column) for traffic and historical speeds. Per-request traffic speeds done after 0.7 (`docs/time-of-day.md`): rules by road class, area, edge or OSM way with weekly time bands, as speed overrides; a derived column for very large documents remains | P2 | API-6 |
 | FEAT-W4 | Conditional turn restrictions (`restriction:conditional`, ignored today) | P2 | format 3, FEAT-W0 |
 
 **`FEAT-A` Analysis (SAR field tools)**

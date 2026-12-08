@@ -719,7 +719,7 @@ impl BoundTrafficSpeeds {
         // The profile's own speeds: the request's costing, without any of
         // its speed or cost adjustments.
         let free_flow_options = RouteOptions {
-            costing: options.costing.clone(),
+            costing: options.costing,
             sar: options.sar.clone(),
             opened_edge_ids: options.opened_edge_ids.clone(),
             ..RouteOptions::default()
