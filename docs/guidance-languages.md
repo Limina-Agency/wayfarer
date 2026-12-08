@@ -11,7 +11,8 @@ asks for:
 `options.language` is a language tag: `"pl"`, `"pl-PL"`, `"pt_BR"`, any
 case. The engine reads its primary subtag (`pl`) and speaks that language
 when it has it, English otherwise and when the option is absent. On the
-command line, `wayfarer route --language pl`. Only the text changes:
+command line, `wayfarer route --language pl`; in Rust,
+`RouteOptions::default().with_language("pl")`. Only the text changes:
 `instructionKey`, `instructionParameters`, `cardinalDirection` and every
 other field are the same in every language, so a host that renders its own
 text ([guidance.md](guidance.md)) is unaffected.

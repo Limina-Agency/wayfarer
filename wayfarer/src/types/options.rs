@@ -617,4 +617,19 @@ mod option_casing_tests {
         assert_eq!(snake, camel);
         assert_eq!(camel.heading_deg, Some(90));
     }
+
+    /// `with_language` sets the same option as `options.language` in JSON.
+    #[test]
+    fn with_language_matches_the_json_option() {
+        let built = RouteOptions::default().with_language("pl-PL");
+        let read: RouteOptions = serde_json::from_str(r#"{"language": "pl-PL"}"#).unwrap();
+        assert_eq!(built, read);
+        assert_eq!(built.language.as_deref(), Some("pl-PL"));
+        assert_eq!(
+            RouteOptions::default()
+                .with_language(String::from("de"))
+                .language,
+            Some("de".to_string())
+        );
+    }
 }

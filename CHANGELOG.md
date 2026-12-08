@@ -204,9 +204,9 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   study (transit, time of day, large matrices, formats, extent).
 
 - **Added: guidance in eleven languages.** `RouteOptions::language`
-  (`options.language` in JSON; `wayfarer route --language`) takes a
-  language tag (`"pl"`, `"pl-PL"`) and writes the maneuvers' text in that
-  language: English, Czech, Dutch, French, German, Italian, Polish,
+  (`with_language` in Rust, `options.language` in JSON; `wayfarer route
+  --language`) takes a language tag (`"pl"`, `"pl-PL"`) and writes the
+  maneuvers' text in that language: English, Czech, Dutch, French, German, Italian, Polish,
   Portuguese, Russian, Spanish or Ukrainian. Absent or a language the
   engine lacks, guidance is English, the same text as before. Instruction
   keys, parameters and every other field are the same in every language.
