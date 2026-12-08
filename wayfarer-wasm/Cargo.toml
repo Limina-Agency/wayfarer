@@ -1,0 +1,36 @@
+[package]
+name = "wayfarer-wasm"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+description = "WebAssembly build of the offline routing engine for browsers and Node: open a routing package from bytes; route, matrix, nearest, trip, isochrone, snap and map matching requests as JSON objects"
+readme = "README.md"
+keywords = ["routing", "wasm", "openstreetmap", "offline", "maplibre"]
+categories = ["science::geo", "wasm"]
+# Not published: built with wasm-pack or wasm-bindgen into an npm package.
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+# Everything is for `wasm32` only: on any other target the crate is empty, so
+# the workspace's native builds, clippy and tests never compile wasm-bindgen.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wayfarer = { workspace = true }
+wayfarer-costing = { workspace = true }
+wayfarer-package = { workspace = true }
+wayfarer-service = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Pinned exactly: the wasm-bindgen CLI (and wasm-bindgen-test-runner) that
+# processes the module must be this version (scripts/wasm.sh, CI).
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3.107"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3.80"

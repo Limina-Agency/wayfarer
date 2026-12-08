@@ -1,0 +1,47 @@
+{
+  "samples": [
+    {
+      "position": {
+        "lat": 43.739777,
+        "lng": 7.427359
+      },
+      "sampledAtMs": 1700000000000
+    },
+    {
+      "position": {
+        "lat": 43.739791,
+        "lng": 7.425191
+      },
+      "sampledAtMs": 1700000010000
+    },
+    {
+      "position": {
+        "lat": 43.738226,
+        "lng": 7.424135
+      },
+      "sampledAtMs": 1700000020000
+    },
+    {
+      "position": {
+        "lat": 43.737809,
+        "lng": 7.42211
+      },
+      "sampledAtMs": 1700000030000
+    },
+    {
+      "position": {
+        "lat": 43.737477,
+        "lng": 7.422558
+      },
+      "sampledAtMs": 1700000040000
+    },
+    {
+      "position": {
+        "lat": 43.737367,
+        "lng": 7.424049
+      },
+      "sampledAtMs": 1700000050000
+    }
+  ],
+  "profile": "wheeled"
+}

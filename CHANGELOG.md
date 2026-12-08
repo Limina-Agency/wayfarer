@@ -9,6 +9,30 @@ costing model and the C ABI version a release reads or writes.
 
 ### Changes
 
+- **Added: a WebAssembly build for offline web maps (`wayfarer-wasm`,
+  EXP-3).** The engine builds for `wasm32-unknown-unknown`, and the new
+  `wayfarer-wasm` crate (wasm-bindgen) opens a package from its bytes in a
+  browser or Node (`Engine.fromBytes`) and answers `route`, `matrix`,
+  `nearest`, `trip`, `isochrone`, `areaIsochrone`, `snap`, `match` and
+  `project` with the C ABI's JSON as JavaScript objects; failures throw a
+  `WayfarerError` carrying the engine's error code. TypeScript types are
+  generated from `schema/` (FFI-10). `wayfarer-wasm/examples/maplibre/` is a
+  static MapLibre page that routes and draws isochrones from a package
+  picked from disk. The module is 2.84 MB, 1.00 MB gzipped.
+  `scripts/wasm.sh` and CI's new `wasm` job test every call under Node on
+  the Monaco package against the native CLI's answers. Native builds,
+  packages and results are unchanged.
+- **Added: opening a package from a source (`RoutingPackage::open_source`).**
+  `PackageSource` is a file path or `PackageBytes`, an 8-byte-aligned buffer
+  a host fills in place (one copy from a JavaScript array or a reader);
+  bytes open with every check. `RoutingPackage::from_bytes` is unchanged.
+- **Added: the engine's clock (`wayfarer::clock`, EXP-3a).** Every time the
+  engine reads (durations in diagnostics and stats, cancellation deadlines,
+  a navigation sample's age) goes through it. Natively it is
+  `std::time::Instant` and `SystemTime` as before; on
+  `wasm32-unknown-unknown`, where those panic, it is a clock the host
+  installs (`install_host_clock`), and without one durations are zero and
+  timeouts never pass.
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or

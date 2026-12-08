@@ -1,0 +1,9 @@
+{
+  "locations": [
+    { "point": { "lat": 43.7397, "lng": 7.4275 } },
+    { "point": { "lat": 43.735, "lng": 7.421 } },
+    { "point": { "lat": 43.729, "lng": 7.416 } }
+  ],
+  "profile": "wheeled",
+  "geometryFormat": "geojson"
+}

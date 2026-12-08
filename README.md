@@ -136,6 +136,7 @@ overlap 0.97.
 | `wayfarer-service` | Routing sources, readiness checks and route workflows (waypoints, direct legs) over the engine |
 | `wayfarer-sar` | Search and rescue planning over the engine: reach prediction (probability of area), likely routes, team assignment and track coverage |
 | `wayfarer-ffi` | The C ABI (`include/wayfarer.h`): JSON requests and results |
+| `wayfarer-wasm` | The engine as WebAssembly for browsers and Node: open a package from bytes, the same JSON requests as JavaScript objects ([README](wayfarer-wasm/README.md)) |
 | `wayfarer-compiler` | The compiler library: `compile` a `CompileRequest`, with progress and cancellation, or poll a `CompileJob`; partition, split and compile a continent's bundle |
 | `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap`, `pace`, `sar`, `terrain`, and `partition`, `split`, `compile-bundle` and `bundle` for bundles |
 | `wayfarer-road-graph`, `wayfarer-line-network` | The compiler's road graph and line network |
@@ -236,6 +237,23 @@ request stops it from any thread with `WAYFARER_CANCELLED`;
 `wayfarer.h` (ABI version 1), documents each call, thread safety, and
 which strings and handles the caller frees.
 
+## Route in the browser (WebAssembly)
+
+```sh
+scripts/wasm.sh                       # or: wasm-pack build --target web wayfarer-wasm
+python3 -m http.server -d wayfarer-wasm 8000
+# http://localhost:8000/examples/maplibre/: open a .mrt, click two points
+```
+
+`wayfarer-wasm` builds the engine for `wasm32-unknown-unknown`: a page opens
+a package from its bytes (`Engine.fromBytes`, fetched once and kept in
+IndexedDB or the origin private file system) and routes, computes matrices,
+nearest targets, trips and isochrones, snaps and map-matches with no server.
+Requests and results are the C ABI's JSON as JavaScript objects, typed from
+`schema/`; failures throw a `WayfarerError` with the engine's error code. The
+module is about 2.8 MB, 1.0 MB gzipped. See
+[wayfarer-wasm/README.md](wayfarer-wasm/README.md).
+
 ## Compatibility
 
 - **Package format.** An engine opens formats
@@ -286,7 +304,9 @@ the CLI, a route and cancelled routes through the C ABI
 (`wayfarer-ffi/examples/route.c` and `cancel.c`), and the Kraków centre regression gate. CI runs it on Linux
 and macOS (Apple silicon), runs the tests and the Monaco package check on
 Windows and a 32-bit Linux target, and builds the crates with the oldest Rust
-they claim (`rust-version`).
+they claim (`rust-version`). `scripts/wasm.sh` checks the WebAssembly build
+(CI's `wasm` job): every call under Node, each answer equal to the native
+CLI's.
 `benchmarks/gates/` holds the change gates (byte-identical packages, identical
 route, matrix and isochrone dumps, timings) on a Małopolskie extract; see
 `benchmarks/README.md`. The nightly workflow runs them with the fuzz
