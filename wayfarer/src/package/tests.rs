@@ -342,6 +342,38 @@ fn package_round_trips_and_rejects_outdated_or_corrupt_bytes() {
     let verified = RoutingPackage::verify(&path).unwrap();
     assert_eq!(verified.dataset_hash, graph.dataset_hash());
     assert_eq!(verified.byte_len as usize, bytes.len());
+    // A source opens the same package: the file, or its bytes filled in
+    // place (as a host copies them straight from its own buffer). Bytes
+    // take every check whatever the validation says.
+    let mut filled = PackageBytes::zeroed(bytes.len());
+    filled.as_mut_slice().copy_from_slice(&bytes);
+    assert_eq!(filled.as_slice(), &bytes[..]);
+    for (source, validation) in [
+        (PackageSource::from(path.as_path()), PackageValidation::Full),
+        (PackageSource::from(filled), PackageValidation::Full),
+        (
+            PackageSource::Bytes(PackageBytes::copy_from_slice(&bytes)),
+            PackageValidation::Trusted("wft1:not-a-token".into()),
+        ),
+    ] {
+        let opened =
+            RoutingPackage::open_source(source, RoutePackageMemoryProfile::Mobile, &validation)
+                .unwrap();
+        assert_eq!(opened.dataset_hash(), graph.dataset_hash());
+        assert_eq!(opened.byte_len(), bytes.len());
+        assert_eq!(opened.validation(), ValidationMode::Full);
+        assert_eq!(opened.memory_profile(), RoutePackageMemoryProfile::Mobile);
+    }
+    let mut corrupt = PackageBytes::copy_from_slice(&bytes);
+    corrupt.as_mut_slice()[0] ^= 0xff;
+    assert!(matches!(
+        RoutingPackage::open_source(
+            corrupt.into(),
+            RoutePackageMemoryProfile::Desktop,
+            &PackageValidation::Full
+        ),
+        Err(RoutingPackageError::Invalid(_))
+    ));
     // The same graph builds the same bytes.
     let (again, _) = wayfarer_compiler::package_build::build_package(
         &road_graph,

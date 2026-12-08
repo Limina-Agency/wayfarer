@@ -196,3 +196,27 @@ jobs:
           diff -u fixtures/monaco-info.json "$RUNNER_TEMP/info.json"
           "$wayfarer" route "$RUNNER_TEMP/monaco.mrt" --from 43.7397,7.4275 \
             --to 43.7290,7.4160 >/dev/null
+
+  wasm:
+    # The WebAssembly build (wayfarer-wasm, scripts/wasm.sh): the engine on
+    # wasm32-unknown-unknown with no threads and the host's clock, the module
+    # built with wasm-bindgen and its size reported, the TypeScript types
+    # checked against the schemas, and every call tested under Node on the
+    # Monaco package, each answer equal to the native CLI's.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: rustup toolchain install && rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm
+      - name: Install the wasm-bindgen CLI wayfarer-wasm pins
+        run: |
+          version="$(sed -n 's/^wasm-bindgen = "=\(.*\)"$/\1/p' wayfarer-wasm/Cargo.toml)"
+          cargo install wasm-bindgen-cli --version "$version" --locked
+      - run: scripts/wasm.sh
+        env:
+          WASM_OPT: npx --yes -p binaryen@132.0.0 wasm-opt

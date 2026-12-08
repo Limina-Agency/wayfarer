@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 pub use wayfarer_package::CancelToken;
 
+use crate::clock;
 use crate::types::RouteError;
 
 /// Searches check for cancellation once every this many visited edges: about
@@ -25,10 +26,14 @@ pub(crate) const CHECK_INTERVAL: usize = 1024;
 /// When a request's searches stop early: once any of its tokens is cancelled
 /// or its deadline passes. The default never stops. It is not part of the
 /// request's JSON form; set it from code (the C ABI takes a token handle).
+///
+/// Deadlines read the engine's clock ([`crate::clock`]): on
+/// `wasm32-unknown-unknown` the host's, and without one a timeout never
+/// passes.
 #[derive(Debug, Clone, Default)]
 pub struct RouteCancellation {
     tokens: Vec<CancelToken>,
-    deadline: Option<Instant>,
+    deadline: Option<clock::Mark>,
 }
 
 impl RouteCancellation {
@@ -39,15 +44,25 @@ impl RouteCancellation {
     }
 
     /// Also stops at `deadline` (the earliest of several wins).
-    pub fn with_deadline(mut self, deadline: Instant) -> Self {
-        self.deadline = Some(self.deadline.map_or(deadline, |own| own.min(deadline)));
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn with_deadline(self, deadline: Instant) -> Self {
+        self.until(deadline)
+    }
+
+    /// Also stops at `deadline`. On `wasm32-unknown-unknown` no `Instant`
+    /// can be made (`Instant::now` panics there), so this is never reached;
+    /// use [`Self::with_timeout`], which reads the host's clock.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub fn with_deadline(self, deadline: Instant) -> Self {
+        let _ = deadline;
         self
     }
 
-    /// Also stops `timeout` from now.
+    /// Also stops `timeout` from now. Without a clock (see [`crate::clock`])
+    /// it never stops.
     pub fn with_timeout(self, timeout: Duration) -> Self {
-        match Instant::now().checked_add(timeout) {
-            Some(deadline) => self.with_deadline(deadline),
+        match clock::now().and_then(|now| now.checked_add(timeout)) {
+            Some(deadline) => self.until(deadline),
             None => self,
         }
     }
@@ -57,7 +72,7 @@ impl RouteCancellation {
     pub(crate) fn joined(mut self, other: &Self) -> Self {
         self.tokens.extend(other.tokens.iter().cloned());
         match other.deadline {
-            Some(deadline) => self.with_deadline(deadline),
+            Some(deadline) => self.until(deadline),
             None => self,
         }
     }
@@ -67,8 +82,26 @@ impl RouteCancellation {
         self.tokens.iter().any(CancelToken::is_cancelled)
     }
 
+    fn until(mut self, deadline: clock::Mark) -> Self {
+        self.deadline = Some(match self.deadline {
+            Some(own) if own < deadline => own,
+            _ => deadline,
+        });
+        self
+    }
+
+    /// The deadline, if any. On `wasm32-unknown-unknown`, where deadlines
+    /// are on the host's clock and not an `Instant`, always `None`.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
+    }
+
+    /// The deadline, if any. On `wasm32-unknown-unknown`, where deadlines
+    /// are on the host's clock and not an `Instant`, always `None`.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub fn deadline(&self) -> Option<Instant> {
+        None
     }
 
     /// A token was cancelled or the deadline has passed.
@@ -78,7 +111,7 @@ impl RouteCancellation {
 
     fn deadline_passed(&self) -> bool {
         self.deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .is_some_and(|deadline| clock::now().is_some_and(|now| now >= deadline))
     }
 
     /// `Err(RouteError::Cancelled)` once cancelled (see [`Self::is_cancelled`]).

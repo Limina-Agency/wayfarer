@@ -1,0 +1,149 @@
+<!doctype html>
+<!--
+  Offline routing in the browser: open a routing package (.mrt) with the file
+  picker, click a start and a destination. The route and the isochrone around
+  the start are computed in the page by the WebAssembly engine; no server.
+
+  Build the module (scripts/wasm.sh or wasm-pack build --target web
+  wayfarer-wasm), then serve wayfarer-wasm/ and open examples/maplibre/:
+
+    python3 -m http.server -d wayfarer-wasm 8000
+    # http://localhost:8000/examples/maplibre/
+
+  The package is kept in IndexedDB, so a reload opens it again without the
+  picker. The base map is OpenFreeMap's Liberty style; "Plain" needs no tiles.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wayfarer in the browser</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.21.0/dist/maplibre-gl.css">
+  <style>
+    html, body, #map { margin: 0; height: 100%; }
+    #panel {
+      position: absolute; top: 10px; left: 10px; z-index: 1; max-width: 22rem;
+      padding: 10px 12px; background: #fff; border-radius: 6px;
+      font: 13px/1.4 system-ui, sans-serif; box-shadow: 0 1px 4px rgb(0 0 0 / 30%);
+    }
+    #panel label { display: block; margin-top: 6px; }
+    #status { margin-top: 8px; color: #333; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div id="panel">
+    <strong>Wayfarer, offline</strong>
+    <label>Package <input id="file" type="file" accept=".mrt"></label>
+    <label>Profile
+      <select id="profile">
+        <option value="wheeled">wheeled</option>
+        <option value="on_foot">on foot</option>
+      </select>
+    </label>
+    <label>Base map
+      <select id="base">
+        <option value="https://tiles.openfreemap.org/styles/liberty">OpenFreeMap Liberty</option>
+        <option value="plain">Plain (no tiles)</option>
+      </select>
+    </label>
+    <div id="status">Open a .mrt package.</div>
+  </div>
+
+  <script type="module">
+    import * as maplibregl from "https://unpkg.com/maplibre-gl@6.21.0/dist/maplibre-gl.mjs";
+    import init, { Engine } from "../../pkg/wayfarer_wasm.js";
+
+    const status = (text) => (document.getElementById("status").textContent = text);
+    const empty = { type: "FeatureCollection", features: [] };
+    const plain = { version: 8, sources: {}, layers: [{ id: "bg", type: "background", paint: { "background-color": "#eef0ec" } }] };
+
+    // The package's bytes, kept in IndexedDB between visits.
+    const store = (mode, run) => new Promise((resolve, reject) => {
+      const open = indexedDB.open("wayfarer-example", 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("packages");
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const request = run(open.result.transaction("packages", mode).objectStore("packages"));
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      };
+    });
+
+    let engine = null;
+    let from = null;
+
+    const map = new maplibregl.Map({ container: "map", style: document.getElementById("base").value, center: [7.42, 43.735], zoom: 13 });
+
+    function addLayers() {
+      map.addSource("isochrone", { type: "geojson", data: empty });
+      map.addSource("route", { type: "geojson", data: empty });
+      map.addSource("points", { type: "geojson", data: empty });
+      map.addLayer({ id: "isochrone", type: "fill", source: "isochrone",
+        paint: { "fill-color": ["match", ["get", "minutes"], 5, "#2b8cbe", "#a6bddb"], "fill-opacity": 0.35 } });
+      map.addLayer({ id: "route", type: "line", source: "route",
+        paint: { "line-color": "#d7301f", "line-width": 5 }, layout: { "line-cap": "round", "line-join": "round" } });
+      map.addLayer({ id: "points", type: "circle", source: "points",
+        paint: { "circle-radius": 6, "circle-color": "#fff", "circle-stroke-color": "#d7301f", "circle-stroke-width": 3 } });
+    }
+    map.on("style.load", addLayers);
+    document.getElementById("base").onchange = (event) =>
+      map.setStyle(event.target.value === "plain" ? plain : event.target.value);
+
+    async function open(bytes) {
+      await init();
+      engine?.free();
+      engine = Engine.fromBytes(bytes);
+      const info = engine.info();
+      status(`${info.graphId}: ${info.edgeCount} edges, ${(info.byteLen / 1e6).toFixed(1)} MB.\nClick a start.`);
+    }
+
+    document.getElementById("file").onchange = async (event) => {
+      const bytes = new Uint8Array(await event.target.files[0].arrayBuffer());
+      try {
+        await open(bytes);
+        await store("readwrite", (packages) => packages.put(bytes, "current"));
+      } catch (error) {
+        status(`${error.code ?? "error"}: ${error.message}`);
+      }
+    };
+
+    map.on("click", (event) => {
+      if (!engine) return;
+      const point = { lat: event.lngLat.lat, lng: event.lngLat.lng };
+      const profile = document.getElementById("profile").value;
+      const show = (name, data) => map.getSource(name).setData(data);
+      try {
+        if (!from) {
+          from = point;
+          show("route", empty);
+          show("points", { type: "Point", coordinates: [point.lng, point.lat] });
+          const isochrone = engine.isochrone({
+            origin: point, profile, polygons: { denoise: 0.1 },
+            contours: [{ contour: 300, metric: "time_seconds" }, { contour: 600, metric: "time_seconds" }],
+          });
+          // Larger contour first, so the smaller one is drawn on top.
+          show("isochrone", { type: "FeatureCollection", features: isochrone.buckets
+            .filter((bucket) => bucket.polygon)
+            .reverse()
+            .map((bucket) => ({ type: "Feature", properties: { minutes: bucket.contour / 60 }, geometry: bucket.polygon })) });
+          status("5 and 10 minute isochrones. Click a destination.");
+        } else {
+          show("points", { type: "MultiPoint", coordinates: [[from.lng, from.lat], [point.lng, point.lat]] });
+          const route = engine.route({ locations: [{ point: from }, { point }], profile, geometryFormat: "geojson", include: [] });
+          show("route", route.geojson);
+          status(`${(route.distanceM / 1000).toFixed(2)} km, ${(route.durationS / 60).toFixed(1)} min.\nClick a new start.`);
+          from = null;
+        }
+      } catch (error) {
+        // A WayfarerError: `code` is the engine's (no_candidate, no_path, ...).
+        status(`${error.code ?? "error"}: ${error.message}`);
+        from = null;
+      }
+    });
+
+    const kept = await store("readonly", (packages) => packages.get("current")).catch(() => undefined);
+    if (kept) await open(kept).catch((error) => status(`${error.code ?? "error"}: ${error.message}`));
+  </script>
+</body>
+</html>

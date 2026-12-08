@@ -58,6 +58,7 @@
 
 pub mod access;
 mod cancellation;
+pub mod clock;
 mod correlator;
 mod costing;
 mod debug;
@@ -130,10 +131,10 @@ pub mod internals {
 }
 pub use package::cch::PotentialStats;
 pub use package::{
-    PackageCounts, PackageQuality, PackageQualityStatus, PackageValidation,
-    ROUTING_PACKAGE_FORMAT_VERSION, RoutePackageMemoryProfile, RoutePackageMemoryStats,
-    RoutingPackage, RoutingPackageError, RoutingPackageMetadata, RoutingPackageSection,
-    RoutingPackageVerification, ValidationMode, WarmUp,
+    PackageBytes, PackageCounts, PackageQuality, PackageQualityStatus, PackageSource,
+    PackageValidation, ROUTING_PACKAGE_FORMAT_VERSION, RoutePackageMemoryProfile,
+    RoutePackageMemoryStats, RoutingPackage, RoutingPackageError, RoutingPackageMetadata,
+    RoutingPackageSection, RoutingPackageVerification, ValidationMode, WarmUp,
 };
 
 pub use cancellation::{CancelToken, RouteCancellation};

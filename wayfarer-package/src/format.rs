@@ -1427,19 +1427,112 @@ pod!(u8, u16, u32, i32, u64, i64, f32, f64, [u64; 2]);
 
 pub(crate) enum Storage {
     Mapped(Mmap),
-    Owned(Vec<u64>, usize),
+    Owned(PackageBytes),
 }
 
 impl Storage {
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             Self::Mapped(map) => map,
-            Self::Owned(words, len) => {
-                // SAFETY: a `Vec<u64>` is a valid, initialised byte buffer of
-                // `8 * words.len()` bytes; `len` never exceeds that.
-                unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), *len) }
-            }
+            Self::Owned(bytes) => bytes.as_slice(),
         }
+    }
+}
+
+/// A package's bytes held in memory, 8-byte aligned so that its sections are
+/// read in place, as from a mapped file.
+///
+/// For a package that is not a file on this machine: fetched over a network,
+/// kept in a browser's storage, embedded in a program or handed over by a
+/// host language. [`Self::zeroed`] and [`Self::as_mut_slice`] fill it with
+/// one copy straight from wherever the bytes are (a reader, a JavaScript
+/// array); [`Self::copy_from_slice`] copies a slice.
+#[derive(Clone, Default)]
+pub struct PackageBytes {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl PackageBytes {
+    /// `len` zero bytes, to fill through [`Self::as_mut_slice`].
+    pub fn zeroed(len: usize) -> Self {
+        Self {
+            words: vec![0; len.div_ceil(8)],
+            len,
+        }
+    }
+
+    /// A copy of `bytes`.
+    pub fn copy_from_slice(bytes: &[u8]) -> Self {
+        let mut copy = Self::zeroed(bytes.len());
+        copy.as_mut_slice().copy_from_slice(bytes);
+        copy
+    }
+
+    /// The bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: a `Vec<u64>` is a valid, initialised byte buffer of
+        // `8 * words.len()` bytes; `len` never exceeds that.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len) }
+    }
+
+    /// The bytes, to fill.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: as in `as_slice`; every byte pattern is a valid `u64`.
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.len) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl From<&[u8]> for PackageBytes {
+    fn from(bytes: &[u8]) -> Self {
+        Self::copy_from_slice(bytes)
+    }
+}
+
+impl std::fmt::Debug for PackageBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackageBytes")
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+/// Where an open reads a package from ([`PackageFile::open_source`]).
+///
+/// Non-exhaustive: a region bundle may become a source later, without a new
+/// entry point.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum PackageSource {
+    /// A package file, memory-mapped as [`PackageFile::open`] does.
+    Path(PathBuf),
+    /// A package held in memory.
+    Bytes(PackageBytes),
+}
+
+impl From<PathBuf> for PackageSource {
+    fn from(path: PathBuf) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl From<&Path> for PackageSource {
+    fn from(path: &Path) -> Self {
+        Self::Path(path.to_path_buf())
+    }
+}
+
+impl From<PackageBytes> for PackageSource {
+    fn from(bytes: PackageBytes) -> Self {
+        Self::Bytes(bytes)
     }
 }
 
@@ -2571,16 +2664,22 @@ impl PackageFile {
 
     /// 8-byte aligned storage holding a copy of `bytes`.
     fn owned(bytes: &[u8]) -> Storage {
-        let mut words = vec![0u64; bytes.len().div_ceil(8)];
-        // SAFETY: `words` holds at least `bytes.len()` bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                words.as_mut_ptr().cast::<u8>(),
-                bytes.len(),
-            );
+        Storage::Owned(PackageBytes::copy_from_slice(bytes))
+    }
+
+    /// Opens a package from `source` with the checks `validation` names. A
+    /// file opens as [`Self::open_with`] does. Bytes in memory open with
+    /// every check of [`Self::open`] whatever `validation` says: a trust
+    /// token binds a file's length and modification time, which bytes don't
+    /// have. They are not copied again.
+    pub fn open_source(
+        source: PackageSource,
+        validation: &PackageValidation,
+    ) -> Result<Self, RoutingPackageError> {
+        match source {
+            PackageSource::Path(path) => Self::open_with(&path, validation),
+            PackageSource::Bytes(bytes) => Self::from_storage(Storage::Owned(bytes), true),
         }
-        Storage::Owned(words, bytes.len())
     }
 
     /// Checks a package file end to end: the header, the root checksum, every

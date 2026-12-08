@@ -616,7 +616,8 @@ cells anchored at 0°, 0°), so neighbouring regions tile exactly.
   Apple platforms and an AAR for Android.
 - First-party bindings generated from the C ABI and the JSON Schemas: Swift
   and Kotlin first (field apps), Python second (analysis, benchmarks),
-  TypeScript/WASM third (browser offline). Each with a small typed request
+  TypeScript/WASM third (browser offline; `wayfarer-wasm`, EXP-3, wraps
+  the engine directly with the C ABI's JSON). Each with a small typed request
   layer over the schemas.
 - MSRV declared (1.95 today) and tested.
 
@@ -853,7 +854,7 @@ PERF-11 wait for a scheduled gate (QA-2).
 | FFI-7 | Swift binding over the C ABI and schemas | P1 | FFI-4 |
 | FFI-8 | Kotlin binding | P1 | FFI-4 |
 | FFI-9 | Python binding. **Started** (unreleased): `wayfarer-python/` (`wayfarer-routing` on PyPI), a PyO3 binding of the crates (not of the C ABI) with GeoPandas and DuckDB helpers; moves to the C ABI 2 request shapes with FFI-4 | P1 | FFI-4 |
-| FFI-10 | TypeScript types from the schemas | P2 | API-4 |
+| FFI-10 | TypeScript types from the schemas. Generated for the WebAssembly module's calls (`wayfarer-wasm/types/`, EXP-3) | P2 | API-4 |
 | FFI-11 | Examples per binding, tested in CI | P1 | FFI-7..9 |
 | FFI-12 | One compile request format; host protocol's own format deprecated (5.7). **Deprecated in 0.4** (#76); removal before 1.0 | P1 | — |
 
@@ -1041,7 +1042,8 @@ and a user who needs it.
 |---|---|---|
 | EXP-1 | Speed-up prototypes from PERF-2 that lose the comparison, kept for reference or removed | — |
 | EXP-2 | Cross-country movement: terrain cost surface joined to the graph, for SAR on foot | FEAT-X (X9 to X12) |
-| EXP-3 | WASM build for browser offline routing | FFI |
+| EXP-3 | WASM build for browser offline routing. **Built** (`wayfarer-wasm`): the engine on `wasm32-unknown-unknown` without threads, packages opened from bytes, every query call with the C ABI's JSON, TypeScript types from the schemas, a MapLibre example, Node tests against the native CLI in CI. Open: a worker wrapper, packages larger than wasm32's 4 GiB, region bundles, compile in the browser | FFI |
+| EXP-3a | Clock module: no `Instant::now` or `SystemTime::now` outside one module, so the engine runs where std has no clock. **Done** (`wayfarer::clock`, a host-installed clock on wasm32) | EXP-3 |
 | EXP-4 | Optional HTTP server binary (own API, maybe a Valhalla/OSRM-compatible subset). Prototyped: `wayfarer-server` (own JSON API and an OSRM v1 subset: route, table, nearest, trip, match; `docs/server.md`), experimental and outside the 1.0 contract; open question 7 stays open | REG-8 |
 | EXP-5 | Multiple packages per engine, routing across adjacent packages | REG-5a |
 | EXP-5b | Two steps before format 3 is frozen: (1) the potential-guided search across a virtual seam inside one package (cut at the top separator), checked against the single-package search and the oracle; (2) two halves compiled separately with a halo and a banded cut, portals matched by reference. Step 1 prototyped in 0.3 (#29, `experimental-regions`) | REG-3, REG-5a |

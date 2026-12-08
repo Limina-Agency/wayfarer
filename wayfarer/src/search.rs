@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rayon::prelude::*;
 
+use crate::clock::Stopwatch;
 use crate::correlator::{CandidateSearch, Correlator};
 use crate::costing::{CostedEdge, CostingPolicy, EdgeCostDecision};
 use crate::graph_view::{GraphViewEdge, PackageGraphView};
@@ -166,7 +167,7 @@ impl RoutingEngine {
     /// for each routed leg of a request. A failure carries the search's
     /// diagnostics.
     pub fn route_leg(&self, mut request: LegRequest) -> Result<LegResult, RouteFailure> {
-        let total_started = Instant::now();
+        let total_started = Stopwatch::start();
         // Conditional tags are read in the package's local time.
         crate::time::set_utc_offset(self, &mut request.options);
         let cancellation = &request.options.cancellation;
@@ -243,7 +244,7 @@ impl RoutingEngine {
 
         let policy = CorrelationPolicy::from(&request.options);
         let correlator = Correlator::new(view);
-        let correlation_started = Instant::now();
+        let correlation_started = Stopwatch::start();
         let mut origin_search = correlator.search_expanding(
             request.origin,
             request.profile,
@@ -400,11 +401,11 @@ impl RoutingEngine {
         &self,
         request: &LegRequest,
         correlated: &Correlated,
-        total_started: Instant,
+        total_started: Stopwatch,
     ) -> Result<SearchRoute, RouteFailure> {
         let view = self.route_view();
         let diagnostics = &correlated.diagnostics;
-        let search_started = Instant::now();
+        let search_started = Stopwatch::start();
         let strict_destination_only_pass = view
             .routing_package()
             .confines_destination_only(&request.options, request.profile);
@@ -496,9 +497,9 @@ impl RoutingEngine {
         &self,
         request: &LegRequest,
         route: SearchRoute,
-        total_started: Instant,
+        total_started: Stopwatch,
     ) -> Result<LegResult, RouteFailure> {
-        let route_leg_started = Instant::now();
+        let route_leg_started = Stopwatch::start();
         let route_diagnostics = route.diagnostics.clone();
         let mut result =
             build_route_result(self.route_view(), route, request.profile, &request.options)
@@ -518,8 +519,8 @@ impl RoutingEngine {
     fn enrich_search_failure_diagnostics(
         &self,
         diagnostics: &mut RouteDiagnostics,
-        search_started: Instant,
-        total_started: Instant,
+        search_started: Stopwatch,
+        total_started: Stopwatch,
     ) {
         diagnostics.search_duration_ns = elapsed_ns(search_started.elapsed());
         diagnostics.total_compute_duration_ns = elapsed_ns(total_started.elapsed());
@@ -591,7 +592,7 @@ impl RoutingEngine {
             }
 
             let Ok(mut candidate) =
-                self.search_correlated(&alternative_request, correlated, Instant::now())
+                self.search_correlated(&alternative_request, correlated, Stopwatch::start())
             else {
                 primary.diagnostics.rejected_alternative_search_failed_count += 1;
                 break;
@@ -657,7 +658,7 @@ impl RoutingEngine {
             persistent_penalized_edges.extend(candidate.edge_ids.iter().copied());
             // Legs under the request's own options, as for the primary.
             let candidate = self
-                .build_result(request, candidate, Instant::now())
+                .build_result(request, candidate, Stopwatch::start())
                 .map_err(|failure| failure.error)?;
             primary.diagnostics.accepted_alternative_count += 1;
             alternatives.push(RouteAlternative {
@@ -805,7 +806,7 @@ impl RoutingEngine {
                             destinations: vec![via.clone()],
                             diagnostics: correlated.diagnostics.clone(),
                         },
-                        Instant::now(),
+                        Stopwatch::start(),
                     )
                 },
                 || {
@@ -816,7 +817,7 @@ impl RoutingEngine {
                             destinations: correlated.destinations.clone(),
                             diagnostics: correlated.diagnostics.clone(),
                         },
-                        Instant::now(),
+                        Stopwatch::start(),
                     )
                 },
             );
@@ -932,7 +933,7 @@ impl RoutingEngine {
                     quality_reasons,
                     ..
                 } = alternative;
-                self.build_result(request, route, Instant::now())
+                self.build_result(request, route, Stopwatch::start())
                     .map(|route| RouteAlternative {
                         label,
                         edge_ids: route.edge_ids,
