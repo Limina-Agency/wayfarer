@@ -137,6 +137,7 @@ overlap 0.97.
 | `wayfarer-sar` | Search and rescue planning over the engine: reach prediction (probability of area), likely routes, team assignment and track coverage |
 | `wayfarer-ffi` | The C ABI (`include/wayfarer.h`): JSON requests and results |
 | `wayfarer-compiler` | The compiler library: `compile` a `CompileRequest`, with progress and cancellation, or poll a `CompileJob`; partition, split and compile a continent's bundle |
+| `wayfarer-python` | The Python package (`wayfarer-routing` on PyPI, imported as `wayfarer`): the engine and compiler with GeoPandas and DuckDB helpers; a Cargo workspace of its own, built with maturin |
 | `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap`, `pace`, `sar`, `terrain`, and `partition`, `split`, `compile-bundle` and `bundle` for bundles |
 | `wayfarer-road-graph`, `wayfarer-line-network` | The compiler's road graph and line network |
 | `wayfarer-terrain`, `wayfarer-layer`, `wayfarer-terrain-compiler` | Experimental off-road terrain: terrain files and layers on a global lattice, fused into an incident surface for least-cost search, and the compiler of terrain files from elevation and land-cover tiles (`wayfarer terrain compile`) |
@@ -235,6 +236,30 @@ request stops it from any thread with `WAYFARER_CANCELLED`;
 `examples/cancel.c` cancels a worker thread's routes. The header,
 `wayfarer.h` (ABI version 1), documents each call, thread safety, and
 which strings and handles the caller frees.
+
+## Route from Python
+
+```sh
+pip install "wayfarer-routing[geo]"     # from source: wayfarer-python/README.md
+```
+
+```python
+import wayfarer, wayfarer.geo as wg
+
+wayfarer.compile("malopolskie-latest.osm.pbf", "malopolskie.mrt", country="PL")
+engine = wayfarer.Engine("malopolskie.mrt")
+route = engine.route_points([(50.0614, 19.9366), (50.0496, 19.9445)], profile="on_foot")
+
+walksheds = wg.isochrones(engine, schools_gdf, minutes=[15], profile="on_foot")
+od = wg.matrix(engine, schools_gdf, hospitals_gdf)   # originId, destinationId, durationS, distanceM
+```
+
+The Python package (`wayfarer-python/`) binds the engine and the compiler
+in-process: requests and results are the C library's JSON shapes as dicts,
+searches release the GIL, and `wayfarer.geo` and `wayfarer.duckdb` run
+isochrones, matrices, nearest facilities, routes and map matching on
+GeoDataFrames and from SQL. Wheels are abi3 (CPython 3.10 and later);
+`wayfarer-python/README.md` has a notebook-style walkthrough.
 
 ## Compatibility
 

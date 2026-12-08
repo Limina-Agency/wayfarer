@@ -9,6 +9,26 @@ costing model and the C ABI version a release reads or writes.
 
 ### Changes
 
+- **Added: a Python package** (`wayfarer-python/`, `pip install
+  wayfarer-routing`, imported as `wayfarer`): a PyO3 extension over the
+  engine, the compiler and SAR planning, with abi3 wheels for CPython 3.10
+  and later. `wayfarer.compile` compiles an extract in the calling process
+  (the same bytes as `wayfarer compile`), and `wayfarer.Engine` answers
+  route, matrix, nearest, trip, isochrone, area isochrone, map matching,
+  snap, project and SAR requests: the C library's JSON shapes as dicts, plus
+  keyword forms (`route_points`, `matrix_points`, ...) and `pairwise`.
+  Searches release the GIL, so one engine serves many threads; requests take
+  a timeout and a `CancelToken`, and Ctrl-C stops them. Errors raise a
+  `WayfarerError` subclass per C status, carrying the error code and object.
+  `wayfarer.geo` (extra `geo`) runs isochrones, long-format matrices,
+  nearest facilities, routes and map matching on GeoDataFrames, reprojecting
+  to EPSG:4326; `wayfarer.duckdb` (extra `duckdb`) registers
+  `wayfarer_duration`, `wayfarer_distance` and `wayfarer_route_geojson` SQL
+  functions and writes matrices between two queries into a table.
+  `wayfarer.types` has every request and result as a `TypedDict`, generated
+  from `schema/`. A Cargo workspace of its own, built and tested by the new
+  `python.yml` workflow; `wayfarer-python-v*` tags build wheels for Linux,
+  macOS and Windows and publish them through PyPI trusted publishing.
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or

@@ -845,7 +845,7 @@ PERF-11 wait for a scheduled gate (QA-2).
 | FFI-6 | Encoded polyline (precision 6) and GeoJSON geometry options. **Done in 0.4** (#71) | P0 | — |
 | FFI-7 | Swift binding over the C ABI and schemas | P1 | FFI-4 |
 | FFI-8 | Kotlin binding | P1 | FFI-4 |
-| FFI-9 | Python binding | P1 | FFI-4 |
+| FFI-9 | Python binding. **Started** (unreleased): `wayfarer-python/` (`wayfarer-routing` on PyPI), a PyO3 binding of the crates (not of the C ABI) with GeoPandas and DuckDB helpers; moves to the C ABI 2 request shapes with FFI-4 | P1 | FFI-4 |
 | FFI-10 | TypeScript types from the schemas | P2 | API-4 |
 | FFI-11 | Examples per binding, tested in CI | P1 | FFI-7..9 |
 | FFI-12 | One compile request format; host protocol's own format deprecated (5.7). **Deprecated in 0.4** (#76); removal before 1.0 | P1 | — |
