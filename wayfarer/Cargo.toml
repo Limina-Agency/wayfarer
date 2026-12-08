@@ -16,6 +16,7 @@ exclude = [
     "examples/analysis_parity.rs",
     "examples/make_test_archive.rs",
     "examples/route_parity.rs",
+    "tests/hazard_scenarios.rs",
     "tests/package_formats.rs",
     "tests/qualified_access.rs",
     "tests/routing_acceptance.rs",

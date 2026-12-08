@@ -52,6 +52,21 @@ impl RouteCancellation {
         }
     }
 
+    /// Stops when either `self` or `other` would: the tokens of both and the
+    /// earlier deadline.
+    pub(crate) fn joined(mut self, other: &Self) -> Self {
+        self.tokens.extend(other.tokens.iter().cloned());
+        match other.deadline {
+            Some(deadline) => self.with_deadline(deadline),
+            None => self,
+        }
+    }
+
+    /// Whether a token was cancelled (the deadline aside).
+    pub(crate) fn token_cancelled(&self) -> bool {
+        self.tokens.iter().any(CancelToken::is_cancelled)
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
