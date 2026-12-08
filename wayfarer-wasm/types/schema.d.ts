@@ -134,9 +134,9 @@ export type RouteShapeQualityFlag =
       | "duplicated_edge_suppressed"
       | "shape_fallback_used"
       | "same_edge_direct"
-      | "ssvg_partial_edge_split"
-      | "ssvg_connector"
     )
+  | "ssvg_partial_edge_split"
+  | "ssvg_connector"
   | "waypoint_gap"
   | "off_network_access";
 export type RouteManeuverKind =
@@ -160,12 +160,14 @@ export type RouteLaneIndication =
     )
   | "none";
 export type RouteGuidanceQualityFlag =
-  | "missing_road_name"
-  | "inferred_heading"
-  | "complex_junction"
-  | "weak_maneuver_classification"
-  | "combined_short_connector"
-  | "overlay_warning_on_clipped_shape"
+  | (
+      | "missing_road_name"
+      | "inferred_heading"
+      | "complex_junction"
+      | "weak_maneuver_classification"
+      | "combined_short_connector"
+      | "overlay_warning_on_clipped_shape"
+    )
   | "ssvg_connector";
 export type RouteCostDriverKind =
   "profile_time" | "road_type" | "surface" | "track_quality" | "road_use" | "overlay" | "avoidance" | "turns";
@@ -201,6 +203,10 @@ export type RouteStatus = "routed";
  * engine can use any stable namespace it owns.
  */
 export type RoutingSourceId = string;
+/**
+ * What a [`Warning`] is about.
+ */
+export type WarningCode = "unknown_key" | "alias" | "deprecated";
 export type RouteMatrixCellStatus = "reachable" | "unreachable" | "no_candidate" | "failed";
 /**
  * The type member of a GeoJSON polygon geometry; always `MultiPolygon` here.
@@ -212,6 +218,10 @@ export type GeoJsonMultiPolygonType = "MultiPolygon";
  * the top level of the JSON) plus overlay sets and mobility input.
  */
 export interface RouteWorkflowRequest {
+  /**
+   * The wire version the request is written for; any other value fails with `unsupported_api_version`.
+   */
+  apiVersion?: 1;
   /**
    * When the trip departs (UTC ms): the time overlay windows and
    * conditional restrictions (`no @ (Mo-Fr 07:00-09:00)`, read in the
@@ -950,6 +960,10 @@ export interface TrafficTimeBand {
 }
 export interface RouteMatrixRequest {
   /**
+   * The wire version the request is written for; any other value fails with `unsupported_api_version`.
+   */
+  apiVersion?: 1;
+  /**
    * The time overlay windows and conditional restrictions (read in the
    * package's local time) are evaluated at (UTC ms), unless the costing
    * options set `conditional_restriction_eval_at_ms`. Absent both, no
@@ -999,6 +1013,10 @@ export interface RouteMatrixRequest {
  */
 export interface NearestRequest {
   /**
+   * The wire version the request is written for; any other value fails with `unsupported_api_version`.
+   */
+  apiVersion?: 1;
+  /**
    * The time overlay windows and conditional restrictions (read in the
    * package's local time) are evaluated at (UTC ms), unless the costing
    * options set `conditional_restriction_eval_at_ms`. Absent both, no
@@ -1038,6 +1056,10 @@ export interface NearestRequest {
  * ([`RoutingEngine::optimize_trip`]).
  */
 export interface OptimizeTripRequest {
+  /**
+   * The wire version the request is written for; any other value fails with `unsupported_api_version`.
+   */
+  apiVersion?: 1;
   /**
    * The time overlay windows are evaluated at (UTC ms), unless the
    * costing options set `conditional_restriction_eval_at_ms`; absent
@@ -1082,6 +1104,10 @@ export interface OptimizeTripRequest {
   trafficSpeeds?: TrafficSpeeds | null;
 }
 export interface RouteIsochroneRequest {
+  /**
+   * The wire version the request is written for; any other value fails with `unsupported_api_version`.
+   */
+  apiVersion?: 1;
   contours: RouteIsochroneContour[];
   /**
    * The time overlay windows and conditional restrictions (read in the
@@ -1223,6 +1249,10 @@ export interface RouteIsochronePolygonOptions {
  */
 export interface RouteAreaIsochroneRequest {
   /**
+   * The wire version the request is written for; any other value fails with `unsupported_api_version`.
+   */
+  apiVersion?: 1;
+  /**
    * The area: a ring of 3 to 4096 points
    * (`limits::MAX_REQUEST_DYNAMIC_GEOMETRY_POINTS`), closed or not, that
    * spans some area. A ring that crosses itself counts by the even-odd
@@ -1256,6 +1286,10 @@ export interface RouteAreaIsochroneRequest {
  */
 export interface SnapRequest {
   /**
+   * The wire version the request is written for; any other value fails with `unsupported_api_version`.
+   */
+  apiVersion?: 1;
+  /**
    * The most candidates to return (default: the routing default).
    */
   candidateLimit?: number | null;
@@ -1276,6 +1310,10 @@ export interface SnapRequest {
  * A trace to match onto the road network ([`RoutingEngine::map_match`]).
  */
 export interface MapMatchRequest {
+  /**
+   * The wire version the request is written for; any other value fails with `unsupported_api_version`.
+   */
+  apiVersion?: 1;
   options?: MapMatchOptions;
   profile: MobilityProfile;
   samples: NavigationPositionSample[];
@@ -1376,6 +1414,10 @@ export interface NavigationPositionSample {
  * route's overlays are.
  */
 export interface ProjectRequest {
+  /**
+   * The wire version the request is written for; any other value fails with `unsupported_api_version`.
+   */
+  apiVersion?: 1;
   geometryKind: RouteOverlayGeometryKind;
   points: GeoPoint[];
   /**
@@ -1394,6 +1436,10 @@ export interface ProjectRequest {
  */
 export interface RouteWorkflowResult {
   alternatives: RouteAlternatives;
+  /**
+   * The wire version of the result.
+   */
+  apiVersion: 1;
   cacheHit: boolean;
   cost: number;
   costSummary: RouteCostSummary;
@@ -1473,6 +1519,10 @@ export interface RouteWorkflowResult {
   segments: RouteSegment[];
   shapeSegments: RouteSegmentShape[];
   sourceId: RoutingSourceId;
+  /**
+   * What the request sent that was ignored, misspelled or deprecated.
+   */
+  warnings: Warning[];
 }
 export interface RouteAlternative {
   cost: number;
@@ -1564,13 +1614,37 @@ export interface RouteDiagnostics {
    */
   searchOptimalityGapMillicost: number | null;
   settledNodeCount: number;
+  /**
+   * @deprecated
+   */
   ssvgConnectorCost: number;
+  /**
+   * @deprecated
+   */
   ssvgConnectorDistanceMeters: number;
+  /**
+   * @deprecated
+   */
   ssvgConnectorUsedCount: number;
+  /**
+   * @deprecated
+   */
   ssvgCrossCountryConnectorUsedCount: number;
+  /**
+   * @deprecated
+   */
   ssvgEndpointConnectorUsedCount: number;
+  /**
+   * @deprecated
+   */
   ssvgPartialEdgeFragmentUsedCount: number;
+  /**
+   * @deprecated
+   */
   ssvgRoadBypassConnectorUsedCount: number;
+  /**
+   * @deprecated
+   */
   ssvgRoadEntryConnectorUsedCount: number;
   tollPenaltyCount: number;
   totalComputeDurationNs: number;
@@ -1840,11 +1914,29 @@ export interface RouteSummaryDiagnostics {
   routedSegmentCount: number;
   segmentCount: number;
   settledNodeCount: number;
+  /**
+   * @deprecated
+   */
   ssvgConnectorUsedCount: number;
+  /**
+   * @deprecated
+   */
   ssvgCrossCountryConnectorUsedCount: number;
+  /**
+   * @deprecated
+   */
   ssvgEndpointConnectorUsedCount: number;
+  /**
+   * @deprecated
+   */
   ssvgPartialEdgeFragmentUsedCount: number;
+  /**
+   * @deprecated
+   */
   ssvgRoadBypassConnectorUsedCount: number;
+  /**
+   * @deprecated
+   */
   ssvgRoadEntryConnectorUsedCount: number;
   tollPenaltyCount: number;
   visitedEdgeCount: number;
@@ -2432,7 +2524,26 @@ export interface RouteSegmentShape {
   routeSegmentIndex: number;
   segment: RouteShapeSegment;
 }
+/**
+ * Something in a request that was accepted but should change.
+ */
+export interface Warning {
+  code: WarningCode;
+  /**
+   * What to do about it, in English.
+   */
+  message: string;
+  /**
+   * Where in the request: keys joined by `.`, array indexes in brackets
+   * (`locations[1].options.heading_deg`); empty for the request itself.
+   */
+  path: string;
+}
 export interface RouteMatrixResult {
+  /**
+   * The wire version of the result.
+   */
+  apiVersion: 1;
   cells: RouteMatrixCell[];
   settledNodeCount: number;
   sourceCount: number;
@@ -2457,6 +2568,10 @@ export interface RouteMatrixResult {
    * `RouteOptions::max_visited_edge_count` for what one search is).
    */
   visitedEdgeCount: number;
+  /**
+   * What the request sent that was ignored, misspelled or deprecated.
+   */
+  warnings: Warning[];
 }
 export interface RouteMatrixCell {
   cost: number | null;
@@ -2469,6 +2584,10 @@ export interface RouteMatrixCell {
   targetIndex: number;
 }
 export interface NearestResult {
+  /**
+   * The wire version of the result.
+   */
+  apiVersion: 1;
   /**
    * At most `k` targets, cheapest first (ties by target index): the `k`
    * cheapest reachable cells of the matrix between the source and every
@@ -2488,6 +2607,10 @@ export interface NearestResult {
    * Out-edges examined, summed over every search.
    */
   visitedEdgeCount: number;
+  /**
+   * What the request sent that was ignored, misspelled or deprecated.
+   */
+  warnings: Warning[];
 }
 /**
  * One of the nearest targets: its matrix cell's path between the source
@@ -2501,6 +2624,10 @@ export interface NearestHit {
   targetIndex: number;
 }
 export interface OptimizeTripResult {
+  /**
+   * The wire version of the result.
+   */
+  apiVersion: 1;
   /**
    * The legs' route cost, summed.
    */
@@ -2532,6 +2659,10 @@ export interface OptimizeTripResult {
    * Out-edges examined, summed over every search.
    */
   visitedEdgeCount: number;
+  /**
+   * What the request sent that was ignored, misspelled or deprecated.
+   */
+  warnings: Warning[];
 }
 /**
  * One leg of an optimised trip: the matrix cell between two consecutive
@@ -2546,6 +2677,10 @@ export interface TripLeg {
   toIndex: number;
 }
 export interface RouteIsochroneResult {
+  /**
+   * The wire version of the result.
+   */
+  apiVersion: 1;
   buckets: RouteIsochroneBucket[];
   origin: CorrelatedLocation;
   /**
@@ -2566,6 +2701,10 @@ export interface RouteIsochroneResult {
    */
   truncated: boolean;
   visitedEdgeCount: number;
+  /**
+   * What the request sent that was ignored, misspelled or deprecated.
+   */
+  warnings: Warning[];
 }
 export interface RouteIsochroneBucket {
   boundaryFragments: RouteIsochroneBoundaryFragment[];
@@ -2621,6 +2760,10 @@ export interface GeoJsonMultiPolygon {
  */
 export interface RouteAreaIsochroneResult {
   /**
+   * The wire version of the result.
+   */
+  apiVersion: 1;
+  /**
    * How many directed edges the profile may use have a stretch inside the
    * area (the expansion's seeds).
    */
@@ -2630,17 +2773,29 @@ export interface RouteAreaIsochroneResult {
   settledNodeCount: number;
   truncated: boolean;
   visitedEdgeCount: number;
+  /**
+   * What the request sent that was ignored, misspelled or deprecated.
+   */
+  warnings: Warning[];
 }
 /**
  * Where a point snaps, best candidate first.
  */
 export interface SnapResult {
+  /**
+   * The wire version of the result.
+   */
+  apiVersion: 1;
   candidates: CorrelatedLocation[];
   mode: CorrelationMode;
   /**
    * Edges within reach that the profile, layer or preferences ruled out.
    */
   rejectedCandidateCount: number;
+  /**
+   * What the request sent that was ignored, misspelled or deprecated.
+   */
+  warnings: Warning[];
 }
 export interface MapMatchResult {
   /**
@@ -2648,6 +2803,10 @@ export interface MapMatchResult {
    * sample) with a different edge sequence, cheapest first.
    */
   alternatives: MapMatchAlternative[];
+  /**
+   * The wire version of the result.
+   */
+  apiVersion: 1;
   /**
    * The sub-paths' edge ids, concatenated (connected within each
    * sub-path, not across breaks).
@@ -2664,6 +2823,10 @@ export interface MapMatchResult {
    * outliers and breaks).
    */
   totalCost: number;
+  /**
+   * What the request sent that was ignored, misspelled or deprecated.
+   */
+  warnings: Warning[];
 }
 export interface MapMatchAlternative {
   costDelta: number;
@@ -2761,6 +2924,10 @@ export interface MapMatchSubPath {
  * The package edges a geometry covers ([`crate::RoutingEngine::project`]).
  */
 export interface RouteOverlayGeometryProjection {
+  /**
+   * The wire version of the result.
+   */
+  apiVersion: 1;
   confidenceBasisPoints: number;
   edgeIds: number[];
   edgeRanges: RouteEdgeRange[];
@@ -2768,4 +2935,8 @@ export interface RouteOverlayGeometryProjection {
   intersectingEdgeCount: number;
   nearEdgeCount: number;
   partialEdgeRangeCount: number;
+  /**
+   * What the request sent that was ignored, misspelled or deprecated.
+   */
+  warnings: Warning[];
 }

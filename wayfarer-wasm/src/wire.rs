@@ -1,11 +1,10 @@
 //! Requests in and results out, as JSON text.
 //!
-//! Every request goes through [`parse_request`] and every result through
-//! [`respond`], so a change to the wire (an `apiVersion` field, warnings on
-//! results) is made here once for every call: once the engine has
-//! `wayfarer::wire`, [`parse_request`] reads with `wire::from_str` and
-//! [`respond`] stamps `apiVersion` and the request's warnings with
-//! `wire::stamped`.
+//! Every call reads its request and writes its result through [`answer`]:
+//! the request through `wayfarer::wire` (an optional `apiVersion`; unknown
+//! keys, aliases and deprecated values draw warnings) and the result
+//! stamped with `apiVersion` and those warnings (`wire::stamped`), as the
+//! C library does. [`respond`] writes the module's own values unstamped.
 //!
 //! Why JSON text and not `serde-wasm-bindgen`: the engine's types are
 //! serialized by one `serde_json` code path in every binding (C ABI, CLI,
@@ -18,14 +17,35 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::JsValue;
+use wayfarer::wire::{self, WireError};
 
 use crate::error::Failure;
 
-/// Reads a request: a JavaScript object (as `JSON.stringify` writes it) or
-/// a JSON string.
-pub(crate) fn parse_request<T: DeserializeOwned>(request: &JsValue) -> Result<T, Failure> {
-    let text = json_text(request, "request")?;
-    serde_json::from_str(&text).map_err(|error| Failure::invalid(format!("request: {error}")))
+/// Answers a request with `body`: the request a JavaScript object (as
+/// `JSON.stringify` writes it) or a JSON string, read through the wire
+/// layer, and the result stamped with `apiVersion` and its warnings.
+pub(crate) fn answer<R: DeserializeOwned, T: Serialize>(
+    request: &JsValue,
+    body: impl FnOnce(R) -> Result<T, Failure>,
+) -> Result<JsValue, JsValue> {
+    answer_with(request, wire::from_str, body)
+}
+
+/// [`answer`] with another `wire` reader (a route request's overlay-set
+/// fields sit beside the route's own).
+pub(crate) fn answer_with<R, T: Serialize>(
+    request: &JsValue,
+    parse: impl FnOnce(&str) -> Result<wire::Parsed<R>, WireError>,
+    body: impl FnOnce(R) -> Result<T, Failure>,
+) -> Result<JsValue, JsValue> {
+    let text = (|| {
+        let text = json_text(request, "request")?;
+        let parsed = parse(&text).map_err(|error| Failure::wire("request", error))?;
+        let result = body(parsed.request)?;
+        serde_json::to_string(&wire::stamped(&result, &parsed.warnings))
+            .map_err(|error| Failure::internal(error.to_string()))
+    })()?;
+    js_sys::JSON::parse(&text).map_err(|_| Failure::internal("result is not JSON").into())
 }
 
 /// Reads optional options: absent (`undefined` or `null`) is the default.
@@ -42,7 +62,8 @@ pub(crate) fn parse_options<T: DeserializeOwned + Default>(
     }
 }
 
-/// A result as a JavaScript object, or the failure as an exception.
+/// One of the module's own values (not a request's result) as a
+/// JavaScript object, or the failure as an exception.
 pub(crate) fn respond<T: Serialize>(result: Result<T, Failure>) -> Result<JsValue, JsValue> {
     let value = result?;
     let text =

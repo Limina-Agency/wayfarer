@@ -301,8 +301,8 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   `docs/design/api-0-decisions.md` section 4). Every result of the C ABI,
   the `wayfarer` commands' JSON results (route, matrix, nearest, trip,
   isochrone, match, snap, scenario, criticality, export and raster, read
-  from `--request` or flags) and `RouteWorkflowRequest::from_wire` starts
-  with `"apiVersion": 1` and `"warnings": [{code, path, message}]`.
+  from `--request` or flags), the Python package, the WebAssembly module,
+  `wayfarer-server`'s own API and `RouteWorkflowRequest::from_wire` starts with `"apiVersion": 1` and `"warnings": [{code, path, message}]`.
   A request may send `apiVersion`; any value other than `1` fails with the
   new error code `unsupported_api_version` (status
   `WAYFARER_INVALID_ARGUMENT`), whose error object names the version the

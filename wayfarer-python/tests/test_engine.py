@@ -342,9 +342,30 @@ def test_route_errors_carry_the_error_object(engine: wayfarer.Engine) -> None:
     assert (type(copy), copy.code, copy.details) == (type(error), error.code, error.details)
 
 
+def test_results_carry_the_api_version_and_the_request_warnings(engine: wayfarer.Engine) -> None:
+    casino = {"lat": CASINO[0], "lng": CASINO[1]}
+    plain = engine.matrix({"sources": [casino], "targets": [casino], "profile": "wheeled"})
+    assert (plain["apiVersion"], plain["warnings"]) == (1, [])
+    request = {
+        "apiVersion": 1,
+        "sources": [casino],
+        "targets": [casino],
+        "profile": "default",
+        "colour": "red",
+    }
+    with pytest.warns(errors.WayfarerWarning) as caught:
+        result = engine.matrix(request)
+    codes = sorted((w.message.code, w.message.path) for w in caught)
+    assert codes == [("deprecated", "profile"), ("unknown_key", "colour")]
+    assert sorted((w["code"], w["path"]) for w in result["warnings"]) == codes
+    with pytest.raises(errors.WayfarerError) as raised:
+        engine.matrix({**request, "apiVersion": 2})
+    assert raised.value.code == "unsupported_api_version"
+    assert raised.value.details["apiVersion"] == 1
+
+
 def test_request_warnings_become_python_warnings() -> None:
-    # The native module hands a request's warnings to errors._warn (none are
-    # drawn until requests are read through `wayfarer::wire`).
+    # The native module hands a request's warnings to errors._warn.
     with pytest.warns(errors.WayfarerWarning, match="colour") as caught:
         errors._warn([{"code": "unknown_key", "path": "colour", "message": "unknown key"}])
     warning = caught[0].message
