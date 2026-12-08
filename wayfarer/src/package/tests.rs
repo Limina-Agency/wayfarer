@@ -314,6 +314,7 @@ fn route(
     engine.route_request(request).ok()
 }
 
+#[allow(deprecated)]
 #[test]
 fn package_round_trips_and_rejects_outdated_or_corrupt_bytes() {
     let dir = tempdir().unwrap();

@@ -110,6 +110,14 @@ pub struct BicycleOptions {
     pub max_grade_pct: Option<f64>,
 }
 
+wayfarer_package::with_setters!(BicycleOptions {
+    with_bicycle_type(bicycle_type: BicycleType),
+    with_cycling_speed_kph(cycling_speed_kph: Some(f64)),
+    with_use_roads(use_roads: f64),
+    with_use_hills(use_hills: f64),
+    with_max_grade_pct(max_grade_pct: Some(f64)),
+});
+
 fn default_use_roads() -> f64 {
     0.5
 }
@@ -251,6 +259,18 @@ pub struct TruckOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_grade_pct: Option<f64>,
 }
+
+wayfarer_package::with_setters!(TruckOptions {
+    with_height_m(height_m: f64),
+    with_width_m(width_m: f64),
+    with_length_m(length_m: f64),
+    with_weight_t(weight_t: f64),
+    with_axle_load_t(axle_load_t: f64),
+    with_hazmat(hazmat: u16),
+    with_adr_tunnel_code(adr_tunnel_code: Some(AdrTunnelCode)),
+    with_power_kw(power_kw: f64),
+    with_max_grade_pct(max_grade_pct: Some(f64)),
+});
 
 fn default_height_m() -> f64 {
     4.0

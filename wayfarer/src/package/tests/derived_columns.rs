@@ -245,6 +245,7 @@ pub(super) fn isochrone_limits(profile: MobilityProfile) -> [f64; 3] {
     }
 }
 
+#[allow(deprecated)]
 #[test]
 fn derived_default_columns_equal_stored_columns() {
     let dir = tempdir().unwrap();
@@ -676,6 +677,7 @@ fn package_isochrones_match_reference_isochrones_for_every_costing_option_class(
     }
 }
 
+#[allow(deprecated)]
 #[test]
 fn derived_columns_are_cached_per_option_set() {
     let dir = tempdir().unwrap();

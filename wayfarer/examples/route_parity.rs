@@ -439,35 +439,23 @@ fn main() {
             }
             let (full, partial) = (edges[edges.len() / 3], edges[2 * edges.len() / 3]);
             let mut overlay = RouteDynamicOverlay::from_blocked_ranges(&[
-                RouteEdgeRange {
-                    edge_id: full,
-                    start_fraction: 0.0,
-                    end_fraction: 1.0,
-                },
-                RouteEdgeRange {
-                    edge_id: partial,
-                    start_fraction: 0.3,
-                    end_fraction: 0.6,
-                },
+                RouteEdgeRange::new(full, 0.0, 1.0),
+                RouteEdgeRange::new(partial, 0.3, 0.6),
             ]);
-            overlay.virtual_edges.push(RouteDynamicVirtualEdge {
-                edge_id: (1 << 63) | 1,
-                connector_id: "bypass".into(),
-                connector_type: RouteDynamicVirtualEdgeKind::RoadToRoadBypass,
-                source_endpoint: None,
-                source_point: None,
-                source_edge_id: Some(partial),
-                source_fraction: Some(0.3),
-                target_endpoint: None,
-                target_point: None,
-                target_edge_id: Some(partial),
-                target_fraction: Some(0.6),
-                source_chunk_ids: Vec::new(),
-                geometry: Vec::new(),
-                distance_m: 30.0,
-                cost: 5.0,
-                provenance: "route_parity".into(),
-            });
+            overlay.virtual_edges.push(
+                RouteDynamicVirtualEdge::new(
+                    (1 << 63) | 1,
+                    "bypass",
+                    RouteDynamicVirtualEdgeKind::RoadToRoadBypass,
+                )
+                .with_source_edge_id(partial)
+                .with_source_fraction(0.3)
+                .with_target_edge_id(partial)
+                .with_target_fraction(0.6)
+                .with_distance_m(30.0)
+                .with_cost(5.0)
+                .with_provenance("route_parity"),
+            );
             overlay.refresh_diagnostics();
             case.overlay = Some(overlay);
         }

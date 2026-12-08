@@ -333,6 +333,8 @@ __all__ = [
     "TripMetric",
     "TripStart",
     "TruckOptions",
+    "Warning",
+    "WarningCode",
 ]
 
 
@@ -706,6 +708,7 @@ class RouteAreaIsochroneRequest(TypedDict, total=False):
     reverse it is arrived at up to where its first stretch inside starts.
     Every other field means what it does on [`RouteIsochroneRequest`].
     """
+    apiVersion: NotRequired[Literal[1]]
     area: Required[list["GeoPoint"]]
     contours: Required[list["RouteIsochroneContour"]]
     departureAtMs: NotRequired[Union[int, None]]
@@ -754,17 +757,29 @@ class RouteIsochroneBucket(TypedDict, total=False):
     polygon: NotRequired[Union["GeoJsonMultiPolygon", None]]
 
 
+class Warning(TypedDict, total=False):
+    """Something in a request that was accepted but should change."""
+    code: Required["WarningCode"]
+    message: Required[str]
+    path: Required[str]
+
+
+WarningCode = Literal["unknown_key", "alias", "deprecated"]
+
+
 class RouteAreaIsochroneResult(TypedDict, total=False):
     """An area isochrone's buckets (see [`RouteAreaIsochroneRequest`]). A road
     wholly inside the area is in every bucket, at zero, and carries no
     boundary fragment.
     """
+    apiVersion: Required[Literal[1]]
     areaEdgeCount: Required[int]
     buckets: Required[list["RouteIsochroneBucket"]]
     polygons: NotRequired[Union["RouteIsochronePolygonOptions", None]]
     settledNodeCount: Required[int]
     truncated: Required[bool]
     visitedEdgeCount: Required[int]
+    warnings: Required[list["Warning"]]
 
 
 CompileStage = Literal["collect_roads", "index_nodes", "finalize_graph", "build_package", "cch_order", "write_package"]
@@ -776,10 +791,12 @@ class CompileProgress(TypedDict, total=False):
     decreases over a compile. The last report of a successful compile is
     [`CompileStage::WritePackage`] at fraction 1 (`overall` 1).
     """
+    apiVersion: Required[Literal[1]]
     message: Required[Union[str, None]]
     overall: Required[float]
     stage: Required["CompileStage"]
     stageFraction: Required[Union[float, None]]
+    warnings: Required[list["Warning"]]
 
 
 AttributeGroups = list[Literal["bicycle", "truck", "road_flags", "lane_connectivity", "elevation", "all", "none"]]
@@ -818,6 +835,7 @@ class CompileRequest(TypedDict, total=False):
     fields rejected) is what the `wayfarer compile --request` command and the
     C ABI take:
     """
+    apiVersion: NotRequired[Literal[1]]
     attributeGroups: NotRequired["AttributeGroups"]
     container: NotRequired[Union["ContainerSpec", None]]
     country: NotRequired[Union[str, None]]
@@ -899,6 +917,7 @@ class PackageBuildReport(TypedDict, total=False):
 
 class CompileResult(TypedDict, total=False):
     """The package a compile wrote. Later releases may add fields."""
+    apiVersion: Required[Literal[1]]
     byteLen: Required[int]
     contentHash: Required[str]
     costingModelVersion: Required[int]
@@ -911,6 +930,7 @@ class CompileResult(TypedDict, total=False):
     package: Required[str]
     report: Required["PackageBuildReport"]
     timeZone: NotRequired[Union[str, None]]
+    warnings: Required[list["Warning"]]
 
 
 class CriticalityAutoCandidates(TypedDict, total=False):
@@ -1012,6 +1032,7 @@ class CriticalityWorkflowRequest(TypedDict, total=False):
     """A criticality scan with overlay sets ([`scan_criticality`]): the engine's
     request at the top level of the JSON, plus `overlaySets`.
     """
+    apiVersion: NotRequired[Literal[1]]
     candidates: Required["CriticalityCandidates"]
     departureAtMs: NotRequired[Union[int, None]]
     destinations: NotRequired[list["GeoPoint"]]
@@ -1076,6 +1097,7 @@ class CriticalityWorkflowResult(TypedDict, total=False):
     """The engine's criticality result (its fields at the top level of the
     JSON) with how each overlay set reached it.
     """
+    apiVersion: Required[Literal[1]]
     candidateCount: Required[int]
     candidates: Required[list["CriticalityImpact"]]
     complete: Required[bool]
@@ -1088,6 +1110,7 @@ class CriticalityWorkflowResult(TypedDict, total=False):
     skippedPairCount: Required[int]
     stopped: NotRequired[Union["CriticalityStop", None]]
     unevaluatedCandidateIndexes: NotRequired[list[int]]
+    warnings: Required[list["Warning"]]
 
 
 class RouteIsochroneOrigin(TypedDict, total=False):
@@ -1099,6 +1122,7 @@ class RouteIsochroneOrigin(TypedDict, total=False):
 
 
 class RouteIsochroneRequest(TypedDict, total=False):
+    apiVersion: NotRequired[Literal[1]]
     contours: Required[list["RouteIsochroneContour"]]
     departureAtMs: NotRequired[Union[int, None]]
     direction: NotRequired["RouteIsochroneDirection"]
@@ -1170,6 +1194,7 @@ CorrelationSide = Literal["left", "right", "on_edge", "unknown"]
 
 
 class RouteIsochroneResult(TypedDict, total=False):
+    apiVersion: NotRequired[Literal[1]]
     buckets: Required[list["RouteIsochroneBucket"]]
     origin: Required["CorrelatedLocation"]
     origins: NotRequired[list["CorrelatedLocation"]]
@@ -1177,6 +1202,7 @@ class RouteIsochroneResult(TypedDict, total=False):
     settledNodeCount: Required[int]
     truncated: Required[bool]
     visitedEdgeCount: Required[int]
+    warnings: NotRequired[list["Warning"]]
 
 
 class MapMatchOptions(TypedDict, total=False):
@@ -1211,6 +1237,7 @@ class NavigationPositionSample(TypedDict, total=False):
 
 class MapMatchRequest(TypedDict, total=False):
     """A trace to match onto the road network ([`RoutingEngine::map_match`])."""
+    apiVersion: NotRequired[Literal[1]]
     options: NotRequired["MapMatchOptions"]
     profile: Required["MobilityProfile"]
     samples: Required[list["NavigationPositionSample"]]
@@ -1324,6 +1351,7 @@ class RouteEdgeAttribution(TypedDict, total=False):
     maxspeedKph: Required[Union[float, None]]
     name: Required[Union[str, None]]
     opposingEdgeId: Required[Union[int, None]]
+    osmWayId: NotRequired[Union[int, None]]
     refName: Required[Union[str, None]]
     roadType: Required["RoadType"]
     roundaboutExitCount: Required[int]
@@ -1350,6 +1378,7 @@ TraversalDirection = Literal["forward", "backward"]
 
 class MapMatchResult(TypedDict, total=False):
     alternatives: Required[list["MapMatchAlternative"]]
+    apiVersion: Required[Literal[1]]
     matchedEdgeIds: Required[list[int]]
     matchedSampleCount: Required[int]
     rejectedSampleCount: Required[int]
@@ -1358,9 +1387,11 @@ class MapMatchResult(TypedDict, total=False):
     samples: Required[list["MatchedTraceSample"]]
     subPaths: Required[list["MapMatchSubPath"]]
     totalCost: Required[float]
+    warnings: Required[list["Warning"]]
 
 
 class RouteMatrixRequest(TypedDict, total=False):
+    apiVersion: NotRequired[Literal[1]]
     departureAtMs: NotRequired[Union[int, None]]
     includeEdgeIds: NotRequired[bool]
     maxDistanceM: NotRequired[Union[float, None]]
@@ -1388,6 +1419,7 @@ RouteMatrixCellStatus = Literal["reachable", "unreachable", "no_candidate", "fai
 
 
 class RouteMatrixResult(TypedDict, total=False):
+    apiVersion: Required[Literal[1]]
     cells: Required[list["RouteMatrixCell"]]
     settledNodeCount: Required[int]
     sourceCount: Required[int]
@@ -1396,6 +1428,7 @@ class RouteMatrixResult(TypedDict, total=False):
     targetCount: Required[int]
     targetExpandedCorrelationDistancesM: NotRequired[list[Union[int, None]]]
     visitedEdgeCount: Required[int]
+    warnings: Required[list["Warning"]]
 
 
 RouteGuidanceQualityFlag = Literal["missing_road_name", "inferred_heading", "complex_junction", "weak_maneuver_classification", "combined_short_connector", "overlay_warning_on_clipped_shape", "ssvg_connector"]
@@ -1475,6 +1508,10 @@ class RouteShapeSegment(TypedDict, total=False):
 
 
 class RouteNavigationInput(TypedDict, total=False):
+    """What navigation follows: a route's geometry, maneuvers and shape
+    segments (`from_route`), or a route from elsewhere (`new` and the
+    `with_*` setters).
+    """
     distanceMeters: NotRequired[Union[float, None]]
     durationSeconds: NotRequired[Union[float, None]]
     geometry: NotRequired[list["GeoPoint"]]
@@ -1530,6 +1567,7 @@ class RouteNavigationProgress(TypedDict, total=False):
     activeEdgeId: NotRequired[Union[int, None]]
     activeSegmentIndex: NotRequired[Union[int, None]]
     activeShapeIndex: Required[int]
+    apiVersion: Required[Literal[1]]
     arrived: Required[bool]
     crossTrackErrorMeters: Required[float]
     currentManeuverIndex: NotRequired[Union[int, None]]
@@ -1553,12 +1591,14 @@ class RouteNavigationProgress(TypedDict, total=False):
     speedLimitKph: NotRequired[Union[float, None]]
     status: Required["RouteNavigationStatus"]
     upcomingManeuverIndices: Required[list[int]]
+    warnings: Required[list["Warning"]]
 
 
 class NearestRequest(TypedDict, total=False):
     """The `k` targets cheapest to travel to from `source` (or from which to
     travel to it), by route cost ([`crate::RoutingEngine::nearest`]).
     """
+    apiVersion: NotRequired[Literal[1]]
     departureAtMs: NotRequired[Union[int, None]]
     direction: NotRequired["NearestDirection"]
     includeEdgeIds: NotRequired[bool]
@@ -1583,11 +1623,13 @@ class NearestHit(TypedDict, total=False):
 
 
 class NearestResult(TypedDict, total=False):
+    apiVersion: Required[Literal[1]]
     hits: Required[list["NearestHit"]]
     noCandidateTargetIndexes: Required[list[int]]
     rowCount: Required[int]
     targetCount: Required[int]
     visitedEdgeCount: Required[int]
+    warnings: Required[list["Warning"]]
 
 
 NetworkExportFormat = Literal["geojson", "geojsonseq", "geojsonl", "csv"]
@@ -1601,6 +1643,7 @@ class NetworkExportFileRequest(TypedDict, total=False):
     the export request's fields and the path to write to. Several layers go
     to `path` with `-<layer>` added to its name each.
     """
+    apiVersion: NotRequired[Literal[1]]
     bbox: NotRequired[Union[list[float], None]]
     costing: NotRequired["RouteCostingOptions"]
     format: NotRequired[Union["NetworkExportFormat", None]]
@@ -1628,11 +1671,13 @@ class NetworkLayerSummary(TypedDict, total=False):
 
 class NetworkExportSummary(TypedDict, total=False):
     """What an export wrote."""
+    apiVersion: Required[Literal[1]]
     connectivity: NotRequired[list["NetworkConnectivitySummary"]]
     elapsedMs: Required[float]
     format: Required["NetworkExportFormat"]
     layers: Required[list["NetworkLayerSummary"]]
     profiles: Required[list["MobilityProfile"]]
+    warnings: Required[list["Warning"]]
 
 
 TripEnd = Literal["last", "any", "return_to_start"]
@@ -1648,6 +1693,7 @@ class OptimizeTripRequest(TypedDict, total=False):
     """Stops to visit in the order that costs least
     ([`RoutingEngine::optimize_trip`]).
     """
+    apiVersion: NotRequired[Literal[1]]
     departureAtMs: NotRequired[Union[int, None]]
     end: NotRequired["TripEnd"]
     includeEdgeIds: NotRequired[bool]
@@ -1673,6 +1719,7 @@ class TripLeg(TypedDict, total=False):
 
 
 class OptimizeTripResult(TypedDict, total=False):
+    apiVersion: Required[Literal[1]]
     cost: Required[float]
     distanceM: Required[float]
     durationS: Required[float]
@@ -1681,12 +1728,14 @@ class OptimizeTripResult(TypedDict, total=False):
     rowCount: Required[int]
     stopCount: Required[int]
     visitedEdgeCount: Required[int]
+    warnings: Required[list["Warning"]]
 
 
 class ProjectRequest(TypedDict, total=False):
     """Geometry to project onto package edges ([`RoutingEngine::project`]), as a
     route's overlays are.
     """
+    apiVersion: NotRequired[Literal[1]]
     geometryKind: Required["RouteOverlayGeometryKind"]
     points: Required[list["GeoPoint"]]
     projectionDistanceM: Required[int]
@@ -1694,6 +1743,7 @@ class ProjectRequest(TypedDict, total=False):
 
 class RouteOverlayGeometryProjection(TypedDict, total=False):
     """The package edges a geometry covers ([`crate::RoutingEngine::project`])."""
+    apiVersion: Required[Literal[1]]
     confidenceBasisPoints: Required[int]
     edgeIds: Required[list[int]]
     edgeRanges: Required[list["RouteEdgeRange"]]
@@ -1701,6 +1751,7 @@ class RouteOverlayGeometryProjection(TypedDict, total=False):
     intersectingEdgeCount: Required[int]
     nearEdgeCount: Required[int]
     partialEdgeRangeCount: Required[int]
+    warnings: Required[list["Warning"]]
 
 
 CorrelationRoadClassPreference = Literal["motorway", "primary", "secondary", "tertiary", "residential", "track", "path", "other"]
@@ -1782,6 +1833,7 @@ class RouteWorkflowRequest(TypedDict, total=False):
     """A route request to a routing source: the engine's request (its fields at
     the top level of the JSON) plus overlay sets and mobility input.
     """
+    apiVersion: NotRequired[Literal[1]]
     departureAtMs: NotRequired[Union[int, None]]
     geometryFormat: NotRequired["GeometryFormat"]
     include: NotRequired[Union[list["RouteResultPart"], None]]
@@ -2309,6 +2361,7 @@ class RouteWorkflowResult(TypedDict, total=False):
     source it ran on and what the service added to the request.
     """
     alternatives: Required["RouteAlternatives"]
+    apiVersion: Required[Literal[1]]
     cacheHit: Required[bool]
     cost: Required[float]
     costSummary: Required["RouteCostSummary"]
@@ -2340,6 +2393,7 @@ class RouteWorkflowResult(TypedDict, total=False):
     segments: Required[list["RouteSegment"]]
     shapeSegments: Required[list["RouteSegmentShape"]]
     sourceId: Required["RoutingSourceId"]
+    warnings: Required[list["Warning"]]
 
 
 class CellEffort(TypedDict, total=False):
@@ -2450,6 +2504,7 @@ class CoverageRequest(TypedDict, total=False):
     """Searched tracks and host-measured effort against a probability map. See
     `docs/design/sar-planning.md` 2.6.
     """
+    apiVersion: NotRequired[Literal[1]]
     defaultPod: NotRequired[float]
     efforts: NotRequired[list["SearchEffort"]]
     probability: Required["ProbabilityMap"]
@@ -2492,12 +2547,14 @@ class TrackCoverage(TypedDict, total=False):
 
 
 class CoverageResult(TypedDict, total=False):
+    apiVersion: Required[Literal[1]]
     coveredEdges: Required[list["CoveredEdge"]]
     efforts: NotRequired[list["EffortCoverage"]]
     probability: Required["ProbabilityMap"]
     probabilityOfSuccess: Required[float]
     segments: Required[list["SegmentCoverage"]]
     tracks: Required[list["TrackCoverage"]]
+    warnings: Required[list["Warning"]]
 
 
 class DistanceRing(TypedDict, total=False):
@@ -2588,6 +2645,7 @@ Stopping = Literal["uniform", "never"]
 
 class ReachRequest(TypedDict, total=False):
     """Where could the person be now? See `docs/design/sar-planning.md` 2.1-2.4."""
+    apiVersion: NotRequired[Literal[1]]
     atMs: NotRequired[Union[int, None]]
     avoidCompliance: NotRequired[float]
     bands: NotRequired[int]
@@ -2676,6 +2734,7 @@ RouteTarget = Union["RouteTargetVariant0", "RouteTargetVariant1"]
 
 
 class ReachResult(TypedDict, total=False):
+    apiVersion: Required[Literal[1]]
     areas: Required[list["ReachArea"]]
     budgetS: Required[float]
     complyingAreas: NotRequired[list["ReachArea"]]
@@ -2683,12 +2742,13 @@ class ReachResult(TypedDict, total=False):
     elapsedS: Required[float]
     lastKnown: Required["GeoPoint"]
     movingS: Required[float]
+    notes: NotRequired[list[str]]
     origins: Required[list["CorrelatedLocation"]]
     pace: Required["ReachPace"]
     probability: Required["ProbabilityMap"]
     routes: Required[list["LikelyRoute"]]
     truncated: Required[bool]
-    warnings: NotRequired[list[str]]
+    warnings: Required[list["Warning"]]
 
 
 class SarTeam(TypedDict, total=False):
@@ -2703,6 +2763,7 @@ class SarTeam(TypedDict, total=False):
 
 class TeamPlanRequest(TypedDict, total=False):
     """Which team goes where first. See `docs/design/sar-planning.md` 2.5."""
+    apiVersion: NotRequired[Literal[1]]
     atMs: NotRequired[Union[int, None]]
     includeEdgeIds: NotRequired[bool]
     offTrail: NotRequired[bool]
@@ -2759,12 +2820,14 @@ class TeamTerritory(TypedDict, total=False):
 
 
 class TeamPlanResult(TypedDict, total=False):
+    apiVersion: Required[Literal[1]]
     arrivals: Required[list["TeamArrival"]]
     assignments: Required[list["TeamAssignment"]]
+    notes: NotRequired[list[str]]
     paces: Required[list["TeamPace"]]
     segments: Required[list["SegmentPlan"]]
     territories: NotRequired[list["TeamTerritory"]]
-    warnings: NotRequired[list[str]]
+    warnings: Required[list["Warning"]]
 
 
 class ScenarioBaseVariant0(TypedDict, total=False):
@@ -2809,6 +2872,7 @@ class ScenarioWorkflowRequest(TypedDict, total=False):
     """A scenario with overlay sets ([`compare_scenario`]): the engine's request
     at the top level of the JSON, plus `overlaySets`.
     """
+    apiVersion: NotRequired[Literal[1]]
     base: Required["ScenarioBase"]
     minChangeS: NotRequired[Union[float, None]]
     onlyChanged: NotRequired[bool]
@@ -2954,6 +3018,7 @@ class ScenarioWorkflowResult(TypedDict, total=False):
     """The engine's scenario result (its fields at the top level of the JSON)
     with how each overlay set reached it.
     """
+    apiVersion: Required[Literal[1]]
     isochrone: NotRequired[Union["ScenarioIsochroneResult", None]]
     kind: Required["ScenarioKind"]
     matrix: NotRequired[Union["ScenarioMatrixResult", None]]
@@ -2962,10 +3027,12 @@ class ScenarioWorkflowResult(TypedDict, total=False):
     overlayCount: Required[int]
     overlayEdgeCount: Required[int]
     overlaySets: Required[list["RouteOverlaySetBinding"]]
+    warnings: Required[list["Warning"]]
 
 
 class SnapRequest(TypedDict, total=False):
     """A point to snap onto the roads `profile` may use ([`RoutingEngine::snap`])."""
+    apiVersion: NotRequired[Literal[1]]
     candidateLimit: NotRequired[Union[int, None]]
     maxDistanceM: NotRequired[Union[int, None]]
     options: NotRequired["RouteEndpointOptions"]
@@ -2975,9 +3042,11 @@ class SnapRequest(TypedDict, total=False):
 
 class SnapResult(TypedDict, total=False):
     """Where a point snaps, best candidate first."""
+    apiVersion: Required[Literal[1]]
     candidates: Required[list["CorrelatedLocation"]]
     mode: Required["CorrelationMode"]
     rejectedCandidateCount: Required[int]
+    warnings: Required[list["Warning"]]
 
 
 RasterBand = Literal["time", "road_distance", "facility"]
@@ -3009,6 +3078,7 @@ RasterTimeUnit = Literal["minutes", "seconds"]
 
 class TravelTimeRasterRequest(TypedDict, total=False):
     """A travel-time raster: see the [module docs](self)."""
+    apiVersion: NotRequired[Literal[1]]
     bands: NotRequired[list["RasterBand"]]
     departureAtMs: NotRequired[Union[int, None]]
     direction: NotRequired["RouteIsochroneDirection"]
@@ -3051,6 +3121,7 @@ class RasterTimings(TypedDict, total=False):
 
 class TravelTimeRasterSummary(TypedDict, total=False):
     """What a travel-time raster computed. The rows went to the sink."""
+    apiVersion: Required[Literal[1]]
     bands: Required[list["RasterBand"]]
     bbox: Required[list[float]]
     cellArcSeconds: Required[float]
@@ -3067,6 +3138,7 @@ class TravelTimeRasterSummary(TypedDict, total=False):
     timings: Required["RasterTimings"]
     truncated: Required[bool]
     visitedEdgeCount: Required[int]
+    warnings: Required[list["Warning"]]
     width: Required[int]
 
 

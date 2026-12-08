@@ -1166,6 +1166,7 @@ fn derives_expected_osm_and_mobility_masks() {
     assert_eq!(mobility & MobilityMode::AERIAL, 0);
 }
 
+#[allow(deprecated)]
 #[test]
 fn mobility_modes_follow_their_own_osm_modes() {
     use wayfarer_package::MobilityProfile;

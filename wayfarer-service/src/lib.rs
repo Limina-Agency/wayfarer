@@ -1054,35 +1054,23 @@ mod tests {
         write_archive(&archive_path, "route", 21.0);
         let source = source("route", "v1", &archive_path);
         let service = RoutingService::new(1, RoutePackageMemoryProfile::Mobile);
-        let options = wayfarer::RouteOptions {
-            max_correlation_distance_m: 25,
-            ..Default::default()
-        };
+        let options = wayfarer::RouteOptions::default().with_max_correlation_distance_m(25);
 
         let result = service
             .route(
                 &source,
-                RouteWorkflowRequest {
-                    route: wayfarer::RouteRequest {
-                        locations: vec![
-                            RouteLocation::new(GeoPoint::new(52.0, 21.0002)),
-                            RouteLocation::new(GeoPoint::new(52.00004, 21.0006)),
-                            RouteLocation::new(GeoPoint::new(52.0, 21.0018)),
+                RouteWorkflowRequest::from(
+                    wayfarer::RouteRequest::through(
+                        [
+                            GeoPoint::new(52.0, 21.0002),
+                            GeoPoint::new(52.00004, 21.0006),
+                            GeoPoint::new(52.0, 21.0018),
                         ],
-                        legs: vec![RouteLegMode::Routed, RouteLegMode::Routed],
-                        profile: MobilityProfile::Wheeled,
-                        options,
-                        overlays: Vec::new(),
-                        departure_at_ms: None,
-                        traffic_speeds: None,
-                        leg_dynamic_overlays: Default::default(),
-                        geometry_format: Default::default(),
-                    },
-                    overlay_provenance: RouteWorkflowOverlayProvenance::default(),
-                    mobility: None,
-                    overlay_sets: Vec::new(),
-                    include: None,
-                },
+                        MobilityProfile::Wheeled,
+                    )
+                    .with_legs([RouteLegMode::Routed, RouteLegMode::Routed])
+                    .with_options(options),
+                ),
             )
             .unwrap();
 
@@ -1353,10 +1341,7 @@ mod tests {
                 origin,
                 destination,
                 profile: MobilityProfile::Wheeled,
-                correlation_policy: CorrelationPolicy {
-                    max_distance_m: 25,
-                    ..CorrelationPolicy::default()
-                },
+                correlation_policy: CorrelationPolicy::default().with_max_distance_m(25),
                 origin_options: RouteEndpointOptions::default(),
                 destination_options: RouteEndpointOptions::default(),
             },
@@ -1381,10 +1366,7 @@ mod tests {
         write_archive(&archive_path, "route", 21.0);
         let source = source("route", "v1", &archive_path);
         let service = RoutingService::new(1, RoutePackageMemoryProfile::Mobile);
-        let mut options = wayfarer::RouteOptions {
-            max_correlation_distance_m: 25,
-            ..Default::default()
-        };
+        let mut options = wayfarer::RouteOptions::default().with_max_correlation_distance_m(25);
         options.alternatives.requested_alternative_count = 1;
         let mut origin = RouteLocation::new(GeoPoint::new(52.0, 21.00005));
         // The origin departs on a direct leg. Its reach hint must not leak onto
@@ -1394,35 +1376,26 @@ mod tests {
         let result = service
             .route(
                 &source,
-                RouteWorkflowRequest {
-                    route: wayfarer::RouteRequest {
-                        locations: vec![
+                RouteWorkflowRequest::from(
+                    wayfarer::RouteRequest::through([], MobilityProfile::OnFoot)
+                        .with_locations([
                             origin,
                             RouteLocation::new(GeoPoint::new(52.0, 21.001)),
                             RouteLocation::new(GeoPoint::new(52.0, 21.00195)),
-                        ],
-                        legs: vec![RouteLegMode::Direct, RouteLegMode::Routed],
-                        profile: MobilityProfile::OnFoot,
-                        options,
-                        overlays: vec![RouteOverlay::new(
+                        ])
+                        .with_legs([RouteLegMode::Direct, RouteLegMode::Routed])
+                        .with_options(options)
+                        .with_overlay(RouteOverlay::new(
                             RouteOverlayGeometryKind::Point,
                             vec![GeoPoint::new(52.0, 21.0015)],
                             RouteOverlayPolicy::Warning,
                             25,
-                        )],
-                        departure_at_ms: None,
-                        traffic_speeds: None,
-                        leg_dynamic_overlays: Default::default(),
-                        geometry_format: Default::default(),
-                    },
-                    overlay_provenance: RouteWorkflowOverlayProvenance {
-                        policy_version: Some("request-overlay-v2".to_string()),
-                        source_ids: vec!["entity-zone-1".to_string()],
-                    },
-                    mobility: None,
-                    overlay_sets: Vec::new(),
-                    include: None,
-                },
+                        )),
+                )
+                .with_overlay_provenance(RouteWorkflowOverlayProvenance {
+                    policy_version: Some("request-overlay-v2".to_string()),
+                    source_ids: vec!["entity-zone-1".to_string()],
+                }),
             )
             .unwrap();
 
@@ -1478,26 +1451,15 @@ mod tests {
         let error = service
             .route(
                 &source,
-                RouteWorkflowRequest {
-                    route: wayfarer::RouteRequest {
-                        locations: vec![
-                            RouteLocation::new(GeoPoint::new(52.0, 21.00005)),
-                            RouteLocation::new(GeoPoint::new(52.0, 21.00195)),
-                        ],
-                        legs: vec![RouteLegMode::Routed],
-                        profile: MobilityProfile::Wheeled,
-                        options,
-                        overlays: Vec::new(),
-                        departure_at_ms: None,
-                        traffic_speeds: None,
-                        leg_dynamic_overlays: Default::default(),
-                        geometry_format: Default::default(),
-                    },
-                    overlay_provenance: RouteWorkflowOverlayProvenance::default(),
-                    mobility: None,
-                    overlay_sets: Vec::new(),
-                    include: None,
-                },
+                RouteWorkflowRequest::from(
+                    wayfarer::RouteRequest::new(
+                        GeoPoint::new(52.0, 21.00005),
+                        GeoPoint::new(52.0, 21.00195),
+                        MobilityProfile::Wheeled,
+                    )
+                    .with_legs([RouteLegMode::Routed])
+                    .with_options(options),
+                ),
             )
             .unwrap_err();
         let RoutingServiceError::WorkflowFailed(RouteWorkflowError::Route(failure)) = error else {

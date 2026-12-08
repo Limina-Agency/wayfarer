@@ -206,7 +206,8 @@ only in practice).
   `#[deprecated]` on the legacy Rust names (`MobilityProfile::Default`,
   `ssvg*`, the legacy constants); `apiVersion` and `warnings` on results;
   `RouteError::code()` as the one code table; the release workflow on one
-  `v<version>` tag.
+  `v<version>` tag. **Done:** `wayfarer::wire` reads requests, warns and
+  stamps results; every request type has `new` and `with_*` setters.
 - **QA-1** already runs `cargo semver-checks`, the schema diff and the C
   header checks on every pull request (informational until 0.90).
 - **The window (0.10 – 0.39)** follows the API lane plan: non-exhaustive

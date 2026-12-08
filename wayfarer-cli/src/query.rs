@@ -12,12 +12,12 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use wayfarer::limits::MAX_ISOCHRONE_ORIGINS;
+use wayfarer::wire::{self, Warning};
 use wayfarer::{
     GeoPoint, GeometryFormat, MapMatchRequest, MobilityProfile, NearestDirection, NearestRequest,
     OptimizeTripRequest, RouteAreaIsochroneRequest, RouteIsochroneContour, RouteIsochroneDirection,
-    RouteIsochroneMetric, RouteIsochroneOrigin, RouteIsochronePolygonOptions,
-    RouteIsochroneRequest, RouteMatrixRequest, RouteRequest, RoutingEngine, SnapRequest, TripEnd,
-    TripMetric, TripStart,
+    RouteIsochroneOrigin, RouteIsochronePolygonOptions, RouteIsochroneRequest, RouteMatrixRequest,
+    RouteRequest, RoutingEngine, SnapRequest, TripEnd, TripMetric, TripStart,
 };
 use wayfarer_service::geojson::route_feature_collection;
 use wayfarer_service::{
@@ -25,7 +25,6 @@ use wayfarer_service::{
     compile_route_workflow,
 };
 
-use crate::Failure;
 use crate::gis::closures::ClosureArgs;
 use crate::gis::layer::{Feature, Geometry, Layer, OutputArgs, OutputFormat};
 use crate::gis::points::{InputPoint, from_flags, points_or_flags, positions, read_points};
@@ -36,6 +35,7 @@ use crate::gis::results::{
 use crate::gis::track::{TrackArgs, read_tracks};
 use crate::gis::{ColumnArgs, InputGeometry, read_features};
 use crate::traffic::TrafficArgs;
+use crate::{Failure, print_json};
 
 /// `lat,lng` in degrees.
 pub(crate) fn parse_point(text: &str) -> Result<GeoPoint, String> {
@@ -85,16 +85,53 @@ impl Common {
             .map_err(|error| Failure::new(format!("{}: {error}", self.package.display())))
     }
 
-    /// The `--request` JSON, if given.
+    /// The `--request` JSON, if given, read through the wire layer: its
+    /// warnings go to stderr and into the result JSON.
     fn request<T: DeserializeOwned>(&self) -> Result<Option<T>, Failure> {
+        self.request_with(|text| wire::from_str(text))
+    }
+
+    /// [`Common::request`] with another `wire` reader.
+    fn request_with<T>(
+        &self,
+        parse: impl FnOnce(&str) -> Result<wire::Parsed<T>, wire::WireError>,
+    ) -> Result<Option<T>, Failure> {
         let Some(path) = &self.request else {
             return Ok(None);
         };
-        let text = read_text(path)?;
-        serde_json::from_str(&text)
-            .map(Some)
-            .map_err(|error| Failure::new(format!("{}: {error}", path.display())))
+        let (request, warnings) = read_request(path, parse)?;
+        self.output.add_warnings(warnings);
+        Ok(Some(request))
     }
+}
+
+/// Reads request JSON from `path` with `parse` (a `wire` reader), printing
+/// its warnings to stderr.
+pub(crate) fn read_request<T>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> Result<wire::Parsed<T>, wire::WireError>,
+) -> Result<(T, Vec<Warning>), Failure> {
+    let text = read_text(path)?;
+    let parsed =
+        parse(&text).map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+    for warning in &parsed.warnings {
+        let at = if warning.path.is_empty() {
+            String::new()
+        } else {
+            format!(" at `{}`", warning.path)
+        };
+        eprintln!("warning: {}{at}: {}", path.display(), warning.message);
+    }
+    Ok((parsed.request, parsed.warnings))
+}
+
+/// Prints a result as the C library returns it: with `apiVersion` and the
+/// request's warnings ([`wire::stamped`]).
+pub(crate) fn print_result(
+    result: &impl serde::Serialize,
+    warnings: &[Warning],
+) -> Result<(), Failure> {
+    print_json(&wire::stamped(result, warnings))
 }
 
 pub(crate) fn read_text(path: &Path) -> Result<String, Failure> {
@@ -217,7 +254,7 @@ pub(crate) fn route(args: RouteArgs) -> Result<(), Failure> {
         Some(path) => Some(read_points(path, &args.common.columns)?),
         None => None,
     };
-    let mut request = match args.common.request::<RouteWorkflowRequest>()? {
+    let mut request = match args.common.request_with(RouteWorkflowRequest::from_wire)? {
         Some(request) => request,
         None => match &stops {
             Some(stops) => RouteRequest::through(positions(stops), args.common.profile).into(),
@@ -259,7 +296,7 @@ pub(crate) fn route(args: RouteArgs) -> Result<(), Failure> {
         .map_err(|error| Failure::new(error.to_string()))?;
     let output = &args.common.output;
     match output.format() {
-        OutputFormat::Json => output.write_json(&result),
+        OutputFormat::Json => output.write_result(&result),
         OutputFormat::Geojson => {
             let mut collection = route_feature_collection(&result)
                 .map_err(|error| Failure::new(format!("route geometry: {error}")))?;
@@ -600,12 +637,10 @@ pub(crate) fn trip(args: TripArgs) -> Result<(), Failure> {
                 &args.stops,
                 &args.common.columns,
             )?;
-            let request = OptimizeTripRequest {
-                start: args.start,
-                end: args.end,
-                metric: args.metric,
-                ..OptimizeTripRequest::new(positions(&stops), args.common.profile)
-            };
+            let request = OptimizeTripRequest::new(positions(&stops), args.common.profile)
+                .with_start(args.start)
+                .with_end(args.end)
+                .with_metric(args.metric);
             (request, stops)
         }
     };
@@ -685,14 +720,14 @@ impl IsochroneArgs {
     /// The contours the flags ask for: time first, then distance, each in the
     /// order given.
     fn contours(&self) -> Vec<RouteIsochroneContour> {
-        let time = self.minutes.iter().map(|minutes| RouteIsochroneContour {
-            contour: minutes * 60.0,
-            metric: RouteIsochroneMetric::TimeSeconds,
-        });
-        let distance = self.distance_m.iter().map(|&metres| RouteIsochroneContour {
-            contour: metres,
-            metric: RouteIsochroneMetric::DistanceM,
-        });
+        let time = self
+            .minutes
+            .iter()
+            .map(|minutes| RouteIsochroneContour::time_s(minutes * 60.0));
+        let distance = self
+            .distance_m
+            .iter()
+            .map(|&metres| RouteIsochroneContour::distance_m(metres));
         time.chain(distance).collect()
     }
 
@@ -972,9 +1007,8 @@ pub(crate) fn map_match(args: MatchArgs) -> Result<(), Failure> {
     let (paths, samples) = (!csv, csv || args.samples);
     let Some(path) = &args.track else {
         let path = args.request.as_ref().expect("required without --track");
-        let text = read_text(path)?;
-        let request: MapMatchRequest = serde_json::from_str(&text)
-            .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+        let (request, warnings) = read_request(path, wire::from_str::<MapMatchRequest>)?;
+        output.add_warnings(warnings);
         let result = engine
             .map_match(request)
             .map_err(|error| Failure::new(error.to_string()))?;
@@ -1000,7 +1034,7 @@ pub(crate) fn map_match(args: MatchArgs) -> Result<(), Failure> {
             let result = result
                 .as_ref()
                 .map_err(|error| Failure::new(error.clone()))?;
-            return output.write_json(result);
+            return output.write_result(result);
         }
         return output.write_json(&batch_json(&results));
     }
@@ -1074,6 +1108,7 @@ pub(crate) fn snap(args: SnapArgs) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wayfarer::RouteIsochroneMetric;
 
     #[test]
     fn points_and_profiles_parse() {

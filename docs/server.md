@@ -66,7 +66,10 @@ Every response is JSON. `GET /health` answers `{"status": "ok",
 
 The bodies are exactly the JSON `wayfarer <command> --request` and the C ABI
 take, and the results are the same JSON (`schema/` has a JSON Schema for
-each). Prefix the path with a package's name to use another package:
+each), starting with `apiVersion` (`1`) and `warnings` (unknown keys,
+snake_case spellings and deprecated values the request sent). A body may
+send `apiVersion`; any other value fails with `unsupported_api_version`.
+Prefix the path with a package's name to use another package:
 `POST /poland/v1/route`.
 
 Errors are the C ABI's error object, `{"code", "message"}`, with the
@@ -75,7 +78,7 @@ engine's error code; a failed route leg adds `segmentIndex` and the search's
 
 | Status | Codes |
 |---|---|
-| 400 | `invalid_argument` (the body does not parse), `invalid_request`, `request_too_large`, `invalid_overlay_set` |
+| 400 | `invalid_argument` (the body does not parse), `unsupported_api_version`, `invalid_request`, `request_too_large`, `invalid_overlay_set` |
 | 404, 405 | `not_found`, `method_not_allowed` |
 | 413, 431 | the body, or the request line and headers, are too large |
 | 422 | `no_candidate`, `no_path`, `disconnected`, `blocked_corridor`, `search_budget_exceeded`, `impossible_mobility_profile`, `sar_unavailable`, `no_match` |
@@ -226,11 +229,5 @@ line from the steps' polylines; the hints it sends back are ignored.
 
 - Release archives: the release workflow builds `wayfarer` and the C
   library only; `wayfarer-server` is built from source.
-- Request parsing and result writing each go through one function
-  (`wayfarer_server::api::parse_request` and `stamp_result`); the own API
-  already returns the parser's warnings (`warnings`, when there are any).
-  Once the shared wire layer (`wayfarer::wire`: `apiVersion` and `warnings`
-  on every result, unknown keys warned about) is on `main`, each becomes a
-  one-line call to it.
 - Keep-alive, per-location radiuses, `waypoints` subsets and OSRM's `tile`
   service are not implemented.

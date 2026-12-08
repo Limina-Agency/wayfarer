@@ -29,6 +29,12 @@ result types from them (Swift, Kotlin, TypeScript, …).
 | `sar-teams-request.json`, `sar-teams-result.json` | `wayfarer_sar_plan_teams` (sar build) and `wayfarer sar teams` |
 | `sar-coverage-request.json`, `sar-coverage-result.json` | `wayfarer_sar_coverage` (sar build) and `wayfarer sar coverage` |
 
+Every result has `apiVersion` (the wire version, `1`) and `warnings`
+(`[{code, path, message}]`: unknown keys, snake_case spellings of camelCase
+keys and deprecated values the request sent). A whole request may send
+`apiVersion`; any value other than `1` fails with `unsupported_api_version`.
+Deprecated values are marked `"deprecated": true`.
+
 Every object key is camelCase; enum values are snake_case. The test fails when
 a type changes without its schema; after an intended change run
 

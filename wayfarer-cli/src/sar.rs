@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use serde::de::DeserializeOwned;
+use wayfarer::wire::{self, Warning};
 use wayfarer::{GeoPoint, RouteIsochronePolygonOptions, RoutingEngine};
 use wayfarer_sar::{
     CoverageRequest, ReachRequest, TeamPlanRequest, apply_coverage, geojson, plan_teams,
     predict_reach,
 };
 
-use crate::query::{parse_point, read_text};
+use crate::query::{parse_point, print_result, read_request};
 use crate::{Failure, print_json};
 
 /// Search and rescue planning: where a missing person could be, which team
@@ -88,26 +89,29 @@ pub(crate) fn run(args: SarArgs) -> Result<(), Failure> {
         SarCommand::Reach(args) => reach(args),
         SarCommand::Teams(args) => {
             let engine = open(&args.package)?;
-            let request: TeamPlanRequest = read(&args.request)?;
-            print_json(&plan_teams(&engine, &request).map_err(failure)?)
+            let (request, warnings) = read::<TeamPlanRequest>(&args.request)?;
+            print_result(&plan_teams(&engine, &request).map_err(failure)?, &warnings)
         }
         SarCommand::Coverage(args) => {
             let engine = open(&args.package)?;
-            let request: CoverageRequest = read(&args.request)?;
-            print_json(&apply_coverage(&engine, &request).map_err(failure)?)
+            let (request, warnings) = read::<CoverageRequest>(&args.request)?;
+            print_result(
+                &apply_coverage(&engine, &request).map_err(failure)?,
+                &warnings,
+            )
         }
     }
 }
 
 fn reach(args: ReachArgs) -> Result<(), Failure> {
     let engine = open(&args.package)?;
-    let mut request = match (&args.request, args.last_known) {
+    let (mut request, warnings) = match (&args.request, args.last_known) {
         (Some(path), _) => read::<ReachRequest>(path)?,
         (None, Some(last_known)) => {
             let mut request = ReachRequest::new(last_known);
             request.elapsed_s = args.hours.map(|hours| hours * 3_600.0);
             request.uncertainty_m = args.uncertainty_m;
-            request
+            (request, Vec::new())
         }
         (None, None) => unreachable!("clap requires --request or --last-known"),
     };
@@ -124,7 +128,7 @@ fn reach(args: ReachArgs) -> Result<(), Failure> {
     if args.geojson {
         print_json(&geojson::reach_feature_collection(&engine, &result))
     } else {
-        print_json(&result)
+        print_result(&result, &warnings)
     }
 }
 
@@ -133,9 +137,8 @@ fn open(package: &Path) -> Result<RoutingEngine, Failure> {
         .map_err(|error| Failure::new(format!("{}: {error}", package.display())))
 }
 
-fn read<T: DeserializeOwned>(path: &Path) -> Result<T, Failure> {
-    serde_json::from_str(&read_text(path)?)
-        .map_err(|error| Failure::new(format!("{}: {error}", path.display())))
+fn read<T: DeserializeOwned>(path: &Path) -> Result<(T, Vec<Warning>), Failure> {
+    read_request(path, |text| wire::from_str(text))
 }
 
 fn failure(error: wayfarer_sar::SarError) -> Failure {

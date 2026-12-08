@@ -23,6 +23,7 @@ pub enum ProfilePolicy {
 }
 
 impl ProfilePolicy {
+    #[allow(deprecated)]
     pub(crate) fn from_profile(profile: MobilityProfile) -> Self {
         match profile {
             MobilityProfile::Default | MobilityProfile::Wheeled => Self::Wheeled(WheeledPolicy),

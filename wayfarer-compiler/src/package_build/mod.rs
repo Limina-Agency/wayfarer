@@ -598,6 +598,7 @@ fn mask_metadata_modes(
 }
 
 /// The profile's name in requests and attribute groups.
+#[allow(deprecated)]
 fn profile_name(profile: MobilityProfile) -> &'static str {
     match profile {
         MobilityProfile::Default => "default",
@@ -761,6 +762,7 @@ enum GraphSource<'a> {
 /// [`PackageWriter::spilling`]); the build computes the sections in an order
 /// that frees most of them before the request sections (the build's peak)
 /// and the CCH order.
+#[allow(deprecated)]
 fn build_package_from(
     source: GraphSource<'_>,
     metadata: &RoutingPackageMetadata<RoadGraphQualityManifest>,
@@ -1785,7 +1787,9 @@ fn build_package_from(
         };
         heuristic_cost_per_m[profile_slot(*profile)] = factor;
         if *profile == MobilityProfile::Wheeled {
-            heuristic_cost_per_m[profile_slot(MobilityProfile::Default)] = factor;
+            #[allow(deprecated)]
+            let default = MobilityProfile::Default;
+            heuristic_cost_per_m[profile_slot(default)] = factor;
         }
         report.heuristic_cost_per_m.push((*profile, factor));
     }
@@ -2605,6 +2609,7 @@ impl Write for ProgressFile<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(deprecated)]
     #[test]
     fn stored_potentials_are_a_set_of_columns() {
         use MobilityProfile::{Default, OnFoot, Tracked, Wheeled};

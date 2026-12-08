@@ -52,9 +52,11 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wayfarer::network::{NetworkExportError, NetworkExportFileRequest};
+use wayfarer::wire::{self, Warning, WireError};
 use wayfarer::{
     CancelToken, MapMatchRequest, NavigationPositionSample, NearestRequest, OptimizeTripRequest,
     PackageQualityStatus, PackageValidation, PreparedNavigationRoute, ProjectRequest,
@@ -186,6 +188,20 @@ impl Failure {
         Self::new(WAYFARER_INVALID_ARGUMENT, "invalid_argument", message)
     }
 
+    /// Request JSON that could not be read; `unsupported_api_version` also
+    /// names the version this library speaks (`"apiVersion"`).
+    fn wire(what: &str, error: WireError) -> Self {
+        let mut failure = Self::new(
+            WAYFARER_INVALID_ARGUMENT,
+            error.code(),
+            format!("{what}: {error}"),
+        );
+        if let WireError::UnsupportedApiVersion { .. } = error {
+            failure.error[wire::API_VERSION_KEY] = json!(wire::API_VERSION);
+        }
+        failure
+    }
+
     fn package(error: RoutingPackageError) -> Self {
         let code = if error.is_missing() {
             "not_found"
@@ -209,26 +225,7 @@ impl Failure {
         } else {
             WAYFARER_ROUTE_ERROR
         };
-        let code = match error {
-            RouteError::GraphNotReady => "graph_not_ready",
-            RouteError::NoCandidate { .. } => "no_candidate",
-            RouteError::ImpossibleMobilityProfile { .. } => "impossible_mobility_profile",
-            RouteError::Disconnected => "disconnected",
-            RouteError::BlockedCorridor { .. } => "blocked_corridor",
-            RouteError::NoPath { .. } => "no_path",
-            RouteError::SearchBudgetExceeded { .. } => "search_budget_exceeded",
-            RouteError::MissingEdgeMetadata { .. } => "missing_edge_metadata",
-            RouteError::Cancelled {
-                deadline_exceeded: false,
-            } => "cancelled",
-            RouteError::Cancelled {
-                deadline_exceeded: true,
-            } => "deadline_exceeded",
-            RouteError::SarUnavailable { .. } => "sar_unavailable",
-            RouteError::InvalidRequest { .. } => "invalid_request",
-            RouteError::RequestTooLarge { .. } => "request_too_large",
-            RouteError::NoMatch => "no_match",
-        };
+        let code = error.code();
         let mut failure = Self::new(status, code, error.to_string());
         if let RouteError::SarUnavailable { relaxation } = error {
             failure.error["relaxation"] = json!(relaxation);
@@ -279,18 +276,20 @@ impl Failure {
 }
 
 /// Runs `body`, writes its result or error as JSON to `out`, and returns the
-/// status. Panics become `WAYFARER_INTERNAL_ERROR`.
+/// status. A result is stamped with `apiVersion` and the warnings `body`
+/// collected (`wire::stamped`). Panics become `WAYFARER_INTERNAL_ERROR`.
 ///
 /// # Safety
 /// `out` is null or valid for one pointer write.
 unsafe fn respond<T: Serialize>(
     out: *mut *mut c_char,
-    body: impl FnOnce() -> Result<T, Failure>,
+    body: impl FnOnce(&mut Vec<Warning>) -> Result<T, Failure>,
 ) -> i32 {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let mut warnings = Vec::new();
         // Serialized once, straight from the engine's types.
-        body().and_then(|value| {
-            serde_json::to_string(&value).map_err(|error| {
+        body(&mut warnings).and_then(|value| {
+            serde_json::to_string(&wire::stamped(&value, &warnings)).map_err(|error| {
                 Failure::new(WAYFARER_INTERNAL_ERROR, "internal", error.to_string())
             })
         })
@@ -353,14 +352,36 @@ unsafe fn read_wide_path(text: *const u16, what: &str) -> Result<std::path::Path
     Ok(std::ffi::OsString::from_wide(units).into())
 }
 
+/// Reads request JSON through the wire layer (`wire::from_str`): checks
+/// its `apiVersion` and adds the warnings it draws to `warnings`.
+///
 /// # Safety
 /// `text` is null or a NUL-terminated string.
-unsafe fn read_json<T: for<'de> Deserialize<'de>>(
+unsafe fn read_json<T: DeserializeOwned>(
     text: *const c_char,
     what: &str,
+    warnings: &mut Vec<Warning>,
 ) -> Result<T, Failure> {
     let text = unsafe { read_str(text, what) }?;
-    serde_json::from_str(text).map_err(|error| Failure::invalid(format!("{what}: {error}")))
+    let parsed = wire::from_str(text).map_err(|error| Failure::wire(what, error))?;
+    warnings.extend(parsed.warnings);
+    Ok(parsed.request)
+}
+
+/// [`read_json`] for a route request, whose overlay-set fields sit beside
+/// the route's own (`RouteWorkflowRequest::from_wire`).
+///
+/// # Safety
+/// `text` is null or a NUL-terminated string.
+unsafe fn read_route_json(
+    text: *const c_char,
+    warnings: &mut Vec<Warning>,
+) -> Result<RouteWorkflowRequest, Failure> {
+    let text = unsafe { read_str(text, "request") }?;
+    let parsed =
+        RouteWorkflowRequest::from_wire(text).map_err(|error| Failure::wire("request", error))?;
+    warnings.extend(parsed.warnings);
+    Ok(parsed.request)
 }
 
 /// # Safety
@@ -426,6 +447,8 @@ pub extern "C" fn wayfarer_versions() -> *mut c_char {
     let value = json!({
         "library": env!("CARGO_PKG_VERSION"),
         "abi": WAYFARER_ABI_VERSION,
+        // The JSON wire version requests may send and results carry.
+        "apiVersion": wire::API_VERSION,
         "readableFormats": [
             wayfarer_package::format::MIN_READ_FORMAT_VERSION,
             wayfarer::ROUTING_PACKAGE_FORMAT_VERSION,
@@ -478,9 +501,9 @@ pub unsafe extern "C" fn wayfarer_open(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let path = read_str(path, "path")?;
-            open_package(Path::new(path), options_json, package)
+            open_package(Path::new(path), options_json, package, warnings)
         })
     }
 }
@@ -501,9 +524,9 @@ pub unsafe extern "C" fn wayfarer_open_w(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let path = read_wide_path(path, "path")?;
-            open_package(&path, options_json, package)
+            open_package(&path, options_json, package, warnings)
         })
     }
 }
@@ -516,6 +539,7 @@ unsafe fn open_package(
     path: &Path,
     options_json: *const c_char,
     package: *mut *mut WayfarerPackage,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Value, Failure> {
     if package.is_null() {
         return Err(Failure::invalid("package out-pointer is null"));
@@ -523,7 +547,7 @@ unsafe fn open_package(
     let options: OpenOptions = if options_json.is_null() {
         OpenOptions::default()
     } else {
-        unsafe { read_json(options_json, "options") }?
+        unsafe { read_json(options_json, "options", warnings) }?
     };
     let opened =
         RoutingPackage::open_with(path, options.memory_profile, &options.validation.into())
@@ -568,7 +592,7 @@ pub unsafe extern "C" fn wayfarer_info(
     package: *const WayfarerPackage,
     out_json: *mut *mut c_char,
 ) -> i32 {
-    unsafe { respond(out_json, || Ok(package_info(engine(package)?.package()))) }
+    unsafe { respond(out_json, |_| Ok(package_info(engine(package)?.package()))) }
 }
 
 /// Checks a package file end to end (every section against its checksum).
@@ -583,7 +607,7 @@ pub unsafe extern "C" fn wayfarer_info(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wayfarer_verify(path: *const c_char, out_json: *mut *mut c_char) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |_| {
             let path = read_str(path, "path")?;
             verify_package(Path::new(path))
         })
@@ -600,7 +624,7 @@ pub unsafe extern "C" fn wayfarer_verify(path: *const c_char, out_json: *mut *mu
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wayfarer_verify_w(path: *const u16, out_json: *mut *mut c_char) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |_| {
             let path = read_wide_path(path, "path")?;
             verify_package(&path)
         })
@@ -653,9 +677,9 @@ pub unsafe extern "C" fn wayfarer_route_with_cancel(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: RouteWorkflowRequest = read_json(request_json, "request")?;
+            let mut request = read_route_json(request_json, warnings)?;
             request.route.options.cancellation = cancellation(cancel);
             let package = engine.package();
             let source = RouteWorkflowSourceContext {
@@ -700,9 +724,9 @@ pub unsafe extern "C" fn wayfarer_matrix_with_cancel(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: RouteMatrixRequest = read_json(request_json, "request")?;
+            let mut request: RouteMatrixRequest = read_json(request_json, "request", warnings)?;
             request.validate().map_err(|error| Failure::route(&error))?;
             request.options.cancellation = cancellation(cancel);
             let matrix = engine.matrix(request);
@@ -747,9 +771,9 @@ pub unsafe extern "C" fn wayfarer_isochrone_with_cancel(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: RouteIsochroneRequest = read_json(request_json, "request")?;
+            let mut request: RouteIsochroneRequest = read_json(request_json, "request", warnings)?;
             request.options.cancellation = cancellation(cancel);
             engine
                 .isochrone(request)
@@ -786,9 +810,10 @@ pub unsafe extern "C" fn wayfarer_area_isochrone_with_cancel(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: RouteAreaIsochroneRequest = read_json(request_json, "request")?;
+            let mut request: RouteAreaIsochroneRequest =
+                read_json(request_json, "request", warnings)?;
             request.options.cancellation = cancellation(cancel);
             engine
                 .area_isochrone(request)
@@ -812,9 +837,9 @@ pub unsafe extern "C" fn wayfarer_map_match(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: MapMatchRequest = read_json(request_json, "request")?;
+            let mut request: MapMatchRequest = read_json(request_json, "request", warnings)?;
             if request.samples.is_empty() {
                 return Err(Failure::invalid("request: samples is empty"));
             }
@@ -845,9 +870,9 @@ pub unsafe extern "C" fn wayfarer_nearest(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: NearestRequest = read_json(request_json, "request")?;
+            let mut request: NearestRequest = read_json(request_json, "request", warnings)?;
             request.options.cancellation = cancellation(cancel);
             engine
                 .nearest(request)
@@ -876,9 +901,9 @@ pub unsafe extern "C" fn wayfarer_optimize_trip(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: OptimizeTripRequest = read_json(request_json, "request")?;
+            let mut request: OptimizeTripRequest = read_json(request_json, "request", warnings)?;
             request.options.cancellation = cancellation(cancel);
             engine
                 .optimize_trip(request)
@@ -902,9 +927,9 @@ pub unsafe extern "C" fn wayfarer_snap(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let request: SnapRequest = read_json(request_json, "request")?;
+            let request: SnapRequest = read_json(request_json, "request", warnings)?;
             request.validate().map_err(|error| Failure::route(&error))?;
             Ok(engine.snap(request))
         })
@@ -927,9 +952,9 @@ pub unsafe extern "C" fn wayfarer_project(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let request: ProjectRequest = read_json(request_json, "request")?;
+            let request: ProjectRequest = read_json(request_json, "request", warnings)?;
             if request.points.is_empty() || request.points.len() > limits::MAX_ROUTE_OVERLAY_POINTS
             {
                 return Err(Failure::invalid("request: points"));
@@ -962,9 +987,10 @@ pub unsafe extern "C" fn wayfarer_scenario(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: ScenarioWorkflowRequest = read_json(request_json, "request")?;
+            let mut request: ScenarioWorkflowRequest =
+                read_json(request_json, "request", warnings)?;
             request.scenario.cancellation = cancellation(cancel);
             wayfarer_service::compare_scenario(engine, request).map_err(Failure::hazard)
         })
@@ -994,9 +1020,10 @@ pub unsafe extern "C" fn wayfarer_criticality(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: CriticalityWorkflowRequest = read_json(request_json, "request")?;
+            let mut request: CriticalityWorkflowRequest =
+                read_json(request_json, "request", warnings)?;
             request.criticality.cancellation = cancellation(cancel);
             wayfarer_service::scan_criticality(engine, request).map_err(Failure::hazard)
         })
@@ -1023,9 +1050,10 @@ pub unsafe extern "C" fn wayfarer_export_network(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: NetworkExportFileRequest = read_json(request_json, "request")?;
+            let mut request: NetworkExportFileRequest =
+                read_json(request_json, "request", warnings)?;
             if request.path.is_empty() {
                 return Err(Failure::invalid("request: path"));
             }
@@ -1109,11 +1137,15 @@ pub unsafe extern "C" fn wayfarer_navigation_route_new(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             if route.is_null() {
                 return Err(Failure::invalid("route out-pointer is null"));
             }
-            let source: NavigationRouteSource = read_json(route_json, "route")?;
+            let source: NavigationRouteSource = read_json(route_json, "route", warnings)?;
+            // A route result passed back is open: keys it has that the
+            // engine does not read (its `apiVersion`, the workflow's) are
+            // no mistake.
+            warnings.retain(|warning| !warning.path.starts_with("route."));
             let input = match source {
                 NavigationRouteSource {
                     route: Some(result),
@@ -1180,11 +1212,13 @@ pub unsafe extern "C" fn wayfarer_navigation_progress(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             if route.is_null() {
                 return Err(Failure::invalid("route is null"));
             }
-            let request: NavigationProgressRequest = read_json(request_json, "request")?;
+            let request: NavigationProgressRequest = read_json(request_json, "request", warnings)?;
+            // The previous progress is a result passed back: it is open.
+            warnings.retain(|warning| !warning.path.starts_with("previous."));
             // SAFETY: a live handle per the contract.
             (*route)
                 .prepared

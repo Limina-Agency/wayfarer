@@ -7,6 +7,11 @@
     "alternatives": {
       "$ref": "#/$defs/RouteAlternatives"
     },
+    "apiVersion": {
+      "description": "The wire version of the result.",
+      "type": "integer",
+      "const": 1
+    },
     "cacheHit": {
       "type": "boolean"
     },
@@ -211,9 +216,18 @@
     },
     "sourceId": {
       "$ref": "#/$defs/RoutingSourceId"
+    },
+    "warnings": {
+      "description": "What the request sent that was ignored, misspelled or deprecated.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Warning"
+      }
     }
   },
   "required": [
+    "apiVersion",
+    "warnings",
     "sourceId",
     "revision",
     "cacheHit",
@@ -842,7 +856,8 @@
         {
           "description": "Routed and costed exactly as `Wheeled`.",
           "type": "string",
-          "const": "default"
+          "const": "default",
+          "deprecated": true
         },
         {
           "description": "A road vehicle (car, van, truck), costed close to driving time.\nPrivate and destination-only roads only at a route's ends.",
@@ -1865,48 +1880,56 @@
           "type": "integer",
           "format": "uint64",
           "default": 0,
+          "deprecated": true,
           "minimum": 0
         },
         "ssvgConnectorDistanceMeters": {
           "type": "integer",
           "format": "uint64",
           "default": 0,
+          "deprecated": true,
           "minimum": 0
         },
         "ssvgConnectorUsedCount": {
           "type": "integer",
           "format": "uint",
           "default": 0,
+          "deprecated": true,
           "minimum": 0
         },
         "ssvgCrossCountryConnectorUsedCount": {
           "type": "integer",
           "format": "uint",
           "default": 0,
+          "deprecated": true,
           "minimum": 0
         },
         "ssvgEndpointConnectorUsedCount": {
           "type": "integer",
           "format": "uint",
           "default": 0,
+          "deprecated": true,
           "minimum": 0
         },
         "ssvgPartialEdgeFragmentUsedCount": {
           "type": "integer",
           "format": "uint",
           "default": 0,
+          "deprecated": true,
           "minimum": 0
         },
         "ssvgRoadBypassConnectorUsedCount": {
           "type": "integer",
           "format": "uint",
           "default": 0,
+          "deprecated": true,
           "minimum": 0
         },
         "ssvgRoadEntryConnectorUsedCount": {
           "type": "integer",
           "format": "uint",
           "default": 0,
+          "deprecated": true,
           "minimum": 0
         },
         "tollPenaltyCount": {
@@ -2265,6 +2288,14 @@
           "default": null,
           "minimum": 0
         },
+        "osmWayId": {
+          "description": "The OpenStreetMap way the edge lies on, where the package records one (none where\nthe compiler joined ways into one edge): what a map names the road by, so a route\ncan be drawn on that road's own surface or deck rather than found by position.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
         "refName": {
           "type": [
             "string",
@@ -2527,15 +2558,23 @@
       ]
     },
     "RouteGuidanceQualityFlag": {
-      "type": "string",
-      "enum": [
-        "missing_road_name",
-        "inferred_heading",
-        "complex_junction",
-        "weak_maneuver_classification",
-        "combined_short_connector",
-        "overlay_warning_on_clipped_shape",
-        "ssvg_connector"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "missing_road_name",
+            "inferred_heading",
+            "complex_junction",
+            "weak_maneuver_classification",
+            "combined_short_connector",
+            "overlay_warning_on_clipped_shape"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "ssvg_connector",
+          "deprecated": true
+        }
       ]
     },
     "RouteLane": {
@@ -4153,10 +4192,18 @@
             "waypoint_split",
             "duplicated_edge_suppressed",
             "shape_fallback_used",
-            "same_edge_direct",
-            "ssvg_partial_edge_split",
-            "ssvg_connector"
+            "same_edge_direct"
           ]
+        },
+        {
+          "type": "string",
+          "const": "ssvg_partial_edge_split",
+          "deprecated": true
+        },
+        {
+          "type": "string",
+          "const": "ssvg_connector",
+          "deprecated": true
         },
         {
           "description": "The leg starts away from where the previous leg ended (the waypoint\nsnapped to different places for its two legs).",
@@ -4364,31 +4411,37 @@
         "ssvgConnectorUsedCount": {
           "type": "integer",
           "format": "uint",
+          "deprecated": true,
           "minimum": 0
         },
         "ssvgCrossCountryConnectorUsedCount": {
           "type": "integer",
           "format": "uint",
+          "deprecated": true,
           "minimum": 0
         },
         "ssvgEndpointConnectorUsedCount": {
           "type": "integer",
           "format": "uint",
+          "deprecated": true,
           "minimum": 0
         },
         "ssvgPartialEdgeFragmentUsedCount": {
           "type": "integer",
           "format": "uint",
+          "deprecated": true,
           "minimum": 0
         },
         "ssvgRoadBypassConnectorUsedCount": {
           "type": "integer",
           "format": "uint",
+          "deprecated": true,
           "minimum": 0
         },
         "ssvgRoadEntryConnectorUsedCount": {
           "type": "integer",
           "format": "uint",
+          "deprecated": true,
           "minimum": 0
         },
         "tollPenaltyCount": {
@@ -4645,6 +4698,48 @@
       "enum": [
         "forward",
         "backward"
+      ]
+    },
+    "Warning": {
+      "description": "Something in a request that was accepted but should change.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/WarningCode"
+        },
+        "message": {
+          "description": "What to do about it, in English.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Where in the request: keys joined by `.`, array indexes in brackets\n(`locations[1].options.heading_deg`); empty for the request itself.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "path",
+        "message"
+      ]
+    },
+    "WarningCode": {
+      "description": "What a [`Warning`] is about.",
+      "oneOf": [
+        {
+          "description": "A key the request type does not know. It is ignored; a later release\nrejects it.",
+          "type": "string",
+          "const": "unknown_key"
+        },
+        {
+          "description": "The snake_case spelling of a camelCase key. It is read as the\ncamelCase key; a later release rejects it.",
+          "type": "string",
+          "const": "alias"
+        },
+        {
+          "description": "A key or value that still works but is deprecated: the message names\nwhat replaces it.",
+          "type": "string",
+          "const": "deprecated"
+        }
       ]
     }
   }

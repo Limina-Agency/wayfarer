@@ -115,6 +115,30 @@ pub struct RouteOptions {
     pub language: Option<String>,
 }
 
+wayfarer_package::with_setters!(RouteOptions {
+    with_max_correlation_distance_m(max_correlation_distance_m: u32),
+    with_candidate_limit(candidate_limit: usize),
+    with_blocked_edge_ids(blocked_edge_ids: impl IntoIterator<Item = u64>),
+    with_blocked_edge_ranges(blocked_edge_ranges: impl IntoIterator<Item = RouteEdgeRange>),
+    with_avoided_edge_ids(avoided_edge_ids: impl IntoIterator<Item = u64>),
+    with_avoided_edge_ranges(avoided_edge_ranges: impl IntoIterator<Item = RouteEdgeAvoidanceRange>),
+    with_warning_edge_ids(warning_edge_ids: impl IntoIterator<Item = u64>),
+    with_warning_edge_ranges(warning_edge_ranges: impl IntoIterator<Item = RouteEdgeRange>),
+    with_edge_cost_multipliers(edge_cost_multipliers: impl IntoIterator<Item = (u64, f64)>),
+    with_edge_cost_multiplier_ranges(edge_cost_multiplier_ranges: impl IntoIterator<Item = RouteEdgeCostMultiplierRange>),
+    with_edge_speed_overrides(edge_speed_overrides: impl IntoIterator<Item = (u64, f64)>),
+    with_edge_speed_override_ranges(edge_speed_override_ranges: impl IntoIterator<Item = RouteEdgeSpeedOverrideRange>),
+    with_opened_edge_ids(opened_edge_ids: impl IntoIterator<Item = u64>),
+    with_sar(sar: Some(crate::sar::RouteSarOptions)),
+    with_off_network(off_network: Some(crate::access::RouteOffNetworkOptions)),
+    with_max_visited_edge_count(max_visited_edge_count: Some(usize)),
+    with_costing(costing: RouteCostingOptions),
+    with_alternatives(alternatives: RouteAlternativePolicy),
+    with_dynamic_overlay(dynamic_overlay: Some(RouteDynamicOverlay)),
+    with_cancellation(cancellation: RouteCancellation),
+    with_language(language: Some(impl Into<String>)),
+});
+
 impl Default for RouteOptions {
     fn default() -> Self {
         Self {
@@ -152,6 +176,22 @@ pub struct RouteEdgeRange {
     pub end_fraction: f64,
 }
 
+impl RouteEdgeRange {
+    /// The stretch of `edge_id` from `start_fraction` to `end_fraction` (0 to 1, along the edge).
+    pub fn new(edge_id: u64, start_fraction: f64, end_fraction: f64) -> Self {
+        Self {
+            edge_id,
+            start_fraction,
+            end_fraction,
+        }
+    }
+
+    /// The whole of `edge_id`.
+    pub fn whole(edge_id: u64) -> Self {
+        Self::new(edge_id, 0.0, 1.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +199,22 @@ pub struct RouteEdgeAvoidanceRange {
     pub edge_id: u64,
     pub start_fraction: f64,
     pub end_fraction: f64,
+}
+
+impl RouteEdgeAvoidanceRange {
+    /// The stretch of `edge_id` from `start_fraction` to `end_fraction` (0 to 1, along the edge).
+    pub fn new(edge_id: u64, start_fraction: f64, end_fraction: f64) -> Self {
+        Self {
+            edge_id,
+            start_fraction,
+            end_fraction,
+        }
+    }
+
+    /// The whole of `edge_id`.
+    pub fn whole(edge_id: u64) -> Self {
+        Self::new(edge_id, 0.0, 1.0)
+    }
 }
 
 impl RouteEdgeAvoidanceRange {
@@ -187,6 +243,19 @@ pub struct RouteEdgeCostMultiplierRange {
     pub start_fraction: f64,
     pub end_fraction: f64,
     pub multiplier: f64,
+}
+
+impl RouteEdgeCostMultiplierRange {
+    /// `multiplier` on the cost of the stretch of `edge_id` from
+    /// `start_fraction` to `end_fraction` (0 to 1, along the edge).
+    pub fn new(edge_id: u64, start_fraction: f64, end_fraction: f64, multiplier: f64) -> Self {
+        Self {
+            edge_id,
+            start_fraction,
+            end_fraction,
+            multiplier,
+        }
+    }
 }
 
 impl RouteEdgeCostMultiplierRange {
@@ -221,6 +290,19 @@ pub struct RouteEdgeSpeedOverrideRange {
     pub speed_kph: f64,
 }
 
+impl RouteEdgeSpeedOverrideRange {
+    /// `speed_kph` on the stretch of `edge_id` from `start_fraction` to
+    /// `end_fraction` (0 to 1, along the edge).
+    pub fn new(edge_id: u64, start_fraction: f64, end_fraction: f64, speed_kph: f64) -> Self {
+        Self {
+            edge_id,
+            start_fraction,
+            end_fraction,
+            speed_kph,
+        }
+    }
+}
+
 impl RouteEdgeRange {
     pub fn clipped_to(self, start_fraction: f64, end_fraction: f64) -> Option<Self> {
         let start = self
@@ -252,6 +334,13 @@ pub struct RouteAlternativePolicy {
     #[serde(default)]
     pub minimum_warning_difference: usize,
 }
+
+wayfarer_package::with_setters!(RouteAlternativePolicy {
+    with_requested_alternative_count(requested_alternative_count: usize),
+    with_max_shared_edge_ratio(max_shared_edge_ratio: f64),
+    with_max_cost_ratio(max_cost_ratio: f64),
+    with_minimum_warning_difference(minimum_warning_difference: usize),
+});
 
 impl Default for RouteAlternativePolicy {
     fn default() -> Self {
@@ -527,5 +616,20 @@ mod option_casing_tests {
         .unwrap();
         assert_eq!(snake, camel);
         assert_eq!(camel.heading_deg, Some(90));
+    }
+
+    /// `with_language` sets the same option as `options.language` in JSON.
+    #[test]
+    fn with_language_matches_the_json_option() {
+        let built = RouteOptions::default().with_language("pl-PL");
+        let read: RouteOptions = serde_json::from_str(r#"{"language": "pl-PL"}"#).unwrap();
+        assert_eq!(built, read);
+        assert_eq!(built.language.as_deref(), Some("pl-PL"));
+        assert_eq!(
+            RouteOptions::default()
+                .with_language(String::from("de"))
+                .language,
+            Some("de".to_string())
+        );
     }
 }

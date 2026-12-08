@@ -112,6 +112,14 @@ pub struct RouteOffNetworkOptions {
     pub pricer: Option<AccessPricerHandle>,
 }
 
+wayfarer_package::with_setters!(RouteOffNetworkOptions {
+    with_max_radius_m(max_radius_m: Some(f64)),
+    with_max_candidates(max_candidates: Some(usize)),
+    with_pace_mps(pace_mps: Some(f64)),
+    with_cost_factor(cost_factor: Some(f64)),
+    with_pricer(pricer: Some(AccessPricerHandle)),
+});
+
 /// Which end of a search a correlated point is: its access stretch runs from
 /// the point for an origin and to it for a destination, which a pricer that
 /// reads slopes needs to know.
@@ -766,6 +774,7 @@ fn access_maneuver(
 
 /// Whether a shape segment is not on a graph edge (a host connector or an
 /// access stretch): it has no edge attribution of its own.
+#[allow(deprecated)]
 pub(crate) fn is_off_graph_segment(segment: &RouteShapeSegment) -> bool {
     segment.quality_flags.iter().any(|flag| {
         matches!(

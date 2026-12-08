@@ -123,6 +123,34 @@ fn reach_teams_and_coverage_round_trip_as_json() {
     unsafe { wayfarer_close(package) };
 }
 
+/// A step's request warnings (`warnings`, objects) and its notes on the
+/// answer (`notes`, text) are separate keys: the result has one `warnings`.
+#[test]
+fn request_warnings_and_reach_notes_are_separate_keys() {
+    let package = open();
+    let mut request = reach_request();
+    // Deprecated: a request warning. Not on foot: a note on the answer.
+    request["profile"] = json!("default");
+    let request = CString::new(request.to_string()).unwrap();
+    let mut out = ptr::null_mut();
+    let status = unsafe { wayfarer_sar_reach(package, request.as_ptr(), ptr::null(), &mut out) };
+    assert!(!out.is_null());
+    let text = unsafe { CStr::from_ptr(out) }.to_str().unwrap().to_owned();
+    unsafe { wayfarer_string_free(out) };
+    assert_eq!(status, WAYFARER_OK, "{text}");
+    assert_eq!(text.matches("\"warnings\":").count(), 1, "{text}");
+    let reach: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(reach["apiVersion"], 1);
+    assert_eq!(reach["warnings"][0]["code"], "deprecated", "{reach}");
+    assert_eq!(reach["warnings"][0]["path"], "profile", "{reach}");
+    let notes = reach["notes"].as_array().expect("notes");
+    assert!(
+        notes.iter().all(Value::is_string) && !notes.is_empty(),
+        "{reach}"
+    );
+    unsafe { wayfarer_close(package) };
+}
+
 #[test]
 fn invalid_and_cancelled_steps_fail_with_their_status() {
     let package = open();

@@ -46,9 +46,9 @@ pub unsafe extern "C" fn wayfarer_sar_reach(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: ReachRequest = read_json(request_json, "request")?;
+            let mut request: ReachRequest = read_json(request_json, "request", warnings)?;
             request.options.cancellation = cancellation(cancel);
             wayfarer_sar::predict_reach(engine, &request).map_err(|error| Failure::sar(&error))
         })
@@ -71,9 +71,9 @@ pub unsafe extern "C" fn wayfarer_sar_plan_teams(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: TeamPlanRequest = read_json(request_json, "request")?;
+            let mut request: TeamPlanRequest = read_json(request_json, "request", warnings)?;
             request.options.cancellation = cancellation(cancel);
             wayfarer_sar::plan_teams(engine, &request).map_err(|error| Failure::sar(&error))
         })
@@ -97,9 +97,9 @@ pub unsafe extern "C" fn wayfarer_sar_coverage(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let request: CoverageRequest = read_json(request_json, "request")?;
+            let request: CoverageRequest = read_json(request_json, "request", warnings)?;
             wayfarer_sar::apply_coverage(engine, &request).map_err(|error| Failure::sar(&error))
         })
     }

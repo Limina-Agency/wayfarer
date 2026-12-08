@@ -4,9 +4,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use wayfarer::{
-    GeoPoint, MobilityProfile, RouteIsochroneContour, RouteIsochroneMetric, RouteIsochroneOrder,
-    RouteIsochroneRequest, RouteMatrixCellStatus, RouteMatrixRequest, RouteOptions, RouteOverlay,
-    RoutingEngine,
+    GeoPoint, MobilityProfile, RouteIsochroneContour, RouteIsochroneOrder, RouteIsochroneRequest,
+    RouteMatrixCellStatus, RouteMatrixRequest, RouteOptions, RouteOverlay, RoutingEngine,
 };
 
 use crate::network::{interior_point, search_options, zone_overlays};
@@ -357,8 +356,11 @@ pub struct TeamPlanResult {
     /// With `shift_s`, in team order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub territories: Vec<TeamTerritory>,
+    /// Notes on the plan: segments counted at probability 0, segments no
+    /// team reaches, ... The request's own warnings (unknown keys,
+    /// deprecated values) are the result's `warnings`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
+    pub notes: Vec<String>,
 }
 
 /// Plans the first assignment of teams to segments (see [`TeamPlanRequest`]).
@@ -559,7 +561,7 @@ pub fn plan_teams(
         segments,
         assignments,
         territories,
-        warnings,
+        notes: warnings,
     })
 }
 
@@ -589,10 +591,7 @@ fn territories(
             team.profile,
             bands
                 .iter()
-                .map(|contour| RouteIsochroneContour {
-                    contour: *contour,
-                    metric: RouteIsochroneMetric::TimeSeconds,
-                })
+                .map(|contour| RouteIsochroneContour::time_s(*contour))
                 .collect(),
         );
         isochrone.order = RouteIsochroneOrder::Time;

@@ -1,9 +1,11 @@
 # Changelog
 
-Two release lines share this repository: `wayfarer-v*` (the package, costing,
-engine, service and C ABI crates) and `wayfarer-compiler-v*` (the compiler, the
-`wayfarer` binary and their crates). Each entry names the package format, the
-costing model and the C ABI version a release reads or writes.
+One release line: every release gives every crate the same version and is
+tagged `v<version>`. Releases up to 0.7 were tagged on two lines,
+`wayfarer-v*` (the package, costing, engine, service and C ABI crates) and
+`wayfarer-compiler-v*` (the compiler, the `wayfarer` binary and their
+crates). Each entry names the package format, the costing model, the C ABI
+version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
@@ -202,9 +204,9 @@ costing model and the C ABI version a release reads or writes.
   study (transit, time of day, large matrices, formats, extent).
 
 - **Added: guidance in eleven languages.** `RouteOptions::language`
-  (`options.language` in JSON; `wayfarer route --language`) takes a
-  language tag (`"pl"`, `"pl-PL"`) and writes the maneuvers' text in that
-  language: English, Czech, Dutch, French, German, Italian, Polish,
+  (`with_language` in Rust, `options.language` in JSON; `wayfarer route
+  --language`) takes a language tag (`"pl"`, `"pl-PL"`) and writes the
+  maneuvers' text in that language: English, Czech, Dutch, French, German, Italian, Polish,
   Portuguese, Russian, Spanish or Ukrainian. Absent or a language the
   engine lacks, guidance is English, the same text as before. Instruction
   keys, parameters and every other field are the same in every language.
@@ -212,6 +214,25 @@ costing model and the C ABI version a release reads or writes.
   placeholders), so a language is added or corrected without code
   (`docs/guidance-languages.md`). `wayfarer::guidance_languages()` and the
   C ABI's `wayfarer_versions` (`guidanceLanguages`) list them.
+
+- **Added: a QGIS plugin** (`wayfarer-qgis/`, experimental). Processing
+  algorithms that run offline on one routing package: compile a package from
+  an `.osm.pbf`, package information, routes through points, shortest paths
+  between layers, best order to visit stops, OD matrix, nearest facilities,
+  service areas from points or polygons, map matching, snapping, hazard
+  impact on access (nearest facility and coverage with and without a hazard
+  layer, through `wayfarer_scenario` when the library has it), critical
+  roads (a criticality scan of bridges, tunnels, fords or a layer's
+  features, with a library that has `wayfarer_criticality`), missing person
+  reach and, with a library that has `wayfarer_export_network`, the road
+  network and data-quality layers. A
+  routing panel computes routes with
+  turn-by-turn directions and service areas from clicks on the map. Any
+  layer can be closures or other overlays. The plugin calls the C library
+  through `ctypes`; release tags attach `wayfarer-qgis-<version>.zip` with the
+  library (compiler and SAR build) for Linux x86-64 and ARM64, Windows x86-64
+  and macOS on Apple silicon. CI runs its tests headless in QGIS 3.34.
+
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or
@@ -294,6 +315,57 @@ costing model and the C ABI version a release reads or writes.
   `elevation`; `GraphViewEdge` gains `elevation`; `LegResult` and
   `RouteResult` gain `elevation`; `ProfilePolicy::edge_duration_s` takes
   the request's `GradeSpeeds`.
+
+- **Added: `apiVersion` and `warnings` on every JSON result** (API-0b,
+  `docs/design/api-0-decisions.md` section 4). Every result of the C ABI,
+  the `wayfarer` commands' JSON results (route, matrix, nearest, trip,
+  isochrone, match, snap, scenario, criticality, export and raster, read
+  from `--request` or flags), the Python package, the WebAssembly module,
+  `wayfarer-server`'s own API and `RouteWorkflowRequest::from_wire` starts with `"apiVersion": 1` and `"warnings": [{code, path, message}]`.
+  A request may send `apiVersion`; any value other than `1` fails with the
+  new error code `unsupported_api_version` (status
+  `WAYFARER_INVALID_ARGUMENT`), whose error object names the version the
+  engine speaks. Requests are read as before, but now say what they
+  sent that a later release refuses: `unknown_key` for a key the type
+  doesn't know (a typo was silently ignored), `alias` for a snake_case
+  spelling of a camelCase key, `deprecated` for a deprecated value
+  (profile `default`). The `wayfarer` commands print the warnings to stderr
+  too. The JSON schemas carry the envelope and mark deprecated values
+  `"deprecated": true`; `wayfarer_versions` reports `apiVersion`.
+- **Changed: search and rescue notes are `notes`.** The reach and team plan
+  results (`ReachResult`, `TeamPlanResult`; `wayfarer_sar_reach`,
+  `wayfarer_sar_plan_teams`, `wayfarer sar`) carried their notes on the
+  answer (an origin that did not snap, person factors calibrated on foot
+  only, a segment no team reaches, ...) as text under `warnings`, the key
+  the result envelope now uses for the request's warnings. They are
+  `notes` now (Rust: the `notes` field), and `warnings` is the envelope's
+  list of `{code, path, message}` as on every other result. Hosts that
+  read the text from `warnings` read `notes` instead.
+- **Added: `wayfarer::wire`** (re-exported from `wayfarer_package::wire`):
+  `API_VERSION`, `from_str` and `from_value` (a request and its warnings),
+  `Reader` for requests read in parts, `stamped` for results, `Warning`,
+  `WarningCode` and `WireError`.
+- **Added: constructors and `with_*` setters for every request and options
+  type** (`RouteRequest::new(locations, profile)`, `.with_options(..)`,
+  `RouteOptions::default().with_blocked_edge_ids([42])`, `SnapRequest::new`,
+  `RouteIsochroneContour::time_s(600.0)`, …), so that code builds requests
+  without struct literals before `#[non_exhaustive]` lands (API-1a). The
+  compiler's `CompileRequest` keeps its bare setters (`graph_id(..)`).
+- **Added: `RouteError::code()`**, the one table of stable snake_case error
+  codes the C ABI, matrix cells and the CLI report.
+- **Deprecated:** `MobilityProfile::Default` (use `Wheeled`, which routes
+  the same; `"default"` on the wire warns), the `ssvg_*` fields and `Ssvg*`
+  variants of route diagnostics and guidance quality flags, and the costing
+  constants `TURN_COST_SECONDS_PER_LEGACY_UNIT` and `U_TURN_LEGACY_COST`
+  (now `TURN_COST_SECONDS_PER_METRE_EQUIVALENT` and
+  `U_TURN_COST_METRE_EQUIVALENTS`). All of them still
+  work; they are removed in API-1b, at least two releases and four weeks
+  from now.
+- **Changed: one release tag.** A release is tagged `v<version>` and the
+  release workflow builds the `wayfarer` binaries and the C libraries for
+  it in one GitHub release; the `wayfarer-v*` and `wayfarer-compiler-v*`
+  tags stop at 0.7 (`RELEASING.md`). SwiftPM binary targets download from
+  `releases/download/v<version>/`.
 
 ## 0.7.0 (2026-12-01)
 

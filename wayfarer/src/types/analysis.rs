@@ -46,6 +46,16 @@ pub struct RouteMatrixRequest {
     pub max_distance_m: Option<f64>,
 }
 
+wayfarer_package::with_setters!(RouteMatrixRequest {
+    with_sources(sources: impl IntoIterator<Item = GeoPoint>),
+    with_targets(targets: impl IntoIterator<Item = GeoPoint>),
+    with_profile(profile: MobilityProfile),
+    with_options(options: RouteOptions),
+    with_overlays(overlays: impl IntoIterator<Item = crate::RouteOverlay>),
+    with_departure_at_ms(departure_at_ms: Some(i64)),
+    with_include_edge_ids(include_edge_ids: bool),
+});
+
 impl RouteMatrixRequest {
     pub fn new(sources: Vec<GeoPoint>, targets: Vec<GeoPoint>, profile: MobilityProfile) -> Self {
         Self {
@@ -246,6 +256,22 @@ pub struct RouteIsochroneContour {
     pub metric: RouteIsochroneMetric,
 }
 
+impl RouteIsochroneContour {
+    pub fn new(contour: f64, metric: RouteIsochroneMetric) -> Self {
+        Self { contour, metric }
+    }
+
+    /// A contour at `seconds` of travel time.
+    pub fn time_s(seconds: f64) -> Self {
+        Self::new(seconds, RouteIsochroneMetric::TimeSeconds)
+    }
+
+    /// A contour at `metres` along the cheapest path.
+    pub fn distance_m(metres: f64) -> Self {
+        Self::new(metres, RouteIsochroneMetric::DistanceM)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -317,6 +343,22 @@ pub struct RouteIsochroneRequest {
     pub direction: RouteIsochroneDirection,
 }
 
+wayfarer_package::with_setters!(RouteIsochroneRequest {
+    with_origin(origin: GeoPoint),
+    with_origins(origins: impl IntoIterator<Item = RouteIsochroneOrigin>),
+    with_profile(profile: MobilityProfile),
+    with_contours(contours: impl IntoIterator<Item = RouteIsochroneContour>),
+    with_options(options: RouteOptions),
+    with_max_expansion_edge_count(max_expansion_edge_count: Some(usize)),
+    with_overlays(overlays: impl IntoIterator<Item = crate::RouteOverlay>),
+    with_departure_at_ms(departure_at_ms: Some(i64)),
+    with_include_edge_ids(include_edge_ids: bool),
+    with_order(order: RouteIsochroneOrder),
+    with_include_origins(include_origins: bool),
+    with_polygons(polygons: Some(RouteIsochronePolygonOptions)),
+    with_direction(direction: RouteIsochroneDirection),
+});
+
 /// How an isochrone draws its buckets as polygons (see
 /// `RouteIsochroneRequest::polygons`). The polygon is drawn on a square grid
 /// over the reached roads: a grid node is inside when it lies within
@@ -351,6 +393,12 @@ pub struct RouteIsochronePolygonOptions {
     pub denoise: Option<f64>,
 }
 
+wayfarer_package::with_setters!(RouteIsochronePolygonOptions {
+    with_resolution_m(resolution_m: Some(f64)),
+    with_spread_m(spread_m: Some(f64)),
+    with_denoise(denoise: Some(f64)),
+});
+
 /// One more origin of a multi-origin isochrone (see
 /// `RouteIsochroneRequest::origins`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -373,6 +421,10 @@ impl RouteIsochroneOrigin {
         }
     }
 }
+
+wayfarer_package::with_setters!(RouteIsochroneOrigin {
+    with_start_offset_s(start_offset_s: Some(f64)),
+});
 
 impl RouteIsochroneRequest {
     pub fn new(
@@ -507,6 +559,20 @@ pub struct RouteAreaIsochroneRequest {
     pub polygons: Option<RouteIsochronePolygonOptions>,
 }
 
+wayfarer_package::with_setters!(RouteAreaIsochroneRequest {
+    with_area(area: impl IntoIterator<Item = GeoPoint>),
+    with_profile(profile: MobilityProfile),
+    with_contours(contours: impl IntoIterator<Item = RouteIsochroneContour>),
+    with_direction(direction: RouteIsochroneDirection),
+    with_options(options: RouteOptions),
+    with_max_expansion_edge_count(max_expansion_edge_count: Some(usize)),
+    with_overlays(overlays: impl IntoIterator<Item = crate::RouteOverlay>),
+    with_departure_at_ms(departure_at_ms: Some(i64)),
+    with_include_edge_ids(include_edge_ids: bool),
+    with_order(order: RouteIsochroneOrder),
+    with_polygons(polygons: Some(RouteIsochronePolygonOptions)),
+});
+
 impl RouteAreaIsochroneRequest {
     /// A forward request with default options.
     pub fn new(
@@ -599,6 +665,18 @@ pub struct NearestRequest {
     #[serde(default = "include_edge_ids", skip_serializing_if = "is_true")]
     pub include_edge_ids: bool,
 }
+
+wayfarer_package::with_setters!(NearestRequest {
+    with_source(source: GeoPoint),
+    with_targets(targets: impl IntoIterator<Item = GeoPoint>),
+    with_k(k: usize),
+    with_profile(profile: MobilityProfile),
+    with_direction(direction: NearestDirection),
+    with_options(options: RouteOptions),
+    with_overlays(overlays: impl IntoIterator<Item = crate::RouteOverlay>),
+    with_departure_at_ms(departure_at_ms: Some(i64)),
+    with_include_edge_ids(include_edge_ids: bool),
+});
 
 impl NearestRequest {
     pub fn new(

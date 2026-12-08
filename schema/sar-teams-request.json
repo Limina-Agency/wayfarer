@@ -4,6 +4,11 @@
   "description": "Which team goes where first. See `docs/design/sar-planning.md` 2.5.",
   "type": "object",
   "properties": {
+    "apiVersion": {
+      "description": "The wire version the request is written for; any other value fails with `unsupported_api_version`.",
+      "type": "integer",
+      "const": 1
+    },
     "atMs": {
       "description": "The time overlay windows and conditional restrictions are evaluated\nat (UTC ms); see `RouteMatrixRequest::departure_at_ms`.",
       "type": [
@@ -305,7 +310,8 @@
         {
           "description": "Routed and costed exactly as `Wheeled`.",
           "type": "string",
-          "const": "default"
+          "const": "default",
+          "deprecated": true
         },
         {
           "description": "A road vehicle (car, van, truck), costed close to driving time.\nPrivate and destination-only roads only at a route's ends.",

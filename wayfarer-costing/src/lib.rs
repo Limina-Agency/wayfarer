@@ -70,12 +70,20 @@ pub use vehicles::*;
 /// speed — the same reference the old `profile_time_factor` used as its floor.
 /// This keeps turn costs in the same (time) units as edge costs so they compose
 /// correctly, while preserving the relative weighting of turns versus travel.
-pub const TURN_COST_SECONDS_PER_LEGACY_UNIT: f64 = 3_600.0 / 30_000.0;
+pub const TURN_COST_SECONDS_PER_METRE_EQUIVALENT: f64 = 3_600.0 / 30_000.0;
 
-/// Legacy-unit cost of reversing onto the opposing edge of the same segment:
-/// the cost of any turn of 155 degrees or more, so a U-turn in the middle of
-/// a road costs what one at a junction does.
-pub const U_TURN_LEGACY_COST: f64 = 180.0;
+/// The old name of [`TURN_COST_SECONDS_PER_METRE_EQUIVALENT`].
+#[deprecated(since = "0.8.0", note = "use `TURN_COST_SECONDS_PER_METRE_EQUIVALENT`")]
+pub const TURN_COST_SECONDS_PER_LEGACY_UNIT: f64 = TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
+
+/// The cost, in meter-equivalents, of reversing onto the opposing edge of the
+/// same segment: the cost of any turn of 155 degrees or more, so a U-turn in
+/// the middle of a road costs what one at a junction does.
+pub const U_TURN_COST_METRE_EQUIVALENTS: f64 = 180.0;
+
+/// The old name of [`U_TURN_COST_METRE_EQUIVALENTS`].
+#[deprecated(since = "0.8.0", note = "use `U_TURN_COST_METRE_EQUIVALENTS`")]
+pub const U_TURN_LEGACY_COST: f64 = U_TURN_COST_METRE_EQUIVALENTS;
 
 // Upper speed clamps (km/h) per vehicle-like profile. These are the fastest
 // speeds each profile's `edge_duration_s` can ever realize; they are reused by
@@ -523,7 +531,7 @@ impl<'a> CostModel<'a> {
             if previous.traversal_direction == next.traversal_direction {
                 return 0.0;
             }
-            return U_TURN_LEGACY_COST * TURN_COST_SECONDS_PER_LEGACY_UNIT;
+            return U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
         }
         let base_cost = heading_transition_cost(previous, next);
         if base_cost <= 0.0 {
@@ -548,7 +556,7 @@ impl<'a> CostModel<'a> {
         };
         // Phase 0 time metric: convert the legacy distance-domain turn penalty
         // into seconds so it composes with the now time-domain edge cost.
-        legacy_cost * TURN_COST_SECONDS_PER_LEGACY_UNIT
+        legacy_cost * TURN_COST_SECONDS_PER_METRE_EQUIVALENT
     }
 
     fn costing_options(&self) -> &RouteCostingOptions {

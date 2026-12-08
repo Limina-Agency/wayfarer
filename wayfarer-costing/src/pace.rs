@@ -131,6 +131,15 @@ pub struct PaceTrailFactors {
     pub steps: u16,
 }
 
+wayfarer_package::with_setters!(PaceTrailFactors {
+    with_paved(paved: u16),
+    with_track(track: u16),
+    with_path(path: u16),
+    with_mountain_path(mountain_path: u16),
+    with_alpine_path(alpine_path: u16),
+    with_steps(steps: u16),
+});
+
 impl Default for PaceTrailFactors {
     /// E4: median speed on each way type over the median curve at the same
     /// slope (5,286 to 10,828 segments per class; steps 275).
@@ -184,6 +193,13 @@ pub struct PaceTimePercentiles {
     pub p90: u16,
 }
 
+impl PaceTimePercentiles {
+    /// The 10th, 50th and 90th percentile factors, per mille.
+    pub fn new(p10: u16, p50: u16, p90: u16) -> Self {
+        Self { p10, p50, p90 }
+    }
+}
+
 impl Default for PaceTimePercentiles {
     /// E4: actual / predicted moving time over 522 walks of at least 1 km.
     fn default() -> Self {
@@ -234,6 +250,15 @@ pub struct PaceModel {
     pub trail_permille: PaceTrailFactors,
     pub time_percentiles_permille: PaceTimePercentiles,
 }
+
+wayfarer_package::with_setters!(PaceModel {
+    with_version(version: u32),
+    with_source(source: PaceSource),
+    with_flat_speed_mm_s(flat_speed_mm_s: u32),
+    with_slope_permille(slope_permille: impl IntoIterator<Item = u16>),
+    with_trail_permille(trail_permille: PaceTrailFactors),
+    with_time_percentiles_permille(time_percentiles_permille: PaceTimePercentiles),
+});
 
 impl Default for PaceModel {
     fn default() -> Self {

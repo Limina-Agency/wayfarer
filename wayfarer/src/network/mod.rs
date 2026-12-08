@@ -340,6 +340,7 @@ pub struct NetworkEdge {
 
 /// The profiles every network call reports: the request's (with `default`
 /// read as `wheeled`, each once), or every profile the package routes.
+#[allow(deprecated)]
 pub(crate) fn resolve_profiles(
     package: &RoutingPackage,
     request: &NetworkExportRequest,

@@ -1,6 +1,6 @@
 //! Opt-in smoke test against an already compiled Monaco archive.
+use wayfarer::RouteLegMode;
 use wayfarer::{GeoPoint, LegRequest, MobilityProfile, RouteOptions};
-use wayfarer::{RouteLegMode, RouteLocation};
 use wayfarer_service::{RouteWorkflowRequest, RoutingService, RoutingSource, RoutingSourceId};
 
 #[test]
@@ -52,26 +52,11 @@ fn compiled_monaco_routes_and_reopens() {
         let workflow = service
             .route(
                 &source,
-                RouteWorkflowRequest {
-                    route: wayfarer::RouteRequest {
-                        locations: points.iter().copied().map(RouteLocation::new).collect(),
-                        legs: vec![RouteLegMode::Routed; 2],
-                        profile,
-                        options: RouteOptions {
-                            max_correlation_distance_m: 150,
-                            ..Default::default()
-                        },
-                        overlays: vec![],
-                        departure_at_ms: None,
-                        traffic_speeds: None,
-                        leg_dynamic_overlays: Default::default(),
-                        geometry_format: Default::default(),
-                    },
-                    overlay_provenance: Default::default(),
-                    mobility: None,
-                    overlay_sets: Vec::new(),
-                    include: None,
-                },
+                RouteWorkflowRequest::from(
+                    wayfarer::RouteRequest::through(points.iter().copied(), profile)
+                        .with_legs(vec![RouteLegMode::Routed; 2])
+                        .with_options(RouteOptions::default().with_max_correlation_distance_m(150)),
+                ),
             )
             .expect("Monaco waypoint workflow");
         assert_eq!(workflow.route.segments.len(), 2);

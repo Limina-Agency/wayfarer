@@ -504,6 +504,7 @@ fn the_overall_share_rises_through_the_stages() {
     assert_eq!(CompileStage::WritePackage.overall(Some(1.0)), 1.0);
 }
 
+#[allow(deprecated)]
 #[test]
 fn the_profiles_option_stores_the_set_given_in_slot_order() {
     use MobilityProfile::{Default, Legged, OnFoot, Wheeled};

@@ -219,6 +219,7 @@ fn route_pieces<'r>(
     pieces
 }
 
+#[allow(deprecated)]
 fn build_route_result_from_steps(
     access: &PackageGraphView,
     route: SearchRoute,
@@ -513,6 +514,7 @@ fn edge_attribution(
     RouteEdgeAttribution {
         edge_id: record.edge.edge_id,
         shared_edge_info_id: record.edge.shared_edge_info_id,
+        osm_way_id: (record.shared_info.osm_way_id != 0).then_some(record.shared_info.osm_way_id),
         road_type: record.shared_info.road_type,
         name: record
             .shared_info
@@ -712,6 +714,7 @@ fn connector_segment_kind(
     }
 }
 
+#[allow(deprecated)]
 fn record_used_dynamic_overlay_segments(
     diagnostics: &mut crate::types::RouteDiagnostics,
     shape_segments: &[RouteShapeSegment],
@@ -750,6 +753,7 @@ fn record_used_dynamic_overlay_segments(
     }
 }
 
+#[allow(deprecated)]
 fn record_connector_distance_and_cost(
     diagnostics: &mut crate::types::RouteDiagnostics,
     dynamic_overlay: &RouteShapeDynamicOverlay,

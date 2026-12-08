@@ -147,6 +147,7 @@ impl TerrainPricer {
     /// cut to its AOI), searching `grid` (the surface's grid). Walkers use the
     /// surface's profile named `walker` and vehicles the one named `vehicle`,
     /// where the surface has them; [`TerrainPricer::with_profile`] maps others.
+    #[allow(deprecated)]
     pub fn new(terrain: Arc<Terrain>, surface: Arc<Surface>, grid: Arc<Grid>) -> TerrainPricer {
         let walker = grid.profile("walker");
         let vehicle = grid.profile("vehicle");

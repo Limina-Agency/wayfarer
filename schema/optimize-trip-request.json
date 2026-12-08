@@ -4,6 +4,11 @@
   "description": "Stops to visit in the order that costs least\n([`RoutingEngine::optimize_trip`]).",
   "type": "object",
   "properties": {
+    "apiVersion": {
+      "description": "The wire version the request is written for; any other value fails with `unsupported_api_version`.",
+      "type": "integer",
+      "const": 1
+    },
     "departureAtMs": {
       "description": "The time overlay windows are evaluated at (UTC ms), unless the\ncosting options set `conditional_restriction_eval_at_ms`; absent\nboth, the time of the request.",
       "type": [
@@ -241,7 +246,8 @@
         {
           "description": "Routed and costed exactly as `Wheeled`.",
           "type": "string",
-          "const": "default"
+          "const": "default",
+          "deprecated": true
         },
         {
           "description": "A road vehicle (car, van, truck), costed close to driving time.\nPrivate and destination-only roads only at a route's ends.",

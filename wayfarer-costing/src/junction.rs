@@ -97,6 +97,7 @@ pub struct JunctionDelay {
 
 impl JunctionDelay {
     /// The model of `profile`; `None` for walking profiles.
+    #[allow(deprecated)]
     pub fn for_profile(profile: MobilityProfile) -> Option<Self> {
         match profile {
             MobilityProfile::Default

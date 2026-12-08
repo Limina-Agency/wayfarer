@@ -18,7 +18,7 @@ use wayfarer_service::{
 };
 
 use crate::error::Failure;
-use crate::wire::{parse_options, parse_request, respond};
+use crate::wire::{answer, answer_with, parse_options, respond};
 
 // The request and result types, generated from `schema/` (types/generate.py),
 // and the shapes of this module's own options and info.
@@ -201,19 +201,22 @@ impl Engine {
         #[wasm_bindgen(unchecked_param_type = "RouteWorkflowRequest | string")] request: JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "CallOptions")] options: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        respond((|| {
-            let mut request: RouteWorkflowRequest = parse_request(&request)?;
-            request.route.options.cancellation = CallOptions::cancellation(options)?;
-            let package = self.engine.package();
-            let source = RouteWorkflowSourceContext {
-                source_id: RoutingSourceId::new(package.graph_id())
-                    .or_else(|_| RoutingSourceId::new("package"))
-                    .map_err(|error| Failure::internal(error.to_string()))?,
-                revision: package.dataset_hash().to_string(),
-                cache_hit: false,
-            };
-            compile_route_workflow(&self.engine, source, request).map_err(Failure::workflow)
-        })())
+        answer_with(
+            &request,
+            RouteWorkflowRequest::from_wire,
+            |mut request: RouteWorkflowRequest| {
+                request.route.options.cancellation = CallOptions::cancellation(options)?;
+                let package = self.engine.package();
+                let source = RouteWorkflowSourceContext {
+                    source_id: RoutingSourceId::new(package.graph_id())
+                        .or_else(|_| RoutingSourceId::new("package"))
+                        .map_err(|error| Failure::internal(error.to_string()))?,
+                    revision: package.dataset_hash().to_string(),
+                    cache_hit: false,
+                };
+                compile_route_workflow(&self.engine, source, request).map_err(Failure::workflow)
+            },
+        )
     }
 
     /// The cost, time and distance between every source and target.
@@ -224,8 +227,7 @@ impl Engine {
         #[wasm_bindgen(unchecked_param_type = "RouteMatrixRequest | string")] request: JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "CallOptions")] options: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        respond((|| {
-            let mut request: RouteMatrixRequest = parse_request(&request)?;
+        answer(&request, |mut request: RouteMatrixRequest| {
             request.validate().map_err(|error| Failure::route(&error))?;
             request.options.cancellation = CallOptions::cancellation(options)?;
             let matrix = self.engine.matrix(request);
@@ -239,7 +241,7 @@ impl Engine {
                 return Err(Failure::route(&RouteError::Cancelled { deadline_exceeded }));
             }
             Ok(matrix)
-        })())
+        })
     }
 
     /// The `k` targets cheapest to travel to from the source (or from which
@@ -250,13 +252,12 @@ impl Engine {
         #[wasm_bindgen(unchecked_param_type = "NearestRequest | string")] request: JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "CallOptions")] options: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        respond((|| {
-            let mut request: NearestRequest = parse_request(&request)?;
+        answer(&request, |mut request: NearestRequest| {
             request.options.cancellation = CallOptions::cancellation(options)?;
             self.engine
                 .nearest(request)
                 .map_err(|error| Failure::route(&error))
-        })())
+        })
     }
 
     /// The cheapest order to visit the stops in, with each leg's cell: the
@@ -267,13 +268,12 @@ impl Engine {
         #[wasm_bindgen(unchecked_param_type = "OptimizeTripRequest | string")] request: JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "CallOptions")] options: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        respond((|| {
-            let mut request: OptimizeTripRequest = parse_request(&request)?;
+        answer(&request, |mut request: OptimizeTripRequest| {
             request.options.cancellation = CallOptions::cancellation(options)?;
             self.engine
                 .optimize_trip(request)
                 .map_err(|error| Failure::route(&error))
-        })())
+        })
     }
 
     /// Isochrone contours (by time or distance) around an origin, as
@@ -284,13 +284,12 @@ impl Engine {
         #[wasm_bindgen(unchecked_param_type = "RouteIsochroneRequest | string")] request: JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "CallOptions")] options: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        respond((|| {
-            let mut request: RouteIsochroneRequest = parse_request(&request)?;
+        answer(&request, |mut request: RouteIsochroneRequest| {
             request.options.cancellation = CallOptions::cancellation(options)?;
             self.engine
                 .isochrone(request)
                 .map_err(|error| Failure::route(&error))
-        })())
+        })
     }
 
     /// An isochrone whose origin is a polygon.
@@ -301,13 +300,12 @@ impl Engine {
         request: JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "CallOptions")] options: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        respond((|| {
-            let mut request: RouteAreaIsochroneRequest = parse_request(&request)?;
+        answer(&request, |mut request: RouteAreaIsochroneRequest| {
             request.options.cancellation = CallOptions::cancellation(options)?;
             self.engine
                 .area_isochrone(request)
                 .map_err(|error| Failure::route(&error))
-        })())
+        })
     }
 
     /// The roads near a point its profile may use, best candidate first (no
@@ -317,11 +315,10 @@ impl Engine {
         &self,
         #[wasm_bindgen(unchecked_param_type = "SnapRequest | string")] request: JsValue,
     ) -> Result<JsValue, JsValue> {
-        respond((|| {
-            let request: SnapRequest = parse_request(&request)?;
+        answer(&request, |request: SnapRequest| {
             request.validate().map_err(|error| Failure::route(&error))?;
             Ok(self.engine.snap(request))
-        })())
+        })
     }
 
     /// Matches a trace of position samples to the road network.
@@ -331,8 +328,7 @@ impl Engine {
         #[wasm_bindgen(unchecked_param_type = "MapMatchRequest | string")] request: JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "CallOptions")] options: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        respond((|| {
-            let mut request: MapMatchRequest = parse_request(&request)?;
+        answer(&request, |mut request: MapMatchRequest| {
             if request.samples.is_empty() {
                 return Err(Failure::invalid("request: samples is empty"));
             }
@@ -340,7 +336,7 @@ impl Engine {
             self.engine
                 .map_match(request)
                 .map_err(|error| Failure::route(&error))
-        })())
+        })
     }
 
     /// Projects a point, line or polygon onto the package's edges, as a
@@ -350,15 +346,14 @@ impl Engine {
         &self,
         #[wasm_bindgen(unchecked_param_type = "ProjectRequest | string")] request: JsValue,
     ) -> Result<JsValue, JsValue> {
-        respond((|| {
-            let request: ProjectRequest = parse_request(&request)?;
+        answer(&request, |request: ProjectRequest| {
             if request.points.is_empty() || request.points.len() > limits::MAX_ROUTE_OVERLAY_POINTS
             {
                 return Err(Failure::invalid("request: points"));
             }
             request.validate().map_err(|error| Failure::route(&error))?;
             Ok(self.engine.project(&request))
-        })())
+        })
     }
 }
 

@@ -13,6 +13,17 @@
  * failures add "diagnostics"). Out-string pointers may be NULL when the
  * caller does not want the text.
  *
+ * Wire version. The JSON is versioned apart from this ABI, by "apiVersion"
+ * (1 today; wayfarer_versions reports it). A request may send
+ * "apiVersion": 1 at its top level; any other value fails with
+ * WAYFARER_INVALID_ARGUMENT and "code": "unsupported_api_version", whose
+ * error carries the "apiVersion" the library speaks. Every result object
+ * starts with "apiVersion" and "warnings": [{"code", "path", "message"}],
+ * what the request was accepted with but should change: "unknown_key" (a
+ * key no request type reads), "alias" (the snake_case spelling of a
+ * camelCase key) or "deprecated" (such as the profile "default"). They are
+ * refused in a later release; log them.
+ *
  * Memory ownership.
  *   - Input strings (paths, JSON) are borrowed for the call only; the library
  *     keeps no pointer to them.

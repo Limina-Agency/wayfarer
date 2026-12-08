@@ -145,10 +145,12 @@ whole error object as `details` (route errors carry the search's
 | `CompileError` | the compile failed | `failed` |
 | `InternalError` | a bug | `internal` |
 
-A request that is answered can still draw warnings (an unknown key, a
-snake_case alias, a deprecated value, once the engine reports them): each is
-issued as a `wayfarer.WayfarerWarning` through Python's `warnings`, with its
-`code` and `path`.
+Every result starts with `apiVersion` (`1`) and `warnings`, as the C
+library's do; a request may send `apiVersion`, and any other value fails
+with `unsupported_api_version`. A request that is answered can still draw
+warnings (an unknown key, a snake_case alias, a deprecated value): each is
+in the result's `warnings` and is also issued as a `wayfarer.WayfarerWarning`
+through Python's `warnings`, with its `code` and `path`.
 
 ## GeoPandas helpers (`wayfarer.geo`)
 

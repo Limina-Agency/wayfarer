@@ -4,6 +4,11 @@
   "description": "A criticality scan with overlay sets ([`scan_criticality`]): the engine's\nrequest at the top level of the JSON, plus `overlaySets`.",
   "type": "object",
   "properties": {
+    "apiVersion": {
+      "description": "The wire version the request is written for; any other value fails with `unsupported_api_version`.",
+      "type": "integer",
+      "const": 1
+    },
     "candidates": {
       "$ref": "#/$defs/CriticalityCandidates"
     },
@@ -458,7 +463,8 @@
         {
           "description": "Routed and costed exactly as `Wheeled`.",
           "type": "string",
-          "const": "default"
+          "const": "default",
+          "deprecated": true
         },
         {
           "description": "A road vehicle (car, van, truck), costed close to driving time.\nPrivate and destination-only roads only at a route's ends.",

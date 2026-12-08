@@ -4,7 +4,8 @@ A C ABI for the offline routing engine, so any language with a C FFI can use it.
 Open a routing package to get an opaque handle, then send route, matrix,
 isochrone, waypoint workflow and map matching requests as JSON and get JSON
 back; navigation progress runs on a prepared-route handle. The request and
-result shapes are the engine's serde types; errors come back as
+result shapes are the engine's serde types; results start with the wire's
+`apiVersion` and the request's `warnings`, errors come back as
 `{"code": ..., "message": ...}` with a status code, and no panic crosses the
 boundary. Handles may be used from several threads at once, and a cancel token
 stops a request from any thread.
@@ -116,7 +117,7 @@ of its maneuvers' text; see `docs/guidance-languages.md`.
 
 ## On iOS and Android
 
-Each `wayfarer-v` release attaches the library packaged for apps, in two
+Each release (tag `v<version>`; `wayfarer-v<version>` up to 0.7) attaches the library packaged for apps, in two
 builds like the other archives (routing only, and `-compiler` with the
 `wayfarer_compile_*` calls):
 
@@ -129,7 +130,7 @@ builds like the other archives (routing only, and `-compiler` with the
   ```swift
   .binaryTarget(
       name: "WayfarerFFI",
-      url: "https://github.com/Limina-Agency/wayfarer/releases/download/wayfarer-v<version>/WayfarerFFI-<version>.xcframework.zip",
+      url: "https://github.com/Limina-Agency/wayfarer/releases/download/v<version>/WayfarerFFI-<version>.xcframework.zip",
       checksum: "<the zip's SHA-256, from the release's SHA256SUMS.txt>"
   )
   ```
@@ -171,8 +172,16 @@ Version 0.x for the crate; the C interface is versioned on its own.
   `costingModel` or an older one (an older model's package is re-costed with
   the library's model, slower until it is recompiled). Other packages fail to
   open with a package error.
-- The JSON request and result shapes are the engine's types and follow the
-  engine's compatibility, not the ABI version.
+- **Wire version.** The JSON request and result shapes are the engine's
+  types, versioned by `apiVersion` (1 today), apart from the ABI. A request
+  may send `"apiVersion": 1`; another version fails with
+  `unsupported_api_version`, whose error names the version the library
+  speaks. Every result object starts with `"apiVersion"` and `"warnings"`:
+  keys the request type does not know (`unknown_key`), snake_case spellings
+  of camelCase keys (`alias`) and deprecated keys or values (`deprecated`,
+  such as the profile `"default"`), each with its `path` in the request and
+  a `message`. They are accepted today and refused in a later release, so
+  log them. `wayfarer_versions` reports `apiVersion` too.
 
 ## Data
 
