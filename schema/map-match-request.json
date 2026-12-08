@@ -199,6 +199,16 @@
           "description": "Travel on foot that keeps to tracks and paths: the ways `OnFoot` may\nuse, and bikeable ways `foot=no` closes to it (a cycleway with\n`foot=no`, a track with `access=no, bicycle=yes`). Tracks and paths cost\nhalf as much as streets, main roads are avoided more strongly, and the\npace on tracks and paths is faster (6–6.5 km/h).",
           "type": "string",
           "const": "legged"
+        },
+        {
+          "description": "A bicycle: the ways cyclists may use, in the directions they may\nride them (`oneway:bicycle`), costed by a rider's speed on the\nsurface and grade, with cycle lanes and cycle routes preferred and\n`bicycle=dismount` stretches at walking pace. A package has it when\nit was compiled with the `bicycle` attribute group.",
+          "type": "string",
+          "const": "bicycle"
+        },
+        {
+          "description": "A heavy goods vehicle: the roads cars may use less those closed to\nHGVs (`hgv=no`), at truck speeds (`maxspeed:hgv`, at most 90 km/h),\nwith the request's height, width, weight, axle load, length and\nhazardous loads as hard limits. A package has it when it was\ncompiled with the `truck` attribute group.",
+          "type": "string",
+          "const": "truck"
         }
       ]
     },

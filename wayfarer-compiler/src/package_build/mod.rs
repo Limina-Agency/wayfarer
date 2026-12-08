@@ -43,8 +43,9 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use wayfarer_package::{AttributeGroups, RoadEdge, SharedEdgeInfo, TraversalDirection};
 use wayfarer_road_graph::{
-    EdgeColumn, NodeColumn, ResolvedEdgeRestriction, RoadGraph, RoadGraphPackageManifest,
-    RoadGraphQualityManifest, RoadNetwork, SharedInfoIndex, opposing_edge_indices_of,
+    EdgeColumn, NodeColumn, ResolvedEdgeRestriction, RoadGraph, RoadGraphAccessMaskCount,
+    RoadGraphPackageManifest, RoadGraphQualityManifest, RoadNetwork, SharedInfoIndex,
+    opposing_edge_indices_of,
 };
 
 use wayfarer_costing::{
@@ -58,26 +59,18 @@ use wayfarer_package::cell_directory::CELL_LEVEL_NODES;
 use wayfarer_package::format::{
     EDGE_FLAG_BARRIER_AT_TARGET, EDGE_FLAG_COMPLEX_RESTRICTION_FIRST,
     EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_LINK, EDGE_FLAG_SHAPE_REVERSED,
-    EDGE_FLAG_SIMPLE_RESTRICTION_FROM, MAX_COST_TUPLES, MAX_COST_TUPLES_3, MAX_SOURCE_NODE_ID,
-    NO_COLUMN, NO_HEADING, NO_TOKEN, NO_TWIN, PORTAL_ENTERING, PROFILE_SLOTS, PackageCounts,
-    PackageFile, PackageFormat, PackageLayout, PackageParams, PackageWriter,
-    REQUEST_GRID_SPACING_TICKS, RegionInfo, RoutingPackageError, RoutingPackageMetadata,
-    SHAPE_START_STRIDE, Section, WAY_ID_WIDE, e7_from_fixed_xyz, edge_id_span_limit, encode_shape,
-    fixed_xyz, is_exact_e7, profile_slot, reverse_heading, split_source_node_id, to_e7, unit_xyz,
-    xyz_from_fixed,
+    EDGE_FLAG_SIMPLE_RESTRICTION_FROM, FORMAT_2_PROFILE_BITS, KNOWN_PROFILES, MAX_COST_TUPLES,
+    MAX_COST_TUPLES_3, MAX_SOURCE_NODE_ID, NO_COLUMN, NO_HEADING, NO_TOKEN, NO_TWIN,
+    PORTAL_ENTERING, PROFILE_SLOTS, PackageCounts, PackageFile, PackageFormat, PackageLayout,
+    PackageParams, PackageWriter, REQUEST_GRID_SPACING_TICKS, RegionInfo, RoutingPackageError,
+    RoutingPackageMetadata, SHAPE_START_STRIDE, Section, WAY_ID_WIDE, e7_from_fixed_xyz,
+    edge_access_word, edge_id_span_limit, encode_shape, fixed_xyz, format_2_profile_bit,
+    format_3_slot_profiles, is_exact_e7, profile_slot, reverse_heading, split_source_node_id,
+    to_e7, unit_xyz, xyz_from_fixed,
 };
 use wayfarer_package::format::{junction, road_type_rank};
 use wayfarer_package::request::derived_opposing;
 use wayfarer_package::sar::{SarPackageInfo, edge_sar_bits};
-
-const ALL_PROFILES: [MobilityProfile; PROFILE_SLOTS] = [
-    MobilityProfile::Default,
-    MobilityProfile::Wheeled,
-    MobilityProfile::Tracked,
-    MobilityProfile::Emergency,
-    MobilityProfile::OnFoot,
-    MobilityProfile::Legged,
-];
 
 #[derive(Debug, Clone)]
 pub struct PackageBuildOptions {
@@ -545,15 +538,77 @@ fn without_job<T>(build: impl FnOnce(&Job<'_>) -> T) -> T {
 }
 
 /// Profiles whose mode mask overlaps an edge's or a restriction's (none for
-/// zero: a restriction that binds no routed mode binds no profile).
+/// zero: a restriction that binds no routed mode binds no profile), in
+/// build bits ([`wayfarer_package::format::format_2_profile_bit`]).
 fn profile_bits(mobility_mode_mask: u32) -> u8 {
-    ALL_PROFILES.iter().fold(0u8, |bits, profile| {
+    KNOWN_PROFILES.iter().fold(0u8, |bits, profile| {
         if mobility_mode_mask & profile.mobility_mode_mask() != 0 {
             bits | (1 << profile_slot(*profile))
         } else {
             bits
         }
     })
+}
+
+/// The mobility modes of the profiles with `build_bits`: the base modes
+/// every package has, and the bicycle and truck modes when their profiles
+/// have a slot.
+fn profile_mode_mask(build_bits: u8) -> u32 {
+    let mut mask = wayfarer_package::MobilityMode::BASE;
+    for profile in [MobilityProfile::Bicycle, MobilityProfile::Truck] {
+        if build_bits & format_2_profile_bit(profile) != 0 {
+            mask |= profile.mobility_mode_mask();
+        }
+    }
+    mask
+}
+
+/// Keeps only the `written` mobility modes in the metadata's mode masks, so
+/// that a package without the bicycle or truck slot records the modes it
+/// routes, as it did before those profiles: the mode union and the edge
+/// access-mask tally, whose pairs that then coincide are merged.
+fn mask_metadata_modes(
+    metadata: &mut RoutingPackageMetadata<RoadGraphQualityManifest>,
+    written: u32,
+) {
+    metadata.mode_mask_union &= written;
+    let report = &mut metadata.quality.builder_report;
+    let mut merged: Vec<RoadGraphAccessMaskCount> = Vec::new();
+    for entry in &report.access_mask_distribution {
+        let mobility_mode_mask = entry.mobility_mode_mask & written;
+        match merged.iter_mut().find(|merged| {
+            (merged.osm_mode_mask, merged.mobility_mode_mask)
+                == (entry.osm_mode_mask, mobility_mode_mask)
+        }) {
+            Some(merged) => merged.count += entry.count,
+            None => merged.push(RoadGraphAccessMaskCount {
+                mobility_mode_mask,
+                ..entry.clone()
+            }),
+        }
+    }
+    merged.sort_by_key(|entry| {
+        (
+            entry.mobility_mode_mask,
+            entry.osm_mode_mask,
+            std::cmp::Reverse(entry.count),
+        )
+    });
+    report.access_mask_distribution = merged;
+}
+
+/// The profile's name in requests and attribute groups.
+fn profile_name(profile: MobilityProfile) -> &'static str {
+    match profile {
+        MobilityProfile::Default => "default",
+        MobilityProfile::Wheeled => "wheeled",
+        MobilityProfile::Tracked => "tracked",
+        MobilityProfile::Emergency => "emergency",
+        MobilityProfile::OnFoot => "on_foot",
+        MobilityProfile::Legged => "legged",
+        MobilityProfile::Bicycle => "bicycle",
+        MobilityProfile::Truck => "truck",
+    }
 }
 
 fn restriction_mobility_mode_mask(restriction: &ResolvedEdgeRestriction) -> u32 {
@@ -726,6 +781,31 @@ fn build_package_from(
     }
     .with_format(options.package_format);
     let implied_ids = options.package_format == PackageFormat::V3;
+    // The bicycle and truck profiles get a slot with their attribute groups
+    // (format 3), so a build without them writes the bytes it wrote before
+    // those profiles existed.
+    let slot_profiles = format_3_slot_profiles(
+        implied_ids && options.attribute_groups.contains(AttributeGroups::BICYCLE),
+        implied_ids && options.attribute_groups.contains(AttributeGroups::TRUCK),
+    );
+    let profile_bits_written = slot_profiles
+        .iter()
+        .fold(FORMAT_2_PROFILE_BITS, |bits, profile| {
+            bits | format_2_profile_bit(*profile)
+        });
+    for profile in &options.profiles {
+        if format_2_profile_bit(*profile) & profile_bits_written == 0 {
+            return Err(RoutingPackageError::Unsupported(format!(
+                "the {} profile needs the {} attribute group (format 3)",
+                profile_name(*profile),
+                profile_name(*profile)
+            )));
+        }
+    }
+    writer.set_slot_profiles(slot_profiles);
+    let mut metadata = metadata.clone();
+    mask_metadata_modes(&mut metadata, profile_mode_mask(profile_bits_written));
+    let metadata = &metadata;
     writer.put_metadata(metadata);
     let started = Instant::now();
     job.report(
@@ -947,6 +1027,9 @@ fn build_package_from(
     let mut barrier_access = Vec::new();
     for compact in 0..node_count {
         let (class, access) = network.node_barrier(compact);
+        // Only the bits of the profiles the package has a slot for.
+        let written = u16::from(profile_bits_written) * 0x0101;
+        let access = access & written;
         if class != 0 || access != 0 {
             barrier_node.push(compact as u32);
             barrier_class.push(class);
@@ -1055,12 +1138,14 @@ fn build_package_from(
         .enumerate()
         .map(|(edge, shared)| {
             let mobility_mode_mask = network.edge_mobility_mode_mask(edge);
-            profile_bits(mobility_mode_mask)
-                | edge_sar_bits(
+            edge_access_word(
+                profile_bits(mobility_mode_mask) & profile_bits_written,
+                edge_sar_bits(
                     info_of(*shared).attrs,
                     network.edge_traversal_direction(edge),
                     mobility_mode_mask,
-                )
+                ),
+            )
         })
         .collect::<Vec<_>>();
     writer.put(
@@ -1289,8 +1374,10 @@ fn build_package_from(
     for edge in 0..edge_count {
         let access = edge_profile_access[edge];
         let class = classes[edge_shared_info[edge] as usize];
-        if access & wheeled == 0
-            && access & wayfarer_package::sar::ACCESS_VEHICLE_PHYSICAL != 0
+        if access as u8 & wheeled == 0
+            && wayfarer_package::format::format_2_edge_access(access)
+                & wayfarer_package::sar::ACCESS_VEHICLE_PHYSICAL
+                != 0
             && class.path_class != wayfarer_package::sar::SarPathClass::None
         {
             report.sar_path_edge_count_by_width[class.width as usize] += 1;
@@ -1311,12 +1398,13 @@ fn build_package_from(
     };
     let mut simple_by_pair = BTreeMap::<(u64, u64), Vec<(i64, u32)>>::new();
     let mut complex_by_to = BTreeMap::<u64, Vec<(Vec<u64>, u32)>>::new();
-    // A row that binds no profile (a road graph resolved before such
-    // restrictions were left out) would only flag its edges.
-    for restriction in resolved_restrictions
-        .iter()
-        .filter(|restriction| restriction_mobility_mode_mask(restriction) != 0)
-    {
+    // A row that binds no profile of the package (a road graph resolved
+    // before such restrictions were left out, or one that binds only the
+    // bicycle or truck mode of a package without their slots) would only
+    // flag its edges.
+    for restriction in resolved_restrictions.iter().filter(|restriction| {
+        profile_bits(restriction_mobility_mode_mask(restriction)) & profile_bits_written != 0
+    }) {
         match restriction {
             ResolvedEdgeRestriction::Simple {
                 from_edge_id,
@@ -1355,7 +1443,12 @@ fn build_package_from(
         match edge_for_id(*to_id) {
             Some(to) => {
                 for (_via, mask) in restrictions {
-                    simple_rows.push((from, to, edge_target[from as usize], profile_bits(*mask)));
+                    simple_rows.push((
+                        from,
+                        to,
+                        edge_target[from as usize],
+                        profile_bits(*mask) & profile_bits_written,
+                    ));
                 }
                 edge_flags[from as usize] |= EDGE_FLAG_SIMPLE_RESTRICTION_FROM;
             }
@@ -1379,7 +1472,7 @@ fn build_package_from(
                 .collect::<Option<Vec<_>>>();
             match mapped {
                 Some(prefix) if !prefix.is_empty() => {
-                    complex_rows.push((to, prefix, profile_bits(*mask)));
+                    complex_rows.push((to, prefix, profile_bits(*mask) & profile_bits_written));
                     edge_flags[to as usize] |= EDGE_FLAG_COMPLEX_RESTRICTION_TO;
                 }
                 _ => report.skipped_restriction_count += 1,
@@ -1813,6 +1906,7 @@ fn build_package_from(
         edge_shared_info: &edge_shared_info,
         edge_flags: &edge_flags,
         edge_profile_access: &edge_profile_access,
+        profile_bits: profile_bits_written,
         shared_raw: &shared_raw,
         implied_ids,
         time_zone: options.time_zone.as_deref(),

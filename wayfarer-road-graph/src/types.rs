@@ -35,6 +35,9 @@ pub fn mobility_mode_bit(category: MobilityCategory) -> ModeMask {
 ///   `foot=no`) does not open a way to walkers.
 /// - `Legged`: foot or bicycle. Teams on foot (SAR) keep the bikeable ways
 ///   `foot=no` closes to ordinary walkers (decision D2).
+/// - `Bicycle`: bicycle.
+/// - `Truck`: HGV. A way's own `hgv` tag and `bicycle=dismount` are facts
+///   of its shared info, which [`edge_mobility_mode_mask`] adds.
 pub fn mobility_mode_mask_from_osm(osm_mode_mask: ModeMask) -> ModeMask {
     let mut mask = 0u32;
     if osm_mode_mask & OsmMode::MOTOR_VEHICLE != 0 {
@@ -49,6 +52,53 @@ pub fn mobility_mode_mask_from_osm(osm_mode_mask: ModeMask) -> ModeMask {
     }
     if osm_mode_mask & (OsmMode::FOOT | OsmMode::BICYCLE) != 0 {
         mask |= mobility_mode_bit(MobilityCategory::Legged);
+    }
+    if osm_mode_mask & OsmMode::BICYCLE != 0 {
+        mask |= MobilityMode::BICYCLE;
+    }
+    if osm_mode_mask & OsmMode::HGV != 0 {
+        mask |= MobilityMode::TRUCK;
+    }
+    mask
+}
+
+/// The mobility modes of an edge whose direction admits the OSM modes
+/// `osm_mode_mask`, on a way with the shared info `info`: those of
+/// [`mobility_mode_mask_from_osm`], then the way's facts the OSM modes
+/// don't carry:
+///
+/// - `bicycle=dismount` opens a direction walkers may use to bicycles
+///   (they push; the bicycle profile costs it at walking pace).
+/// - The way's `hgv` tag: a denial (`no`, `agricultural`, `forestry`)
+///   closes it to trucks; a grant (`yes`, `designated`, `destination`,
+///   `delivery`, `private`, …) opens it in the directions its one-way
+///   allows, where its `highway` admits HGVs by default.
+pub fn edge_mobility_mode_mask(
+    osm_mode_mask: ModeMask,
+    info: &SharedEdgeInfo,
+    direction: TraversalDirection,
+) -> ModeMask {
+    let mut mask = mobility_mode_mask_from_osm(osm_mode_mask);
+    if info.bicycle_dismount && osm_mode_mask & OsmMode::FOOT != 0 {
+        mask |= MobilityMode::BICYCLE;
+    }
+    match crate::tags::hgv_access(info.hgv.as_deref()) {
+        Some(false) => mask &= !MobilityMode::TRUCK,
+        Some(true) => {
+            let along = match direction {
+                TraversalDirection::Forward => info.directional_access.allows_forward(),
+                TraversalDirection::Backward => info.directional_access.allows_backward(),
+            };
+            let motorroad = info.is_motorroad.then_some("yes");
+            if along
+                && crate::tags::highway_default_mode_mask(info.highway.as_deref(), motorroad)
+                    & OsmMode::HGV
+                    != 0
+            {
+                mask |= MobilityMode::TRUCK;
+            }
+        }
+        None => {}
     }
     mask
 }

@@ -33,7 +33,10 @@ pub(crate) struct RequestBuildInput<'a> {
     pub correlation_opposing: &'a [u32],
     pub edge_shared_info: &'a [u32],
     pub edge_flags: &'a [u8],
-    pub edge_profile_access: &'a [u8],
+    /// Edge access words (`wayfarer_package::format::edge_access_word`).
+    pub edge_profile_access: &'a [u16],
+    /// The build bits of the profiles the package has a slot for.
+    pub profile_bits: u8,
     /// Road graph shared-info index per compact shared info (in id order).
     pub shared_raw: &'a [u32],
     /// Format 3: node and shared-info ids are implied (node `i` has id `i`,
@@ -690,8 +693,18 @@ pub(crate) fn build_request_sections(
     // exceptions stay empty: no hierarchy tier is stored.
     let mut mode_mask_exceptions = Vec::new();
     let tier_exceptions = Vec::new();
+    // The bicycle and truck modes only where the package has their slots.
+    let mut written_modes = wayfarer_package::MobilityMode::BASE;
+    for profile in [
+        wayfarer_package::MobilityProfile::Bicycle,
+        wayfarer_package::MobilityProfile::Truck,
+    ] {
+        if input.profile_bits & profile_bit(profile) != 0 {
+            written_modes |= profile.mobility_mode_mask();
+        }
+    }
     for edge in 0..edge_count {
-        let mobility_mode_mask = network.edge_mobility_mode_mask(edge);
+        let mobility_mode_mask = network.edge_mobility_mode_mask(edge) & written_modes;
         if !exact_mode_mask(mobility_mode_mask) {
             mode_mask_exceptions.extend([edge as u32, mobility_mode_mask]);
         }
@@ -792,9 +805,10 @@ pub(crate) fn build_request_sections(
 /// breadth-first search reaches every edge of the component).
 fn reach_saturated(input: &RequestBuildInput<'_>, cap: usize) -> Vec<u8> {
     let node_count = input.first_out.len() - 1;
-    let slots = PROFILES
+    let slots = wayfarer_package::format::KNOWN_PROFILES
         .iter()
         .map(|profile| profile_bit(*profile))
+        .filter(|bit| bit & input.profile_bits != 0)
         .collect::<Vec<_>>();
     // Profiles whose access bits agree on every edge have the same answer,
     // so each distinct bit column is searched once (its first profile's).
@@ -802,7 +816,7 @@ fn reach_saturated(input: &RequestBuildInput<'_>, cap: usize) -> Vec<u8> {
     let same_column = |a: u8, b: u8| {
         access
             .par_iter()
-            .all(|bits| (bits & a == 0) == (bits & b == 0))
+            .all(|bits| (*bits as u8 & a == 0) == (*bits as u8 & b == 0))
     };
     let first_alike = slots
         .iter()
@@ -861,7 +875,7 @@ fn large_component_nodes(input: &RequestBuildInput<'_>, bit: u8, min_edges: usiz
             while cursor < end {
                 let edge = cursor as usize;
                 cursor += 1;
-                if access[edge] & bit == 0 {
+                if access[edge] as u8 & bit == 0 {
                     continue;
                 }
                 let next = targets[edge];
@@ -907,7 +921,8 @@ fn large_component_nodes(input: &RequestBuildInput<'_>, bit: u8, min_edges: usiz
     let mut internal_edges = vec![0u32; component_count as usize];
     for node in 0..node_count {
         for edge in first_out[node] as usize..first_out[node + 1] as usize {
-            if access[edge] & bit != 0 && component[targets[edge] as usize] == component[node] {
+            if access[edge] as u8 & bit != 0 && component[targets[edge] as usize] == component[node]
+            {
                 internal_edges[component[node] as usize] += 1;
             }
         }

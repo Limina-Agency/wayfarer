@@ -831,13 +831,30 @@ pub struct RouteDiagnostics {
     pub search_optimality_gap_millicost: Option<u64>,
 }
 
+/// Why a bicycle or truck route finds no edge on most packages: those
+/// profiles have a slot only in packages compiled with their attribute group.
+fn missing_slot_hint(profile: MobilityProfile) -> &'static str {
+    match profile {
+        MobilityProfile::Bicycle => {
+            " (a package has it only when compiled with the bicycle attribute group, `--attributes bicycle`)"
+        }
+        MobilityProfile::Truck => {
+            " (a package has it only when compiled with the truck attribute group, `--attributes truck`)"
+        }
+        _ => "",
+    }
+}
+
 #[derive(Debug, Clone, Error, PartialEq)]
 pub enum RouteError {
     #[error("road graph is not ready for routing")]
     GraphNotReady,
     #[error("no routable candidate found for {endpoint}")]
     NoCandidate { endpoint: &'static str },
-    #[error("road graph has no edges accessible to mobility profile {profile:?}")]
+    #[error(
+        "road graph has no edges accessible to mobility profile {profile:?}{}",
+        missing_slot_hint(*profile)
+    )]
     ImpossibleMobilityProfile { profile: MobilityProfile },
     #[error("origin and destination are in disconnected road graph components")]
     Disconnected,

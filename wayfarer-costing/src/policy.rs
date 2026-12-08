@@ -5,9 +5,10 @@ use wayfarer_package::{MobilityProfile, RoadType};
 use crate::{
     EMERGENCY_MAX_SPEED_KPH, EdgeCostClasses, EdgeCostInputs, RouteCostingOptions, SidewalkClass,
     TRACKED_MAX_SPEED_KPH, WHEELED_MAX_SPEED_KPH, avoid_motorway_factor, avoid_track_path_factor,
-    bounded, legged_speed_kph, profile_duration_s, tracked_surface_speed_factor,
-    tracked_tracktype_speed_factor, vehicle_base_speed_kph, walking_speed_kph,
-    wheeled_surface_speed_factor, wheeled_tracktype_speed_factor,
+    bicycle_cost_factor, bicycle_duration_s, bounded, legged_speed_kph, profile_duration_s,
+    tracked_surface_speed_factor, tracked_tracktype_speed_factor, truck_cost_factor,
+    truck_duration_s, vehicle_base_speed_kph, walking_speed_kph, wheeled_surface_speed_factor,
+    wheeled_tracktype_speed_factor,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -17,6 +18,8 @@ pub enum ProfilePolicy {
     Emergency(EmergencyPolicy),
     OnFoot(OnFootPolicy),
     Legged(LeggedPolicy),
+    Bicycle(BicyclePolicy),
+    Truck(TruckPolicy),
 }
 
 impl ProfilePolicy {
@@ -27,6 +30,8 @@ impl ProfilePolicy {
             MobilityProfile::Emergency => Self::Emergency(EmergencyPolicy),
             MobilityProfile::OnFoot => Self::OnFoot(OnFootPolicy),
             MobilityProfile::Legged => Self::Legged(LeggedPolicy),
+            MobilityProfile::Bicycle => Self::Bicycle(BicyclePolicy),
+            MobilityProfile::Truck => Self::Truck(TruckPolicy),
         }
     }
 
@@ -37,21 +42,35 @@ impl ProfilePolicy {
             Self::Emergency(_) => MobilityProfile::Emergency.mobility_mode_mask(),
             Self::OnFoot(_) => MobilityProfile::OnFoot.mobility_mode_mask(),
             Self::Legged(_) => MobilityProfile::Legged.mobility_mode_mask(),
+            Self::Bicycle(_) => MobilityProfile::Bicycle.mobility_mode_mask(),
+            Self::Truck(_) => MobilityProfile::Truck.mobility_mode_mask(),
         }
     }
 
+    /// The profile's preference for the edge (its road class, and for
+    /// bicycles its cycle infrastructure), a factor on its time.
     pub(crate) fn road_type_cost_factor(
         self,
-        road_type: RoadType,
-        classes: EdgeCostClasses,
+        edge: &EdgeCostInputs<'_>,
         options: &RouteCostingOptions,
     ) -> f64 {
+        let (road_type, classes) = (edge.road_type, edge.classes);
         match self {
             Self::Wheeled(policy) => policy.road_type_cost_factor(road_type, options),
             Self::Tracked(policy) => policy.road_type_cost_factor(road_type, options),
             Self::Emergency(policy) => policy.road_type_cost_factor(road_type, options),
             Self::OnFoot(policy) => policy.road_type_cost_factor(road_type, classes, options),
             Self::Legged(policy) => policy.road_type_cost_factor(road_type, options),
+            Self::Bicycle(_) => {
+                bicycle_cost_factor(edge, options)
+                    * avoid_track_path_factor(road_type, options)
+                    * avoid_motorway_factor(road_type, options)
+            }
+            Self::Truck(_) => {
+                truck_cost_factor(edge)
+                    * avoid_track_path_factor(road_type, options)
+                    * avoid_motorway_factor(road_type, options)
+            }
         }
     }
 
@@ -66,13 +85,17 @@ impl ProfilePolicy {
             Self::Emergency(policy) => policy.edge_duration_s(edge, options),
             Self::OnFoot(policy) => policy.edge_duration_s(edge),
             Self::Legged(policy) => policy.edge_duration_s(edge),
+            Self::Bicycle(_) => bicycle_duration_s(edge, options),
+            Self::Truck(_) => truck_duration_s(edge, options),
         }
     }
 
+    /// The motor vehicles: what `motor_vehicle` access keys bind, and
+    /// whose destination-only access values apply.
     pub(crate) fn is_vehicle_like(self) -> bool {
         matches!(
             self,
-            Self::Wheeled(_) | Self::Tracked(_) | Self::Emergency(_)
+            Self::Wheeled(_) | Self::Tracked(_) | Self::Emergency(_) | Self::Truck(_)
         )
     }
 
@@ -80,6 +103,14 @@ impl ProfilePolicy {
         matches!(self, Self::OnFoot(_) | Self::Legged(_))
     }
 }
+
+/// The bicycle profile (see the `vehicles` module).
+#[derive(Debug, Clone, Copy)]
+pub struct BicyclePolicy;
+
+/// The truck profile (see the `vehicles` module).
+#[derive(Debug, Clone, Copy)]
+pub struct TruckPolicy;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WheeledPolicy;

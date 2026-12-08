@@ -572,8 +572,14 @@ impl RoadGraphBuilder {
                         let access = barrier.profile_access();
                         barrier_access = access.to_format_2();
                         self.report.barrier_constraints_applied += 1;
-                        self.report.barrier_hard_block_count += usize::from(access.closed() != 0);
-                        self.report.barrier_conditional_count += usize::from(access.gate() != 0);
+                        // Tallied for the profiles every package has, so
+                        // that the bicycle and truck slots leave the counts
+                        // as they were.
+                        let legacy = u16::from(wayfarer_package::format::FORMAT_2_PROFILE_BITS);
+                        self.report.barrier_hard_block_count +=
+                            usize::from(access.closed() & legacy != 0);
+                        self.report.barrier_conditional_count +=
+                            usize::from(access.gate() & legacy != 0);
                     }
                     Some(_) => {}
                 }
@@ -1398,7 +1404,8 @@ impl SegmentPlanner<'_> {
                     }
                     let edge_id = next_edge;
                     next_edge += 1;
-                    let mobility_mode_mask = mobility_mode_mask_from_osm(osm_mode_mask);
+                    let mobility_mode_mask =
+                        edge_mobility_mode_mask(osm_mode_mask, &template.info, direction);
                     batch.edges.push(
                         from,
                         to,

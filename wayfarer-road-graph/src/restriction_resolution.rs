@@ -1,5 +1,5 @@
 use crate::{
-    Adjacency, OsmMode, RelationMemberRefType, ResolvedEdgeRestriction, RoadGraph,
+    Adjacency, MobilityMode, OsmMode, RelationMemberRefType, ResolvedEdgeRestriction, RoadGraph,
     RoadGraphNamedCount, RoadGraphRestrictionReport, RoadGraphUnresolvedRestrictionExample,
     RoadGraphUnresolvedRestrictionReason, SharedInfoIndex, mobility_mode_mask_from_osm,
 };
@@ -106,31 +106,49 @@ pub fn resolve_turn_restrictions_with_report(
         )
     };
     let mut resolved = Vec::new();
-    let mut report = RoadGraphRestrictionReport {
+    let mut totals = RoadGraphRestrictionReport {
         raw_restriction_count: graph.turn_restrictions.len(),
         ..Default::default()
     };
+    // The report counts the restrictions of the six profiles every package
+    // has; one that binds only the bicycle or truck mode resolves (for the
+    // packages with their slots) but counts as binding no routed mode, so the
+    // report, which packages carry in their metadata, stays as it was before
+    // those profiles.
+    let mut uncounted = RoadGraphRestrictionReport::default();
     for restriction in &graph.turn_restrictions {
         increment_restriction_kind_count(
-            &mut report.restriction_kind_counts,
+            &mut totals.restriction_kind_counts,
             &restriction.restriction,
         );
         let osm_mode_mask =
             restriction_osm_mode_mask(&restriction.modes, &restriction.except_modes);
-        // The mobility modes have no bicycle, bus or truck profile: the
-        // wheeled modes are cars and the on-foot modes walkers (Legged also
-        // walks bikeable ways, but a bicycle's restriction does not bind it).
-        // So only the motorcar and foot bits reach the mobility modes.
+        // The wheeled modes are cars and the on-foot modes walkers (Legged
+        // also walks bikeable ways, but a bicycle's restriction does not bind
+        // it), so only the motorcar and foot bits reach them; a bicycle's
+        // restriction binds the bicycle mode and an HGV's the truck mode.
+        // There is no bus profile.
         let mobility_mode_mask =
-            mobility_mode_mask_from_osm(osm_mode_mask & (OsmMode::MOTOR_VEHICLE | OsmMode::FOOT));
-        // A restriction that binds none of them (`restriction:hgv`, `:bus`,
-        // `:bicycle`, or a plain one with `except=motorcar`) binds no profile,
+            mobility_mode_mask_from_osm(osm_mode_mask & (OsmMode::MOTOR_VEHICLE | OsmMode::FOOT))
+                | mobility_mode_mask_from_osm(osm_mode_mask & (OsmMode::BICYCLE | OsmMode::HGV))
+                    & (MobilityMode::BICYCLE | MobilityMode::TRUCK);
+        // A restriction that binds none of them (`restriction:bus`, or a
+        // plain one with `except=motorcar;bicycle;hgv`) binds no profile,
         // so it is not resolved: a row with no profile bits would read as one
-        // for every profile. Its modes stay on the raw restriction.
-        if mobility_mode_mask == 0 {
-            report.mode_not_routed_restriction_count += 1;
-            continue;
+        // for every profile. Its modes stay on the raw restriction. A package
+        // without a bicycle or truck slot drops the rows that bind only
+        // those.
+        if mobility_mode_mask & !(MobilityMode::BICYCLE | MobilityMode::TRUCK) == 0 {
+            totals.mode_not_routed_restriction_count += 1;
+            if mobility_mode_mask == 0 {
+                continue;
+            }
         }
+        let report = if mobility_mode_mask & !(MobilityMode::BICYCLE | MobilityMode::TRUCK) == 0 {
+            &mut uncounted
+        } else {
+            &mut totals
+        };
         let only = restriction.restriction.starts_with("only_");
         // An `only_*` restriction resolves to bans on the turns it rules out,
         // which may be none at all; it is resolved once its turn is found.
@@ -313,8 +331,19 @@ pub fn resolve_turn_restrictions_with_report(
             }
         }
     }
-    report.resolved_restriction_count = resolved.len();
-    (resolved, report)
+    totals.resolved_restriction_count = resolved
+        .iter()
+        .filter(|restriction| {
+            let (ResolvedEdgeRestriction::Simple {
+                mobility_mode_mask, ..
+            }
+            | ResolvedEdgeRestriction::Complex {
+                mobility_mode_mask, ..
+            }) = restriction;
+            mobility_mode_mask & !(MobilityMode::BICYCLE | MobilityMode::TRUCK) != 0
+        })
+        .count();
+    (resolved, totals)
 }
 
 /// A restriction's via ways, in member order.

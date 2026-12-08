@@ -1169,12 +1169,14 @@ fn derives_expected_osm_and_mobility_masks() {
 #[test]
 fn mobility_modes_follow_their_own_osm_modes() {
     use wayfarer_package::MobilityProfile;
-    let (wheeled, tracked, emergency, on_foot, legged) = (
+    let (wheeled, tracked, emergency, on_foot, legged, bicycle, truck) = (
         MobilityMode::WHEELED,
         MobilityMode::TRACKED,
         MobilityMode::EMERGENCY,
         MobilityMode::ON_FOOT,
         MobilityMode::LEGGED,
+        MobilityMode::BICYCLE,
+        MobilityMode::TRUCK,
     );
     let modes = |tags: &[(&str, &str)]| {
         let tag = |key: &str| {
@@ -1195,36 +1197,48 @@ fn mobility_modes_follow_their_own_osm_modes() {
     };
     assert_eq!(
         modes(&[("highway", "residential")]),
-        wheeled | tracked | emergency | on_foot | legged
+        wheeled | tracked | emergency | on_foot | legged | bicycle | truck
     );
     // P0a: bicycle access alone opens a way to Legged (D2), not to OnFoot.
-    assert_eq!(modes(&[("highway", "cycleway"), ("foot", "no")]), legged);
+    assert_eq!(
+        modes(&[("highway", "cycleway"), ("foot", "no")]),
+        legged | bicycle
+    );
     assert_eq!(
         modes(&[("highway", "track"), ("access", "no"), ("bicycle", "yes")]),
-        legged
+        legged | bicycle
     );
     assert_eq!(
         modes(&[("highway", "residential"), ("foot", "no")]),
-        wheeled | tracked | emergency | legged
+        wheeled | tracked | emergency | legged | bicycle | truck
     );
-    assert_eq!(modes(&[("highway", "cycleway")]), on_foot | legged);
+    assert_eq!(
+        modes(&[("highway", "cycleway")]),
+        on_foot | legged | bicycle
+    );
     assert_eq!(modes(&[("highway", "footway")]), on_foot | legged);
     // P0d: bus access alone opens a way to emergency vehicles, not to cars.
     assert_eq!(modes(&[("highway", "busway")]), emergency);
     assert_eq!(
         modes(&[("highway", "motorway")]),
-        wheeled | tracked | emergency
+        wheeled | tracked | emergency | truck
     );
     assert_eq!(
         modes(&[("highway", "residential"), ("motor_vehicle", "no")]),
-        on_foot | legged
+        on_foot | legged | bicycle
     );
     // Every profile that admitted an edge before still does, but walkers
     // and cars only on their own modes.
     for (osm, profiles) in [
-        (OsmMode::BICYCLE, &[MobilityProfile::Legged][..]),
+        (
+            OsmMode::BICYCLE,
+            &[MobilityProfile::Legged, MobilityProfile::Bicycle][..],
+        ),
         (OsmMode::BUS, &[MobilityProfile::Emergency]),
-        (OsmMode::HGV, &[MobilityProfile::Emergency]),
+        (
+            OsmMode::HGV,
+            &[MobilityProfile::Emergency, MobilityProfile::Truck],
+        ),
         (
             OsmMode::MOTOR_VEHICLE,
             &[
@@ -1240,7 +1254,7 @@ fn mobility_modes_follow_their_own_osm_modes() {
         ),
     ] {
         let mask = mobility_mode_mask_from_osm(osm);
-        for profile in wayfarer_package::request::PROFILES {
+        for profile in wayfarer_package::format::KNOWN_PROFILES {
             assert_eq!(
                 mask & profile.mobility_mode_mask() != 0,
                 profiles.contains(&profile),
@@ -2110,9 +2124,11 @@ fn barrier_node_access(graph: &RoadGraph, node_id: i64) -> (BarrierAccess, usize
 
 /// Profile bits: vehicles (Default, Wheeled, Tracked), Emergency, walkers
 /// (OnFoot, Legged).
-const VEHICLES: u16 = 0b00_0111;
-const EMERGENCY: u16 = 0b00_1000;
-const WALKERS: u16 = 0b11_0000;
+const VEHICLES: u16 = 0b0000_0111;
+const EMERGENCY: u16 = 0b0000_1000;
+const WALKERS: u16 = 0b0011_0000;
+const BICYCLE: u16 = 0b0100_0000;
+const TRUCK: u16 = 0b1000_0000;
 
 #[test]
 fn node_barrier_semantics_cover_representative_values() {
@@ -2184,7 +2200,7 @@ fn bollard_node_closes_vehicles() {
     assert_eq!(report.barrier_conditional_count, 0);
     assert_eq!(
         barrier_node_access(&graph, 700),
-        (BarrierAccess::new(VEHICLES | EMERGENCY, 0), 4)
+        (BarrierAccess::new(VEHICLES | EMERGENCY | TRUCK, 0), 4)
     );
     // The segments either side keep the way's modes: the barrier applies at
     // transitions through its node.
@@ -2204,7 +2220,10 @@ fn locked_gate_node_closes_every_profile() {
     assert_eq!(report.barrier_conditional_count, 0);
     assert_eq!(
         barrier_node_access(&graph, 700),
-        (BarrierAccess::new(VEHICLES | EMERGENCY | WALKERS, 0), 4)
+        (
+            BarrierAccess::new(VEHICLES | EMERGENCY | WALKERS | BICYCLE | TRUCK, 0),
+            4
+        )
     );
     assert_eq!(graph.node_count(), 3);
 }
@@ -2218,7 +2237,10 @@ fn plain_gate_node_gates_every_profile() {
     assert_eq!(report.barrier_conditional_count, 1);
     assert_eq!(
         barrier_node_access(&graph, 700),
-        (BarrierAccess::new(0, VEHICLES | EMERGENCY | WALKERS), 4)
+        (
+            BarrierAccess::new(0, VEHICLES | EMERGENCY | WALKERS | BICYCLE | TRUCK),
+            4
+        )
     );
 }
 
@@ -2231,7 +2253,10 @@ fn stile_node_gates_walkers_and_closes_the_rest() {
     assert_eq!(report.barrier_conditional_count, 1);
     assert_eq!(
         barrier_node_access(&graph, 700),
-        (BarrierAccess::new(VEHICLES | EMERGENCY, WALKERS), 4)
+        (
+            BarrierAccess::new(VEHICLES | EMERGENCY | BICYCLE | TRUCK, WALKERS),
+            4
+        )
     );
 }
 
@@ -2832,6 +2857,69 @@ fn driving_side_and_cash_only_tolls() {
     assert!(!toll_is_cash_only([("cash", "yes"), ("telepass", "yes")]));
     assert!(!toll_is_cash_only([("credit_cards", "yes")]));
     assert!(!toll_is_cash_only(std::iter::empty()));
+}
+
+/// The modes of a one-way-pair graph of `way` after its facts are applied.
+fn edge_modes_with_facts(way: RoutableWay, facts: RoadWayFacts) -> Vec<ModeMask> {
+    let mut builder = RoadGraphBuilder::new("edge-modes");
+    builder.push_way(way);
+    let mut graph = builder.finish();
+    graph.set_country_code(Some("PL".into()));
+    graph.set_way_facts(vec![facts]);
+    graph.refresh_shared_edge_metadata();
+    graph
+        .graph
+        .edge_weights()
+        .map(|edge| edge.mobility_mode_mask)
+        .collect()
+}
+
+#[test]
+fn hgv_tags_close_or_open_the_truck_and_dismount_opens_the_bicycle() {
+    let residential = |id| RoutableWay {
+        osm_way_id: id,
+        points: vec![(52.0, 21.0), (52.0, 21.001)],
+        road_type: RoadType::Residential,
+        highway: Some("residential".into()),
+        ..RoutableWay::default()
+    };
+    let facts = |id, hgv: Option<&str>, bicycle: Option<&str>| RoadWayFacts {
+        osm_way_id: id,
+        road_type: RoadType::Residential,
+        highway: Some("residential".into()),
+        hgv: hgv.map(Into::into),
+        bicycle: bicycle.map(Into::into),
+        ..RoadWayFacts::default()
+    };
+    let open = edge_modes_with_facts(residential(1), facts(1, None, None));
+    assert!(!open.is_empty());
+    assert!(open.iter().all(|mask| mask & MobilityMode::TRUCK != 0));
+    let closed = edge_modes_with_facts(residential(2), facts(2, Some("no"), None));
+    assert!(
+        closed
+            .iter()
+            .all(|mask| mask & MobilityMode::TRUCK == 0 && mask & MobilityMode::WHEELED != 0)
+    );
+
+    // A footway where cyclists dismount: the bicycle walks it.
+    let footway = RoutableWay {
+        road_type: RoadType::Path,
+        highway: Some("footway".into()),
+        bicycle: Some("dismount".into()),
+        ..residential(3)
+    };
+    let walked = RoadWayFacts {
+        road_type: RoadType::Path,
+        highway: Some("footway".into()),
+        ..facts(3, None, Some("dismount"))
+    };
+    let modes = edge_modes_with_facts(footway, walked);
+    assert!(!modes.is_empty());
+    assert!(
+        modes
+            .iter()
+            .all(|mask| mask & MobilityMode::BICYCLE != 0 && mask & MobilityMode::WHEELED == 0)
+    );
 }
 
 #[test]

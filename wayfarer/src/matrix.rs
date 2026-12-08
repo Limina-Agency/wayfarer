@@ -1140,7 +1140,7 @@ const MATRIX_PAIRWISE_MAX_TARGETS_VEHICLE_POTENTIALS: usize = usize::MAX;
 /// for every profile.
 fn matrix_pairwise_max_targets(profile: MobilityProfile, potentials: bool) -> usize {
     crate::debug::matrix_pairwise_max_targets().unwrap_or(match profile {
-        MobilityProfile::OnFoot | MobilityProfile::Legged => {
+        MobilityProfile::OnFoot | MobilityProfile::Legged | MobilityProfile::Bicycle => {
             if potentials {
                 MATRIX_PAIRWISE_MAX_TARGETS_ON_FOOT_POTENTIALS
             } else {
@@ -1150,7 +1150,8 @@ fn matrix_pairwise_max_targets(profile: MobilityProfile, potentials: bool) -> us
         MobilityProfile::Default
         | MobilityProfile::Wheeled
         | MobilityProfile::Tracked
-        | MobilityProfile::Emergency => {
+        | MobilityProfile::Emergency
+        | MobilityProfile::Truck => {
             if potentials {
                 MATRIX_PAIRWISE_MAX_TARGETS_VEHICLE_POTENTIALS
             } else {

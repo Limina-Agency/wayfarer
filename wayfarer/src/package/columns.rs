@@ -118,6 +118,8 @@ pub(crate) struct CostColumn<'c> {
 }
 
 /// The metric a column's CCH potentials are customized on.
+// A metric key carries its costing options; there is one per column.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum PotentialBase {
     /// A stored cost column (customized with the potentials).
@@ -195,7 +197,8 @@ enum DerivedValues {
     Masked { column: usize, blocked: PagedMask },
     /// Costed a page of edges at a time, when a search first reads one: a
     /// column whose bound needs no scan (see [`least_cost_ratio`]).
-    Paged(PagedValues),
+    /// Boxed: it holds the column's costing options.
+    Paged(Box<PagedValues>),
 }
 
 impl DerivedColumn {
@@ -495,7 +498,15 @@ impl DerivedColumn {
                 };
                 (stored.cost, stored.duration, Some(blocked), None)
             }
-            DerivedValues::Paged(pages) => (&[], &[], None, Some(Paged { pages, view })),
+            DerivedValues::Paged(pages) => (
+                &[],
+                &[],
+                None,
+                Some(Paged {
+                    pages: &**pages,
+                    view,
+                }),
+            ),
         };
         CostColumn {
             cost,
@@ -842,6 +853,14 @@ impl SearchGraph<'_> {
             conditional_restrictions: &[],
             sar_access: self.edge_access.sar(index) & SAR_ACCESS_BITS,
             legal_reason: self.legal_reason(self.edge_shared_info[index] as usize).0,
+            profile_attrs: if profile_mask
+                & (wayfarer_package::MobilityMode::BICYCLE | wayfarer_package::MobilityMode::TRUCK)
+                != 0
+            {
+                self.profile_attrs(index)
+            } else {
+                Default::default()
+            },
         }
     }
 
@@ -948,9 +967,15 @@ pub(crate) fn least_cost_ratio(costing: &RouteCostingOptions) -> Option<f64> {
         conditional_restriction_eval_at_ms,
         // Only shifts the evaluation time, which already returns `None`.
         conditional_restriction_utc_offset_s: _,
+        // A bicycle's speed and road preference, and a truck's limits,
+        // are not bounded by the algebra above.
+        bicycle,
+        truck,
     } = *costing;
     let defaults = RouteCostingOptions::default().normalized();
-    if emergency_override_strength != defaults.emergency_override_strength
+    if bicycle != defaults.bicycle
+        || truck != defaults.truck
+        || emergency_override_strength != defaults.emergency_override_strength
         || speed_preference != defaults.speed_preference
         || fixed_speed_kph != defaults.fixed_speed_kph
         || top_speed_kph != defaults.top_speed_kph
@@ -1006,7 +1031,7 @@ pub(super) fn derive_column_from(
                 own.heuristic_cost_per_m,
             ),
             None => (
-                DerivedValues::Paged(PagedValues::new(key, view.edge_count)),
+                DerivedValues::Paged(Box::new(PagedValues::new(key, view.edge_count))),
                 own.heuristic_cost_per_m * factor,
             ),
         };

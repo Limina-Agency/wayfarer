@@ -214,6 +214,9 @@ pub struct RoutingPackage {
     recost: bool,
     /// Per profile slot, grouped on first use (see `destination`).
     destination_pockets: [OnceLock<destination::DestinationPockets>; PROFILE_SLOTS],
+    /// The bicycle and truck profiles' attributes per attribute class,
+    /// decoded on the first derived column that reads them.
+    profile_attrs: OnceLock<ProfileAttrTable>,
     /// CCH lower-bound potentials, built on first use (or by
     /// [`RoutingPackage::prepare_potentials`]).
     cch: cch::CchCache,
@@ -373,6 +376,7 @@ impl RoutingPackage {
             matrix_pool: OnceLock::new(),
             recost: model < wayfarer_costing::COSTING_MODEL_VERSION,
             destination_pockets: Default::default(),
+            profile_attrs: OnceLock::new(),
             cch: cch::CchCache::new(memory.keeps_customization_arrays()),
             memory_budget: AtomicUsize::new(memory.default_memory_budget().unwrap_or(usize::MAX)),
         })
@@ -551,6 +555,7 @@ impl RoutingPackage {
         SearchGraph {
             sections,
             complex_automata: &self.complex_automata,
+            profile_attrs: (&self.profile_attrs, &self.file),
             transitions: None,
             cch: cch.map(std::sync::Arc::as_ref),
         }
@@ -610,6 +615,8 @@ impl RoutingPackage {
 pub(crate) struct SearchGraph<'g> {
     sections: Sections<'g>,
     complex_automata: &'g [OnceLock<restrictions::ComplexAutomata>; AUTOMATA_SLOTS],
+    /// The package's [`ProfileAttrTable`], built from its file on first use.
+    profile_attrs: (&'g OnceLock<ProfileAttrTable>, &'g PackageFile),
     /// A request's transition costs (barriers, a SAR request's R2 entry and
     /// R4 barriers), which [`SearchGraph::turn_cost`] adds; `None` outside a
     /// request (map matching).
@@ -636,6 +643,25 @@ impl<'g> SearchGraph<'g> {
         }
     }
 
+    /// What the bicycle and truck profiles read about `edge` beyond its
+    /// cost classes, in its direction of travel (defaults for a package
+    /// without request sections).
+    pub(crate) fn profile_attrs(&self, edge: usize) -> wayfarer_costing::ProfileEdgeAttrs {
+        let (table, file) = self.profile_attrs;
+        let table = table.get_or_init(|| ProfileAttrTable::build(file));
+        let class = self
+            .si_attr_class
+            .get(self.edge_shared_info[edge] as usize)
+            .map_or(usize::MAX, |class| *class as usize);
+        let reversed =
+            self.edge_flags[edge] & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED != 0;
+        table
+            .per_class
+            .get(class)
+            .map(|pair| pair[usize::from(reversed)])
+            .unwrap_or_default()
+    }
+
     pub(crate) fn complex_automata(&self, profile_bit: u16) -> &'g restrictions::ComplexAutomata {
         // A profile without a slot (bit 0) has the last entry, which no
         // slot reaches.
@@ -643,6 +669,44 @@ impl<'g> SearchGraph<'g> {
         let automata: &'g [OnceLock<restrictions::ComplexAutomata>; AUTOMATA_SLOTS] =
             self.complex_automata;
         automata[slot].get_or_init(|| restrictions::ComplexAutomata::new(self, profile_bit))
+    }
+}
+
+/// The bicycle and truck profiles' attributes
+/// ([`wayfarer_costing::ProfileEdgeAttrs`]) per attribute class, for travel
+/// along its shape and against it: what a derived bicycle or truck column
+/// reads per edge, decoded once instead of once per edge.
+pub(crate) struct ProfileAttrTable {
+    per_class: Vec<[wayfarer_costing::ProfileEdgeAttrs; 2]>,
+}
+
+impl ProfileAttrTable {
+    fn build(file: &PackageFile) -> Self {
+        use wayfarer_costing::ProfileEdgeAttrs;
+        use wayfarer_package::TraversalDirection;
+        let Some(request) = file.request_view() else {
+            return Self {
+                per_class: Vec::new(),
+            };
+        };
+        // Sequential: it is built inside a `OnceLock` that the derived
+        // columns' parallel costing reads, and a rayon worker waiting in
+        // this build could steal one of those tasks and wait on the lock it
+        // holds.
+        let per_class = (0..request.attr_class_count())
+            .map(|class| {
+                request.class_leg_info(class).map_or_else(
+                    || [ProfileEdgeAttrs::default(); 2],
+                    |info| {
+                        [
+                            ProfileEdgeAttrs::from_shared_info(&info, TraversalDirection::Forward),
+                            ProfileEdgeAttrs::from_shared_info(&info, TraversalDirection::Backward),
+                        ]
+                    },
+                )
+            })
+            .collect();
+        Self { per_class }
     }
 }
 

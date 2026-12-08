@@ -5,6 +5,30 @@ engine, service and C ABI crates) and `wayfarer-compiler-v*` (the compiler, the
 `wayfarer` binary and their crates). Each entry names the package format, the
 costing model and the C ABI version a release reads or writes.
 
+## Unreleased
+
+### Changes
+
+- **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
+  `MobilityProfile::Truck` route on format-3 packages compiled with the
+  `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or
+  `all`), which gives them a profile slot (codes 6 and 7). Packages compiled
+  without those groups are the same bytes as before, and refuse the two
+  profiles with `ImpossibleMobilityProfile`, whose message names the group.
+  Bicycle access follows the OSM bicycle mode, with `bicycle=dismount` ways
+  walked at pushing speed; truck access follows the HGV mode and the `hgv`
+  tag. Their costs are derived per request from the new `costing.bicycle`
+  options (`bicycleType`: road, hybrid, city or mountain; `cyclingSpeedKph`;
+  `useRoads`) and `costing.truck` options (`heightM`, `widthM`, `lengthM`,
+  `weightT`, `axleLoadT`, `hazmat`, `adrTunnelCode`): a truck is kept off
+  roads whose `maxheight`, `maxwidth`, `maxlength`, `maxweight`,
+  `maxaxleload` or hazmat restrictions it exceeds. Bicycle costs weigh road
+  class, cycle lanes and tracks, cycle routes and surface; truck costs
+  weigh road class, the HGV network and HGV speed limits.
+- **Rust API (breaking):** `MobilityProfile`, `ProfilePolicy` and
+  `MobilityMode` gain variants and bits; `RouteCostingOptions` gains
+  `bicycle` and `truck`; `EdgeCostInputs` gains `profile_attrs`.
+
 ## 0.7.0 (2026-12-01)
 
 Both lines. Package format 3 written (reads 2 and 3), costing model 1, C ABI

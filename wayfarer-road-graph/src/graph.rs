@@ -326,26 +326,23 @@ impl RoadGraph {
 
     fn refresh_edge_access_masks(&mut self) {
         let info_index = SharedInfoIndex::new(&self.shared_edge_infos);
-        let masks = self
-            .shared_edge_infos
-            .iter()
-            .map(|info| {
-                (
-                    info.attrs.osm_forward_mode_mask,
-                    info.attrs.osm_reverse_mode_mask,
-                )
-            })
-            .collect::<Vec<_>>();
+        let infos = self.shared_edge_infos.iter().collect::<Vec<_>>();
         for edge in 0..self.graph.edge_count() {
-            if let Some((forward_mask, reverse_mask)) = info_index
+            if let Some(info) = info_index
                 .get(self.graph.edge_shared_info_id(edge))
-                .map(|info_position| masks[info_position])
+                .map(|info_position| &infos[info_position].attrs)
             {
-                let mobility_mode_mask =
-                    mobility_mode_mask_from_osm(match self.graph.edge_traversal_direction(edge) {
+                let (forward_mask, reverse_mask) =
+                    (info.osm_forward_mode_mask, info.osm_reverse_mode_mask);
+                let direction = self.graph.edge_traversal_direction(edge);
+                let mobility_mode_mask = edge_mobility_mode_mask(
+                    match direction {
                         TraversalDirection::Forward => forward_mask,
                         TraversalDirection::Backward => reverse_mask,
-                    });
+                    },
+                    info,
+                    direction,
+                );
                 self.graph.set_edge_mode_masks(
                     edge,
                     forward_mask,

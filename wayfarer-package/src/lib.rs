@@ -894,8 +894,18 @@ impl MobilityMode {
     /// Emergency vehicles: the ways motor vehicles, buses or HGVs may use,
     /// busways included. Every edge open to `WHEELED` has it too.
     pub const EMERGENCY: ModeMask = 1 << 5;
+    /// Bicycles: the ways open to OSM's bicycle mode, and those cyclists
+    /// may push along (`bicycle=dismount` on a way open to walkers).
+    pub const BICYCLE: ModeMask = 1 << 6;
+    /// Heavy goods vehicles: the ways open to OSM's HGV mode, after the
+    /// way's `hgv` tag.
+    pub const TRUCK: ModeMask = 1 << 7;
     pub const ALL_GROUND: ModeMask =
         Self::WHEELED | Self::TRACKED | Self::ON_FOOT | Self::LEGGED | Self::EMERGENCY;
+    /// The modes of the profiles every package has a slot for (format 2's
+    /// six fixed slots), without the bicycle and truck modes whose slots
+    /// come with their attribute groups.
+    pub const BASE: ModeMask = Self::ALL_GROUND | Self::AERIAL;
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -956,6 +966,18 @@ pub enum MobilityProfile {
     /// half as much as streets, main roads are avoided more strongly, and the
     /// pace on tracks and paths is faster (6–6.5 km/h).
     Legged,
+    /// A bicycle: the ways cyclists may use, in the directions they may
+    /// ride them (`oneway:bicycle`), costed by a rider's speed on the
+    /// surface and grade, with cycle lanes and cycle routes preferred and
+    /// `bicycle=dismount` stretches at walking pace. A package has it when
+    /// it was compiled with the `bicycle` attribute group.
+    Bicycle,
+    /// A heavy goods vehicle: the roads cars may use less those closed to
+    /// HGVs (`hgv=no`), at truck speeds (`maxspeed:hgv`, at most 90 km/h),
+    /// with the request's height, width, weight, axle load, length and
+    /// hazardous loads as hard limits. A package has it when it was
+    /// compiled with the `truck` attribute group.
+    Truck,
 }
 
 impl MobilityProfile {
@@ -970,6 +992,8 @@ impl MobilityProfile {
             }
             Self::OnFoot => MobilityMode::ON_FOOT,
             Self::Legged => MobilityMode::LEGGED,
+            Self::Bicycle => MobilityMode::BICYCLE,
+            Self::Truck => MobilityMode::TRUCK,
         }
     }
 }

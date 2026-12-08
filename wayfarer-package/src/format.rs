@@ -100,9 +100,13 @@ impl PackageFormat {
     }
 }
 pub const SECTION_ALIGN: usize = 64;
-/// The profiles this build knows, one per [`MobilityProfile`]; also format
-/// 2's fixed profile slots ([`profile_slot`]).
-pub const PROFILE_SLOTS: usize = 6;
+/// The profiles this build knows, one per [`MobilityProfile`]
+/// ([`profile_slot`]). The first [`FORMAT_2_PROFILE_SLOTS`] are format 2's
+/// fixed profile slots.
+pub const PROFILE_SLOTS: usize = 8;
+/// Format 2's fixed profile slots: `Default` to `Legged`
+/// ([`profile_slot`]). Format 2 has no bicycle or truck slot.
+pub const FORMAT_2_PROFILE_SLOTS: usize = 6;
 /// Format 2's header column of a profile whose costs the engine derives.
 pub const NO_COLUMN: u8 = u8::MAX;
 /// [`ProfileSlot::column`] of a profile whose costs the engine derives.
@@ -1547,8 +1551,9 @@ impl std::fmt::Debug for PackageFile {
 }
 
 /// The profile's index among the [`PROFILE_SLOTS`] this build knows, which
-/// is also its slot in format 2. A format-3 package numbers its slots in
-/// [`Section::ProfileSlots`]: ask the package ([`PackageFile::profile_bit`]).
+/// is also its slot in format 2 (below [`FORMAT_2_PROFILE_SLOTS`]). A
+/// format-3 package numbers its slots in [`Section::ProfileSlots`]: ask the
+/// package ([`PackageFile::profile_bit`]).
 pub fn profile_slot(profile: MobilityProfile) -> usize {
     match profile {
         MobilityProfile::Default => 0,
@@ -1557,15 +1562,34 @@ pub fn profile_slot(profile: MobilityProfile) -> usize {
         MobilityProfile::Emergency => 3,
         MobilityProfile::OnFoot => 4,
         MobilityProfile::Legged => 5,
+        MobilityProfile::Bicycle => 6,
+        MobilityProfile::Truck => 7,
     }
 }
 
-/// The profile's bit in format 2's masks, and in a road graph's (which the
-/// compiler builds every mask in). A package's own bits come from
-/// [`PackageFile::profile_bit`].
+/// Every profile this build knows, by [`profile_slot`].
+pub const KNOWN_PROFILES: [MobilityProfile; PROFILE_SLOTS] = [
+    MobilityProfile::Default,
+    MobilityProfile::Wheeled,
+    MobilityProfile::Tracked,
+    MobilityProfile::Emergency,
+    MobilityProfile::OnFoot,
+    MobilityProfile::Legged,
+    MobilityProfile::Bicycle,
+    MobilityProfile::Truck,
+];
+
+/// The profile's bit in the compiler's build masks: format 2's masks for
+/// its six profiles, then bit 6 for `Bicycle` and bit 7 for `Truck`. Road
+/// graphs and the compiler build every mask in these bits, and the writer
+/// maps them to the package's ([`PackageWriter::set_slot_profiles`]). A
+/// package's own bits come from [`PackageFile::profile_bit`].
 pub fn format_2_profile_bit(profile: MobilityProfile) -> u8 {
     1 << profile_slot(profile)
 }
+
+/// The build bits ([`format_2_profile_bit`]) format 2's masks hold.
+pub const FORMAT_2_PROFILE_BITS: u8 = (1 << FORMAT_2_PROFILE_SLOTS) - 1;
 
 /// Profile codes of [`ProfileSlot::code`] (`docs/design/format-3.md`,
 /// section 5.1).
@@ -1594,10 +1618,14 @@ pub fn profile_code(profile: MobilityProfile) -> u16 {
         MobilityProfile::Emergency => profile_code::EMERGENCY,
         MobilityProfile::OnFoot => profile_code::ON_FOOT,
         MobilityProfile::Legged => profile_code::LEGGED,
+        MobilityProfile::Bicycle => profile_code::BICYCLE,
+        MobilityProfile::Truck => profile_code::HGV,
     }
 }
 
-/// The profiles a format-3 compile gives a slot, in slot order.
+/// The profiles a format-3 compile gives a slot, in slot order; a compile
+/// with the `bicycle` or `truck` attribute group appends `Bicycle` and
+/// `Truck` ([`format_3_slot_profiles`]).
 pub const FORMAT_3_SLOT_PROFILES: [MobilityProfile; 5] = [
     MobilityProfile::Wheeled,
     MobilityProfile::Tracked,
@@ -1906,13 +1934,28 @@ pub fn join_source_node_id(low: u32, high: u16) -> Option<i64> {
     (high != NO_SOURCE_NODE_HIGH).then(|| (i64::from(high) << 32) | i64::from(low))
 }
 
-/// The format-3 slots of a compile's format-2 header columns and bounds
-/// (indexed by [`profile_slot`]): one per [`FORMAT_3_SLOT_PROFILES`].
+/// The profiles a format-3 compile gives a slot, in slot order:
+/// [`FORMAT_3_SLOT_PROFILES`], then `Bicycle` when `bicycle` and `Truck`
+/// when `truck`.
+pub fn format_3_slot_profiles(bicycle: bool, truck: bool) -> Vec<MobilityProfile> {
+    let mut profiles = FORMAT_3_SLOT_PROFILES.to_vec();
+    if bicycle {
+        profiles.push(MobilityProfile::Bicycle);
+    }
+    if truck {
+        profiles.push(MobilityProfile::Truck);
+    }
+    profiles
+}
+
+/// The format-3 slots of `profiles` (in slot order) with a compile's
+/// columns and bounds (indexed by [`profile_slot`]).
 pub fn format_3_slots(
+    profiles: &[MobilityProfile],
     profile_columns: [u8; PROFILE_SLOTS],
     heuristic_cost_per_m: [f64; PROFILE_SLOTS],
 ) -> Vec<ProfileSlot> {
-    FORMAT_3_SLOT_PROFILES
+    profiles
         .iter()
         .map(|profile| {
             let column = profile_columns[profile_slot(*profile)];
@@ -1929,12 +1972,45 @@ pub fn format_3_slots(
         .collect()
 }
 
-/// Format 3's slot bits of format-2 profile bits, for the slots of
-/// [`format_3_slots`]: format 2's `Default` bit goes (it always equals
-/// `Wheeled`'s, as their mode masks are the same) and the others move down
-/// one. Bits 6 and 7 are dropped.
+/// Format 3's slot bits of build bits ([`format_2_profile_bit`]), for
+/// the slots of [`FORMAT_3_SLOT_PROFILES`]: format 2's `Default` bit goes
+/// (it always equals `Wheeled`'s, as their mode masks are the same) and
+/// the others move down one. The bicycle and truck bits are dropped.
 pub fn format_3_profile_bits(format_2_bits: u8) -> u16 {
     u16::from(format_2_bits & crate::sar::ACCESS_PROFILE_BITS) >> 1
+}
+
+/// Format 3's slot bits of build bits ([`format_2_profile_bit`]) for a
+/// package whose slots are `profiles`, in slot order. Bits of profiles
+/// without a slot are dropped.
+pub fn slot_bits_of(build_bits: u8, profiles: &[MobilityProfile]) -> u16 {
+    profiles
+        .iter()
+        .enumerate()
+        .fold(0u16, |bits, (slot, profile)| {
+            if build_bits & format_2_profile_bit(*profile) != 0 {
+                bits | (1 << slot)
+            } else {
+                bits
+            }
+        })
+}
+
+/// The SAR bits of a compiler's edge access word ([`edge_access_word`]):
+/// bits 14 and 15, where [`Section::EdgeAccess`] keeps them.
+pub const EDGE_ACCESS_SAR_BITS: u16 = 0xC000;
+
+/// A compiler's edge access word: the edge's build bits
+/// ([`format_2_profile_bit`]) in bits 0-7 and its SAR bits
+/// (`crate::sar::ACCESS_*`, bits 6-7 of format 2's byte) in bits 14-15.
+pub fn edge_access_word(build_bits: u8, sar_bits: u8) -> u16 {
+    u16::from(build_bits) | (u16::from(sar_bits & !crate::sar::ACCESS_PROFILE_BITS) << 8)
+}
+
+/// Format 2's [`Section::EdgeProfileAccess`] byte of an edge access word
+/// ([`edge_access_word`]): its format-2 profile bits and its SAR bits.
+pub fn format_2_edge_access(word: u16) -> u8 {
+    (word as u8 & FORMAT_2_PROFILE_BITS) | ((word & EDGE_ACCESS_SAR_BITS) >> 8) as u8
 }
 
 /// [`Section::EdgeAccess`] of a format-2 [`Section::EdgeProfileAccess`]
@@ -1966,11 +2042,20 @@ impl ProfileMap {
         heuristic_cost_per_m: [f64; PROFILE_SLOTS],
     ) -> Self {
         Self {
-            bits: std::array::from_fn(|slot| 1 << slot),
-            columns: profile_columns
-                .map(|column| (column != NO_COLUMN).then_some(usize::from(column))),
+            bits: std::array::from_fn(|slot| {
+                if slot < FORMAT_2_PROFILE_SLOTS {
+                    1 << slot
+                } else {
+                    0
+                }
+            }),
+            columns: std::array::from_fn(|slot| {
+                let column = profile_columns[slot];
+                (slot < FORMAT_2_PROFILE_SLOTS && column != NO_COLUMN)
+                    .then_some(usize::from(column))
+            }),
             heuristic_cost_per_m,
-            slot_count: PROFILE_SLOTS,
+            slot_count: FORMAT_2_PROFILE_SLOTS,
         }
     }
 
@@ -1996,14 +2081,7 @@ impl ProfileMap {
             if slot.heuristic_cost_per_m.is_nan() || slot.heuristic_cost_per_m < 0.0 {
                 return Err(invalid("profile slot heuristic cost is invalid"));
             }
-            for profile in [
-                MobilityProfile::Default,
-                MobilityProfile::Wheeled,
-                MobilityProfile::Tracked,
-                MobilityProfile::Emergency,
-                MobilityProfile::OnFoot,
-                MobilityProfile::Legged,
-            ] {
+            for profile in KNOWN_PROFILES {
                 if profile_code(profile) == slot.code {
                     let at = profile_slot(profile);
                     map.bits[at] = 1 << index;
@@ -4131,6 +4209,7 @@ impl PackageFile {
                 pool: self.slice(Section::SharedInfoRouteRefPool),
                 class: self.slice(Section::SharedAttrClass),
             },
+            si_attr_class: self.slice(Section::SharedAttrClass),
             simple_from: self.slice(Section::SimpleFrom),
             simple_to: self.slice(Section::SimpleTo),
             simple_mask: self.profile_masks(Section::SimpleMask, Section::SimpleMask16),
@@ -4315,9 +4394,13 @@ fn read_profiles(
     heuristic_at: usize,
 ) -> ([u8; PROFILE_SLOTS], [f64; PROFILE_SLOTS]) {
     let mut profile_columns = [NO_COLUMN; PROFILE_SLOTS];
-    profile_columns.copy_from_slice(&header[columns_at..columns_at + PROFILE_SLOTS]);
+    profile_columns[..FORMAT_2_PROFILE_SLOTS]
+        .copy_from_slice(&header[columns_at..columns_at + FORMAT_2_PROFILE_SLOTS]);
     let mut heuristic_cost_per_m = [0.0; PROFILE_SLOTS];
-    for (slot, value) in heuristic_cost_per_m.iter_mut().enumerate() {
+    for (slot, value) in heuristic_cost_per_m[..FORMAT_2_PROFILE_SLOTS]
+        .iter_mut()
+        .enumerate()
+    {
         *value = f64::from_bits(read_u64(header, heuristic_at + slot * 8));
     }
     (profile_columns, heuristic_cost_per_m)
@@ -4689,6 +4772,8 @@ pub struct Sections<'g> {
     pub si_ref: ClassTokens<'g>,
     /// Route-ref tokens of a shared info (`si_route_refs.get(shared)`).
     pub si_route_refs: RouteRefs<'g>,
+    /// The attribute class of each shared info ([`Section::SharedAttrClass`]).
+    pub si_attr_class: &'g [u32],
     pub simple_from: &'g [u32],
     pub simple_to: &'g [u32],
     /// Slot bits per simple restriction (test with [`Self::profile_bit`]).
@@ -6008,6 +6093,9 @@ pub struct PackageWriter {
     /// The attribute-class record revision the request sections were
     /// encoded at ([`Self::set_leg_attrs_revision`]).
     leg_attrs_revision: u32,
+    /// Format 3's profile slots, in slot order
+    /// ([`Self::set_slot_profiles`]).
+    slot_profiles: Vec<MobilityProfile>,
     /// The spill file and its length so far.
     spill: Option<(File, u64)>,
     /// The first failed spill write, reported by [`Self::write_to`].
@@ -6066,6 +6154,33 @@ impl PackageWriter {
         self.format
     }
 
+    /// The profiles format 3 gives a slot, in slot order (by default
+    /// [`FORMAT_3_SLOT_PROFILES`]; see [`format_3_slot_profiles`]). Every
+    /// mask put after it maps its build bits to these slots. Call it
+    /// before the header and the masks.
+    pub fn set_slot_profiles(&mut self, profiles: Vec<MobilityProfile>) {
+        assert!(
+            self.header.is_empty(),
+            "the profile slots are set before the header"
+        );
+        assert!(profiles.len() <= MAX_PROFILE_SLOTS);
+        self.slot_profiles = profiles;
+    }
+
+    /// The profiles format 3 gives a slot, in slot order.
+    pub fn slot_profiles(&self) -> &[MobilityProfile] {
+        &self.slot_profiles
+    }
+
+    /// The package's bits of build bits: format 2's own bits, or format 3's
+    /// slot bits.
+    fn package_bits(&self, build_bits: u8) -> u16 {
+        match self.format {
+            PackageFormat::V2 => u16::from(build_bits & FORMAT_2_PROFILE_BITS),
+            PackageFormat::V3 => slot_bits_of(build_bits, &self.slot_profiles),
+        }
+    }
+
     fn with_spill(spill: Option<File>) -> Self {
         Self {
             format: PackageFormat::V2,
@@ -6076,6 +6191,7 @@ impl PackageWriter {
             cch_metric_columns: 0,
             counts: None,
             leg_attrs_revision: LEG_ATTRS_REVISION,
+            slot_profiles: FORMAT_3_SLOT_PROFILES.to_vec(),
             spill: spill.map(|file| (file, 0)),
             spill_error: None,
             sealed: OnceLock::new(),
@@ -6141,16 +6257,19 @@ impl PackageWriter {
         header[flags_at..flags_at + 4].copy_from_slice(&flags.to_le_bytes());
         header[base_at..base_at + 8].copy_from_slice(&layout.edge_id_base.to_le_bytes());
         if self.format == PackageFormat::V2 {
-            header[HEADER_PROFILE_COLUMNS..HEADER_PROFILE_COLUMNS + PROFILE_SLOTS]
-                .copy_from_slice(&profile_columns);
-            for (slot, value) in heuristic_cost_per_m.iter().enumerate() {
+            header[HEADER_PROFILE_COLUMNS..HEADER_PROFILE_COLUMNS + FORMAT_2_PROFILE_SLOTS]
+                .copy_from_slice(&profile_columns[..FORMAT_2_PROFILE_SLOTS]);
+            for (slot, value) in heuristic_cost_per_m[..FORMAT_2_PROFILE_SLOTS]
+                .iter()
+                .enumerate()
+            {
                 let at = HEADER_HEURISTIC + slot * 8;
                 header[at..at + 8].copy_from_slice(&value.to_le_bytes());
             }
         }
         self.header = header;
         if self.format == PackageFormat::V3 {
-            let slots = format_3_slots(profile_columns, heuristic_cost_per_m)
+            let slots = format_3_slots(&self.slot_profiles, profile_columns, heuristic_cost_per_m)
                 .into_iter()
                 .flat_map(ProfileSlot::to_bytes)
                 .collect::<Vec<u8>>();
@@ -6227,16 +6346,22 @@ impl PackageWriter {
         });
     }
 
-    /// Puts a section of format-2 profile masks (`narrow`, by
-    /// [`format_2_profile_bit`]): as is in format 2, as `wide` with
-    /// [`format_3_profile_bits`] in format 3.
+    /// Puts a section of profile masks in build bits
+    /// ([`format_2_profile_bit`]): format 2's (`narrow`) bits, or as `wide`
+    /// with the slot bits of [`Self::set_slot_profiles`] in format 3.
     pub fn put_profile_masks(&mut self, narrow: Section, wide: Section, masks: Vec<u8>) {
         match self.format {
-            PackageFormat::V2 => self.put(narrow, masks),
+            PackageFormat::V2 => self.put(
+                narrow,
+                masks
+                    .into_iter()
+                    .map(|mask| mask & FORMAT_2_PROFILE_BITS)
+                    .collect::<Vec<u8>>(),
+            ),
             PackageFormat::V3 => {
                 let wide_masks = masks
                     .into_iter()
-                    .map(format_3_profile_bits)
+                    .map(|mask| self.package_bits(mask))
                     .collect::<Vec<u16>>();
                 self.put(wide, wide_masks);
             }
@@ -6293,41 +6418,57 @@ impl PackageWriter {
         Ok(())
     }
 
-    /// Puts format 2's [`Section::EdgeProfileAccess`] bytes, or format 3's
-    /// [`Section::EdgeAccess`] of them ([`format_3_edge_access`]).
-    pub fn put_edge_access(&mut self, access: Vec<u8>) {
+    /// Puts edge access words ([`edge_access_word`]): format 2's
+    /// [`Section::EdgeProfileAccess`] bytes ([`format_2_edge_access`]), or
+    /// format 3's [`Section::EdgeAccess`] (the slot bits of
+    /// [`Self::set_slot_profiles`] and the SAR bits).
+    pub fn put_edge_access(&mut self, access: Vec<u16>) {
         match self.format {
-            PackageFormat::V2 => self.put(Section::EdgeProfileAccess, access),
+            PackageFormat::V2 => {
+                let narrow = access
+                    .into_iter()
+                    .map(format_2_edge_access)
+                    .collect::<Vec<u8>>();
+                self.put(Section::EdgeProfileAccess, narrow);
+            }
             PackageFormat::V3 => {
                 let wide = access
                     .into_iter()
-                    .map(format_3_edge_access)
+                    .map(|word| self.package_bits(word as u8) | (word & EDGE_ACCESS_SAR_BITS))
                     .collect::<Vec<u16>>();
                 self.put(Section::EdgeAccess, wide);
             }
         }
     }
 
-    /// Puts format 2's [`Section::BarrierAccess`] values, or format 3's
-    /// [`Section::BarrierAccess32`] of them (both sets of bits through
-    /// [`format_3_profile_bits`]).
+    /// Puts barrier access values in build bits (a road graph's u16,
+    /// [`crate::barrier::BarrierAccess::from_format_2`]): format 2's
+    /// [`Section::BarrierAccess`], or format 3's
+    /// [`Section::BarrierAccess32`] (both sets of bits as slot bits).
     pub fn put_barrier_access(&mut self, access: Vec<u16>) {
+        let wide = access
+            .into_iter()
+            .map(|access| {
+                let access = crate::barrier::BarrierAccess::from_format_2(access);
+                crate::barrier::BarrierAccess::new(
+                    self.package_bits(access.closed() as u8),
+                    self.package_bits(access.gate() as u8),
+                )
+            })
+            .collect::<Vec<_>>();
         match self.format {
-            PackageFormat::V2 => self.put(Section::BarrierAccess, access),
-            PackageFormat::V3 => {
-                let wide = access
-                    .into_iter()
-                    .map(|access| {
-                        let access = crate::barrier::BarrierAccess::from_format_2(access);
-                        crate::barrier::BarrierAccess::new(
-                            format_3_profile_bits(access.closed() as u8),
-                            format_3_profile_bits(access.gate() as u8),
-                        )
-                        .0
-                    })
-                    .collect::<Vec<u32>>();
-                self.put(Section::BarrierAccess32, wide);
-            }
+            PackageFormat::V2 => self.put(
+                Section::BarrierAccess,
+                wide.into_iter()
+                    .map(crate::barrier::BarrierAccess::to_format_2)
+                    .collect::<Vec<u16>>(),
+            ),
+            PackageFormat::V3 => self.put(
+                Section::BarrierAccess32,
+                wide.into_iter()
+                    .map(|access| access.0)
+                    .collect::<Vec<u32>>(),
+            ),
         }
     }
 
