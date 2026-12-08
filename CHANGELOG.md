@@ -37,6 +37,53 @@ costing model and the C ABI version a release reads or writes.
   `InvalidRequest` on a package without elevation. Routes and routed legs
   gain `elevation` (`ascentM`, `descentM`) on packages with elevation. A
   package with elevation can't store a bicycle or truck column.
+- **Added: matrix cut-offs.** Matrix requests take `maxDurationS` and
+  `maxDistanceM` (Rust: `with_max_duration_s`, `with_max_distance_m`; the
+  C ABI and `wayfarer matrix --request` take them as JSON). A cell within
+  the limit is the cell the matrix gives without it; every other cell is
+  `unreachable` with the failure reason `beyond_limit`
+  (`RouteMatrixCell::BEYOND_LIMIT`, `RouteMatrixCell::beyond_limit`), which
+  also covers a pair with no path at all, since a search that stops at the
+  limit cannot tell the two apart. Cells across components (`disconnected`)
+  and unsnapped points are reported as before. Searches stop once nothing
+  within the limit is left, so catchment matrices cost a fraction of the
+  full one. On Małopolskie (4 threads, random points over the region),
+  2,000 x 300 walks within 30 minutes take 4.6 s of CPU and 1,000 x 1,000
+  drives within 10 km 28.5 s, against about 1,800 s and 1,500 s for the
+  full matrices. A negative or NaN limit is `InvalidRequest`
+  (`matrix cut-off`).
+- **Added: streamed matrices.** `RoutingEngine::matrix_for_each` hands each
+  cell to a callback as soon as its block of sources (about 1,000,000
+  cells) is searched, in the order `matrix` returns them, and returns a
+  `RouteMatrixSummary` (the counters, and the request error, if any):
+  memory stays that of one block, so a GIS study can write a 5,000 x 5,000
+  matrix as it goes. Streamed requests are checked by
+  `RouteMatrixRequest::validate_streamed`, up to the new
+  `limits::MAX_STREAMED_MATRIX_CELLS` (25,000,000). A cell does not depend
+  on the other points, so blocks give the cells one search would;
+  `matrix` searches its cells in one block, as before.
+- **Changed: larger matrices.** `limits::MAX_MATRIX_CELLS` is 1,000,000
+  (was 250,000): 1,000 x 1,000 or 2,000 x 500 in one result, about 120
+  bytes a cell in memory before edge ids. Larger requests still fail with
+  `request_too_large` and no cells.
+- **Faster, leaner matrices.** A row's bookkeeping per target is constant
+  instead of growing with the targets, durations are computed only for the
+  labels on found paths, and the retry passes (destination-only pockets,
+  relaxed access) choose rows or pairwise cells by their own number of
+  targets per row. Without `includeEdgeIds`, a pairwise cell keeps only the
+  destination-only pocket edges of its path (all the pocket check reads)
+  instead of the whole path, so memory no longer grows with the cells
+  searched: 2,000 x 75 drives peak at 571 MB instead of 1.6 GB. With a cut-off, a cell whose ends lie farther
+  apart than any path within it could cover is not searched. Vehicles search rows from 1,500 targets (pairwise at
+  any size before); with a cut-off, from 300 targets (vehicles) and 16
+  (walking). Results are byte-identical to 0.7 on the measured Małopolskie
+  matrices. A 1,000 x 1,000 walk takes 989 s of CPU instead of about
+  1,460 s; vehicle matrices below 1,500 targets cost what they did.
+  `benchmarks/matrix/matrix.sh` and
+  `examples/matrix_scale` time them (not part of the checks).
+- **Rust API (breaking):** `RouteMatrixRequest` gains `max_duration_s` and
+  `max_distance_m` (struct literals need them; `::new` sets both to
+  `None`).
 - **Rust API (breaking):** `MobilityProfile`, `ProfilePolicy` and
   `MobilityMode` gain variants and bits; `RouteCostingOptions` gains
   `bicycle` and `truck`; `EdgeCostInputs` gains `profile_attrs` and

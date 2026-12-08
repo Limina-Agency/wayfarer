@@ -447,8 +447,22 @@ PERF-13, PERF-14 and PERF-16 landed in 0.3 and 0.4 (2.2); what is left is in
   exactness guarantee and the `reference` oracle stay.
 - **Package size.** Landmarks are 34%. A hierarchy may replace most landmark
   rows; otherwise make landmark count a compile option.
-- **Matrix scaling.** Bucket-based many-to-many on the hierarchy for
-  1000×1000.
+- **Matrix scaling.** Bucket-based many-to-many on the hierarchy is not
+  exact here: the CCH potentials are node-based lower bounds, and turn
+  costs, turn restrictions and partial endpoint edges are not in the
+  hierarchy, so buckets could only bound cells, not give them. Measured on
+  Małopolskie instead (2026-12-08, 4 threads, `benchmarks/matrix`):
+  matrices search pairwise cells (about 1.5 ms of CPU a vehicle cell) or
+  one-to-many rows (about 1 s of CPU a region-wide walking row, whatever
+  the targets), so an unlimited matrix over a whole region costs about 25
+  minutes of CPU at 1,000 x 1,000 by car (17 on foot), 4 to 7 minutes on 4
+  cores, and 2,000 x 75 on foot nearly as much as 2,000 x 300. What a GIS
+  study gets now: cut-offs (`maxDurationS`, `maxDistanceM`) that stop each
+  search at the limit, streamed cells (`matrix_for_each`) up to 25
+  million, and 1,000,000 cells in one result. Next: rows searched backwards
+  from the targets when sources far outnumber them (2,000 x 75 on foot
+  would search 75 rows, not 2,000), and a cheaper priority queue for
+  region-wide rows.
 - **Latency budget in CI.** p50 and p95 on Małopolskie as gates, not only
   "within 3% of the previous release".
 
@@ -806,14 +820,14 @@ of **gates** at fixed versions says when breaking changes stop.
 | PERF-5 | Point-to-point on the hierarchy, exact against the `reference` oracle; p95 under 30 ms on Małopolskie (proposal) | P0 | PERF-4 |
 | PERF-6 | Overlays and SAR relaxations on the hierarchy, still exact | P0 | PERF-5, API-6 |
 | PERF-7 | Alternatives on the new search | P1 | PERF-5 |
-| PERF-8 | Bucket many-to-many; 1000×1000 measured. Changed: pairwise cells instead of buckets; vehicle matrices pairwise at any size on `main` (#79) | P1 | PERF-5 |
+| PERF-8 | Bucket many-to-many; 1000×1000 measured. Changed: pairwise cells instead of buckets; vehicle matrices pairwise at any size on `main` (#79). **1000×1000 measured** (2026-12-08, 6.1); buckets dropped as inexact; cut-offs, streamed cells and 1,000,000-cell results instead; backward rows for many sources and few targets open | P1 | PERF-5 |
 | PERF-9 | Isochrones and map matching on the new structure where it helps | P2 | PERF-5 |
 | PERF-10 | Package size: landmark rows trimmed or optional; not larger than 0.1 | P1 | PERF-5 |
 | PERF-11 | p50/p95 budgets enforced in CI | P0 | PERF-5 |
 | PERF-12 | Moved to REG-1 and REG-2 | — | — |
 | PERF-13 | Faster leg building: a found path to geometry, maneuvers and attributes (profile first). **Done in 0.3** (#43) | P0 | — |
 | PERF-14 | Alternatives p95 ≤ 60 ms on Małopolskie (74 ms on `main`). **Done in 0.3** (#38: 41 ms) | P1 | PERF-13 |
-| PERF-15 | 100x100 vehicle matrix ≤ 2 s (2.2 s on `main`); 1000x1000 measured. Faster in 0.3 (#39, #40) and on `main` (#79); 2 s not re-measured | P1 | PERF-13 |
+| PERF-15 | 100x100 vehicle matrix ≤ 2 s (2.2 s on `main`); 1000x1000 measured. Faster in 0.3 (#39, #40) and on `main` (#79). Re-measured 2026-12-08 on random region points (4 threads): 100x100 by car 4.6 s (17.9 s of CPU); the 2 s target was Kraków points; 1000x1000 measured (6.1) | P1 | PERF-13 |
 | PERF-16 | Potentials memory (about 135 MB on Małopolskie) and open-to-first-route time (0.7 s): leaner topology and weights, columns customized lazily, or customized weights as an optional section (bigger package, faster open on mobile). **Open to first route done in 0.4** (#72); parallel customization on `main` (#86) | P1 | — |
 
 Status on `main` (2026-11-19): PERF-2 to PERF-7 and PERF-10 are done (CCH
@@ -832,6 +846,14 @@ time is halved (#72) and parallel customization is on `main` (#86).
 PERF-15's matrices are faster (#39, #40, and #79 on `main` drops the
 400-target cut-off) but the 2 s target has not been re-measured. PERF-1 and
 PERF-11 wait for a scheduled gate (QA-2).
+
+Status with large matrices (2026-12-08): measured on Małopolskie (PERF-8,
+PERF-15; numbers in 6.1, `benchmarks/matrix`). Bucket many-to-many is
+dropped: it cannot be exact with turn costs and restrictions. Matrices gain
+exact cut-offs, streamed cells and a 1,000,000-cell limit, and rows lose
+their per-target bookkeeping. Unlimited region-wide vehicle matrices cost
+about what they did (walks up to a third less): the open item is backward
+rows for many sources and few targets.
 
 ### 7.5 Lane: FFI, bindings and portability (`FFI`)
 
