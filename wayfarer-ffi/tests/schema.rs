@@ -6,6 +6,7 @@ use std::path::Path;
 
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
+use wayfarer::network::{NetworkExportFileRequest, NetworkExportSummary};
 use wayfarer::{
     MapMatchRequest, MapMatchResult, NavigationPositionSample, NearestRequest, NearestResult,
     OptimizeTripRequest, OptimizeTripResult, ProjectRequest, RouteAreaIsochroneRequest,
@@ -69,6 +70,11 @@ fn schemas_match_the_types() {
         ),
         ("navigation-progress", result::<RouteNavigationProgress>()),
         ("overlay-set", request::<RouteOverlaySet>()),
+        (
+            "network-export-request",
+            request::<NetworkExportFileRequest>(),
+        ),
+        ("network-export-result", result::<NetworkExportSummary>()),
         ("compile-request", request::<CompileRequest>()),
         ("compile-progress", result::<CompileProgress>()),
         ("compile-result", result::<CompileResult>()),

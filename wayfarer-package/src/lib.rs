@@ -75,6 +75,7 @@ pub mod cch_order;
 pub mod cell_directory;
 #[doc(hidden)]
 pub mod codec;
+pub mod components;
 pub mod container_map;
 pub mod elevation;
 pub mod format;

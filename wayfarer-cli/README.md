@@ -230,6 +230,24 @@ closed area:
 A request that cannot be answered (no road near a point, no path) exits with
 status 1 and the error on stderr.
 
+## The network as GIS layers: `wayfarer export`
+
+```sh
+wayfarer export <routing.mrt> [--layer edges|components|unreachable|restrictions|all ...]
+                [--profile P ...] [--bbox MINLNG,MINLAT,MAXLNG,MAXLAT]
+                [--format geojson|geojsonseq|geojsonl|csv] [-o FILE] [--request <file | ->]
+```
+
+Writes every edge (or those in the box) with what each profile sees on it,
+and with `--layer` the diagnostics layers: each profile's islands, the edges
+it can enter but not leave or the reverse, and suspect turn and conditional
+restrictions. The format comes from `--format`, else `-o`'s extension
+(`.geojson`, `.geojsons`, `.geojsonl`/`.ndjson`, `.csv`), else GeoJSON.
+Several layers with `-o net.geojson` go to `net-edges.geojson`,
+`net-components.geojson`, …; with `-o` a summary is printed as JSON. Features
+are streamed, so a country exports in bounded memory. See
+`docs/network-export.md` in the repository.
+
 ## Walking pace: `wayfarer pace`
 
 ```sh

@@ -97,6 +97,24 @@ pub struct ParsedConditionalRestriction {
 }
 
 impl ParsedConditionalRestriction {
+    /// The tag key without `:conditional`, lower case (`motor_vehicle`,
+    /// `maxspeed`).
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The value that holds while the condition does, lower case (`no`,
+    /// `destination`, `30`).
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    /// The condition after `@`, without its parentheses; `None` when the
+    /// clause has none (it always holds).
+    pub fn condition(&self) -> Option<&str> {
+        self.condition.as_deref()
+    }
+
     /// What the value does to `profile` while active, as the same static
     /// access value does: `no` (and `military`, `agricultural`, `forestry`)
     /// closes; `private` and `customers` leave motor
@@ -262,7 +280,52 @@ pub fn condition_part_active(part: &str, datetime: chrono::NaiveDateTime) -> boo
         .all(|term| condition_term_active(&term.join(" "), datetime))
 }
 
+/// Whether some local date and time makes the condition hold, as
+/// [`parsed_condition_active`] evaluates it (a clause without one always
+/// does): false when every `;`-separated part has a term this engine never
+/// evaluates as holding (a vehicle property such as `weight>7.5`, a sun time
+/// or a holiday on its own). Routing ignores a clause whose condition can't
+/// hold.
+pub fn condition_can_hold(condition: Option<&str>) -> bool {
+    let Some(condition) = condition.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    // Whether a term is evaluable doesn't depend on the time it is
+    // evaluated at, only whether it then holds.
+    let probe = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .unwrap_or_default();
+    condition
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .any(|part| {
+            let words = part.split_whitespace().collect::<Vec<_>>();
+            words
+                .split(|word| *word == "AND")
+                .all(|term| condition_term_evaluation(&term.join(" "), probe).is_some())
+        })
+}
+
+/// Whether a `*:conditional` clause with `key` changes how `profile` is
+/// routed while its condition holds: the access keys
+/// [`conditional_key_blocks_profile`] names for it, and `maxspeed` for the
+/// vehicle profiles.
+pub fn conditional_key_binds_profile(key: &str, profile: MobilityProfile) -> bool {
+    let policy = ProfilePolicy::from_profile(profile);
+    if key == "maxspeed" {
+        return policy.is_vehicle_like();
+    }
+    conditional_key_blocks_profile(key, policy)
+}
+
 fn condition_term_active(part: &str, datetime: chrono::NaiveDateTime) -> bool {
+    condition_term_evaluation(part, datetime) == Some(true)
+}
+
+/// Whether one `AND` term holds at `datetime`; `None` for a term that is
+/// never evaluated as holding (see [`condition_term_active`]).
+fn condition_term_evaluation(part: &str, datetime: chrono::NaiveDateTime) -> Option<bool> {
     let date_active = date_range_active(part, datetime.date());
     let weekday_active = weekday_condition_active(part, datetime.weekday());
     let time_active = time_condition_active(part, datetime.hour() * 60 + datetime.minute());
@@ -278,12 +341,17 @@ fn condition_term_active(part: &str, datetime: chrono::NaiveDateTime) -> bool {
             .split(',')
             .all(|segment| matches!(segment, "PH" | "SH"))
     });
-    if sun_time || holiday {
-        return false;
+    if sun_time
+        || holiday
+        || (date_active.is_none() && weekday_active.is_none() && time_active.is_none())
+    {
+        return None;
     }
-
-    (date_active.unwrap_or(true) && weekday_active.unwrap_or(true) && time_active.unwrap_or(true))
-        && (date_active.is_some() || weekday_active.is_some() || time_active.is_some())
+    Some(
+        date_active.unwrap_or(true)
+            && weekday_active.unwrap_or(true)
+            && time_active.unwrap_or(true),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -461,6 +529,36 @@ mod tests {
             conditional_restriction_eval_at_ms: Some(time.timestamp_millis()),
             ..RouteCostingOptions::default()
         }
+    }
+
+    #[test]
+    fn conditions_that_can_never_hold() {
+        assert!(condition_can_hold(None));
+        assert!(condition_can_hold(Some("Mo-Fr 07:00-09:00")));
+        assert!(condition_can_hold(Some("Nov 1-Mar 31")));
+        assert!(condition_can_hold(Some("weight>7.5; Sa 08:00-12:00")));
+        assert!(!condition_can_hold(Some("weight>7.5")));
+        assert!(!condition_can_hold(Some("sunset-sunrise")));
+        assert!(!condition_can_hold(Some("PH")));
+        assert!(!condition_can_hold(Some("wet")));
+        assert!(!condition_can_hold(Some(
+            "Mo-Fr 07:00-09:00 AND weight>7.5"
+        )));
+    }
+
+    #[test]
+    fn conditional_keys_bind_profiles() {
+        let bound = |key: &str, profile| conditional_key_binds_profile(key, profile);
+        assert!(bound("motor_vehicle", MobilityProfile::Wheeled));
+        assert!(!bound("motor_vehicle", MobilityProfile::OnFoot));
+        assert!(bound("maxspeed", MobilityProfile::Truck));
+        assert!(!bound("maxspeed", MobilityProfile::Bicycle));
+        assert!(!bound("psv", MobilityProfile::Wheeled));
+        let parsed = parse_conditional_restriction("hgv:conditional=no @ (Mo-Fr)").unwrap();
+        assert_eq!(
+            (parsed.key(), parsed.value(), parsed.condition()),
+            ("hgv", "no", Some("Mo-Fr"))
+        );
     }
 
     fn access(

@@ -1164,6 +1164,7 @@ dependencies = [
  "mimalloc",
  "serde",
  "serde_json",
+ "tempfile",
  "wayfarer",
  "wayfarer-compiler",
  "wayfarer-package",

@@ -798,6 +798,16 @@ fn response_keys_are_pinned() {
     let (status, error) = call_with_cancel(wayfarer_route_with_cancel, package, &far, ptr::null());
     assert_eq!(status, WAYFARER_ROUTE_ERROR);
     responses.push(("workflow error", error));
+    let dir = tempfile::tempdir().unwrap();
+    let request = json!({
+        "path": dir.path().join("network.geojson").to_str().unwrap(),
+        "layers": ["edges", "components", "unreachable", "restrictions"],
+    })
+    .to_string();
+    let (status, summary) =
+        call_with_cancel(wayfarer_export_network, package, &request, ptr::null());
+    assert_eq!(status, WAYFARER_OK, "{summary}");
+    responses.push(("export network", summary));
     let (_, route) = call(wayfarer_route, package, ROUTE);
     unsafe { wayfarer_close(package) };
     let (status, prepared, info) = prepare(&serde_json::json!({ "route": route }).to_string());
@@ -953,3 +963,44 @@ fn requests_beyond_the_limits_fail_as_a_whole() {
 }
 
 type Call = unsafe extern "C" fn(*const WayfarerPackage, *const c_char, *mut *mut c_char) -> i32;
+
+#[test]
+fn exports_the_network_to_files() {
+    let package = open();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("network.csv");
+    let request = json!({
+        "path": path.to_str().unwrap(),
+        "profiles": ["wheeled"],
+    })
+    .to_string();
+    let (status, summary) =
+        call_with_cancel(wayfarer_export_network, package, &request, ptr::null());
+    assert_eq!(status, WAYFARER_OK, "{summary}");
+    assert_eq!(summary["format"], "csv");
+    assert_eq!(summary["layers"][0]["layer"], "edges");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("WKT,edgeId,"));
+    assert_eq!(
+        text.lines().count() as u64 - 1,
+        summary["layers"][0]["featureCount"].as_u64().unwrap()
+    );
+
+    let (status, error) = call_with_cancel(
+        wayfarer_export_network,
+        package,
+        r#"{"layers": ["edges"]}"#,
+        ptr::null(),
+    );
+    assert_eq!(status, WAYFARER_INVALID_ARGUMENT, "{error}");
+
+    let cancel = wayfarer_cancel_token_new(0);
+    unsafe { wayfarer_cancel_token_cancel(cancel) };
+    let cancelled = dir.path().join("cancelled.geojson");
+    let request = json!({ "path": cancelled.to_str().unwrap() }).to_string();
+    let (status, error) = call_with_cancel(wayfarer_export_network, package, &request, cancel);
+    assert_eq!(status, WAYFARER_CANCELLED, "{error}");
+    assert!(!cancelled.exists());
+    unsafe { wayfarer_cancel_token_free(cancel) };
+    unsafe { wayfarer_close(package) };
+}

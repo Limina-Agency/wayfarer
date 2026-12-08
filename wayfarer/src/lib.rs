@@ -73,6 +73,7 @@ mod map_matching;
 mod matrix;
 mod navigation;
 mod nearest;
+pub mod network;
 mod optimize_trip;
 mod overlay;
 pub mod pace_calibration;

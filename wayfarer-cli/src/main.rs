@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 
 mod bundle;
 mod compile;
+mod export;
 mod pace;
 mod package;
 mod protocol;
@@ -70,6 +71,7 @@ enum Command {
     Pace(pace::PaceArgs),
     Sar(sar::SarArgs),
     Terrain(terrain::TerrainArgs),
+    Export(export::ExportArgs),
 }
 
 /// How a command failed: the message for stderr and the exit status.
@@ -123,6 +125,7 @@ fn main() {
         Command::Pace(args) => pace::run(args),
         Command::Sar(args) => sar::run(args),
         Command::Terrain(args) => terrain::run(args),
+        Command::Export(args) => export::run(args),
     };
     if let Err(failure) = result {
         if !failure.message.is_empty() {
