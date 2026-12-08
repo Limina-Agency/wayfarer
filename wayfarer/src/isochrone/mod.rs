@@ -34,6 +34,7 @@ impl RoutingEngine {
         apply_query_overlays(
             self,
             &request.overlays,
+            request.traffic_speeds.as_ref(),
             request.profile,
             request.departure_at_ms,
             &mut request.options,

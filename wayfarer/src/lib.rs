@@ -94,6 +94,7 @@ mod search;
 #[cfg(test)]
 mod test_support;
 mod time;
+pub mod traffic;
 mod transitions;
 mod trip;
 mod types;
@@ -161,6 +162,11 @@ pub use sar::{
     SarRelaxationKind,
 };
 pub use search::RoutingEngine;
+pub use traffic::{
+    BoundTrafficSpeeds, TrafficDirection, TrafficRuleReport, TrafficSpeedGeometry,
+    TrafficSpeedRule, TrafficSpeeds, TrafficSpeedsError, TrafficSpeedsRef, TrafficSpeedsReport,
+    TrafficTimeBand,
+};
 pub use transitions::{GATE_ON_FOOT_S, GATE_VEHICLE_S};
 pub use trip::{
     RouteAlternatives, RouteExplanation, RouteExplanationKind, RouteExplanationSeverity,

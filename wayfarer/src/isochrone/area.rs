@@ -36,6 +36,7 @@ impl crate::search::RoutingEngine {
         crate::trip::apply_query_overlays(
             self,
             &point.overlays,
+            point.traffic_speeds.as_ref(),
             point.profile,
             point.departure_at_ms,
             &mut point.options,
@@ -71,6 +72,7 @@ pub(crate) fn point_request(
     point.max_expansion_edge_count = request.max_expansion_edge_count;
     point.overlays = request.overlays.clone();
     point.departure_at_ms = request.departure_at_ms;
+    point.traffic_speeds = request.traffic_speeds.clone();
     point.include_edge_ids = request.include_edge_ids;
     point.order = request.order;
     point.polygons = request.polygons.clone();

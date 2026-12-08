@@ -72,6 +72,7 @@ impl NearestRequest {
             options: self.options.clone(),
             overlays: self.overlays.clone(),
             departure_at_ms: self.departure_at_ms,
+            traffic_speeds: self.traffic_speeds.clone(),
             include_edge_ids: self.include_edge_ids,
         }
     }
@@ -109,11 +110,13 @@ impl RoutingEngine {
         apply_query_overlays(
             self,
             &request.overlays,
+            request.traffic_speeds.as_ref(),
             request.profile,
             request.departure_at_ms,
             &mut request.options,
         )?;
         request.overlays.clear();
+        request.traffic_speeds = None;
         request.options.cancellation.check()?;
 
         let policy = CorrelationPolicy::from(&request.options);
