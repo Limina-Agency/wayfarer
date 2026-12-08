@@ -456,6 +456,7 @@ impl RoutingEngine {
         options: &RouteOptions,
         profile: crate::types::MobilityProfile,
     ) -> Result<(), RouteError> {
+        self.validate_hills(options, profile)?;
         if options.sar.is_none() {
             return Ok(());
         }
@@ -464,6 +465,30 @@ impl RoutingEngine {
             profile,
             &self.package().sar_capability(),
         )
+    }
+
+    /// The bicycle's and truck's hill options (`useHills` other than its
+    /// default, `maxGradePct`) need a package with elevation: refused as an
+    /// invalid request on one without, rather than ignored.
+    pub(crate) fn validate_hills(
+        &self,
+        options: &RouteOptions,
+        profile: crate::types::MobilityProfile,
+    ) -> Result<(), RouteError> {
+        use crate::types::MobilityProfile;
+        let costing = &options.costing;
+        let needs = match profile {
+            MobilityProfile::Bicycle => costing.bicycle.normalized().needs_elevation(),
+            MobilityProfile::Truck => costing.truck.normalized().needs_elevation(),
+            _ => false,
+        };
+        if needs && !self.package().has_elevation() {
+            return Err(RouteError::InvalidRequest {
+                reason: "the hill options (useHills, maxGradePct) need a package with elevation \
+                         (compile with --attributes elevation --terrain)",
+            });
+        }
+        Ok(())
     }
 
     /// Builds the legs of a found route under `request`'s options.

@@ -861,7 +861,18 @@ impl SearchGraph<'_> {
             } else {
                 Default::default()
             },
+            elevation: None,
         }
+        .with_elevation(
+            if profile_mask
+                & (wayfarer_package::MobilityMode::BICYCLE | wayfarer_package::MobilityMode::TRUCK)
+                != 0
+            {
+                self.edge_elevation(index)
+            } else {
+                None
+            },
+        )
     }
 
     /// The request's costing of `edge` from the package's raw costing inputs,

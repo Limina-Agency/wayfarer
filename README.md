@@ -107,10 +107,11 @@ overlap 0.97.
   milliseconds: 24–26 ms for 340–460 km across Poland, 39 ms for 570 km
   across Germany (`wayfarer/examples/open_memory.rs` measures open and first
   routes).
-- **Climbs aren't costed.** Costs and durations ignore elevation. A package
-  can store climb, descent and grades per segment (`--attributes
-  elevation`), but no profile reads them yet, and OSM `incline` tags are
-  stored but not costed either. A host that cares can add cost overlays.
+- **Climbs are costed for bicycles and trucks only.** A package can store
+  climb, descent and grades per segment (`--attributes elevation`), and the
+  bicycle and truck profiles read them; the other profiles, on foot
+  included, ignore elevation, and OSM `incline` tags are stored but not
+  costed. A host that cares can add cost overlays.
 - **SAR is for vehicles.** The SAR relaxations apply to the `Default`,
   `Wheeled`, `Tracked` and `Emergency` profiles, not `OnFoot` or `Legged`.
 - **Packages are compiled whole**: no incremental updates, no
@@ -184,7 +185,11 @@ stores.
 grades per road segment, sampled from a terrain file made by
 `wayfarer terrain compile` (Copernicus DEM). It is not part of `all`, adds
 about 3 % to a package (7.7 MB on Małopolskie) and about 2 s to the compile,
-and no profile reads it yet; `info` names the terrain it came from.
+and `info` names the terrain it came from. The bicycle and truck profiles
+read it: climbs slow them and descents speed them up (by rider power, or by
+truck weight and engine power), `costing.bicycle.useHills` prices climbs
+beyond their time, `maxGradePct` closes steeper roads, and routes report
+their total ascent and descent (`elevation`).
 
 ## Route from Rust
 

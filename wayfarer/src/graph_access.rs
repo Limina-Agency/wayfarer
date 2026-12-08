@@ -65,6 +65,8 @@ impl EdgeRecord<'_> {
             target_index: self.target_index.index() as u32,
             raw_edge_index: self.raw_edge_index,
             shared_info: self.shared_info.clone(),
+            // A road graph has no elevation.
+            elevation: None,
         }
     }
 }

@@ -221,8 +221,8 @@ the attribute classes, `ProfileSlots`, `PackageParams`, `RegionInfo`,
 cell directory, stored potentials, in-edge index) and on content sections
 that only feed features a request asks for (DEM, barriers, land cover).
 `SegmentElevation` (512) is IDENTITY although it is optional: the bicycle and
-truck costs will read it without being asked, so it changes plain answers and
-the identity hash follows the terrain. The rule: two packages with the same identity hash give every id the
+truck costs read it without being asked (`wayfarer_costing::GradeSpeeds`), so
+it changes plain answers and the identity hash follows the terrain. The rule: two packages with the same identity hash give every id the
 same meaning and every plain request the same answer; a request that uses an
 optional feature may differ, so result caches key on the content hash.
 

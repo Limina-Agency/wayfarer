@@ -43,6 +43,17 @@
         "minimum": 0
       }
     },
+    "elevation": {
+      "description": "The route's total climb and descent over its routed legs, on\npackages with elevation.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RouteElevation"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "explanations": {
       "type": "array",
       "items": {
@@ -679,6 +690,17 @@
             "format": "uint64",
             "minimum": 0
           }
+        },
+        "elevation": {
+          "description": "The leg's total climb and descent, on packages with elevation.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RouteElevation"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "geojson": {
           "description": "`geometry` as a GeoJSON `LineString`, when the request asks for\n`geometryFormat: \"geojson\"`; `geometry` is then empty.",
@@ -2418,6 +2440,24 @@
         "edgeId",
         "startFraction",
         "endFraction"
+      ]
+    },
+    "RouteElevation": {
+      "description": "A route's or leg's total climb and descent, from the package's\nelevation (the `elevation` group): each edge's climb and descent in its\ndirection of travel, prorated over the part of it travelled. Edges off\nthe terrain count as level.",
+      "type": "object",
+      "properties": {
+        "ascentM": {
+          "type": "number",
+          "format": "double"
+        },
+        "descentM": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "ascentM",
+        "descentM"
       ]
     },
     "RouteExplanation": {

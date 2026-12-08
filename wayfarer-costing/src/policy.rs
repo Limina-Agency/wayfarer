@@ -3,12 +3,12 @@
 use wayfarer_package::{MobilityProfile, RoadType};
 
 use crate::{
-    EMERGENCY_MAX_SPEED_KPH, EdgeCostClasses, EdgeCostInputs, RouteCostingOptions, SidewalkClass,
-    TRACKED_MAX_SPEED_KPH, WHEELED_MAX_SPEED_KPH, avoid_motorway_factor, avoid_track_path_factor,
-    bicycle_cost_factor, bicycle_duration_s, bounded, legged_speed_kph, profile_duration_s,
-    tracked_surface_speed_factor, tracked_tracktype_speed_factor, truck_cost_factor,
-    truck_duration_s, vehicle_base_speed_kph, walking_speed_kph, wheeled_surface_speed_factor,
-    wheeled_tracktype_speed_factor,
+    EMERGENCY_MAX_SPEED_KPH, EdgeCostClasses, EdgeCostInputs, GradeSpeeds, RouteCostingOptions,
+    SidewalkClass, TRACKED_MAX_SPEED_KPH, WHEELED_MAX_SPEED_KPH, avoid_motorway_factor,
+    avoid_track_path_factor, bicycle_cost_factor, bicycle_duration_s, bicycle_hill_factor, bounded,
+    legged_speed_kph, profile_duration_s, tracked_surface_speed_factor,
+    tracked_tracktype_speed_factor, truck_cost_factor, truck_duration_s, vehicle_base_speed_kph,
+    walking_speed_kph, wheeled_surface_speed_factor, wheeled_tracktype_speed_factor,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -62,7 +62,15 @@ impl ProfilePolicy {
             Self::OnFoot(policy) => policy.road_type_cost_factor(road_type, classes, options),
             Self::Legged(policy) => policy.road_type_cost_factor(road_type, options),
             Self::Bicycle(_) => {
+                let hills = edge.elevation.map_or(1.0, |elevation| {
+                    bicycle_hill_factor(
+                        f64::from(edge.distance_m),
+                        &elevation,
+                        options.bicycle.use_hills,
+                    )
+                });
                 bicycle_cost_factor(edge, options)
+                    * hills
                     * avoid_track_path_factor(road_type, options)
                     * avoid_motorway_factor(road_type, options)
             }
@@ -78,6 +86,7 @@ impl ProfilePolicy {
         self,
         edge: &EdgeCostInputs<'_>,
         options: &RouteCostingOptions,
+        grades: &GradeSpeeds,
     ) -> f64 {
         match self {
             Self::Wheeled(policy) => policy.edge_duration_s(edge, options),
@@ -85,8 +94,8 @@ impl ProfilePolicy {
             Self::Emergency(policy) => policy.edge_duration_s(edge, options),
             Self::OnFoot(policy) => policy.edge_duration_s(edge),
             Self::Legged(policy) => policy.edge_duration_s(edge),
-            Self::Bicycle(_) => bicycle_duration_s(edge, options),
-            Self::Truck(_) => truck_duration_s(edge, options),
+            Self::Bicycle(_) => bicycle_duration_s(edge, options, grades),
+            Self::Truck(_) => truck_duration_s(edge, options, grades),
         }
     }
 

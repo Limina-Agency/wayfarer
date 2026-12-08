@@ -79,6 +79,9 @@ pub struct LegResult {
     /// requests with `offNetwork` (or a costed SAR `off_network`) only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off_network: Option<crate::access::RouteOffNetworkSummary>,
+    /// The leg's total climb and descent, on packages with elevation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<RouteElevation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -842,6 +845,28 @@ fn missing_slot_hint(profile: MobilityProfile) -> &'static str {
             " (a package has it only when compiled with the truck attribute group, `--attributes truck`)"
         }
         _ => "",
+    }
+}
+
+/// A route's or leg's total climb and descent, from the package's
+/// elevation (the `elevation` group): each edge's climb and descent in its
+/// direction of travel, prorated over the part of it travelled. Edges off
+/// the terrain count as level.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RouteElevation {
+    pub ascent_m: f64,
+    pub descent_m: f64,
+}
+
+impl RouteElevation {
+    /// The sum of `parts`, `None` when none has elevation.
+    pub fn sum(parts: impl IntoIterator<Item = Option<Self>>) -> Option<Self> {
+        parts.into_iter().flatten().reduce(|total, part| Self {
+            ascent_m: total.ascent_m + part.ascent_m,
+            descent_m: total.descent_m + part.descent_m,
+        })
     }
 }
 

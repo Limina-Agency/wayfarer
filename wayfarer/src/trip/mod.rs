@@ -384,6 +384,10 @@ pub struct RouteResult {
     /// The SAR relaxations the routed legs used, merged; SAR requests only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sar: Option<RouteSarReport>,
+    /// The route's total climb and descent over its routed legs, on
+    /// packages with elevation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<crate::types::RouteElevation>,
 }
 
 impl RouteResult {
@@ -542,6 +546,9 @@ pub(crate) fn route(
     request: RouteRequest,
 ) -> Result<RouteResult, RouteFailure> {
     validate_request(&request)?;
+    engine
+        .validate_hills(&request.options, request.profile)
+        .map_err(|error| RouteFailure::new(error, RouteDiagnostics::default()))?;
     validate_sar(engine, &request.options, request.profile)?;
     let geometry_format = request.geometry_format;
     let leg_count = request.locations.len() - 1;

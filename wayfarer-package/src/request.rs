@@ -1765,6 +1765,7 @@ impl RequestView<'_> {
             target_index: target,
             raw_edge_index: index,
             shared_info: info,
+            elevation: g.edge_elevation(index),
         };
         let opposing = self
             .opposing_edge(edge)
@@ -1911,6 +1912,7 @@ impl RequestView<'_> {
             target_index: target,
             raw_edge_index: index,
             shared_info: info,
+            elevation: g.edge_elevation(index),
         })
     }
 

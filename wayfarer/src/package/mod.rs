@@ -306,6 +306,12 @@ impl RoutingPackage {
         crate::sar::RouteSarCapability::with_package_data(self.file.metadata().sar)
     }
 
+    /// Whether the package stores elevation (the `elevation` group), which
+    /// the bicycle's and truck's grade costing and hill options read.
+    pub fn has_elevation(&self) -> bool {
+        self.file.has_section(Section::SegmentElevation)
+    }
+
     /// Opens a package with the desktop memory profile.
     pub fn open(path: &Path) -> Result<Self, RoutingPackageError> {
         Self::open_with_profile(path, RoutePackageMemoryProfile::Desktop)

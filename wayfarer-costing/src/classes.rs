@@ -504,6 +504,10 @@ pub struct EdgeCostInputs<'a> {
     /// What the bicycle and truck profiles read beyond the classes, in the
     /// edge's direction of travel.
     pub profile_attrs: crate::ProfileEdgeAttrs,
+    /// The edge's elevation in its direction of travel, when the package
+    /// stores it and the edge is on the terrain; only the bicycle and truck
+    /// read it.
+    pub elevation: Option<wayfarer_package::elevation::SegmentElevation>,
 }
 
 impl<'a> EdgeCostInputs<'a> {
@@ -530,6 +534,7 @@ impl<'a> EdgeCostInputs<'a> {
                 info,
                 edge.traversal_direction,
             ),
+            elevation: None,
         }
     }
 
@@ -539,6 +544,17 @@ impl<'a> EdgeCostInputs<'a> {
             &record.shared_info,
             EdgeCostClasses::from_shared_info(&record.shared_info),
         )
+        .with_elevation(record.elevation)
+    }
+
+    /// These inputs with the edge's elevation (in its direction of travel);
+    /// an unknown record reads as none.
+    pub fn with_elevation(
+        mut self,
+        elevation: Option<wayfarer_package::elevation::SegmentElevation>,
+    ) -> Self {
+        self.elevation = elevation.filter(|record| record.is_known());
+        self
     }
 
     #[inline]

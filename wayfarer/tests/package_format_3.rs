@@ -2511,50 +2511,58 @@ fn a_verified_package_opens_trusted_until_it_changes() {
     assert_eq!(package.validation(), ValidationMode::Full);
 }
 
-/// Monaco with the `elevation` group, from a terrain that rises 2 m per arc second
-/// northward (6.5 %), once: the package and the terrain hash.
-fn monaco_with_elevation() -> &'static (Vec<u8>, [u8; 32]) {
+/// A terrain over Monaco that rises 2 m per arc second northward (6.5 %).
+fn rising_terrain() -> wayfarer_terrain::terrain::Terrain {
     use wayfarer_terrain::lattice::{BLOCK_POSTS, BlockId, Spacing};
     use wayfarer_terrain::terrain::Terrain;
+    let mut blocks = Vec::new();
+    for bi in 2458..2463 {
+        for bj in 415..421 {
+            blocks.push(BlockId { bi, bj });
+        }
+    }
+    let mut dm = Vec::new();
+    for block in &blocks {
+        for q in 0..BLOCK_POSTS {
+            dm.push(1_000 + 20 * (block.i0() + (q / 64) as i64 - 157_300) as i32);
+        }
+    }
+    let n = dm.len();
+    Terrain::new(
+        Spacing::new(120).unwrap(),
+        blocks,
+        dm,
+        vec![0; n],
+        vec![0; n],
+        vec![0; n],
+        vec![0; n],
+    )
+    .unwrap()
+    .with_sources("DEM: synthetic plane")
+    .unwrap()
+}
+
+/// Monaco compiled with `groups` and heights from [`rising_terrain`]: the
+/// package and the terrain hash.
+fn monaco_on_rising_terrain(groups: AttributeGroups) -> (Vec<u8>, [u8; 32]) {
+    let terrain = rising_terrain();
+    let dir = tempfile::tempdir().unwrap();
+    let wtr = dir.path().join("monaco.wtr");
+    std::fs::write(&wtr, terrain.write()).unwrap();
+    let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+    let output = dir.path().join("monaco-elevation.mrt");
+    let request = CompileRequest::new(&pbf, &output)
+        .country("MC")
+        .attribute_groups(groups)
+        .terrain(&wtr);
+    compile(&request, &CancelToken::new(), |_| {}).unwrap();
+    (std::fs::read(&output).unwrap(), terrain.hash())
+}
+
+/// Monaco with the `elevation` group on [`rising_terrain`], once.
+fn monaco_with_elevation() -> &'static (Vec<u8>, [u8; 32]) {
     static PACKAGE: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
-    PACKAGE.get_or_init(|| {
-        let mut blocks = Vec::new();
-        for bi in 2458..2463 {
-            for bj in 415..421 {
-                blocks.push(BlockId { bi, bj });
-            }
-        }
-        let mut dm = Vec::new();
-        for block in &blocks {
-            for q in 0..BLOCK_POSTS {
-                dm.push(1_000 + 20 * (block.i0() + (q / 64) as i64 - 157_300) as i32);
-            }
-        }
-        let n = dm.len();
-        let terrain = Terrain::new(
-            Spacing::new(120).unwrap(),
-            blocks,
-            dm,
-            vec![0; n],
-            vec![0; n],
-            vec![0; n],
-            vec![0; n],
-        )
-        .unwrap()
-        .with_sources("DEM: synthetic plane")
-        .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let wtr = dir.path().join("monaco.wtr");
-        std::fs::write(&wtr, terrain.write()).unwrap();
-        let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
-        let output = dir.path().join("monaco-elevation.mrt");
-        let request = CompileRequest::new(&pbf, &output)
-            .country("MC")
-            .attribute_groups(AttributeGroups::ELEVATION)
-            .terrain(&wtr);
-        compile(&request, &CancelToken::new(), |_| {}).unwrap();
-        (std::fs::read(&output).unwrap(), terrain.hash())
-    })
+    PACKAGE.get_or_init(|| monaco_on_rising_terrain(AttributeGroups::ELEVATION))
 }
 
 /// The `elevation` group stores a record per shared info in the optional section 512,
@@ -3930,4 +3938,109 @@ fn a_bundle_routes_across_containers_as_the_plain_package() {
         Bundle::new(vec![containers[0].clone(), containers[0].clone()]),
         Err(BundleError::NotABundle(_))
     ));
+}
+
+/// On a package with elevation the bicycle and the truck read grades: on
+/// a plane rising northward, a ride north takes longer than on the same
+/// roads without heights and a ride south less; `useHills` prices climbs
+/// beyond their time; a grade limit closes steep climbs; and the hill
+/// options are refused on a package without elevation.
+#[test]
+fn bicycles_and_trucks_read_grades_where_the_package_has_elevation() {
+    use wayfarer::RouteError;
+    let groups = AttributeGroups::BICYCLE
+        .union(AttributeGroups::TRUCK)
+        .union(AttributeGroups::ELEVATION);
+    let (hilly, _) = monaco_on_rising_terrain(groups);
+    let engine = |bytes: &[u8]| {
+        RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(bytes).unwrap()))
+    };
+    let (hilly, flat) = (engine(&hilly), engine(monaco_with_attributes()));
+    assert!(hilly.package().has_elevation() && !flat.package().has_elevation());
+    let points = points();
+    // 2.1 km apart, the second 130 m higher.
+    let (south, north) = (points[1], points[4]);
+    let request = |profile, from, to| RouteRequest::new(from, to, profile);
+    let route = |engine: &RoutingEngine, request: RouteRequest| {
+        engine
+            .route(request)
+            .unwrap_or_else(|failure| panic!("{:?}", failure.error))
+    };
+
+    let up = |profile| request(profile, south, north);
+    let down = |profile| request(profile, north, south);
+    let bicycle = MobilityProfile::Bicycle;
+    let (climb, descent_route) = (route(&hilly, up(bicycle)), route(&hilly, down(bicycle)));
+    let (flat_up, flat_down) = (route(&flat, up(bicycle)), route(&flat, down(bicycle)));
+    assert!(
+        climb.duration_s > 1.3 * flat_up.duration_s,
+        "{} {}",
+        climb.duration_s,
+        flat_up.duration_s
+    );
+    assert!(
+        descent_route.duration_s < flat_down.duration_s,
+        "{} {}",
+        descent_route.duration_s,
+        flat_down.duration_s
+    );
+    let truck = MobilityProfile::Truck;
+    assert!(route(&hilly, up(truck)).duration_s >= route(&flat, up(truck)).duration_s);
+
+    // Total climb and descent: about the 130 m between the ends, per leg
+    // and over the route; none without elevation.
+    let (ascent, descent) = climb.elevation.map(|e| (e.ascent_m, e.descent_m)).unwrap();
+    assert!(
+        ascent - descent > 100.0 && ascent - descent < 160.0,
+        "{ascent} {descent}"
+    );
+    let back = descent_route.elevation.unwrap();
+    assert!(back.descent_m - back.ascent_m > 100.0, "{back:?}");
+    let wayfarer::RouteSegment::Routed(leg) = &climb.segments[0] else {
+        panic!("a routed leg")
+    };
+    assert_eq!(leg.elevation, climb.elevation);
+    assert_eq!(flat_up.elevation, None);
+
+    // Hill aversion: a climb costs more than its time below `useHills` 1.
+    let with_hills = |use_hills| {
+        let mut request = up(bicycle);
+        request.options.costing.bicycle.use_hills = use_hills;
+        route(&hilly, request).cost
+    };
+    let (averse, default, keen) = (with_hills(0.0), with_hills(0.5), with_hills(1.0));
+    assert!(
+        averse > default && default > keen,
+        "{averse} {default} {keen}"
+    );
+
+    // A generous limit changes nothing; a 2 % one closes the climbs (a
+    // bicycle's limit binds uphill only).
+    let limited = |pct, request: RouteRequest| {
+        let mut request = request;
+        request.options.costing.bicycle.max_grade_pct = Some(pct);
+        request.options.costing.truck.max_grade_pct = Some(pct);
+        hilly.route(request)
+    };
+    assert_eq!(limited(50.0, up(bicycle)).unwrap().cost, climb.cost);
+    match limited(2.0, up(bicycle)) {
+        Err(_) => {}
+        Ok(result) => assert!(result.cost > climb.cost, "{}", result.cost),
+    }
+    match limited(2.0, up(truck)) {
+        Err(_) => {}
+        Ok(result) => assert!(result.cost > route(&hilly, up(truck)).cost),
+    }
+
+    // Without elevation, hill options are refused rather than ignored.
+    let mut request = up(bicycle);
+    request.options.costing.bicycle.use_hills = 0.0;
+    let error = flat.route(request).unwrap_err().error;
+    assert!(
+        matches!(error, RouteError::InvalidRequest { reason } if reason.contains("elevation")),
+        "{error:?}"
+    );
+    let mut request = up(truck);
+    request.options.costing.truck.max_grade_pct = Some(8.0);
+    assert!(flat.route(request).is_err());
 }
