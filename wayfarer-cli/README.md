@@ -328,6 +328,37 @@ GPX `<time>`, a GeoJSON line's `coordTimes`, or a point's `time`,
 another), as ISO 8601 or epoch seconds or milliseconds; `heading` or
 `course`, `speed` (m/s) and `accuracy` (m) properties are read too.
 
+## Hazard scenarios: `wayfarer scenario` and `wayfarer criticality`
+
+```sh
+wayfarer scenario <routing.mrt> --request <scenario.json | -> [--closures FILE ...]
+                  [--format json|geojson|csv] [-o FILE]
+wayfarer criticality <routing.mrt> --request <scan.json | -> [--closures FILE ...]
+                     [--format json|geojson|csv] [-o FILE]
+```
+
+`scenario` runs a matrix, a nearest-facilities query or an isochrone twice,
+without and with a hazard's overlays (a flood extent, a fire perimeter,
+closed bridges), and reports per cell, place or contour what changed:
+`unchanged`, `slower`, `faster`, `cut_off`, `reconnected` or `unreachable`,
+with the time and distance before and after, summaries, and for an
+isochrone the area and roads lost and gained. `criticality` closes candidate
+roads (listed edges, OSM ways, geometry, or every bridge, tunnel or ford in a
+box) one at a time and ranks them by what each closure costs a set of trips;
+Ctrl-C stops it with the candidates evaluated so far. `--request` takes the
+JSON the C ABI's `wayfarer_scenario` and `wayfarer_criticality` take
+(`schema/scenario-request.json`, `schema/criticality-request.json`), with
+`overlaySets` too. `--closures` layers join the scenario's overlays, or the
+scan's standing conditions (roads closed in the baseline and every
+candidate's run). The GIS layer of a scenario has one point per matrix cell
+(at its target, or its source for many sources and one target) or per
+place, with `status`, `beforeDurationS`, `afterDurationS`, `deltaS` and the
+distances; an isochrone's has the `before`, `after`, `lost` and `gained`
+polygons of each contour (`part`, `contour`, `areaM2`). The criticality layer
+has each ranked candidate's road with `rank`, `name`, `cutOffPairCount`,
+`totalExtraS`, `worstExtraS` and the rest of its impact. See
+[docs/hazard-scenarios.md](../docs/hazard-scenarios.md).
+
 ## Walking pace: `wayfarer pace`
 
 ```sh
