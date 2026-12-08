@@ -30,6 +30,7 @@ GROUPS = {
     "analysis": "Network analysis",
     "scenario": "Hazard scenarios",
     "tracks": "GPS tracks",
+    "network": "Network data",
     "sar": "Search and rescue",
 }
 

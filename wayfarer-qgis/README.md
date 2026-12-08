@@ -55,6 +55,7 @@ QGIS 3.28 or later. Tested on QGIS 3.34 (Linux).
 | GPS tracks | Map-match GPS tracks | Matched paths and every fix with its road, distance and rejection reason |
 | | Snap points to roads | Where each point meets the network for a profile |
 | Search and rescue | Missing person reach | Fast, typical and slow reach polygons and likely routes from a last known position |
+| Network data | Export road network and data-quality layers | Every edge with each profile's access, speed, time and cost; islands, one-way traps and suspect turn restrictions (needs a library with `wayfarer_export_network`) |
 
 Every routing tool takes a travel profile (car, truck, bicycle, on foot,
 emergency vehicle, tracked vehicle, legged), an optional overlay layer, and

@@ -63,6 +63,7 @@ def test_provider_lists_every_algorithm(qgis_app):
         "map_match",
         "snap_points",
         "sar_reach",
+        "export_network",
     } <= names
 
 
@@ -387,3 +388,39 @@ def test_failed_origin_is_an_error_feature(run, points):
     assert len(failed) == 1 and failed[0]["originId"] == "p1" and not failed[0].hasGeometry()
     assert any(f.hasGeometry() for f in out)
     assert result["_warnings"]
+
+
+def test_export_network(run, library, tmp_path, points):
+    if not hasattr(library._lib, "wayfarer_export_network"):
+        pytest.skip("library without network export")
+    lat, lng = points[1]
+    out = str(tmp_path / "net.geojson")
+    result = run(
+        "export_network",
+        {
+            "LAYERS": [0, 1, 2],
+            "PROFILES": [0, 3],
+            "EXTENT": "{},{},{},{} [EPSG:4326]".format(lng - 0.005, lng + 0.005, lat - 0.005, lat + 0.005),
+            "OUTPUT": out,
+            "LOAD": True,
+        },
+    )
+    summary = json.loads(result["SUMMARY"])
+    assert summary["profiles"] == ["wheeled", "on_foot"]
+    edges = next(l for l in summary["layers"] if l["layer"] == "edges")
+    assert edges["featureCount"] > 0
+    from qgis.core import QgsVectorLayer
+
+    layer = QgsVectorLayer(edges["path"], "edges", "ogr")
+    assert layer.isValid() and layer.featureCount() == edges["featureCount"]
+    assert layer.fields().lookupField("wheeledAccess") >= 0
+    assert len(result["_context"].layersToLoadOnCompletion()) == 3
+
+
+def test_export_network_needs_a_new_library(run, library, tmp_path):
+    if hasattr(library._lib, "wayfarer_export_network"):
+        pytest.skip("library has network export")
+    from qgis.core import QgsProcessingException
+
+    with pytest.raises(QgsProcessingException):
+        run("export_network", {"OUTPUT": str(tmp_path / "net.geojson")})

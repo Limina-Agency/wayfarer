@@ -196,6 +196,7 @@ class Library:
             "wayfarer_optimize_trip",
             "wayfarer_sar_reach",
             "wayfarer_sar_plan_teams",
+            "wayfarer_export_network",
         ):
             if hasattr(lib, name):
                 fn = getattr(lib, name)
@@ -458,6 +459,15 @@ class Package:
 
     def project(self, request):
         return self._call_plain("wayfarer_project", request)
+
+    def export_network(self, request, cancel=None):
+        """Writes the road network and data-quality layers to the request's
+        "path"; a summary. Libraries without the call raise ``unsupported``."""
+        return self._call_cancel("wayfarer_export_network", request, cancel)
+
+    @property
+    def can_export_network(self):
+        return hasattr(self._library._lib, "wayfarer_export_network")
 
     def sar_reach(self, request, cancel=None):
         return self._call_cancel("wayfarer_sar_reach", request, cancel)
