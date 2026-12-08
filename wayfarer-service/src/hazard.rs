@@ -1,0 +1,173 @@
+//! Hazard scenarios and criticality scans as a host sends them: the
+//! engine's [`ScenarioRequest`] and [`CriticalityRequest`] (their fields at
+//! the top level of the JSON) plus overlay sets ([`crate::overlay_set`]).
+//!
+//! A scenario's overlay sets join the scenario: an analyst can share a flood
+//! extent or a set of closed bridges as one overlay set file, bound to the
+//! package by its dataset hash, and everyone who runs the scenario with it
+//! gets the same answer. A criticality scan's overlay sets join its standing
+//! conditions (the closures already in place).
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use wayfarer::{
+    CriticalityRequest, CriticalityResult, RouteError, RoutingEngine, ScenarioRequest,
+    ScenarioResult,
+};
+
+use crate::MAX_WORKFLOW_OVERLAY_SETS;
+use crate::overlay_set::{
+    OverlaySetError, RouteOverlaySet, RouteOverlaySetBinding, overlays_from_sets,
+};
+
+/// A scenario with overlay sets ([`compare_scenario`]): the engine's request
+/// at the top level of the JSON, plus `overlaySets`.
+///
+/// ```json
+/// { "base": { "nearest": { "places": [...], "facilities": [...], "profile": "wheeled" } },
+///   "overlays": [ { "geometryKind": "polygon", "points": [...], "policy": "no_go",
+///                   "projectionDistanceM": 1 } ],
+///   "overlaySets": [ { "format": "wayfarer-overlay-set", ... } ] }
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ScenarioWorkflowRequest {
+    #[serde(flatten)]
+    pub scenario: ScenarioRequest,
+    /// Overlay sets whose live items join the scenario's overlays: bound
+    /// edges where a set is bound to this package, re-projected geometry
+    /// otherwise. Sets with one `setId` are merged first. At most 16.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_sets: Vec<RouteOverlaySet>,
+}
+
+impl From<ScenarioRequest> for ScenarioWorkflowRequest {
+    fn from(scenario: ScenarioRequest) -> Self {
+        Self {
+            scenario,
+            overlay_sets: Vec::new(),
+        }
+    }
+}
+
+impl ScenarioWorkflowRequest {
+    /// Adds an overlay set to the scenario.
+    pub fn with_overlay_set(mut self, set: RouteOverlaySet) -> Self {
+        self.overlay_sets.push(set);
+        self
+    }
+}
+
+/// The engine's scenario result (its fields at the top level of the JSON)
+/// with how each overlay set reached it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ScenarioWorkflowResult {
+    #[serde(flatten)]
+    pub scenario: ScenarioResult,
+    pub overlay_sets: Vec<RouteOverlaySetBinding>,
+}
+
+/// A criticality scan with overlay sets ([`scan_criticality`]): the engine's
+/// request at the top level of the JSON, plus `overlaySets`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CriticalityWorkflowRequest {
+    #[serde(flatten)]
+    pub criticality: CriticalityRequest,
+    /// Overlay sets whose live items join the standing overlays (applied to
+    /// the baseline and every candidate's run). At most 16.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_sets: Vec<RouteOverlaySet>,
+}
+
+impl From<CriticalityRequest> for CriticalityWorkflowRequest {
+    fn from(criticality: CriticalityRequest) -> Self {
+        Self {
+            criticality,
+            overlay_sets: Vec::new(),
+        }
+    }
+}
+
+impl CriticalityWorkflowRequest {
+    /// Adds an overlay set to the standing conditions.
+    pub fn with_overlay_set(mut self, set: RouteOverlaySet) -> Self {
+        self.overlay_sets.push(set);
+        self
+    }
+}
+
+/// The engine's criticality result (its fields at the top level of the
+/// JSON) with how each overlay set reached it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CriticalityWorkflowResult {
+    #[serde(flatten)]
+    pub criticality: CriticalityResult,
+    pub overlay_sets: Vec<RouteOverlaySetBinding>,
+}
+
+/// Why a scenario or criticality scan failed.
+#[derive(Debug, Error, PartialEq)]
+pub enum HazardError {
+    #[error("request exceeds service bounds: {0}")]
+    RequestTooLarge(&'static str),
+    #[error("overlay set rejected: {0}")]
+    OverlaySet(#[from] OverlaySetError),
+    /// The engine refused or failed the request.
+    #[error("{0}")]
+    Route(#[from] RouteError),
+}
+
+/// Compares `request` on `engine`: its overlay sets join the scenario's
+/// overlays, then [`RoutingEngine::compare_scenario`] runs it.
+pub fn compare_scenario(
+    engine: &RoutingEngine,
+    request: ScenarioWorkflowRequest,
+) -> Result<ScenarioWorkflowResult, HazardError> {
+    let ScenarioWorkflowRequest {
+        mut scenario,
+        overlay_sets,
+    } = request;
+    let overlay_sets = resolve(engine, overlay_sets, &mut scenario.overlays)?;
+    Ok(ScenarioWorkflowResult {
+        scenario: engine.compare_scenario(scenario)?,
+        overlay_sets,
+    })
+}
+
+/// Scans `request` on `engine`: its overlay sets join the standing
+/// overlays, then [`RoutingEngine::scan_criticality`] runs it.
+pub fn scan_criticality(
+    engine: &RoutingEngine,
+    request: CriticalityWorkflowRequest,
+) -> Result<CriticalityWorkflowResult, HazardError> {
+    let CriticalityWorkflowRequest {
+        mut criticality,
+        overlay_sets,
+    } = request;
+    let overlay_sets = resolve(engine, overlay_sets, &mut criticality.overlays)?;
+    Ok(CriticalityWorkflowResult {
+        criticality: engine.scan_criticality(criticality)?,
+        overlay_sets,
+    })
+}
+
+/// Adds the sets' overlays to `overlays` and returns their bindings.
+fn resolve(
+    engine: &RoutingEngine,
+    sets: Vec<RouteOverlaySet>,
+    overlays: &mut Vec<wayfarer::RouteOverlay>,
+) -> Result<Vec<RouteOverlaySetBinding>, HazardError> {
+    if sets.len() > MAX_WORKFLOW_OVERLAY_SETS {
+        return Err(HazardError::RequestTooLarge("overlay sets"));
+    }
+    let (set_overlays, bindings) = overlays_from_sets(sets, engine.package().dataset_hash())?;
+    overlays.extend(set_overlays);
+    Ok(bindings)
+}

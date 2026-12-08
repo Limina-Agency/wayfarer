@@ -363,7 +363,12 @@ const NEAREST: &str = r#"{"source": {"lat": 52.0, "lng": 21.0002}, "targets": [{
 
 const OPTIMIZE_TRIP: &str = r#"{"stops": [{"lat": 52.0, "lng": 21.0002}, {"lat": 52.0, "lng": 21.0018}, {"lat": 52.0, "lng": 21.0009}], "profile": "wheeled", "end": "any"}"#;
 
-const CANCELLABLE: [(&str, CancellableCall, &str); 8] = [
+/// The second street closed between the source and the target.
+const SCENARIO: &str = r#"{"base": {"matrix": {"sources": [{"lat": 52.0, "lng": 21.0002}], "targets": [{"lat": 52.0, "lng": 21.0018}, {"lat": 52.0, "lng": 21.0006}], "profile": "wheeled"}}, "overlays": [{"geometryKind": "polygon", "points": [{"lat": 51.9995, "lng": 21.0013}, {"lat": 51.9995, "lng": 21.0016}, {"lat": 52.0005, "lng": 21.0016}, {"lat": 52.0005, "lng": 21.0013}], "policy": "no_go", "projectionDistanceM": 1}]}"#;
+
+const CRITICALITY: &str = r#"{"origins": [{"lat": 52.0, "lng": 21.0002}], "destinations": [{"lat": 52.0, "lng": 21.0018}, {"lat": 52.0, "lng": 21.0006}], "profile": "wheeled", "candidates": {"geometries": [{"id": "second street", "geometryKind": "point", "points": [{"lat": 52.0, "lng": 21.0015}], "projectionDistanceM": 5}]}}"#;
+
+const CANCELLABLE: [(&str, CancellableCall, &str); 10] = [
     ("route", wayfarer_route_with_cancel, ROUTE),
     ("matrix", wayfarer_matrix_with_cancel, MATRIX),
     ("isochrone", wayfarer_isochrone_with_cancel, ISOCHRONE),
@@ -376,7 +381,52 @@ const CANCELLABLE: [(&str, CancellableCall, &str); 8] = [
     ("map match", wayfarer_map_match, MAP_MATCH),
     ("nearest", wayfarer_nearest, NEAREST),
     ("optimize trip", wayfarer_optimize_trip, OPTIMIZE_TRIP),
+    ("scenario", wayfarer_scenario, SCENARIO),
+    ("criticality", wayfarer_criticality, CRITICALITY),
 ];
+
+#[test]
+fn hazard_scenarios_and_criticality_scans_round_trip_as_json() {
+    let package = open();
+    let (status, scenario) = call_with_cancel(wayfarer_scenario, package, SCENARIO, ptr::null());
+    assert_eq!(status, WAYFARER_OK, "{scenario}");
+    assert_eq!(scenario["kind"], "matrix");
+    assert_eq!(scenario["overlaySets"], json!([]));
+    let cells = scenario["matrix"]["cells"].as_array().unwrap();
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells[0]["status"], "cut_off", "{scenario}");
+    assert_eq!(cells[0]["before"]["status"], "reachable");
+    // The fixture is one road: closing it cuts off both targets.
+    assert_eq!(cells[1]["status"], "cut_off", "{scenario}");
+    assert_eq!(scenario["matrix"]["summary"]["cutOffCount"], 2);
+
+    let (status, scan) = call_with_cancel(wayfarer_criticality, package, CRITICALITY, ptr::null());
+    assert_eq!(status, WAYFARER_OK, "{scan}");
+    assert_eq!(scan["complete"], true);
+    let candidate = &scan["candidates"][0];
+    assert_eq!(candidate["rank"], 1);
+    assert_eq!(candidate["id"], "second street");
+    assert_eq!(candidate["cutOffPairCount"], 2, "{scan}");
+    assert!(!candidate["geometry"].as_array().unwrap().is_empty());
+
+    // A malformed request, and one beyond the limits.
+    let (status, error) = call_with_cancel(
+        wayfarer_scenario,
+        package,
+        r#"{"base": {"route": {}}}"#,
+        ptr::null(),
+    );
+    assert_eq!(status, WAYFARER_INVALID_ARGUMENT, "{error}");
+    let (status, error) = call_with_cancel(
+        wayfarer_criticality,
+        package,
+        &CRITICALITY.replace(r#""profile""#, r#""maxCandidates": 10001, "profile""#),
+        ptr::null(),
+    );
+    assert_eq!(status, WAYFARER_INVALID_ARGUMENT, "{error}");
+    assert_eq!(error["code"], "request_too_large");
+    unsafe { wayfarer_close(package) };
+}
 
 #[test]
 fn cancel_tokens_stop_every_request_that_takes_one() {
