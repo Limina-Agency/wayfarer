@@ -6,6 +6,7 @@ use std::path::Path;
 
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
+use wayfarer::raster::{TravelTimeRasterRequest, TravelTimeRasterSummary};
 use wayfarer::{
     MapMatchRequest, MapMatchResult, NavigationPositionSample, NearestRequest, NearestResult,
     OptimizeTripRequest, OptimizeTripResult, ProjectRequest, RouteAreaIsochroneRequest,
@@ -54,6 +55,14 @@ fn schemas_match_the_types() {
         (
             "area-isochrone-result",
             result::<RouteAreaIsochroneResult>(),
+        ),
+        (
+            "travel-time-raster-request",
+            request::<TravelTimeRasterRequest>(),
+        ),
+        (
+            "travel-time-raster-summary",
+            result::<TravelTimeRasterSummary>(),
         ),
         ("map-match-request", request::<MapMatchRequest>()),
         ("map-match-result", result::<MapMatchResult>()),

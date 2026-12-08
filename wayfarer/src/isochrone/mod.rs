@@ -583,6 +583,26 @@ impl RoutingEngine {
         allow_destination_only: bool,
         budget: Option<usize>,
     ) -> Result<IsochroneOutcome, RouteError> {
+        self.isochrone_outcome_with(
+            request,
+            origin_candidates,
+            allow_destination_only,
+            budget,
+            false,
+        )
+    }
+
+    /// [`Self::isochrone_outcome`], with `edge_durations` also recording
+    /// each reached edge's whole duration as the search priced it
+    /// (`IsochroneOutcome::edge_durations_s`), for travel-time rasters.
+    pub(crate) fn isochrone_outcome_with(
+        &self,
+        request: &RouteIsochroneRequest,
+        origin_candidates: &OriginCandidates,
+        allow_destination_only: bool,
+        budget: Option<usize>,
+        edge_durations: bool,
+    ) -> Result<IsochroneOutcome, RouteError> {
         let budget = match (request.max_expansion_edge_count, budget) {
             (Some(request), Some(budget)) => Some(request.min(budget)),
             (request, budget) => request.or(budget),
@@ -699,7 +719,7 @@ impl RoutingEngine {
         };
         let started = std::time::Instant::now();
         let mut state = graph.take_state();
-        let outcome = match &patch {
+        let mut outcome = match &patch {
             Some(patch) => {
                 let origin_edges = origins.iter().map(|point| point.edge).collect::<Vec<_>>();
                 // A reverse isochrone's origins are where its paths end: the
@@ -759,6 +779,13 @@ impl RoutingEngine {
             ),
         };
         graph.return_state(state);
+        if edge_durations {
+            outcome.edge_durations_s = outcome
+                .reached
+                .iter()
+                .map(|edge| query.column.duration(edge.edge))
+                .collect();
+        }
         // A cancelled search stops as if out of budget.
         request.options.cancellation.check()?;
         if crate::debug::trace() {

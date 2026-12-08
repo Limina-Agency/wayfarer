@@ -727,6 +727,9 @@ pub(crate) struct IsochroneOutcome {
     pub counters: AnalysisCounters,
     /// The search stopped at `max_visited_edge_count`.
     pub truncated: bool,
+    /// When asked for (travel-time rasters), each reached edge's whole
+    /// duration as the search priced it, parallel to `reached`; else empty.
+    pub edge_durations_s: Vec<f32>,
 }
 
 struct Finish {

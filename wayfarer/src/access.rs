@@ -903,6 +903,54 @@ pub(crate) fn request_access(
     })
 }
 
+/// Whether a profile may leave or join the road anywhere on `edge`: never
+/// from a motorway, motorroad, bridge, tunnel, ferry or a layer other than 0,
+/// and vehicles only from tracks, unpaved roads and minor roads.
+pub(crate) fn exit_allowed_on(edge: &crate::graph_view::GraphViewEdge, walker: bool) -> bool {
+    let info = &edge.shared_info;
+    let highway = info.highway.as_deref().unwrap_or("");
+    if info.road_type == wayfarer_package::RoadType::Motorway
+        || highway.starts_with("motorway")
+        || info.is_motorroad
+        || info.is_bridge
+        || info.is_tunnel
+        || info.is_ferry
+        || info.layer.unwrap_or(0) != 0
+    {
+        return false;
+    }
+    walker
+        || matches!(
+            info.road_type,
+            wayfarer_package::RoadType::Residential
+                | wayfarer_package::RoadType::Track
+                | wayfarer_package::RoadType::Path
+                | wayfarer_package::RoadType::Other
+        )
+        || is_unpaved(info.surface.as_deref(), info.tracktype.as_deref())
+}
+
+fn is_unpaved(surface: Option<&str>, tracktype: Option<&str>) -> bool {
+    const UNPAVED: [&str; 14] = [
+        "unpaved",
+        "compacted",
+        "gravel",
+        "fine_gravel",
+        "pebblestone",
+        "rock",
+        "ground",
+        "dirt",
+        "earth",
+        "grass",
+        "mud",
+        "sand",
+        "woodchips",
+        "grass_paver",
+    ];
+    surface.is_some_and(|surface| UNPAVED.contains(&surface))
+        || tracktype.is_some_and(|grade| grade != "grade1")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

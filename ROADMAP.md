@@ -563,7 +563,8 @@ it. The plan grows it in stages, each usable on its own:
 5. **X5, off the network beyond the endpoints.** X5a, isochrones that
    spread off the network from every reached node (team coverage on foot),
    becomes a joint road-and-surface Dijkstra on the incident surface
-   (FEAT-X12). X5b (1.x, research): routes that leave the network mid-route
+   (FEAT-X12; travel-time rasters, FEAT-A12, already price a one-way
+   version of it). X5b (1.x, research): routes that leave the network mid-route
    and rejoin it; the CCH bounds can't cover the surface, so this needs a
    new bound model.
 
@@ -958,6 +959,7 @@ Format 4 freezes the layouts X14 writes.
 | FEAT-A9 | Distance contours. **Done in 0.4** (#77); CLI flag on `main` (#84) | P1 | — |
 | FEAT-A10 | Fastest-time (duration-ordered) isochrones as an option. On `main` (#91) | P1 | FEAT-A2 |
 | FEAT-A11 | Overlays on matrix and isochrone requests. **Done in 0.4** (#77) | P1 | — |
+| FEAT-A12 | Travel-time rasters (GIS idea 7): minutes to the nearest facility for every cell of a grid on the global lattice, written as a GeoTIFF with optional road-distance and facility-allocation bands; a multi-origin fastest-time isochrone plus an off-road walking leg (straight line, or over a terrain surface). Built on `feat/travel-time-raster` (`wayfarer raster`, `RoutingEngine::travel_time_raster`, `docs/travel-time-rasters.md`). Its terrain mode is a one-way stand-in for FEAT-X12 (paths never rejoin the network) and moves onto X12's joint search when that lands | P2 | FEAT-A2, FEAT-A10; FEAT-X12 for the joint search |
 
 **`FEAT-G` Guidance**
 

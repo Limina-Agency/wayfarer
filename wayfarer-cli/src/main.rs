@@ -12,6 +12,7 @@ mod pace;
 mod package;
 mod protocol;
 mod query;
+mod raster;
 mod sar;
 mod terrain;
 mod traffic;
@@ -70,6 +71,7 @@ enum Command {
     #[command(name = "match")]
     Match(query::MatchArgs),
     Snap(query::SnapArgs),
+    Raster(raster::RasterArgs),
     Pace(pace::PaceArgs),
     Sar(sar::SarArgs),
     Scenario(hazard::ScenarioArgs),
@@ -126,6 +128,7 @@ fn main() {
         Command::Isochrone(args) => query::isochrone(args),
         Command::Match(args) => query::map_match(args),
         Command::Snap(args) => query::snap(args),
+        Command::Raster(args) => raster::run(args),
         Command::Pace(args) => pace::run(args),
         Command::Sar(args) => sar::run(args),
         Command::Scenario(args) => hazard::scenario(args),

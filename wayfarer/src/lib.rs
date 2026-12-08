@@ -79,6 +79,7 @@ mod overlay;
 pub mod pace_calibration;
 mod package;
 mod queries;
+pub mod raster;
 #[cfg(feature = "reference")]
 #[doc(hidden)]
 pub mod reference;

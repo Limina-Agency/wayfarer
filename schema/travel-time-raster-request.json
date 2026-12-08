@@ -1,0 +1,1640 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TravelTimeRasterRequest",
+  "description": "A travel-time raster: see the [module docs](self).",
+  "type": "object",
+  "properties": {
+    "bands": {
+      "description": "The bands, in order, each once: by default the time alone.",
+      "type": "array",
+      "default": [
+        "time"
+      ],
+      "items": {
+        "$ref": "#/$defs/RasterBand"
+      }
+    },
+    "departureAtMs": {
+      "description": "The time overlay windows and conditional restrictions are evaluated\nat (UTC ms), as on an isochrone request.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64"
+    },
+    "direction": {
+      "description": "`reverse` measures travel to the nearest facility (\"how long to get\nto a clinic\") instead of from it (\"how soon can a team be there\"):\nthe off-road leg is walked to the road, then the road travelled to\nthe facility, along one-way streets as a route there would go.",
+      "$ref": "#/$defs/RouteIsochroneDirection"
+    },
+    "facilities": {
+      "description": "Where travel starts (or, in reverse, ends): 1 to\n[`MAX_RASTER_FACILITIES`]. Each snaps to its nearest road as an\nisochrone origin does.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RasterFacility"
+      }
+    },
+    "grid": {
+      "description": "The cells.",
+      "$ref": "#/$defs/RasterGrid"
+    },
+    "maxCells": {
+      "description": "Fails the request with `request_too_large` when the grid has more\ncells (at most [`MAX_RASTER_CELLS`], the default).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "maxExpansionEdgeCount": {
+      "description": "The network search's budget of visited edges, as an isochrone's\n`maxExpansionEdgeCount`; the summary says when it truncated.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "maxTimeS": {
+      "description": "The cut-off, seconds: cells farther in time are nodata. Above 0 and\nat most [`RASTER_MAX_TIME_S`].",
+      "type": "number",
+      "format": "double"
+    },
+    "offRoad": {
+      "description": "How the off-road leg is priced.",
+      "$ref": "#/$defs/RasterOffRoadOptions",
+      "default": {}
+    },
+    "options": {
+      "description": "Costing, SAR and access options, as an isochrone takes them.\n`offNetwork` prices each facility's own stretch to its road.",
+      "$ref": "#/$defs/RouteOptions",
+      "default": {
+        "alternatives": {
+          "maxCostRatio": 1.6,
+          "maxSharedEdgeRatio": 0.8,
+          "minimumWarningDifference": 0,
+          "requestedAlternativeCount": 0
+        },
+        "avoidedEdgeIds": [],
+        "avoidedEdgeRanges": [],
+        "blockedEdgeIds": [],
+        "blockedEdgeRanges": [],
+        "candidateLimit": 8,
+        "costing": {
+          "allowFord": true,
+          "avoidAccessRestricted": 0.0,
+          "avoidDestinationOnly": 0.0,
+          "avoidFerries": 0.0,
+          "avoidGates": 0.0,
+          "avoidMotorways": 0.0,
+          "avoidPaths": 0.0,
+          "avoidTolls": 0.0,
+          "avoidTracks": 0.0,
+          "bicycle": {
+            "bicycleType": "hybrid",
+            "cyclingSpeedKph": null,
+            "useHills": 0.5,
+            "useRoads": 0.5
+          },
+          "conditionalRestrictionEvalAtMs": null,
+          "emergencyOverrideStrength": 0.0,
+          "fixedSpeedKph": null,
+          "preferKnownRouteRefs": 0.0,
+          "preferPaved": 0.0,
+          "speedPreference": "posted_or_inferred",
+          "topSpeedKph": null,
+          "truck": {
+            "adrTunnelCode": null,
+            "axleLoadT": 11.5,
+            "hazmat": [],
+            "heightM": 4.0,
+            "lengthM": 16.5,
+            "powerKw": 280.0,
+            "weightT": 40.0,
+            "widthM": 2.55
+          }
+        },
+        "edgeCostMultiplierRanges": [],
+        "edgeCostMultipliers": {},
+        "maxCorrelationDistanceM": 75,
+        "maxVisitedEdgeCount": null,
+        "warningEdgeIds": [],
+        "warningEdgeRanges": []
+      }
+    },
+    "overlays": {
+      "description": "Closures and other overlays, applied as an isochrone applies them.\nAn overlay that closes part of an edge leaves the rest of that edge\ntimed as if it were whole (approximate within one edge).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RouteOverlay"
+      }
+    },
+    "profile": {
+      "description": "The profile on the road network. The off-road leg is always walked.",
+      "$ref": "#/$defs/MobilityProfile"
+    },
+    "timeUnit": {
+      "description": "The unit of the time band (minutes by default).",
+      "$ref": "#/$defs/RasterTimeUnit"
+    }
+  },
+  "required": [
+    "facilities",
+    "profile",
+    "maxTimeS",
+    "grid"
+  ],
+  "$defs": {
+    "AdrTunnelCode": {
+      "description": "An ADR tunnel restriction code of a dangerous load: the tunnel\ncategories it may not pass are its own and every stricter one (a code-C\nload is denied in tunnels of categories C, D and E).",
+      "type": "string",
+      "enum": [
+        "B",
+        "C",
+        "D",
+        "E"
+      ]
+    },
+    "BicycleOptions": {
+      "description": "The bicycle profile's request options.",
+      "type": "object",
+      "properties": {
+        "bicycleType": {
+          "$ref": "#/$defs/BicycleType",
+          "default": "hybrid"
+        },
+        "cyclingSpeedKph": {
+          "description": "Cruising speed on smooth asphalt, km/h (`None`: the bicycle type's).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "maxGradePct": {
+          "description": "The steepest climb allowed over any 100 m, in per cent: steeper edges\nare closed. Needs a package with elevation.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "useHills": {
+          "description": "Willingness to climb, 0 to 1 (as Valhalla's `use_hills`): below 1 a\nclimb costs more than its time (`crate::bicycle_hill_factor`), so 0\ntakes long flat detours and 1 minds hills only for the time they\ntake. Default 0.5. Read only on packages with elevation; any other\nvalue needs one.",
+          "type": "number",
+          "format": "double",
+          "default": 0.5
+        },
+        "useRoads": {
+          "description": "Willingness to ride with cars, 0 to 1 (as Valhalla's `use_roads`):\n0 keeps to cycleways and quiet streets at almost any detour, 1 takes\nmain roads as readily as anything else. Default 0.5.",
+          "type": "number",
+          "format": "double",
+          "default": 0.5
+        }
+      }
+    },
+    "BicycleType": {
+      "description": "The kind of bicycle, which sets the default cruising speed and how much\nrough surfaces slow it.",
+      "oneOf": [
+        {
+          "description": "A road bike: 25 km/h, slow on anything unpaved.",
+          "type": "string",
+          "const": "road"
+        },
+        {
+          "description": "A hybrid or trekking bike: 18 km/h.",
+          "type": "string",
+          "const": "hybrid"
+        },
+        {
+          "description": "A city bike: 16 km/h, upright and heavy.",
+          "type": "string",
+          "const": "city"
+        },
+        {
+          "description": "A mountain bike: 16 km/h, at home on tracks and trails.",
+          "type": "string",
+          "const": "mountain"
+        }
+      ]
+    },
+    "GeoPoint": {
+      "type": "object",
+      "properties": {
+        "lat": {
+          "type": "number",
+          "format": "double"
+        },
+        "lng": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "lat",
+        "lng"
+      ]
+    },
+    "HazmatClass": {
+      "description": "The dangerous goods a truck carries, as [`Hazmat`] bits: any load at all\n([`Hazmat::ALL`], denied by `hazmat=no`), and the classes a way may deny\nseparately.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "explosive",
+            "flammable",
+            "gas"
+          ]
+        },
+        {
+          "description": "Dangerous goods of no class listed here.",
+          "type": "string",
+          "const": "general"
+        },
+        {
+          "description": "Goods that pollute water (`hazmat:water`).",
+          "type": "string",
+          "const": "water"
+        }
+      ]
+    },
+    "MobilityProfile": {
+      "oneOf": [
+        {
+          "description": "Routed and costed exactly as `Wheeled`.",
+          "type": "string",
+          "const": "default"
+        },
+        {
+          "description": "A road vehicle (car, van, truck), costed close to driving time.\nPrivate and destination-only roads only at a route's ends.",
+          "type": "string",
+          "const": "wheeled"
+        },
+        {
+          "description": "A tracked or off-road vehicle on the vehicle network: tracks are\nstrongly preferred, and speeds are capped (30 km/h on tracks, 42 km/h\non main roads). Private and destination-only roads only at a route's\nends.",
+          "type": "string",
+          "const": "tracked"
+        },
+        {
+          "description": "An emergency vehicle: the roads cars may use and busways, and not\nconfined to through roads (it may cross private and destination-only\nroads).",
+          "type": "string",
+          "const": "emergency"
+        },
+        {
+          "description": "A person walking, costed close to walking time (about 5 km/h), as\nValhalla's pedestrian costing: footways, paths and streets alike.",
+          "type": "string",
+          "const": "on_foot"
+        },
+        {
+          "description": "Travel on foot that keeps to tracks and paths: the ways `OnFoot` may\nuse, and bikeable ways `foot=no` closes to it (a cycleway with\n`foot=no`, a track with `access=no, bicycle=yes`). Tracks and paths cost\nhalf as much as streets, main roads are avoided more strongly, and the\npace on tracks and paths is faster (6–6.5 km/h).",
+          "type": "string",
+          "const": "legged"
+        },
+        {
+          "description": "A bicycle: the ways cyclists may use, in the directions they may\nride them (`oneway:bicycle`), costed by a rider's speed on the\nsurface and grade, with cycle lanes and cycle routes preferred and\n`bicycle=dismount` stretches at walking pace. A package has it when\nit was compiled with the `bicycle` attribute group.",
+          "type": "string",
+          "const": "bicycle"
+        },
+        {
+          "description": "A heavy goods vehicle: the roads cars may use less those closed to\nHGVs (`hgv=no`), at truck speeds (`maxspeed:hgv`, at most 90 km/h),\nwith the request's height, width, weight, axle load, length and\nhazardous loads as hard limits. A package has it when it was\ncompiled with the `truck` attribute group.",
+          "type": "string",
+          "const": "truck"
+        }
+      ]
+    },
+    "RasterBand": {
+      "description": "A band of the raster.",
+      "oneOf": [
+        {
+          "description": "Travel time to (or from) the nearest facility, in the request's\n`timeUnit`.",
+          "type": "string",
+          "const": "time"
+        },
+        {
+          "description": "Straight-line distance from the cell's centre to the nearest road\nthe search reached and a walker may join, metres (nodata beyond\n`offRoad.maxDistanceM`).",
+          "type": "string",
+          "const": "road_distance"
+        },
+        {
+          "description": "The id of the facility with the least time (an allocation raster).",
+          "type": "string",
+          "const": "facility"
+        }
+      ]
+    },
+    "RasterFacility": {
+      "description": "One facility.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "What the facility band holds where this facility is the nearest: at\nmost [`RASTER_MAX_FACILITY_ID`]. By default its index in\n`facilities`, from 0.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "point": {
+          "$ref": "#/$defs/GeoPoint"
+        }
+      },
+      "required": [
+        "point"
+      ]
+    },
+    "RasterGrid": {
+      "description": "The raster's cells: square in degrees, on the global lattice of\n`cellArcSeconds` anchored at 0° N, 0° E, in WGS 84 (EPSG:4326).",
+      "type": "object",
+      "properties": {
+        "bbox": {
+          "description": "The area, `[minLng, minLat, maxLng, maxLat]` in degrees. The raster\ncovers it with whole cells: each side moves out to the next cell\nedge on the lattice.",
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          },
+          "maxItems": 4,
+          "minItems": 4
+        },
+        "cellArcSeconds": {
+          "description": "The cell size, arc-seconds: a whole number of 1/120″ (the terrain\nlattice's tick), at most [`RASTER_MAX_CELL_ARCSEC`]. 1″ is about\n31 m north-south, 3″ about 93 m.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "bbox",
+        "cellArcSeconds"
+      ]
+    },
+    "RasterOffRoadOptions": {
+      "description": "How the off-road leg is priced. Every field is optional.",
+      "type": "object",
+      "properties": {
+        "maxDistanceM": {
+          "description": "The farthest a cell may be from the road it joins, metres, straight\nline: above 0 and at most [`RASTER_MAX_OFF_ROAD_M`], by default\n[`RASTER_DEFAULT_MAX_OFF_ROAD_M`]. On a terrain it bounds the roads\nthat seed the surface search.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "paceMps": {
+          "description": "Walking speed across open ground, m/s, above 0 and at most 10. By\ndefault the built-in pace model's flat moving speed (1.041 m/s,\n`wayfarer_costing::pace`); a team with its own calibration passes its\n`flatSpeedMmS / 1000`. Ignored on a terrain, which has its own.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "timeFactor": {
+          "description": "Multiplies the straight-line leg's time, 1 to 100: open ground is\nslower than its straight line at a path pace (detours, vegetation,\nslope). By default 2, the costed access leg's walking factor\n(FEAT-X1). Ignored on a terrain.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
+    },
+    "RasterTimeUnit": {
+      "description": "The unit of the time band.",
+      "type": "string",
+      "enum": [
+        "minutes",
+        "seconds"
+      ]
+    },
+    "RouteAlternativePolicy": {
+      "type": "object",
+      "properties": {
+        "maxCostRatio": {
+          "type": "number",
+          "format": "double",
+          "default": 1.6
+        },
+        "maxSharedEdgeRatio": {
+          "type": "number",
+          "format": "double",
+          "default": 0.8
+        },
+        "minimumWarningDifference": {
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "requestedAlternativeCount": {
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        }
+      }
+    },
+    "RouteCostingOptions": {
+      "type": "object",
+      "properties": {
+        "allowFord": {
+          "type": "boolean",
+          "default": true
+        },
+        "avoidAccessRestricted": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidDestinationOnly": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidFerries": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidGates": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidMotorways": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidPaths": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidTolls": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidTracks": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "bicycle": {
+          "description": "The bicycle profile's options (other profiles ignore them).",
+          "$ref": "#/$defs/BicycleOptions",
+          "default": {
+            "bicycleType": "hybrid",
+            "cyclingSpeedKph": null,
+            "useHills": 0.5,
+            "useRoads": 0.5
+          }
+        },
+        "conditionalRestrictionEvalAtMs": {
+          "description": "When `*:conditional` tags are evaluated (UTC ms); `None`: never, so\nnone applies. The engine sets it from the request's\n`departure_at_ms` when it is absent.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "default": null
+        },
+        "emergencyOverrideStrength": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "fixedSpeedKph": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "preferKnownRouteRefs": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "preferPaved": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "speedPreference": {
+          "$ref": "#/$defs/RouteSpeedPreference",
+          "default": "posted_or_inferred"
+        },
+        "topSpeedKph": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "truck": {
+          "description": "The truck profile's dimensions, weights and load (other profiles\nignore them).",
+          "$ref": "#/$defs/TruckOptions",
+          "default": {
+            "adrTunnelCode": null,
+            "axleLoadT": 11.5,
+            "hazmat": [],
+            "heightM": 4.0,
+            "lengthM": 16.5,
+            "powerKw": 280.0,
+            "weightT": 40.0,
+            "widthM": 2.55
+          }
+        }
+      }
+    },
+    "RouteDynamicEndpointKind": {
+      "type": "string",
+      "enum": [
+        "origin",
+        "destination"
+      ]
+    },
+    "RouteDynamicOverlay": {
+      "type": "object",
+      "properties": {
+        "diagnostics": {
+          "$ref": "#/$defs/RouteDynamicOverlayDiagnostics",
+          "default": {
+            "crossCountryConnectorCount": 0,
+            "endpointConnectorCount": 0,
+            "fullBlockedEdgeCount": 0,
+            "partialSplitEdgeCount": 0,
+            "rejectedConnectorCount": 0,
+            "roadBypassConnectorCount": 0,
+            "splitEdgeCount": 0,
+            "virtualConnectorCount": 0
+          }
+        },
+        "splitEdgeRanges": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RouteDynamicSplitEdgeRange"
+          }
+        },
+        "virtualEdges": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RouteDynamicVirtualEdge"
+          }
+        }
+      }
+    },
+    "RouteDynamicOverlayDiagnostics": {
+      "type": "object",
+      "properties": {
+        "crossCountryConnectorCount": {
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "endpointConnectorCount": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "fullBlockedEdgeCount": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "partialSplitEdgeCount": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "rejectedConnectorCount": {
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "roadBypassConnectorCount": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "splitEdgeCount": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "virtualConnectorCount": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "splitEdgeCount",
+        "partialSplitEdgeCount",
+        "fullBlockedEdgeCount",
+        "virtualConnectorCount",
+        "endpointConnectorCount",
+        "roadBypassConnectorCount"
+      ]
+    },
+    "RouteDynamicSplitEdgeRange": {
+      "type": "object",
+      "properties": {
+        "blockedRanges": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RouteEdgeRange"
+          }
+        },
+        "edgeId": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usableRanges": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RouteEdgeRange"
+          }
+        }
+      },
+      "required": [
+        "edgeId"
+      ]
+    },
+    "RouteDynamicVirtualEdge": {
+      "type": "object",
+      "properties": {
+        "connectorId": {
+          "type": "string"
+        },
+        "connectorType": {
+          "$ref": "#/$defs/RouteDynamicVirtualEdgeKind"
+        },
+        "cost": {
+          "type": "number",
+          "format": "double"
+        },
+        "distanceM": {
+          "type": "number",
+          "format": "double"
+        },
+        "edgeId": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "geometry": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/GeoPoint"
+          }
+        },
+        "provenance": {
+          "type": "string",
+          "default": ""
+        },
+        "sourceChunkIds": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "sourceEdgeId": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sourceEndpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RouteDynamicEndpointKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourceFraction": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "sourcePoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeoPoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "targetEdgeId": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "targetEndpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RouteDynamicEndpointKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "targetFraction": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "targetPoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeoPoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "edgeId",
+        "connectorId",
+        "connectorType",
+        "distanceM",
+        "cost"
+      ]
+    },
+    "RouteDynamicVirtualEdgeKind": {
+      "type": "string",
+      "enum": [
+        "endpoint",
+        "road_entry",
+        "road_to_road_bypass",
+        "cross_country"
+      ]
+    },
+    "RouteEdgeAvoidanceRange": {
+      "type": "object",
+      "properties": {
+        "edgeId": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "endFraction": {
+          "type": "number",
+          "format": "double"
+        },
+        "startFraction": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "edgeId",
+        "startFraction",
+        "endFraction"
+      ]
+    },
+    "RouteEdgeCostMultiplierRange": {
+      "type": "object",
+      "properties": {
+        "edgeId": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "endFraction": {
+          "type": "number",
+          "format": "double"
+        },
+        "multiplier": {
+          "type": "number",
+          "format": "double"
+        },
+        "startFraction": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "edgeId",
+        "startFraction",
+        "endFraction",
+        "multiplier"
+      ]
+    },
+    "RouteEdgeRange": {
+      "type": "object",
+      "properties": {
+        "edgeId": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "endFraction": {
+          "type": "number",
+          "format": "double"
+        },
+        "startFraction": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "edgeId",
+        "startFraction",
+        "endFraction"
+      ]
+    },
+    "RouteEdgeSpeedOverrideRange": {
+      "description": "A speed override (km/h) on a stretch of an edge\n(`RouteOptions::edge_speed_override_ranges`).",
+      "type": "object",
+      "properties": {
+        "edgeId": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "endFraction": {
+          "type": "number",
+          "format": "double"
+        },
+        "speedKph": {
+          "type": "number",
+          "format": "double"
+        },
+        "startFraction": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "edgeId",
+        "startFraction",
+        "endFraction",
+        "speedKph"
+      ]
+    },
+    "RouteIsochroneDirection": {
+      "description": "Which way an isochrone measures travel.",
+      "oneOf": [
+        {
+          "description": "From the origins: each edge at the cost, time or distance of getting\nthere from the nearest origin.",
+          "type": "string",
+          "const": "forward"
+        },
+        {
+          "description": "To the origins (arrive-at, \"where could they have come from\"): each\nedge at the cost, time or distance of getting from it to the nearest\norigin, along one-way streets and turn restrictions as a route there\nwould go. Each origin snaps as a route destination does, its costed\naccess stretch is the last of the trip, and a `startOffsetS` is added\nto that origin's values as time still to come after arriving.",
+          "type": "string",
+          "const": "reverse"
+        }
+      ]
+    },
+    "RouteOffNetworkOptions": {
+      "description": "Costed off-network access legs on a request (`RouteOptions::off_network`).\nEvery field is optional: `\"offNetwork\": {}` turns access legs on with the\nprofile's defaults.",
+      "type": "object",
+      "properties": {
+        "costFactor": {
+          "description": "Cost per second of access time, at least 1 and at most\n[`ACCESS_MAX_COST_FACTOR`]: above 1, roads stay preferred over open\nground at the same pace. Defaults to 2 for walkers and 1.5 for\nvehicles.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "maxCandidates": {
+          "description": "Directed candidate edges per point, 1 to [`ACCESS_MAX_CANDIDATES`]\n(default [`ACCESS_DEFAULT_CANDIDATES`], or\n[`ACCESS_PRICED_DEFAULT_CANDIDATES`] with a pricer). It replaces\n`candidateLimit`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "maxRadiusM": {
+          "description": "How far from a point to look for the road network, metres: finite,\nabove 0 and at most [`ACCESS_MAX_RADIUS_M`]. Defaults to\n[`ACCESS_DEFAULT_RADIUS_WALKING_M`] for walkers and\n[`ACCESS_DEFAULT_RADIUS_VEHICLE_M`] for vehicles. It replaces\n`maxCorrelationDistanceM` and its widening.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "paceMps": {
+          "description": "Pace across open ground, m/s: above 0 and at most\n[`ACCESS_MAX_PACE_MPS`]. Defaults to the profile's off-road pace (the\npace of direct legs).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
+    },
+    "RouteOptions": {
+      "type": "object",
+      "properties": {
+        "alternatives": {
+          "$ref": "#/$defs/RouteAlternativePolicy",
+          "default": {
+            "maxCostRatio": 1.6,
+            "maxSharedEdgeRatio": 0.8,
+            "minimumWarningDifference": 0,
+            "requestedAlternativeCount": 0
+          }
+        },
+        "avoidedEdgeIds": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "uniqueItems": true
+        },
+        "avoidedEdgeRanges": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RouteEdgeAvoidanceRange"
+          }
+        },
+        "blockedEdgeIds": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "uniqueItems": true
+        },
+        "blockedEdgeRanges": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RouteEdgeRange"
+          }
+        },
+        "candidateLimit": {
+          "description": "Correlation candidates kept per endpoint (at most 16).",
+          "type": "integer",
+          "format": "uint",
+          "default": 8,
+          "minimum": 0
+        },
+        "costing": {
+          "$ref": "#/$defs/RouteCostingOptions",
+          "default": {
+            "allowFord": true,
+            "avoidAccessRestricted": 0.0,
+            "avoidDestinationOnly": 0.0,
+            "avoidFerries": 0.0,
+            "avoidGates": 0.0,
+            "avoidMotorways": 0.0,
+            "avoidPaths": 0.0,
+            "avoidTolls": 0.0,
+            "avoidTracks": 0.0,
+            "bicycle": {
+              "bicycleType": "hybrid",
+              "cyclingSpeedKph": null,
+              "useHills": 0.5,
+              "useRoads": 0.5
+            },
+            "conditionalRestrictionEvalAtMs": null,
+            "emergencyOverrideStrength": 0.0,
+            "fixedSpeedKph": null,
+            "preferKnownRouteRefs": 0.0,
+            "preferPaved": 0.0,
+            "speedPreference": "posted_or_inferred",
+            "topSpeedKph": null,
+            "truck": {
+              "adrTunnelCode": null,
+              "axleLoadT": 11.5,
+              "hazmat": [],
+              "heightM": 4.0,
+              "lengthM": 16.5,
+              "powerKw": 280.0,
+              "weightT": 40.0,
+              "widthM": 2.55
+            }
+          }
+        },
+        "dynamicOverlay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RouteDynamicOverlay"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "edgeCostMultiplierRanges": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RouteEdgeCostMultiplierRange"
+          }
+        },
+        "edgeCostMultipliers": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {},
+          "patternProperties": {
+            "^\\d+$": {
+              "type": "number",
+              "format": "double"
+            }
+          }
+        },
+        "edgeSpeedOverrideRanges": {
+          "description": "Speed overrides on stretches of edges: the stretch takes its length\nat the given speed, the rest of the edge its own time.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RouteEdgeSpeedOverrideRange"
+          }
+        },
+        "edgeSpeedOverrides": {
+          "description": "Speed overrides (km/h) on whole edges: the edge's travel time becomes\nits length at that speed, and its cost follows (cost is time times\nthe edge's factors). Faster than the profile's own speed is a\ndiscount; it is costed exactly, with bounds scaled by the least\ncost ratio.",
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^\\d+$": {
+              "type": "number",
+              "format": "double"
+            }
+          }
+        },
+        "maxCorrelationDistanceM": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 75,
+          "minimum": 0
+        },
+        "maxVisitedEdgeCount": {
+          "description": "Budget for one search: the most out-edges it may examine before it\nstops with `SearchBudgetExceeded`. A route is one search. A matrix\napplies it to each search separately, never to the request as a\nwhole: to each cell when cells are searched pairwise (on a package\nwith CCH potentials, up to 64 searchable targets on foot and any\nnumber with a vehicle; without them, up to 12 on foot and 50 with a\nvehicle), and to each source row's shared expansion above that\ncut-off. Cells a stopped search had not reached fail with\n`search_budget_exceeded`; targets a stopped row had already reached\nkeep their best path so far. Isochrones ignore it and use\n`RouteIsochroneRequest::max_expansion_edge_count`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "offNetwork": {
+          "description": "Costed off-network access legs (`crate::access`): every location's\ncandidates within the access radius are priced by a straight stretch\nfrom the point, which results include. Off when absent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RouteOffNetworkOptions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "openedEdgeIds": {
+          "description": "Edges the request opens for its profile (an overlay `open`): costed\nlike an accessible edge of the profile even where legal access, a\ndestination-only rule or a conditional closure closes it. A block\nstill wins. Endpoints do not snap onto edges the profile cannot use.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "uniqueItems": true
+        },
+        "sar": {
+          "description": "Search-and-rescue relaxations (`crate::sar`); off when absent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RouteSarOptions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "warningEdgeIds": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "uniqueItems": true
+        },
+        "warningEdgeRanges": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RouteEdgeRange"
+          }
+        }
+      }
+    },
+    "RouteOverlay": {
+      "type": "object",
+      "properties": {
+        "costMultiplier": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "edges": {
+          "description": "Explicit edges (an overlay set bound to this package): used instead\nof projecting `points`, which may then be empty.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RouteEdgeRange"
+          }
+        },
+        "geometryKind": {
+          "$ref": "#/$defs/RouteOverlayGeometryKind"
+        },
+        "points": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GeoPoint"
+          }
+        },
+        "policy": {
+          "$ref": "#/$defs/RouteOverlayPolicy"
+        },
+        "profiles": {
+          "description": "The profiles the overlay applies to; empty: every profile.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MobilityProfile"
+          }
+        },
+        "projectionDistanceM": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RouteOverlaySource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "speedKph": {
+          "description": "`discount` and `open`: the speed (km/h) on the covered edges.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "validFromMs": {
+          "description": "The overlay is active from this time (UTC ms) on; absent: always.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "validToMs": {
+          "description": "The overlay is active before this time (UTC ms); absent: always.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      },
+      "required": [
+        "geometryKind",
+        "points",
+        "policy",
+        "projectionDistanceM"
+      ]
+    },
+    "RouteOverlayGeometryKind": {
+      "description": "The shape of an overlay's geometry.",
+      "type": "string",
+      "enum": [
+        "point",
+        "line",
+        "polygon"
+      ]
+    },
+    "RouteOverlayPolicy": {
+      "description": "What an overlay does to the edges it covers.\nInside one request: a block wins over a discount and a slow-go; an\n`open` wins over legal closure and over a block whose `valid_from_ms` is\nearlier than its own (an absent one is earliest); overlapping discounts\nmultiply, slow-go factors take the largest, and of several speed\noverrides on one edge the slowest stands.",
+      "oneOf": [
+        {
+          "description": "Blocked.",
+          "type": "string",
+          "const": "no_go"
+        },
+        {
+          "description": "Dearer: `cost_multiplier` above 1 (default 2), cost only.",
+          "type": "string",
+          "const": "slow_go"
+        },
+        {
+          "description": "A hazard warning on the route; costs are unchanged.",
+          "type": "string",
+          "const": "warning"
+        },
+        {
+          "description": "Cheaper: `cost_multiplier` in (0, 1) scales cost and duration, and\n`speed_kph` sets the speed (cost follows the time). Costed exactly;\ngoal-directed bounds are scaled by the least cost ratio.",
+          "type": "string",
+          "const": "discount"
+        },
+        {
+          "description": "Usable by the request's profile (when `profiles` lists it, or lists\nnone) whatever its legal access says, at `speed_kph` if given. The\nedge must be in the package; endpoints do not snap onto it.",
+          "type": "string",
+          "const": "open"
+        }
+      ]
+    },
+    "RouteOverlaySource": {
+      "description": "Where an overlay came from, when it came from an overlay set.",
+      "type": "object",
+      "properties": {
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "itemId": {
+          "type": "string"
+        },
+        "itemVersion": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "setId": {
+          "type": "string"
+        },
+        "setVersion": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "setId",
+        "setVersion",
+        "itemId",
+        "itemVersion"
+      ]
+    },
+    "RouteSarOptions": {
+      "description": "The SAR option of a request (`RouteOptions::sar`). An absent relaxation\nis not relaxed. JSON names are snake_case with camelCase aliases.",
+      "type": "object",
+      "properties": {
+        "relaxations": {
+          "$ref": "#/$defs/RouteSarRelaxations",
+          "default": {}
+        }
+      }
+    },
+    "RouteSarRelaxations": {
+      "description": "The relaxations of a SAR request, each absent unless named.",
+      "type": "object",
+      "properties": {
+        "barriers": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SarBarriers"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "conditional": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SarConditional"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "legalAccess": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SarLegalAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "offNetwork": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SarOffNetwork"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turnRestrictions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SarTurnRestrictions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "vehicleOnPaths": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SarVehicleOnPaths"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wrongWay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SarWrongWay"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "RouteSpeedPreference": {
+      "type": "string",
+      "enum": [
+        "posted_or_inferred",
+        "posted",
+        "inferred",
+        "free_flow",
+        "constrained",
+        "road_type_default"
+      ]
+    },
+    "SarBarriers": {
+      "description": "R4.",
+      "type": "object",
+      "properties": {
+        "gateS": {
+          "type": "number",
+          "format": "double",
+          "default": 90.0
+        },
+        "lockedGateS": {
+          "type": "number",
+          "format": "double",
+          "default": 300.0
+        },
+        "motorBlocking": {
+          "$ref": "#/$defs/SarMotorBlocking",
+          "default": "impassable"
+        }
+      }
+    },
+    "SarConditional": {
+      "description": "R6: `ignore` (default true when the relaxation is named).",
+      "type": "object",
+      "properties": {
+        "ignore": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "SarLegalAccess": {
+      "description": "R1. `military` is relaxed only when listed; `private` or `customers`\nlift the destination-only confinement of the whole request (see\n`lifts_destination_only`).",
+      "type": "object",
+      "properties": {
+        "factor": {
+          "type": "number",
+          "format": "double",
+          "default": 1.2
+        },
+        "values": {
+          "type": "array",
+          "default": [
+            "private",
+            "no",
+            "customers",
+            "forestry",
+            "agricultural"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "SarMotorBlocking": {
+      "description": "How R4 treats barriers that block motor vehicles (bollards, blocks).",
+      "oneOf": [
+        {
+          "description": "Impassable for vehicles (the default).",
+          "type": "string",
+          "const": "impassable"
+        },
+        {
+          "description": "Passable on foot only: the route ends its vehicle part there.",
+          "type": "string",
+          "const": "foot_only"
+        }
+      ]
+    },
+    "SarOffNetwork": {
+      "description": "R7.",
+      "type": "object",
+      "properties": {
+        "costed": {
+          "description": "X6: cost the leg (`crate::access`, at the profile's off-road pace and\na cost factor of 1). The join is then chosen by total time among the\ncandidates within `max_leg_m`, and the route's cost, duration,\ndistance, geometry and maneuvers include the leg; the report's\n`added_cost_s` is both the cost and the duration they add. Off by\ndefault: the leg is reported and left out of the totals.",
+          "type": "boolean"
+        },
+        "maxLegM": {
+          "type": "number",
+          "format": "double",
+          "default": 2000.0
+        }
+      }
+    },
+    "SarTurnRestrictions": {
+      "description": "R3: each violated simple or complex restriction costs `penalty_s`.",
+      "type": "object",
+      "properties": {
+        "penaltyS": {
+          "type": "number",
+          "format": "double",
+          "default": 60.0
+        }
+      }
+    },
+    "SarUnknownWidth": {
+      "description": "Whether R5 admits paths of unknown width.",
+      "type": "string",
+      "enum": [
+        "deny",
+        "allow"
+      ]
+    },
+    "SarVehicleOnPaths": {
+      "description": "R5.",
+      "type": "object",
+      "properties": {
+        "classes": {
+          "type": "array",
+          "default": [
+            "pedestrian",
+            "cycleway",
+            "footway",
+            "path",
+            "bridleway"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "factor": {
+          "type": "number",
+          "format": "double",
+          "default": 3.0
+        },
+        "minWidthM": {
+          "type": "number",
+          "format": "double",
+          "default": 2.5
+        },
+        "unknownWidth": {
+          "$ref": "#/$defs/SarUnknownWidth",
+          "default": "deny"
+        }
+      }
+    },
+    "SarWrongWay": {
+      "description": "R2.",
+      "type": "object",
+      "properties": {
+        "entryS": {
+          "type": "number",
+          "format": "double",
+          "default": 30.0
+        },
+        "factor": {
+          "type": "number",
+          "format": "double",
+          "default": 2.0
+        }
+      }
+    },
+    "TruckOptions": {
+      "description": "The truck profile's request options: the vehicle's dimensions, weights\nand load. The defaults are a 40 t articulated lorry.",
+      "type": "object",
+      "properties": {
+        "adrTunnelCode": {
+          "description": "The load's ADR tunnel restriction code, if it has one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdrTunnelCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "axleLoadT": {
+          "description": "Heaviest axle load in tonnes (default 11.5).",
+          "type": "number",
+          "format": "double",
+          "default": 11.5
+        },
+        "hazmat": {
+          "description": "The dangerous goods carried, as [`Hazmat`] bits (bit 0, any load,\nwhenever some class is carried). Built from a list of\n[`HazmatClass`] names.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HazmatClass"
+          }
+        },
+        "heightM": {
+          "description": "Height in metres (default 4.0).",
+          "type": "number",
+          "format": "double",
+          "default": 4.0
+        },
+        "lengthM": {
+          "description": "Length in metres (default 16.5).",
+          "type": "number",
+          "format": "double",
+          "default": 16.5
+        },
+        "maxGradePct": {
+          "description": "The steepest grade allowed over any 100 m, up or down, in per cent:\nsteeper edges are closed. Needs a package with elevation.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "powerKw": {
+          "description": "Engine power in kW (default 280), which with the weight sets the\nspeed it holds on climbs (on packages with elevation).",
+          "type": "number",
+          "format": "double",
+          "default": 280.0
+        },
+        "weightT": {
+          "description": "Gross weight in tonnes (default 40).",
+          "type": "number",
+          "format": "double",
+          "default": 40.0
+        },
+        "widthM": {
+          "description": "Width in metres (default 2.55).",
+          "type": "number",
+          "format": "double",
+          "default": 2.55
+        }
+      }
+    }
+  }
+}
