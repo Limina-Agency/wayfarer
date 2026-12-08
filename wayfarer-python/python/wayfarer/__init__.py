@@ -30,7 +30,15 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Union
 
 from . import errors
-from ._wayfarer import REQUEST_SCHEMAS, CancelToken, __version__, verify, versions
+from ._wayfarer import (
+    MAX_MATRIX_CELLS,
+    MAX_NEAREST_TARGETS,
+    REQUEST_SCHEMAS,
+    CancelToken,
+    __version__,
+    verify,
+    versions,
+)
 from ._wayfarer import Engine as _NativeEngine
 from ._wayfarer import compile_request as _compile_request
 from .errors import (
@@ -59,6 +67,8 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "MAX_MATRIX_CELLS",
+    "MAX_NEAREST_TARGETS",
     "REQUEST_SCHEMAS",
     "CancelToken",
     "CancelledError",
@@ -207,7 +217,7 @@ class Engine(_NativeEngine):
         **extra: Any,
     ) -> MatrixResult:
         """The matrix from every source to every target (``targets``
-        defaults to ``sources``); at most 250,000 cells."""
+        defaults to ``sources``); at most ``MAX_MATRIX_CELLS`` cells."""
         source_points = [point(p) for p in sources]
         target_points = source_points if targets is None else [point(p) for p in targets]
         request: dict[str, Any] = {

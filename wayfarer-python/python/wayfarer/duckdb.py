@@ -49,11 +49,9 @@ except ImportError as error:  # pragma: no cover - exercised without the extra
         "wayfarer.duckdb needs duckdb, numpy and pyarrow: pip install 'wayfarer-routing[duckdb]'"
     ) from error
 
-from . import CancelToken, Engine, RouteError
+from . import MAX_MATRIX_CELLS, CancelToken, Engine, RouteError
 
 __all__ = ["matrix", "register"]
-
-MAX_MATRIX_CELLS = 250_000
 
 
 def _rows(*columns: Any) -> list[tuple[Any, ...]]:
@@ -217,7 +215,7 @@ def matrix(
 
     Both queries must have the ``id_column``, ``lat_column`` and
     ``lng_column`` columns (WGS 84 degrees); a row with a NULL coordinate
-    gets NULL cells. Matrices beyond the engine's 250,000 cells run as
+    gets NULL cells. Matrices beyond the engine's ``MAX_MATRIX_CELLS`` run as
     several requests.
     """
     origin_ids, origin_points = _query_points(con, origins_sql, id_column, lat_column, lng_column)

@@ -39,6 +39,10 @@ from .types import (
 __version__: Final[str]
 #: The schema/ file name of each method's request, by method name.
 REQUEST_SCHEMAS: Final[dict[str, str]]
+#: The most cells one matrix request may hold (`wayfarer::limits`).
+MAX_MATRIX_CELLS: Final[int]
+#: The most targets one nearest request may hold (`wayfarer::limits`).
+MAX_NEAREST_TARGETS: Final[int]
 
 _StrPath = str | os.PathLike[str]
 
