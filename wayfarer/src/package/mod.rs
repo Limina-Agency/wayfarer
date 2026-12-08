@@ -57,8 +57,8 @@ pub(crate) use wayfarer_package::format::*;
 /// u16 mask.
 const AUTOMATA_SLOTS: usize = 16;
 pub use wayfarer_package::format::{
-    PackageCounts, PackageQuality, PackageQualityStatus, PackageValidation,
-    ROUTING_PACKAGE_FORMAT_VERSION, RoutingPackageError, RoutingPackageMetadata,
+    PackageBytes, PackageCounts, PackageQuality, PackageQualityStatus, PackageSource,
+    PackageValidation, ROUTING_PACKAGE_FORMAT_VERSION, RoutingPackageError, RoutingPackageMetadata,
     RoutingPackageSection, RoutingPackageVerification, ValidationMode,
 };
 
@@ -340,6 +340,35 @@ impl RoutingPackage {
     /// The checks the open ran: every check, or a trusted open's.
     pub fn validation(&self) -> ValidationMode {
         self.file.validation()
+    }
+
+    /// Opens a package from `source`, a file or bytes held in memory (see
+    /// [`PackageFile::open_source`] for what is checked): the one open for
+    /// hosts whose packages are not always files, such as a browser.
+    ///
+    /// ```no_run
+    /// use wayfarer::{
+    ///     PackageBytes, PackageSource, PackageValidation, RoutePackageMemoryProfile,
+    ///     RoutingPackage,
+    /// };
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let fetched: Vec<u8> = std::fs::read("routing.mrt")?;
+    /// let package = RoutingPackage::open_source(
+    ///     PackageSource::Bytes(PackageBytes::copy_from_slice(&fetched)),
+    ///     RoutePackageMemoryProfile::Mobile,
+    ///     &PackageValidation::Full,
+    /// )?;
+    /// # let _ = package;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn open_source(
+        source: PackageSource,
+        memory: RoutePackageMemoryProfile,
+        validation: &PackageValidation,
+    ) -> Result<Self, RoutingPackageError> {
+        Self::with_runtime(PackageFile::open_source(source, validation)?, memory)
     }
 
     /// Opens a package held in memory (desktop memory profile).
