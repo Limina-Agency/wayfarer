@@ -526,6 +526,7 @@ class RouteOptions(TypedDict, total=False):
     edgeCostMultipliers: NotRequired[dict[str, float]]
     edgeSpeedOverrideRanges: NotRequired[list["RouteEdgeSpeedOverrideRange"]]
     edgeSpeedOverrides: NotRequired[dict[str, float]]
+    language: NotRequired[Union[str, None]]
     maxCorrelationDistanceM: NotRequired[int]
     maxVisitedEdgeCount: NotRequired[Union[int, None]]
     offNetwork: NotRequired[Union["RouteOffNetworkOptions", None]]
