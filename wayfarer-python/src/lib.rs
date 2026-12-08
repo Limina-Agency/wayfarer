@@ -1160,6 +1160,12 @@ fn compile_inner(
     }
     let result = py.detach(|| job.wait());
     if let Some(error) = interrupted {
+        // The callback can raise after a small extract already finished:
+        // the call still fails, so it leaves no package, as a cancelled
+        // compile doesn't.
+        if let Ok(result) = &result {
+            let _ = std::fs::remove_file(&result.package);
+        }
         return Err(CallError::Python(error));
     }
     match result {
