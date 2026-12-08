@@ -1,9 +1,10 @@
 # Wayfarer
 
-Offline routing for regional OpenStreetMap extracts: a compiler that turns an
-`.osm.pbf` extract into one memory-mappable routing package (`routing.mrt`),
-and an engine that answers route, matrix and isochrone requests on it, in Rust
-or through a C ABI.
+Offline routing for regional and country OpenStreetMap extracts: a compiler
+that turns an `.osm.pbf` extract into one memory-mappable routing package
+(`routing.mrt`), and an engine that answers route, matrix, trip and isochrone
+requests on it, in Rust or through a C ABI. A continent compiles as a bundle
+of such packages.
 
 ## Built for search and rescue
 
@@ -16,14 +17,16 @@ connectivity, on roads that change by the hour.
   The compiler is a library: it runs inside your app's process (from Rust, or
   `wayfarer_compile_*` in the C library), with progress, cancellation, a
   thread budget and a low-memory profile. A region the size of Małopolskie
-  (194 MiB extract) compiles in about 19 s with a memory peak of about
+  (194 MiB extract) compiles in about 20 s with a memory peak of about
   0.5 GiB on a 4-core cloud machine (0.2 took about 17 s and 1.2 GiB on an
-  8-core laptop), and a country the size of Poland in about 4.5 minutes
-  with 4.7 GiB (see Limits).
+  8-core laptop), and a country the size of Poland in about 3.3 minutes
+  with 4.8 GiB (see Limits).
 - **Everything in-process.** No routing server, no sidecar, no tile folder:
   one file, memory-mapped, and one library call per request. The same
   package works on every platform: packages are byte-identical wherever and
-  however they're compiled, so a team can check them by hash.
+  however they're compiled, so a team can check them by hash. Releases carry
+  the C library for Linux, macOS and Windows, an XCFramework for iOS and
+  macOS and an AAR for Android.
 - **A lean runtime.** The routing-only C library is about 4 MB (stripped,
   Linux x86-64) with 32 third-party crates, mimalloc as its allocator among
   them, and the compiler library prints nothing, reads no environment and
@@ -34,10 +37,15 @@ connectivity, on roads that change by the hour.
   2.2 s on an 8-core laptop with 0.2 (`benchmarks/gates`). Searches are
   bounded by CCH potentials, and the package stores their topology and the
   drive metric, so the first drive reads them in place instead of building
-  them: a cold first request on Małopolskie takes 62–73 ms (255–265 ms in
-  0.7.0). Packages are compact: Małopolskie's is 220 MiB with the stored
-  potentials and 170 MiB without them, against 224 MiB of Valhalla tiles
-  for the same region.
+  them. A first request reads only the pages it needs: on Małopolskie with a
+  cold page cache, the first drive reads 0.8 MiB of the package and takes
+  12–14 ms (17 MiB and 214 ms before the paged package). A package that
+  `verify` has checked opens with its trust token without checking again (2
+  ms instead of 40 ms on Małopolskie), and a memory budget bounds what a
+  package keeps between requests (64 MiB by default on the Mobile profile).
+  Packages are compact: Małopolskie's is 220 MiB with the stored potentials
+  and 170 MiB without them, against 224 MiB of Valhalla tiles for the same
+  region.
 - **Change the roads per request.** Closures, blocked bridges, slow-go
   stretches, newly opened tracks and ad-hoc connectors are overlays on a
   request, not a recompile. Overlay sets bind to a package by its hash, so a
@@ -58,40 +66,57 @@ overlap 0.97.
 
 ## Limits
 
-- **Regions and countries, not continents.** Wayfarer is built and measured
-  on regional and country extracts. On a 4-core cloud machine with 15 GiB:
+- **One package per region or country; a continent is a bundle.** Wayfarer
+  is built and measured on regional and country extracts. On a 4-core cloud
+  machine with 15 GiB:
 
   | Extract | Nodes, edges | Package | Compile | Peak memory |
   |---|---|---|---|---|
-  | Małopolskie (194 MiB) | 1.07 M, 2.57 M | 220 MiB | about 19 s | 0.5 GiB |
-  | Poland (2.3 GiB) | 10.6 M, 27.3 M | 2.36 GiB | about 4.5 min | 4.7 GiB |
-  | Germany (5.5 GiB) | 23.6 M, 60.5 M | 5.49 GiB | about 12 min | 11.7 GiB |
+  | Małopolskie (194 MiB) | 1.07 M, 2.57 M | 220 MiB | about 20 s | 0.5 GiB |
+  | Poland (2.3 GiB) | 10.6 M, 27.3 M | 2.36 GiB | about 3.3 min | 4.8 GiB |
+  | Germany (5.5 GiB) | 23.6 M, 60.5 M | 5.47 GiB | about 12 min | 12.5 GiB |
 
   Packages include the stored CCH topology and drive metric (the default;
   with `--stored-potentials none` they are 170 MiB, 1.74 GiB and
-  4.05 GiB). Packages and compile memory grow with the road network, so a
-  compile of Germany needs about 12 GiB free; larger extracts (Europe) are
-  untested and need more than 16 GB. A country package opens in under a
-  second with a warm page cache (1.5 s cold on Poland). Its first drive
-  reads the stored potentials in place: about 0.5 s and 46 MiB of heap kept
-  on Poland (5 s and 1.5 GiB in 0.7.0), and about 2 s and 87 MiB on
-  Germany. A cost column without a stored metric is customized on its
-  first route: the first walk takes about 2.5 s and 0.9 GiB of heap on
-  Poland (0.37 GiB kept on the Mobile profile) and about 8 s and 2.1 GiB on
-  Germany. Store that column too (`--stored-potentials wheeled,on_foot`),
-  or customize it ahead of time with `prepare_potentials`. `Tracked`,
-  `Emergency` and SAR routes customize their own metric on first use in
-  the same way. Warm drives take tens of milliseconds: 31–34 ms for
-  340–460 km across Poland, 64 ms for 570 km across Germany
-  (`wayfarer/examples/open_memory.rs` measures open and first routes).
-- **No elevation.** Costs and durations ignore climbs: there is no elevation
-  model, and OSM `incline` tags are stored but not costed. A host that cares
-  can add cost overlays.
+  4.03 GiB). Compile memory grows with the road network, so a compile of
+  Germany as one package needs about 13 GiB free.
+
+  A larger extract compiles as a bundle of containers, in bounded memory:
+  `wayfarer partition` cuts the extract's road skeleton into containers,
+  `wayfarer split` writes each container's input with a halo around it,
+  and `wayfarer compile-bundle` compiles the containers, as many at once as
+  their predicted peaks fit a memory budget, with a manifest that matches
+  their portal edges (`wayfarer-cli/README.md`). Europe builds on a 4-core
+  runner held to 8 GB in about 2 h 15 min (partition 52 min, split 54 min,
+  compile 31 min, four containers at a time): 297 containers with 449 M
+  edges and under 53 GB of packages. Routing across a bundle is an
+  experimental Rust prototype (`wayfarer::regions::Bundle`, feature
+  `experimental-regions`): plain requests on a stored column, without
+  overlays or SAR options, and not in the C ABI yet.
+- **First use of a profile.** A country package opens in under a second with
+  a warm page cache (about 1.5 s cold on Poland, and 24 ms with a trust
+  token). Its first drive reads the stored potentials in place: about 40 ms
+  and 20 MiB of heap kept on Poland (5 s and 1.5 GiB in 0.7.0), and about 45
+  ms and 25 MiB on Germany. A cost column without a stored metric is
+  customized on its first route: the first walk takes about 2 s and 0.9 GiB
+  of heap on Poland (0.37 GiB kept on the Mobile profile), and about 5 s and
+  2.1 GiB on Germany. Store that column too (`--stored-potentials
+  wheeled,on_foot`), or customize it ahead of time with
+  `prepare_potentials`. `Tracked`, `Emergency` and SAR routes customize
+  their own metric on first use in the same way. Warm drives take tens of
+  milliseconds: 24–26 ms for 340–460 km across Poland, 39 ms for 570 km
+  across Germany (`wayfarer/examples/open_memory.rs` measures open and first
+  routes).
+- **Climbs aren't costed.** Costs and durations ignore elevation. A package
+  can store climb, descent and grades per segment (`--attributes
+  elevation`), but no profile reads them yet, and OSM `incline` tags are
+  stored but not costed either. A host that cares can add cost overlays.
 - **SAR is for vehicles.** The SAR relaxations apply to the `Default`,
   `Wheeled`, `Tracked` and `Emergency` profiles, not `OnFoot` or `Legged`.
-- **One region per package**, compiled whole: no incremental updates, no
-  traffic data and no departure-time routing (conditional restrictions and
-  overlay time windows are evaluated at one time per request).
+- **Packages are compiled whole**: no incremental updates, no
+  traffic data and no departure-time routing (conditional restrictions, in
+  the package's local time, and overlay time windows are evaluated at one
+  time per request).
 - **Replacing an open package on FAT32 or exFAT leaves a file for a while.**
   Where Windows can't rename with POSIX semantics (FAT32, exFAT, some
   network shares), the open package is renamed aside to
@@ -106,12 +131,12 @@ overlap 0.97.
 |---|---|
 | `wayfarer-package` | The package format: open and verify `routing.mrt` files, read their sections, write them |
 | `wayfarer-costing` | The edge-cost model packages are built and queried with |
-| `wayfarer` | The engine: routes with alternatives, matrices, trip optimisation, isochrones, map matching, turn-by-turn guidance, dynamic overlays |
+| `wayfarer` | The engine: routes with alternatives, matrices, trip optimisation, isochrones (forward or reverse, from points or an area), map matching, turn-by-turn guidance, dynamic overlays |
 | `wayfarer-service` | Routing sources, readiness checks and route workflows (waypoints, direct legs) over the engine |
 | `wayfarer-sar` | Search and rescue planning over the engine: reach prediction (probability of area), likely routes, team assignment and track coverage |
 | `wayfarer-ffi` | The C ABI (`include/wayfarer.h`): JSON requests and results |
-| `wayfarer-compiler` | The compiler library: `compile` a `CompileRequest`, with progress and cancellation, or poll a `CompileJob` |
-| `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap`, `pace`, `sar`, `terrain` |
+| `wayfarer-compiler` | The compiler library: `compile` a `CompileRequest`, with progress and cancellation, or poll a `CompileJob`; partition, split and compile a continent's bundle |
+| `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap`, `pace`, `sar`, `terrain`, and `partition`, `split`, `compile-bundle` and `bundle` for bundles |
 | `wayfarer-road-graph`, `wayfarer-line-network` | The compiler's road graph and line network |
 | `wayfarer-terrain`, `wayfarer-layer`, `wayfarer-terrain-compiler` | Experimental off-road terrain: terrain files and layers on a global lattice, fused into an incident surface for least-cost search, and the compiler of terrain files from elevation and land-cover tiles (`wayfarer terrain compile`) |
 
@@ -126,6 +151,10 @@ curl -LO https://download.geofabrik.de/europe/monaco-latest.osm.pbf
 target/release/wayfarer compile monaco-latest.osm.pbf -o routing.mrt --country MC
 target/release/wayfarer info routing.mrt
 ```
+
+`--country` records the country and, where the country has one time zone,
+the local time conditional restrictions are evaluated in; `--time-zone`
+names another (an IANA zone such as `Europe/Warsaw`, or a POSIX TZ rule).
 
 By default a package stores the CCH topology and the `wheeled` metric, so
 the first drive doesn't build them. `--stored-potentials` picks what is
@@ -182,8 +211,12 @@ cc wayfarer-ffi/examples/route.c -Iwayfarer-ffi/include \
 
 Open a package, then send requests as JSON and get JSON back: routes through
 two or more locations with closures and other overlays (as geometry or package
-edges), matrices, trip optimisation, isochrones, map matching, snapping a point to the road and
-projecting geometry onto package edges. Errors are `{"code", "message"}` with a
+edges), matrices, trip optimisation, isochrones (forward or reverse, from a
+point or from an area: `wayfarer_area_isochrone`), map matching, snapping a
+point to the road and projecting geometry onto package edges. The open
+options take a trust token from `wayfarer_verify` (`"validation"`) and a
+memory budget (`"memoryBudgetBytes"`), and `wayfarer_info` reports which
+checks the open ran and the memory the package holds. Errors are `{"code", "message"}` with a
 status code. Every JSON key is camelCase and every enum value snake_case;
 `schema/` has a JSON Schema for each request and result, to generate host types
 from. Navigation progress runs on a route prepared once
@@ -203,7 +236,8 @@ which strings and handles the caller frees.
   the format and keeps reading the previous one for at least a release;
   every readable format has a frozen package under
   `fixtures/routing/format-<N>/` that the tests open and route. New
-  optional sections don't bump it: an engine skips optional sections it
+  optional sections, such as the stored potentials, the cell directory or
+  segment elevation, don't bump it: an engine skips optional sections it
   doesn't know, so a 0.7.0 engine opens a package with stored potentials
   and builds the potentials itself, as before. Adding them changes the
   package's content hash but not its dataset hash.
@@ -246,7 +280,10 @@ Windows and a 32-bit Linux target, and builds the crates with the oldest Rust
 they claim (`rust-version`).
 `benchmarks/gates/` holds the change gates (byte-identical packages, identical
 route, matrix and isochrone dumps, timings) on a Małopolskie extract; see
-`benchmarks/README.md`.
+`benchmarks/README.md`. The nightly workflow runs them with the fuzz
+targets, a cold-open memory probe (`wayfarer/examples/paged_probe.rs`), and
+a Monaco route through the XCFramework in an iOS simulator and through the
+AAR in an Android emulator.
 
 ## License
 

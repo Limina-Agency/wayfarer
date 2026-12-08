@@ -119,7 +119,8 @@ details and the migration notes).
   the first route on Poland takes 6–7 s and 1.5 GiB of heap (0.2.0: 9.2 s,
   2.3 GiB). Since #130 to #132 the package stores the CCH topology and the
   drive metric, and the first drive on Poland takes about 0.5 s and keeps
-  46 MiB of heap.
+  46 MiB of heap; with the paged package (#139) it takes about 40 ms and
+  20 MiB with a warm page cache.
 - **Speed.** Leg building (PERF-13, #43), alternatives (PERF-14, #38: p95
   with two alternatives 96 → 41 ms), pairwise matrices (#39, #40), open to
   first route (PERF-16, #72: 0.8 s → 0.36 s on Małopolskie), and release
@@ -981,7 +982,7 @@ Design in 6.7. Hooks before 1.0; bundles, cells and the server in 1.x.
 
 | Id | Item | Pri | Depends on |
 |---|---|---|---|
-| REG-1 | Country scale measured: Poland compiled on a cloud runner (time, peak memory, package size, open and customize time, potentials memory); was PERF-12. **Measured on 0.2.0**: 7 min, 10.8 GiB peak, 1.97 GB, 1.6 GiB potentials heap. **On 0.3.0**: about 4 min, 4.5 GiB peak; Germany 11 min, 10.2 GiB. First route on Poland in 0.4: 6–7 s, 1.5 GiB. **With stored potentials (#130 to #132)**: Poland 4.6 min, 4.7 GiB peak, 2.36 GiB package, first drive 0.5 s and 46 MiB of heap; Germany 12 min, 11.7 GiB peak, 5.49 GiB package, first drive 2 s and 87 MiB | P1 | FEAT-D1 |
+| REG-1 | Country scale measured: Poland compiled on a cloud runner (time, peak memory, package size, open and customize time, potentials memory); was PERF-12. **Measured on 0.2.0**: 7 min, 10.8 GiB peak, 1.97 GB, 1.6 GiB potentials heap. **On 0.3.0**: about 4 min, 4.5 GiB peak; Germany 11 min, 10.2 GiB. First route on Poland in 0.4: 6–7 s, 1.5 GiB. **With stored potentials (#130 to #132)**: Poland 4.6 min, 4.7 GiB peak, 2.36 GiB package, first drive 0.5 s and 46 MiB of heap; Germany 12 min, 11.7 GiB peak, 5.49 GiB package, first drive 2 s and 87 MiB. **With the paged package (#139 to #145), 2026-12-07**: Poland 3.3 min, 4.8 GiB peak, 2.36 GiB package, first drive 40 ms and 20 MiB (warm cache); Germany 12 min, 12.5 GiB peak, 5.47 GiB package, first drive 45 ms and 25 MiB; Europe as a bundle under an 8 GB cap in about 2 h 15 min | P1 | FEAT-D1 |
 | REG-2 | Compile headroom at country scale: faster node order (40 % of Poland's compile, about n^1.5), slimmer build graph and streamed shared infos. **Done in 0.3** (#45 to #67); more headroom on `main` (#81) | P1 | REG-1 |
 | REG-3 | Format 3 hooks: tagged section table (id, REQUIRED and IDENTITY flags, element size), identity hash separate from the content hash, a required `RegionInfo`, reserved ids for `PortalEdge`, `PortalRef`, `NodeOwner`, `PortalClique`, `PortalBound`, `ComponentPortal`, `CellDirectory`, `CchUp`, `CchMetric`; `CchCellTree` written; in the one format-3 bump (7.12). Designed (#69); section table behind an off-by-default switch on `main` (#82) | P0 | API-5, EXP-5b |
 | REG-4 | Region-ready references: `(region, edge)` in results, overlay sets bound per region, connectors and endpoint candidates region-qualified, a defined form for synthetic ways and repaired crossings, `region_missing` error code, C ABI 2 open taking a source | P0 | API-5, FFI-4 |
