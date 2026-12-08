@@ -1005,6 +1005,22 @@
           "description": "`false` leaves out the cells' `edge_ids` (the search is the same; the\noutput is smaller).",
           "type": "boolean"
         },
+        "maxDistanceM": {
+          "description": "A cut-off in metres along the path, as [`Self::max_duration_s`] is\nin seconds; with both, a cell must be within both.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "maxDurationS": {
+          "description": "A cut-off in seconds: a cell whose path takes longer is not needed,\nand is reported `unreachable` with the failure reason\n`beyond_limit` (see [`RouteMatrixCell::beyond_limit`]). Every other\ncell is the one the matrix gives without the cut-off. Searches stop\nonce nothing within it is left, so a catchment matrix (every school\nwithin 30 minutes) costs a fraction of the full one.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "options": {
           "$ref": "#/$defs/RouteOptions",
           "default": {

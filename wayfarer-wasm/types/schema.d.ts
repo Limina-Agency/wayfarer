@@ -954,6 +954,20 @@ export interface RouteMatrixRequest {
    * output is smaller).
    */
   includeEdgeIds?: boolean;
+  /**
+   * A cut-off in metres along the path, as [`Self::max_duration_s`] is
+   * in seconds; with both, a cell must be within both.
+   */
+  maxDistanceM?: number | null;
+  /**
+   * A cut-off in seconds: a cell whose path takes longer is not needed,
+   * and is reported `unreachable` with the failure reason
+   * `beyond_limit` (see [`RouteMatrixCell::beyond_limit`]). Every other
+   * cell is the one the matrix gives without the cut-off. Searches stop
+   * once nothing within it is left, so a catchment matrix (every school
+   * within 30 minutes) costs a fraction of the full one.
+   */
+  maxDurationS?: number | null;
   options?: RouteOptions;
   /**
    * Closures and other overlays, as geometry or package edges, applied as

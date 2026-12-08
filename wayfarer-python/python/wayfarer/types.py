@@ -1362,6 +1362,8 @@ class MapMatchResult(TypedDict, total=False):
 class RouteMatrixRequest(TypedDict, total=False):
     departureAtMs: NotRequired[Union[int, None]]
     includeEdgeIds: NotRequired[bool]
+    maxDistanceM: NotRequired[Union[float, None]]
+    maxDurationS: NotRequired[Union[float, None]]
     options: NotRequired["RouteOptions"]
     overlays: NotRequired[list["RouteOverlay"]]
     profile: Required["MobilityProfile"]

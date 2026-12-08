@@ -27,8 +27,17 @@ pub const MAX_REQUEST_DYNAMIC_GEOMETRY_POINTS: usize = 100_000;
 /// ([`crate::sar::SAR_MAX_OFF_NETWORK_LEG_M`]). Projections of overlay geometry are bounded
 /// by [`MAX_ROUTE_PROJECTION_DISTANCE_M`] instead.
 pub const MAX_CORRELATION_DISTANCE_M: u32 = 10_000;
-/// The most cells (sources × targets) one matrix request may ask for.
-pub const MAX_MATRIX_CELLS: usize = 250_000;
+/// The most cells (sources × targets) one matrix request may ask for
+/// (`RoutingEngine::matrix`): 1,000 x 1,000, or 2,000 census centroids x
+/// 500 schools. The result holds every cell (about 120 bytes each in memory
+/// before any edge ids, a little more as JSON); larger matrices go through
+/// [`MAX_STREAMED_MATRIX_CELLS`].
+pub const MAX_MATRIX_CELLS: usize = 1_000_000;
+/// The most cells one matrix may have when its cells are handed over block
+/// by block (`RoutingEngine::matrix_for_each`): 5,000 x 5,000. Memory is
+/// that of one block whatever the size; this bounds the time an untrusted
+/// request can take (several minutes for a region at this size).
+pub const MAX_STREAMED_MATRIX_CELLS: usize = 25_000_000;
 /// The most contours one isochrone request may ask for.
 pub const MAX_ISOCHRONE_CONTOURS: usize = 16;
 /// The most origins one isochrone request may carry (`origin` and
@@ -176,14 +185,29 @@ mod tests {
     #[test]
     fn matrices_are_bounded_by_cell_count() {
         let side = |count: usize| vec![point(21.0005); count];
-        let largest = RouteMatrixRequest::new(side(500), side(500), MobilityProfile::Wheeled);
+        let largest = RouteMatrixRequest::new(side(1000), side(1000), MobilityProfile::Wheeled);
         assert_eq!(
             largest.sources.len() * largest.targets.len(),
             MAX_MATRIX_CELLS
         );
         assert!(largest.validate().is_ok());
 
-        let request = RouteMatrixRequest::new(side(501), side(500), MobilityProfile::Wheeled);
+        // Streamed matrices may be larger, up to their own bound.
+        let streamed = RouteMatrixRequest::new(side(5000), side(5000), MobilityProfile::Wheeled);
+        assert_eq!(
+            streamed.sources.len() * streamed.targets.len(),
+            MAX_STREAMED_MATRIX_CELLS
+        );
+        assert!(streamed.validate_streamed().is_ok());
+        let streamed = RouteMatrixRequest::new(side(5001), side(5000), MobilityProfile::Wheeled);
+        assert_eq!(
+            streamed.validate_streamed(),
+            Err(RouteError::RequestTooLarge {
+                what: "matrix cells"
+            })
+        );
+
+        let request = RouteMatrixRequest::new(side(1001), side(1000), MobilityProfile::Wheeled);
         assert_eq!(
             request.validate(),
             Err(RouteError::RequestTooLarge {
@@ -192,7 +216,7 @@ mod tests {
         );
         // No grid of failed cells is built for it.
         let result = engine().matrix(request);
-        assert_eq!((result.source_count, result.target_count), (501, 500));
+        assert_eq!((result.source_count, result.target_count), (1001, 1000));
         assert!(result.cells.is_empty());
         assert_eq!(result.source_expansion_count, 0);
     }

@@ -38,10 +38,13 @@ connectivity, on roads that change by the hour.
   milliseconds: on Małopolskie on a 4-core cloud machine, drives p95 6–7 ms,
   walks p95 21–22 ms and two alternatives p95 37–40 ms (0.2.0 on the same
   machine: 8–11, 23–29 and 79–87 ms), and a 100×100 vehicle matrix took
-  2.2 s on an 8-core laptop with 0.2 (`benchmarks/gates`). Searches are
-  bounded by CCH potentials, and the package stores their topology and the
-  drive metric, so the first drive reads them in place instead of building
-  them. A first request reads only the pages it needs: on Małopolskie with a
+  2.2 s on an 8-core laptop with 0.2 (`benchmarks/gates`). Over random
+  points of the whole region on 4 cores, a 1,000×1,000 vehicle matrix takes
+  about 6 minutes and a 2,000×300 walking catchment cut off at 30 minutes
+  1.3 s, and larger matrices stream their cells (`benchmarks/matrix`).
+  Searches are bounded by CCH potentials, and the package stores their
+  topology and the drive metric, so the first drive reads them in place
+  instead of building them. A first request reads only the pages it needs: on Małopolskie with a
   cold page cache, the first drive reads 0.8 MiB of the package and takes
   12–14 ms (17 MiB and 214 ms before the paged package). A package that
   `verify` has checked opens with its trust token without checking again (2

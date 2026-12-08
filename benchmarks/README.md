@@ -61,6 +61,31 @@ overlap, length and time ratios, road-type shares, snapping).
 `valhalla/bench.sh <region>` runs all of it into one report; see
 `valhalla/README.md`.
 
+## Large matrices
+
+`matrix/matrix.sh` times origin-destination matrices on Małopolskie as a GIS
+study runs them: random road points over the whole region (a fixed seed), no
+edge ids, one request per case, through `examples/matrix_scale`. Each case
+prints one JSON line (wall and process CPU seconds, threads, peak resident
+memory, the result's JSON size, cells by status) and the run ends with a
+Markdown table.
+
+```sh
+MALOPOLSKIE_PBF=malopolskie-latest.osm.pbf CARGO_TARGET_DIR=/tmp/wayfarer-target \
+  benchmarks/matrix/matrix.sh                       # the default cases
+PACKAGE=routing.mrt benchmarks/matrix/matrix.sh 2000x75-on_foot 5000x5000-on_foot-30min-stream
+```
+
+A case is `<sources>x<targets>-<profile>`, optionally followed by `-30min`
+(`maxDurationS` 1800), `-10km` (`maxDistanceM` 10000) and `-stream` (the
+cells through `RoutingEngine::matrix_for_each`, as matrices over 1,000,000
+cells must). `MATRIX_SCALE=<binary>` times a harness built at another
+commit, for before/after tables; the points are drawn in the same order, so
+`100x1000` is the first tenth of `1000x1000`. The script is not part of the
+pull-request checks or the nightly: the default cases take about 40 minutes on
+4 cores. `MATRIX_DUMP=<file>` (harness only) writes the whole result, for
+byte comparisons between two builds.
+
 ## Gate and fuzz workflow
 
 `.github/workflows/nightly.yml` ("Gate and fuzz") runs `gates/nightly.sh`

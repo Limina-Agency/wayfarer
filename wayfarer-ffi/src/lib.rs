@@ -669,7 +669,7 @@ pub unsafe extern "C" fn wayfarer_route_with_cancel(
 
 /// Answers `request_json` (a `RouteMatrixRequest`). Unreachable cells are
 /// reported per cell in the `RouteMatrixResult`, not as an error; a request
-/// beyond the limits (more than 250,000 cells, invalid coordinates or
+/// beyond the limits (more than 1,000,000 cells, invalid coordinates or
 /// options) fails with `request_too_large` or `invalid_request`.
 ///
 /// # Safety
