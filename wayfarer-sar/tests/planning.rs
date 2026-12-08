@@ -156,7 +156,7 @@ fn reach_bands_nest_and_probability_adds_up() {
     assert!((reach.probability.rest_of_world - 0.02).abs() < 1e-6);
     assert!(reach.probability.off_network < 1e-9);
     assert!(!reach.truncated);
-    assert!(reach.warnings.is_empty(), "{:?}", reach.warnings);
+    assert!(reach.notes.is_empty(), "{:?}", reach.notes);
 
     // People who stop at any time are found nearer: more mass within the
     // slow person's reach, less beyond the bands.
@@ -382,7 +382,7 @@ fn uncertainty_and_rings() {
         wide.origins.len(),
         9,
         "{:?} {:?}",
-        wide.warnings,
+        wide.notes,
         wide.origins
             .iter()
             .map(|o| o.snapped_point)
@@ -665,7 +665,7 @@ fn teams_go_to_the_nearer_segment_by_probability() {
     for key in &a.edge_ids {
         assert!(edge_col(&engine, *key) < 8.0, "alpha holds edge {key}");
     }
-    assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    assert!(plan.notes.is_empty(), "{:?}", plan.notes);
 }
 
 #[test]

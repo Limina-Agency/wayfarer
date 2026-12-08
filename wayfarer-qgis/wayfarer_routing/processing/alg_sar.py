@@ -210,8 +210,13 @@ class SarReach(WayfarerAlgorithm):
             request["overlays"] = overlays
         feedback.setProgressText(self.tr("Predicting reach"))
         result = self.must_call(feedback, package.sar_reach, request)
+        # Notes on the answer are `notes`; a library from before the 1.0
+        # envelope had them as text under `warnings`, which now holds the
+        # request's warnings as objects.
+        for note in result.get("notes") or []:
+            feedback.pushWarning(note)
         for warning in result.get("warnings") or []:
-            feedback.pushWarning(warning)
+            feedback.pushWarning(warning if isinstance(warning, str) else warning.get("message", str(warning)))
 
         area_fields = fields_of(
             string_field("person"),

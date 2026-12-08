@@ -332,6 +332,15 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   (profile `default`). The `wayfarer` commands print the warnings to stderr
   too. The JSON schemas carry the envelope and mark deprecated values
   `"deprecated": true`; `wayfarer_versions` reports `apiVersion`.
+- **Changed: search and rescue notes are `notes`.** The reach and team plan
+  results (`ReachResult`, `TeamPlanResult`; `wayfarer_sar_reach`,
+  `wayfarer_sar_plan_teams`, `wayfarer sar`) carried their notes on the
+  answer (an origin that did not snap, person factors calibrated on foot
+  only, a segment no team reaches, ...) as text under `warnings`, the key
+  the result envelope now uses for the request's warnings. They are
+  `notes` now (Rust: the `notes` field), and `warnings` is the envelope's
+  list of `{code, path, message}` as on every other result. Hosts that
+  read the text from `warnings` read `notes` instead.
 - **Added: `wayfarer::wire`** (re-exported from `wayfarer_package::wire`):
   `API_VERSION`, `from_str` and `from_value` (a request and its warnings),
   `Reader` for requests read in parts, `stamped` for results, `Warning`,

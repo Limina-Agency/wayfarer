@@ -47,6 +47,13 @@
       "type": "number",
       "format": "double"
     },
+    "notes": {
+      "description": "Notes on the answer: an origin that did not snap, person factors\ncalibrated on foot only, an isochrone that hit its budget, ... The\nrequest's own warnings (unknown keys, deprecated values) are the\nresult's `warnings`.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "origins": {
       "description": "Where each origin snapped: the LKP first, then the uncertainty points\nthat snapped.",
       "type": "array",
@@ -72,9 +79,10 @@
       "default": false
     },
     "warnings": {
+      "description": "What the request sent that was ignored, misspelled or deprecated.",
       "type": "array",
       "items": {
-        "type": "string"
+        "$ref": "#/$defs/Warning"
       }
     }
   },

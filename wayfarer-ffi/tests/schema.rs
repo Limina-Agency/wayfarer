@@ -72,6 +72,14 @@ fn result<T: JsonSchema>() -> Schema {
     let Some(Value::Object(own)) = object.remove("properties") else {
         panic!("a result schema has properties");
     };
+    for key in properties.keys() {
+        // `wire::stamped` writes these in front of the result's own keys: a
+        // result with a key of the same name would send it twice.
+        assert!(
+            !own.contains_key(key),
+            "a result type has its own `{key}`, which the envelope also writes"
+        );
+    }
     properties.extend(own);
     object.insert("properties".to_owned(), Value::Object(properties));
     let mut required = vec![json!(wire::API_VERSION_KEY), json!("warnings")];

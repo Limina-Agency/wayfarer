@@ -22,6 +22,13 @@
         "$ref": "#/$defs/TeamAssignment"
       }
     },
+    "notes": {
+      "description": "Notes on the plan: segments counted at probability 0, segments no\nteam reaches, ... The request's own warnings (unknown keys,\ndeprecated values) are the result's `warnings`.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "paces": {
       "description": "Each team's travel-time multiplier, in team order.",
       "type": "array",
@@ -44,9 +51,10 @@
       }
     },
     "warnings": {
+      "description": "What the request sent that was ignored, misspelled or deprecated.",
       "type": "array",
       "items": {
-        "type": "string"
+        "$ref": "#/$defs/Warning"
       }
     }
   },

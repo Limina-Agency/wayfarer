@@ -555,8 +555,12 @@ pub struct ReachResult {
     /// An isochrone hit its expansion budget: the reach is incomplete.
     #[serde(default)]
     pub truncated: bool,
+    /// Notes on the answer: an origin that did not snap, person factors
+    /// calibrated on foot only, an isochrone that hit its budget, ... The
+    /// request's own warnings (unknown keys, deprecated values) are the
+    /// result's `warnings`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
+    pub notes: Vec<String>,
 }
 
 /// The contours of one set of person factors: the bands up to the outer
@@ -925,7 +929,7 @@ pub fn predict_reach(
         routes,
         corridors,
         truncated,
-        warnings,
+        notes: warnings,
     })
 }
 

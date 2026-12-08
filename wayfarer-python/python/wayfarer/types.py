@@ -2742,12 +2742,13 @@ class ReachResult(TypedDict, total=False):
     elapsedS: Required[float]
     lastKnown: Required["GeoPoint"]
     movingS: Required[float]
+    notes: NotRequired[list[str]]
     origins: Required[list["CorrelatedLocation"]]
     pace: Required["ReachPace"]
     probability: Required["ProbabilityMap"]
     routes: Required[list["LikelyRoute"]]
     truncated: Required[bool]
-    warnings: Required[list[str]]
+    warnings: Required[list["Warning"]]
 
 
 class SarTeam(TypedDict, total=False):
@@ -2822,10 +2823,11 @@ class TeamPlanResult(TypedDict, total=False):
     apiVersion: Required[Literal[1]]
     arrivals: Required[list["TeamArrival"]]
     assignments: Required[list["TeamAssignment"]]
+    notes: NotRequired[list[str]]
     paces: Required[list["TeamPace"]]
     segments: Required[list["SegmentPlan"]]
     territories: NotRequired[list["TeamTerritory"]]
-    warnings: Required[list[str]]
+    warnings: Required[list["Warning"]]
 
 
 class ScenarioBaseVariant0(TypedDict, total=False):
