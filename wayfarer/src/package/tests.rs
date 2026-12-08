@@ -26,6 +26,7 @@ mod access_legs;
 mod area_isochrone;
 mod column_walks;
 mod derived_columns;
+mod large_matrix;
 mod overlay_walks;
 mod overlays;
 mod reverse_isochrone;

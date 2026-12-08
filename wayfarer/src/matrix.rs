@@ -8,14 +8,14 @@ use crate::cancellation::RouteCancellation;
 use crate::correlator::{CandidateSearch, Correlator};
 use crate::costing::CostingPolicy;
 use crate::graph_view::PackageGraphView;
-use crate::limits::MAX_MATRIX_CELLS;
+use crate::limits::{MAX_MATRIX_CELLS, MAX_STREAMED_MATRIX_CELLS};
 use crate::package::SearchGraph;
 use crate::package::destination::relax_split_costs;
 use crate::package::search::SearchState;
 use crate::package::search::analysis::{
-    AnalysisPath, AnalysisPoint, AnalysisQuery, MatrixTargetCandidate, matrix_cell, matrix_row,
-    overlay_split_costs, override_bounds, request_cost_overrides, request_duration_overrides,
-    resolve_edge_id, resolve_location,
+    AnalysisPath, AnalysisPoint, AnalysisQuery, MatrixTargetCandidate, PathPace, RowDetail,
+    RowLimit, matrix_cell, matrix_row, overlay_split_costs, override_bounds,
+    request_cost_overrides, request_duration_overrides, resolve_edge_id, resolve_location,
 };
 use crate::package::search::patch::{
     PatchCosts, PatchCounters, PatchGraph, PatchOutcome, PatchPath, PatchQuery, analysis_overlay,
@@ -27,7 +27,7 @@ use crate::trip::{
 };
 use crate::types::{
     CorrelatedLocation, CorrelationPolicy, MobilityProfile, RouteError, RouteMatrixCell,
-    RouteMatrixCellStatus, RouteMatrixRequest, RouteMatrixResult,
+    RouteMatrixCellStatus, RouteMatrixRequest, RouteMatrixResult, RouteMatrixSummary,
 };
 
 impl RouteMatrixRequest {
@@ -38,11 +38,21 @@ impl RouteMatrixRequest {
     /// it first; a host that wants a request-level error instead of failed
     /// cells calls it before.
     pub fn validate(&self) -> Result<(), RouteError> {
+        self.validate_with(MAX_MATRIX_CELLS)
+    }
+
+    /// [`Self::validate`] for [`RoutingEngine::matrix_for_each`]: at most
+    /// [`MAX_STREAMED_MATRIX_CELLS`] cells.
+    pub fn validate_streamed(&self) -> Result<(), RouteError> {
+        self.validate_with(MAX_STREAMED_MATRIX_CELLS)
+    }
+
+    fn validate_with(&self, max_cells: usize) -> Result<(), RouteError> {
         if self
             .sources
             .len()
             .checked_mul(self.targets.len())
-            .is_none_or(|cells| cells > MAX_MATRIX_CELLS)
+            .is_none_or(|cells| cells > max_cells)
         {
             return Err(RouteError::RequestTooLarge {
                 what: "matrix cells",
@@ -59,8 +69,25 @@ impl RouteMatrixRequest {
                 reason: "location coordinates",
             });
         }
+        if [self.max_duration_s, self.max_distance_m]
+            .into_iter()
+            .flatten()
+            .any(|limit| limit.is_nan() || limit < 0.0)
+        {
+            return Err(RouteError::InvalidRequest {
+                reason: "matrix cut-off",
+            });
+        }
         validate_query_overlays(&self.overlays)?;
         validate_query_options(&self.options)
+    }
+
+    /// The request's cut-off, or none.
+    pub(crate) fn limit(&self) -> Option<RowLimit> {
+        (self.max_duration_s.is_some() || self.max_distance_m.is_some()).then(|| RowLimit {
+            max_duration_s: self.max_duration_s.unwrap_or(f64::INFINITY),
+            max_distance_m: self.max_distance_m.unwrap_or(f64::INFINITY),
+        })
     }
 }
 
@@ -69,23 +96,79 @@ impl RoutingEngine {
     /// (source-major). A request that fails [`RouteMatrixRequest::validate`]
     /// fails every cell with the reason, except one with more than
     /// [`MAX_MATRIX_CELLS`] cells, which gets no cells at all.
-    pub fn matrix(&self, mut request: RouteMatrixRequest) -> RouteMatrixResult {
+    ///
+    /// The cells are searched at once; [`Self::matrix_for_each`] searches
+    /// larger matrices in blocks of sources and hands the cells over block
+    /// by block instead of holding them all.
+    pub fn matrix(&self, request: RouteMatrixRequest) -> RouteMatrixResult {
+        let mut cells = Vec::new();
+        let summary = self.matrix_blocks(request, MAX_MATRIX_CELLS, |block| {
+            if cells.is_empty() {
+                cells = block;
+            } else {
+                cells.extend(block);
+            }
+        });
+        RouteMatrixResult {
+            source_count: summary.source_count,
+            target_count: summary.target_count,
+            cells,
+            source_expansion_count: summary.source_expansion_count,
+            visited_edge_count: summary.visited_edge_count,
+            settled_node_count: summary.settled_node_count,
+            source_expanded_correlation_distances_m: summary
+                .source_expanded_correlation_distances_m,
+            target_expanded_correlation_distances_m: summary
+                .target_expanded_correlation_distances_m,
+        }
+    }
+
+    /// [`Self::matrix`], with each cell handed to `each` as soon as its block
+    /// of sources is searched, in the same order (source-major), instead of
+    /// one result holding every cell: memory stays that of one block, so a
+    /// matrix may have up to [`MAX_STREAMED_MATRIX_CELLS`] cells (a
+    /// 5,000 x 5,000 accessibility matrix). The cells are the ones
+    /// [`Self::matrix`] gives. Returns the request's counters.
+    ///
+    /// A request that fails [`RouteMatrixRequest::validate_streamed`] hands
+    /// over every cell failed with the reason, except one with more than
+    /// [`MAX_STREAMED_MATRIX_CELLS`] cells, which hands over none (its
+    /// summary's `error` says why).
+    pub fn matrix_for_each(
+        &self,
+        request: RouteMatrixRequest,
+        mut each: impl FnMut(RouteMatrixCell),
+    ) -> RouteMatrixSummary {
+        self.matrix_blocks(request, MAX_STREAMED_MATRIX_CELLS, |block| {
+            block.into_iter().for_each(&mut each);
+        })
+    }
+
+    /// Searches `request`'s cells (at most `max_cells`) in blocks of sources
+    /// and hands each block's cells to `each`, in order.
+    fn matrix_blocks(
+        &self,
+        mut request: RouteMatrixRequest,
+        max_cells: usize,
+        mut each: impl FnMut(Vec<RouteMatrixCell>),
+    ) -> RouteMatrixSummary {
         let source_count = request.sources.len();
         let target_count = request.targets.len();
-        let request_error = request.validate().err();
-        if source_count.saturating_mul(target_count) > MAX_MATRIX_CELLS {
-            return RouteMatrixResult {
-                source_count,
-                target_count,
-                cells: Vec::new(),
-                source_expansion_count: 0,
-                visited_edge_count: 0,
-                settled_node_count: 0,
-                source_expanded_correlation_distances_m: Vec::new(),
-                target_expanded_correlation_distances_m: Vec::new(),
-            };
+        let mut summary = RouteMatrixSummary {
+            source_count,
+            target_count,
+            source_expansion_count: 0,
+            visited_edge_count: 0,
+            settled_node_count: 0,
+            source_expanded_correlation_distances_m: Vec::new(),
+            target_expanded_correlation_distances_m: Vec::new(),
+            error: None,
+        };
+        let request_error = request.validate_with(max_cells).err();
+        if source_count.saturating_mul(target_count) > max_cells {
+            summary.error = request_error;
+            return summary;
         }
-        let mut cells = matrix_cell_grid(source_count, target_count);
 
         let graph_error = if request_error.is_some() {
             request_error
@@ -112,19 +195,16 @@ impl RoutingEngine {
             request.options.cancellation.check().err()
         };
         if let Some(error) = graph_error {
-            for cell in &mut cells {
-                apply_matrix_error(cell, &error);
+            for range in source_blocks(source_count, target_count) {
+                let mut cells = matrix_cell_grid(range.len(), target_count);
+                for cell in &mut cells {
+                    cell.source_index += range.start;
+                    apply_matrix_error(cell, &error);
+                }
+                each(cells);
             }
-            return RouteMatrixResult {
-                source_count,
-                target_count,
-                cells,
-                source_expansion_count: 0,
-                visited_edge_count: 0,
-                settled_node_count: 0,
-                source_expanded_correlation_distances_m: Vec::new(),
-                target_expanded_correlation_distances_m: Vec::new(),
-            };
+            summary.error = Some(error);
+            return summary;
         }
 
         let policy = CorrelationPolicy::from(&request.options);
@@ -152,25 +232,94 @@ impl RoutingEngine {
                 correlate(&request.targets, crate::access::AccessRole::Destination),
             )
         });
-        let source_expanded_correlation_distances_m =
+        summary.source_expanded_correlation_distances_m =
             expanded_correlation_distances(&source_searches);
-        let target_expanded_correlation_distances_m =
+        summary.target_expanded_correlation_distances_m =
             expanded_correlation_distances(&target_searches);
+        let source_candidates = source_searches
+            .iter()
+            .map(|search| search.candidates.as_slice())
+            .collect::<Vec<_>>();
+        let target_candidates = target_searches
+            .iter()
+            .map(|search| search.candidates.as_slice())
+            .collect::<Vec<_>>();
 
-        for (source_index, search) in source_searches.iter().enumerate() {
-            if search.candidates.is_empty() {
+        // Once a block fails (cancelled), the rest fail with it unsearched.
+        let mut failure = None;
+        for range in source_blocks(source_count, target_count) {
+            let block_request;
+            let block = if range.len() == source_count {
+                &request
+            } else {
+                block_request = RouteMatrixRequest {
+                    sources: request.sources[range.clone()].to_vec(),
+                    ..request.clone()
+                };
+                &block_request
+            };
+            let mut cells = matrix_cell_grid(range.len(), target_count);
+            match &failure {
+                Some(error) => {
+                    for cell in &mut cells {
+                        apply_matrix_error(cell, error);
+                    }
+                }
+                None => match self.matrix_block(
+                    block,
+                    &source_candidates[range.clone()],
+                    &target_candidates,
+                    &mut cells,
+                ) {
+                    Ok((expansions, visited, settled)) => {
+                        summary.source_expansion_count += expansions;
+                        summary.visited_edge_count += visited;
+                        summary.settled_node_count += settled;
+                    }
+                    Err(error) => {
+                        summary.source_expansion_count = 0;
+                        summary.visited_edge_count = 0;
+                        summary.settled_node_count = 0;
+                        failure = Some(error);
+                    }
+                },
+            }
+            for cell in &mut cells {
+                cell.source_index += range.start;
+            }
+            each(cells);
+        }
+        summary.error = failure;
+        summary
+    }
+
+    /// Searches every cell of one block of sources (`source_candidates`, the
+    /// sources of `request`) and every target into `cells` (the block's grid,
+    /// its source indexes the block's own): the strict pass, the cells kept
+    /// to their own pockets, the relaxed pass and the cut-off. A failure
+    /// (cancelled) fails every cell not failed yet with it.
+    fn matrix_block(
+        &self,
+        request: &RouteMatrixRequest,
+        source_candidates: &[&[CorrelatedLocation]],
+        target_candidates: &[&[CorrelatedLocation]],
+        cells: &mut [RouteMatrixCell],
+    ) -> Result<(usize, usize, usize), RouteError> {
+        let target_count = target_candidates.len();
+        for (source_index, candidates) in source_candidates.iter().enumerate() {
+            if candidates.is_empty() {
                 for target_index in 0..target_count {
                     apply_matrix_error(
-                        cell_mut(&mut cells, target_count, source_index, target_index),
+                        cell_mut(cells, target_count, source_index, target_index),
                         &RouteError::NoCandidate { endpoint: "origin" },
                     );
                 }
             }
         }
-        for (target_index, search) in target_searches.iter().enumerate() {
-            if search.candidates.is_empty() {
-                for source_index in 0..source_count {
-                    let cell = cell_mut(&mut cells, target_count, source_index, target_index);
+        for (target_index, candidates) in target_candidates.iter().enumerate() {
+            if candidates.is_empty() {
+                for source_index in 0..source_candidates.len() {
+                    let cell = cell_mut(cells, target_count, source_index, target_index);
                     if cell.failure_reason.is_none() {
                         apply_matrix_error(
                             cell,
@@ -183,19 +332,12 @@ impl RoutingEngine {
             }
         }
 
-        let source_candidates = source_searches
-            .iter()
-            .map(|search| search.candidates.as_slice())
-            .collect::<Vec<_>>();
-        let target_candidates = target_searches
-            .iter()
-            .map(|search| search.candidates.as_slice())
-            .collect::<Vec<_>>();
         // Cells and rows search in parallel, on the package's matrix pool
         // (bounded by its memory profile).
         let strict = self
             .package()
             .confines_destination_only(&request.options, request.profile);
+        let limit = request.limit();
         // Tests compare with re-running the whole matrix relaxed.
         #[cfg(test)]
         let only_retried = !test_mode::full_relaxed_pass();
@@ -203,10 +345,10 @@ impl RoutingEngine {
         let only_retried = true;
         let outcome = self.package().in_matrix_pool(|| {
             let mut outcome = self.matrix_cells(
-                &request,
-                &source_candidates,
-                &target_candidates,
-                &mut cells,
+                request,
+                source_candidates,
+                target_candidates,
+                cells,
                 !strict,
                 None,
                 None,
@@ -219,10 +361,10 @@ impl RoutingEngine {
                 && strict
             {
                 match self.confine_to_own_pockets(
-                    &request,
-                    &source_candidates,
-                    &target_candidates,
-                    &mut cells,
+                    request,
+                    source_candidates,
+                    target_candidates,
+                    cells,
                 ) {
                     Ok((more_expansions, more_visited, more_settled)) => {
                         *expansions += more_expansions;
@@ -232,6 +374,17 @@ impl RoutingEngine {
                     Err(error) => outcome = Err(error),
                 }
             }
+            // With a cut-off, the strict cells left open at it: a relaxed
+            // path within it is the answer only if they have no strict path
+            // at all, which the stopped search does not tell.
+            let open_at_limit = if limit.is_some() && strict {
+                cells
+                    .iter()
+                    .map(|cell| cell.failure_reason.as_deref() == Some(LIMIT_OPEN))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             // Cells that cannot connect without crossing a destination-only
             // road get the relaxed search, as routes do. Only those cells are
             // searched again (see `matrix_cells`' `retry`).
@@ -251,9 +404,9 @@ impl RoutingEngine {
                     })
                     .collect::<Vec<_>>();
                 match self.matrix_cells(
-                    &request,
-                    &source_candidates,
-                    &target_candidates,
+                    request,
+                    source_candidates,
+                    target_candidates,
                     &mut relaxed,
                     true,
                     only_retried.then_some(retry.as_slice()),
@@ -264,49 +417,192 @@ impl RoutingEngine {
                         *expansions += more_expansions;
                         *visited += more_visited;
                         *settled += more_settled;
-                        take_relaxed_cells(&mut cells, relaxed);
+                        take_relaxed_cells(cells, relaxed);
                     }
                     Err(error) => outcome = Err(error),
                 }
             }
+            if let (Ok((expansions, visited, settled)), Some(limit)) = (&mut outcome, limit) {
+                let uncertain = (0..cells.len())
+                    .filter(|index| {
+                        open_at_limit.get(*index).copied().unwrap_or(false)
+                            && cell_within(&cells[*index], limit)
+                    })
+                    .collect::<Vec<_>>();
+                if !uncertain.is_empty() {
+                    match self.matrix_cells_unlimited(
+                        request,
+                        source_candidates,
+                        target_candidates,
+                        cells,
+                        &uncertain,
+                    ) {
+                        Ok((more_expansions, more_visited, more_settled)) => {
+                            *expansions += more_expansions;
+                            *visited += more_visited;
+                            *settled += more_settled;
+                        }
+                        Err(error) => outcome = Err(error),
+                    }
+                }
+            }
             outcome
         });
+        if let Some(limit) = limit {
+            for cell in cells.iter_mut() {
+                apply_limit(cell, limit);
+            }
+        }
         if !request.include_edge_ids {
-            for cell in &mut cells {
+            for cell in cells.iter_mut() {
                 cell.edge_ids = Vec::new();
             }
         }
-        match outcome {
-            Ok((source_expansion_count, visited_edge_count, settled_node_count)) => {
-                RouteMatrixResult {
-                    source_count,
-                    target_count,
-                    cells,
-                    source_expansion_count,
-                    visited_edge_count,
-                    settled_node_count,
-                    source_expanded_correlation_distances_m,
-                    target_expanded_correlation_distances_m,
-                }
-            }
-            Err(error) => {
-                for cell in &mut cells {
-                    if cell.failure_reason.is_none() {
-                        apply_matrix_error(cell, &error);
-                    }
-                }
-                RouteMatrixResult {
-                    source_count,
-                    target_count,
-                    cells,
-                    source_expansion_count: 0,
-                    visited_edge_count: 0,
-                    settled_node_count: 0,
-                    source_expanded_correlation_distances_m,
-                    target_expanded_correlation_distances_m,
+        if let Err(error) = &outcome {
+            for cell in cells.iter_mut() {
+                if cell.failure_reason.is_none() {
+                    apply_matrix_error(cell, error);
                 }
             }
         }
+        outcome
+    }
+
+    /// Replaces the `cells` at `indexes` by the request's cells without its
+    /// cut-off, searched as a matrix of their own sources and targets (a
+    /// cell does not depend on the other points).
+    fn matrix_cells_unlimited(
+        &self,
+        request: &RouteMatrixRequest,
+        source_candidates: &[&[CorrelatedLocation]],
+        target_candidates: &[&[CorrelatedLocation]],
+        cells: &mut [RouteMatrixCell],
+        indexes: &[usize],
+    ) -> Result<(usize, usize, usize), RouteError> {
+        let target_count = target_candidates.len();
+        let mut sources = indexes
+            .iter()
+            .map(|index| index / target_count)
+            .collect::<Vec<_>>();
+        sources.sort_unstable();
+        sources.dedup();
+        let mut targets = indexes
+            .iter()
+            .map(|index| index % target_count)
+            .collect::<Vec<_>>();
+        targets.sort_unstable();
+        targets.dedup();
+        let unlimited = RouteMatrixRequest {
+            sources: sources
+                .iter()
+                .map(|source| request.sources[*source])
+                .collect(),
+            targets: targets
+                .iter()
+                .map(|target| request.targets[*target])
+                .collect(),
+            max_duration_s: None,
+            max_distance_m: None,
+            ..request.clone()
+        };
+        let mut searched = matrix_cell_grid(sources.len(), targets.len());
+        let counts = self.matrix_block(
+            &unlimited,
+            &sources
+                .iter()
+                .map(|source| source_candidates[*source])
+                .collect::<Vec<_>>(),
+            &targets
+                .iter()
+                .map(|target| target_candidates[*target])
+                .collect::<Vec<_>>(),
+            &mut searched,
+        )?;
+        for index in indexes {
+            let (source, target) = (index / target_count, index % target_count);
+            let row = sources.binary_search(&source).unwrap_or_default();
+            let column = targets.binary_search(&target).unwrap_or_default();
+            let cell = std::mem::replace(
+                &mut searched[row * targets.len() + column],
+                matrix_cell_grid(1, 1).remove(0),
+            );
+            cells[*index] = RouteMatrixCell {
+                source_index: source,
+                target_index: target,
+                ..cell
+            };
+        }
+        Ok(counts)
+    }
+}
+
+/// The blocks of sources a matrix of `source_count` x `target_count` cells
+/// is searched in: all of them up to [`MATRIX_BLOCK_CELLS`] cells, else
+/// about that many cells each, but at least [`MATRIX_BLOCK_MIN_ROWS`]
+/// sources per pool thread, so that the rows keep every thread busy.
+fn source_blocks(
+    source_count: usize,
+    target_count: usize,
+) -> impl Iterator<Item = std::ops::Range<usize>> {
+    #[cfg(test)]
+    let (block_cells, min_rows) = match test_mode::block_cells() {
+        Some(cells) => (cells, 1),
+        None => (MATRIX_BLOCK_CELLS, MATRIX_BLOCK_MIN_ROWS),
+    };
+    #[cfg(not(test))]
+    let (block_cells, min_rows) = (MATRIX_BLOCK_CELLS, MATRIX_BLOCK_MIN_ROWS);
+    let per_block = if source_count.saturating_mul(target_count) <= block_cells {
+        source_count
+    } else {
+        (block_cells / target_count.max(1))
+            .max(min_rows * rayon::current_num_threads())
+            .clamp(1, source_count.max(1))
+    }
+    .max(1);
+    (0..source_count.div_ceil(per_block))
+        .map(move |block| block * per_block..((block + 1) * per_block).min(source_count))
+}
+
+/// The cells a matrix searches at once: as many as one result may hold
+/// ([`MAX_MATRIX_CELLS`]), so that [`RoutingEngine::matrix`] searches its
+/// cells in one block. A block holds about 120 MB of cells and as much
+/// again of search results. Each block prepares its targets again (their
+/// reaching sets and fields, see `matrix_cells`), so that smaller blocks
+/// of many targets spend most of their time preparing: measured
+/// 2026-12-08 on Malopolskie (4 threads, 400 x 5,000 on foot, 30-minute
+/// cut-off), 46.7 s of CPU in blocks of 250,000 cells, 17.3 s (and 130 MB
+/// more memory) in blocks of 1,000,000.
+const MATRIX_BLOCK_CELLS: usize = MAX_MATRIX_CELLS;
+/// The least sources of a block per pool thread.
+const MATRIX_BLOCK_MIN_ROWS: usize = 16;
+
+/// Whether `cell` has a path within `limit`.
+fn cell_within(cell: &RouteMatrixCell, limit: RowLimit) -> bool {
+    cell.status == RouteMatrixCellStatus::Reachable
+        && limit.within(
+            cell.duration_s.unwrap_or(f64::INFINITY),
+            cell.distance_m.unwrap_or(f64::INFINITY),
+        )
+}
+
+/// Reports `cell` beyond `limit` if it has no path within it: a path
+/// beyond it, a row left open at it, or no path.
+fn apply_limit(cell: &mut RouteMatrixCell, limit: RowLimit) {
+    let beyond = match cell.status {
+        RouteMatrixCellStatus::Reachable => !cell_within(cell, limit),
+        RouteMatrixCellStatus::Unreachable => matches!(
+            cell.failure_reason.as_deref(),
+            Some(LIMIT_OPEN) | Some("no_path")
+        ),
+        _ => false,
+    };
+    if beyond {
+        cell.status = RouteMatrixCellStatus::Unreachable;
+        cell.distance_m = None;
+        cell.duration_s = None;
+        cell.cost = None;
+        cell.edge_ids.clear();
+        cell.failure_reason = Some(RouteMatrixCell::BEYOND_LIMIT.to_string());
     }
 }
 
@@ -484,6 +780,18 @@ impl RoutingEngine {
             )
         };
         let column = column.with_durations(&durations);
+        // The unblocked pockets' edges, each with its pocket: rows keep the
+        // edges of the paths that cross one (see `RowDetail::marked`).
+        let unblocked_pockets = if unblocked.is_empty() || request.include_edge_ids {
+            FxHashMap::default()
+        } else {
+            let pockets = graph.destination_pockets(request.profile);
+            unblocked
+                .keys()
+                .filter_map(|edge| Some((*edge, pockets.pocket_of(&view, *edge)?)))
+                .collect::<FxHashMap<u32, u32>>()
+        };
+        let limit = request.limit();
         let split_cost = match &overlay {
             Some(overlay) => {
                 let mut split_cost = overlay_split_costs(
@@ -572,8 +880,32 @@ impl RoutingEngine {
             pieces: None,
         };
         // Edge ids only where they are returned, or where the pocket check
-        // after a strict pass reads them (see `confine_to_own_pockets`).
+        // after a strict pass reads them (see `confine_to_own_pockets`). That
+        // check reads only the unblocked pockets' edges, so a path that is
+        // not returned keeps those alone: whole paths of a block of cells
+        // would take gigabytes.
         let keep_edge_ids = request.include_edge_ids || !unblocked.is_empty();
+        let pocket_edge_ids = if request.include_edge_ids {
+            FxHashSet::default()
+        } else {
+            unblocked
+                .keys()
+                .map(|edge| view.edge_id(*edge as usize))
+                .collect::<FxHashSet<u64>>()
+        };
+        let kept_edge_ids = |edge_ids: Vec<u64>| {
+            if request.include_edge_ids {
+                edge_ids
+            } else {
+                // A new vector: collecting in place would keep the whole
+                // path's allocation.
+                edge_ids
+                    .iter()
+                    .copied()
+                    .filter(|edge| pocket_edge_ids.contains(edge))
+                    .collect::<Vec<_>>()
+            }
+        };
         // A patch path with its endpoints' costed access stretches
         // (`crate::access`), from the candidates it starts and ends on.
         let patch_path = |patch: &PatchGraph<'_>,
@@ -590,7 +922,7 @@ impl RoutingEngine {
                 of(origins, path.origin_index).plus(of(destinations, path.destination_index));
             MatrixPath {
                 edge_ids: if keep_edge_ids {
-                    patch.step_edge_ids(view, &path.steps)
+                    kept_edge_ids(patch.step_edge_ids(view, &path.steps))
                 } else {
                     Vec::new()
                 },
@@ -603,6 +935,7 @@ impl RoutingEngine {
             edge_ids: if keep_edge_ids {
                 path.edges
                     .iter()
+                    .filter(|edge| request.include_edge_ids || unblocked.contains_key(edge))
                     .map(|edge| view.edge_id(*edge as usize))
                     .collect()
             } else {
@@ -715,15 +1048,45 @@ impl RoutingEngine {
                 .collect::<Vec<_>>()
         };
         debug_assert!(stop_after.is_none() || patch.is_none());
+        // The targets a row would search: on a pass limited to retried cells
+        // (`retry`), the most any source retries. A relaxed pass that
+        // retries a few targets no strict row reached (one-way traps, roads
+        // ringed by destination-only ones) searches them pairwise: a row
+        // would flood the region again for each source, where a cell's
+        // backward search ends as soon as it has covered the few roads that
+        // lead to its target.
+        let row_targets = match retry {
+            None => searchable_targets,
+            Some(_) => (0..sources.len())
+                .filter(|source| !sources[*source].is_empty())
+                .map(|source| {
+                    (0..target_count)
+                        .filter(|target| !targets[*target].is_empty() && retries(source, *target))
+                        .count()
+                })
+                .max()
+                .unwrap_or(0),
+        };
         let mode = if stop_after.is_some() {
             MatrixMode::Rows
         } else {
             matrix_mode(
                 request.profile,
-                searchable_targets,
+                row_targets,
                 view.cch.is_some() && query.column.potential.is_some(),
+                limit.is_some(),
             )
         };
+        // With a cut-off, rows bound labels by the straight line to their
+        // open targets at the query's best pace, and cells by the straight
+        // line between their ends.
+        let pace = (limit.is_some() && patch.is_none()).then(|| {
+            PathPace::of(
+                view,
+                |edge| query.edge_cost(view, edge),
+                |edge| column.duration(edge),
+            )
+        });
         let rows = if mode == MatrixMode::Pairwise {
             // Few targets: one bidirectional A* search per cell. Each explores
             // little beyond the corridor between its two points, where a shared
@@ -738,6 +1101,29 @@ impl RoutingEngine {
                 })
                 .filter(|(source, target)| connected[*source][*target] && retries(*source, *target))
                 .collect::<Vec<_>>();
+            // With a cut-off, a cell whose ends are farther apart than a path
+            // within it could cover is left open at it, unsearched: its path
+            // leaves the source's edge at its end and enters the target's at
+            // its start (unless both lie on one edge), and no path between
+            // two nodes beats the straight line at the query's best pace.
+            let (pairs, out_of_reach): (Vec<_>, Vec<_>) = match (limit, pace) {
+                (Some(limit), Some(pace)) => pairs.into_iter().partition(|(source, target)| {
+                    let mut least = f64::INFINITY;
+                    for origin in &sources[*source] {
+                        for destination in &targets[*target] {
+                            if origin.edge == destination.edge {
+                                return true;
+                            }
+                            least = least.min(crate::package::chord_m(
+                                view.xyz(view.edge_target[origin.edge as usize]),
+                                view.xyz(view.edge_source(destination.edge as usize)),
+                            ));
+                        }
+                    }
+                    limit.within(least * pace.seconds_per_m, least * pace.metres_per_m)
+                }),
+                _ => (pairs, Vec::new()),
+            };
             let cells = search_cells(&pairs);
             let mut rows = sources
                 .iter()
@@ -750,10 +1136,17 @@ impl RoutingEngine {
                             visited_edge_count: 0,
                             settled_edge_count: 0,
                             open_bounds: Vec::new(),
+                            limited: Vec::new(),
+                            left: Vec::new(),
                         },
                     )
                 })
                 .collect::<Vec<_>>();
+            for (source, target) in out_of_reach {
+                if let Some(row) = rows[source].as_mut() {
+                    row.limited.push(target);
+                }
+            }
             for ((source, target), (path, visited, settled, budget_exceeded)) in
                 pairs.into_iter().zip(cells)
             {
@@ -817,7 +1210,7 @@ impl RoutingEngine {
                         .any(|edge| reaching.contains(edge))
                 })
             };
-            sources
+            let mut rows = sources
                 .par_iter()
                 .enumerate()
                 .zip(&connected)
@@ -878,6 +1271,8 @@ impl RoutingEngine {
                                 visited_edge_count: row.counters.visited_edge_count,
                                 settled_edge_count: row.counters.settled_edge_count,
                                 open_bounds: Vec::new(),
+                                limited: Vec::new(),
+                                left: Vec::new(),
                             }
                         }
                         None => {
@@ -891,6 +1286,20 @@ impl RoutingEngine {
                                 })
                                 .copied()
                                 .collect::<Vec<_>>();
+                            // Paths keep their edges where they are returned,
+                            // or where they cross an unblocked pocket other
+                            // than the source's own (the pocket check reads
+                            // only those).
+                            let own_pockets = source_edges[source]
+                                .iter()
+                                .filter_map(|edge| unblocked_pockets.get(edge))
+                                .copied()
+                                .collect::<Vec<_>>();
+                            let marked = |edge: u32| {
+                                unblocked_pockets
+                                    .get(&edge)
+                                    .is_some_and(|pocket| !own_pockets.contains(pocket))
+                            };
                             let row = matrix_row(
                                 view,
                                 &mut state,
@@ -899,6 +1308,13 @@ impl RoutingEngine {
                                 &candidates,
                                 target_count,
                                 stop_after,
+                                RowDetail {
+                                    edges: request.include_edge_ids,
+                                    marked: (!unblocked_pockets.is_empty())
+                                        .then_some(&marked as &(dyn Fn(u32) -> bool + Sync)),
+                                    limit,
+                                    pace,
+                                },
                             );
                             MatrixRowCells {
                                 paths: row
@@ -910,13 +1326,38 @@ impl RoutingEngine {
                                 visited_edge_count: row.counters.visited_edge_count,
                                 settled_edge_count: row.counters.settled_edge_count,
                                 open_bounds: row.open_bounds,
+                                limited: row.limited,
+                                left: row.left,
                             }
                         }
                     };
                     graph.return_state(state);
                     Some(row)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            // Targets a row with a cut-off left at its cost cap: cells.
+            let left = rows
+                .iter()
+                .enumerate()
+                .flat_map(|(source, row)| {
+                    row.iter()
+                        .flat_map(move |row| row.left.iter().map(move |target| (source, *target)))
+                })
+                .collect::<Vec<_>>();
+            if !left.is_empty() {
+                let cells = search_cells(&left);
+                for ((source, target), (path, visited, settled, budget_exceeded)) in
+                    left.into_iter().zip(cells)
+                {
+                    if let Some(row) = rows[source].as_mut() {
+                        row.paths[target] = path;
+                        row.budget_exceeded[target] = budget_exceeded;
+                        row.visited_edge_count += visited;
+                        row.settled_edge_count += settled;
+                    }
+                }
+            }
+            rows
         };
         // Cancelled searches stop as if out of budget: every searched cell
         // fails instead.
@@ -931,6 +1372,14 @@ impl RoutingEngine {
             settled += row.settled_edge_count;
             let mut left_open = vec![false; target_count];
             for (target, _) in &row.open_bounds {
+                left_open[*target] = true;
+            }
+            // Left open at the cut-off: no path within it (whether there is
+            // one beyond it or none is not known; see `LIMIT_OPEN`).
+            for target in &row.limited {
+                if !target_candidates[*target].is_empty() && retries(source_index, *target) {
+                    mark_limit_open(cell_mut(cells, target_count, source_index, *target));
+                }
                 left_open[*target] = true;
             }
             if let Some(stop) = stop.as_mut() {
@@ -1113,7 +1562,7 @@ const MATRIX_PAIRWISE_MAX_TARGETS_ON_FOOT: usize = 12;
 const MATRIX_PAIRWISE_MAX_TARGETS_ON_FOOT_POTENTIALS: usize = 64;
 const MATRIX_PAIRWISE_MAX_TARGETS_VEHICLE: usize = 50;
 /// The vehicle cut-off when CCH potentials bound the cells
-/// (`RoutingPackage::prepare_potentials`): none. A cell then searches a
+/// (`RoutingPackage::prepare_potentials`): 1,500 targets. A cell then searches a
 /// corridor, while a row floods towards its farthest target, and with
 /// hundreds of targets one of them is far (or ringed by destination-only
 /// roads), so a row settles most of the region whatever its targets. Rows
@@ -1133,15 +1582,39 @@ const MATRIX_PAIRWISE_MAX_TARGETS_VEHICLE: usize = 50;
 /// centre package rows were a little cheaper at 100 and 250 targets (0.17 s
 /// and 0.22 s at 100, 1.1 s and 1.4 s at 250), a fraction of a second either
 /// way.
-const MATRIX_PAIRWISE_MAX_TARGETS_VEHICLE_POTENTIALS: usize = usize::MAX;
+///
+/// Rows used to cost far more per target than their search (a pass over
+/// every target each time one settled, a re-keyed queue, each path walked
+/// twice), and a relaxed pass flooded the region again for the few targets
+/// no strict row reached. Without those (2026-12-08, Malopolskie, 4 shared
+/// threads, process CPU, random region points), a row costs about the same
+/// whatever its targets: pairwise against rows 9.8 s and 9-10 s at 8x1,000
+/// (17 s with the relaxed pass in rows too), 40 s and 27 s at 8x4,000 (the
+/// same). So vehicles search rows from 1,500 targets.
+const MATRIX_PAIRWISE_MAX_TARGETS_VEHICLE_POTENTIALS: usize = 1_500;
+
+/// The pairwise cut-off of a request with a cut-off in seconds or metres
+/// (`RouteMatrixRequest::max_duration_s`), for every profile: a row then
+/// stops once nothing within the cut-off is left, so it covers a disc of
+/// the cut-off's size, while a cell searches its whole corridor however
+/// far its target.
+///
+/// Measured 2026-12-08 on Malopolskie (4 shared threads, process CPU,
+/// random region points, 30 minutes): on foot 50x300 1.0 s in rows; driving
+/// 50x300 26 s in rows and 24 s pairwise (a 30-minute drive is a disc of a
+/// third of the region), so vehicles keep their cells up to 300 targets.
+const MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_ON_FOOT: usize = 16;
+const MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_VEHICLE: usize = 300;
 
 /// The pairwise cut-off for `profile` (`potentials`: CCH potentials bound
 /// the cells); [`crate::debug::matrix_pairwise_max_targets`] overrides it
 /// for every profile.
-fn matrix_pairwise_max_targets(profile: MobilityProfile, potentials: bool) -> usize {
+fn matrix_pairwise_max_targets(profile: MobilityProfile, potentials: bool, limited: bool) -> usize {
     crate::debug::matrix_pairwise_max_targets().unwrap_or(match profile {
         MobilityProfile::OnFoot | MobilityProfile::Legged | MobilityProfile::Bicycle => {
-            if potentials {
+            if limited {
+                MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_ON_FOOT
+            } else if potentials {
                 MATRIX_PAIRWISE_MAX_TARGETS_ON_FOOT_POTENTIALS
             } else {
                 MATRIX_PAIRWISE_MAX_TARGETS_ON_FOOT
@@ -1152,7 +1625,9 @@ fn matrix_pairwise_max_targets(profile: MobilityProfile, potentials: bool) -> us
         | MobilityProfile::Tracked
         | MobilityProfile::Emergency
         | MobilityProfile::Truck => {
-            if potentials {
+            if limited {
+                MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_VEHICLE
+            } else if potentials {
                 MATRIX_PAIRWISE_MAX_TARGETS_VEHICLE_POTENTIALS
             } else {
                 MATRIX_PAIRWISE_MAX_TARGETS_VEHICLE
@@ -1172,7 +1647,12 @@ pub(crate) enum MatrixMode {
 /// The search mode for a matrix of `targets` searchable targets
 /// (`potentials`: CCH potentials bound the cells);
 /// [`crate::debug::matrix_mode`] forces one.
-fn matrix_mode(profile: MobilityProfile, targets: usize, potentials: bool) -> MatrixMode {
+fn matrix_mode(
+    profile: MobilityProfile,
+    targets: usize,
+    potentials: bool,
+    limited: bool,
+) -> MatrixMode {
     let forced = crate::debug::matrix_mode().and_then(|name| match name.as_str() {
         "pairwise" => Some(MatrixMode::Pairwise),
         "rows" => Some(MatrixMode::Rows),
@@ -1181,7 +1661,7 @@ fn matrix_mode(profile: MobilityProfile, targets: usize, potentials: bool) -> Ma
     #[cfg(test)]
     let forced = test_mode::get().or(forced);
     forced.unwrap_or(
-        if targets <= matrix_pairwise_max_targets(profile, potentials) {
+        if targets <= matrix_pairwise_max_targets(profile, potentials, limited) {
             MatrixMode::Pairwise
         } else {
             MatrixMode::Rows
@@ -1200,6 +1680,16 @@ pub(crate) mod test_mode {
         static FULL_RELAXED_PASS: Cell<bool> = const { Cell::new(false) };
         static KEEP_UNREACHABLE_TARGETS: Cell<bool> = const { Cell::new(false) };
         static REQUEST_METRIC: Cell<Option<bool>> = const { Cell::new(None) };
+        static BLOCK_CELLS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Searches matrices in blocks of about this many cells.
+    pub(crate) fn set_block_cells(cells: Option<usize>) {
+        BLOCK_CELLS.with(|cell| cell.set(cells));
+    }
+
+    pub(crate) fn block_cells() -> Option<usize> {
+        BLOCK_CELLS.with(Cell::get)
     }
 
     /// Makes the relaxed pass search every cell again, as it used to.
@@ -1246,6 +1736,10 @@ struct MatrixRowCells {
     settled_edge_count: usize,
     /// The targets a stopped row left open, with lower bounds on their costs.
     open_bounds: Vec<(usize, f64)>,
+    /// The targets a row left open at the request's cut-off.
+    limited: Vec<usize>,
+    /// The targets a row left at its cost cap, searched as cells since.
+    left: Vec<usize>,
 }
 
 /// Rows that stop early ([`RoutingEngine::matrix_cells`]' `stop`): after
@@ -1320,6 +1814,20 @@ pub(crate) fn take_relaxed_cells(cells: &mut [RouteMatrixCell], relaxed: Vec<Rou
             *cell = retried;
         }
     }
+}
+
+/// The failure reason, inside a request, of a cell a row left open at the
+/// cut-off: it has no path within the cut-off on that pass. The final
+/// result reports it as [`RouteMatrixCell::BEYOND_LIMIT`].
+const LIMIT_OPEN: &str = "limit_open";
+
+fn mark_limit_open(cell: &mut RouteMatrixCell) {
+    cell.status = RouteMatrixCellStatus::Unreachable;
+    cell.distance_m = None;
+    cell.duration_s = None;
+    cell.cost = None;
+    cell.edge_ids.clear();
+    cell.failure_reason = Some(LIMIT_OPEN.to_string());
 }
 
 pub(crate) fn apply_matrix_error(cell: &mut RouteMatrixCell, error: &RouteError) {
@@ -1470,7 +1978,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vehicle_matrices_with_potentials_stay_pairwise() {
+    fn matrix_modes_follow_the_measured_cut_offs() {
         test_mode::set(None);
         for profile in [
             MobilityProfile::Default,
@@ -1478,18 +1986,22 @@ mod tests {
             MobilityProfile::Tracked,
             MobilityProfile::Emergency,
         ] {
-            // However many targets: rows lost even at 4,000 (region).
             assert_eq!(
-                matrix_mode(profile, MAX_MATRIX_CELLS, true),
+                matrix_mode(profile, 1_500, true, false),
                 MatrixMode::Pairwise
             );
-            assert_eq!(matrix_mode(profile, 50, false), MatrixMode::Pairwise);
-            assert_eq!(matrix_mode(profile, 51, false), MatrixMode::Rows);
+            assert_eq!(matrix_mode(profile, 1_501, true, false), MatrixMode::Rows);
+            assert_eq!(matrix_mode(profile, 300, true, true), MatrixMode::Pairwise);
+            assert_eq!(matrix_mode(profile, 301, true, true), MatrixMode::Rows);
+            assert_eq!(matrix_mode(profile, 50, false, false), MatrixMode::Pairwise);
+            assert_eq!(matrix_mode(profile, 51, false, false), MatrixMode::Rows);
         }
         for profile in [MobilityProfile::OnFoot, MobilityProfile::Legged] {
-            assert_eq!(matrix_mode(profile, 64, true), MatrixMode::Pairwise);
-            assert_eq!(matrix_mode(profile, 65, true), MatrixMode::Rows);
-            assert_eq!(matrix_mode(profile, 13, false), MatrixMode::Rows);
+            assert_eq!(matrix_mode(profile, 64, true, false), MatrixMode::Pairwise);
+            assert_eq!(matrix_mode(profile, 65, true, false), MatrixMode::Rows);
+            assert_eq!(matrix_mode(profile, 13, false, false), MatrixMode::Rows);
+            assert_eq!(matrix_mode(profile, 16, true, true), MatrixMode::Pairwise);
+            assert_eq!(matrix_mode(profile, 17, true, true), MatrixMode::Rows);
         }
     }
 }

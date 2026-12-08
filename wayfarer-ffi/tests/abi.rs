@@ -896,8 +896,8 @@ fn requests_beyond_the_limits_fail_as_a_whole() {
             wayfarer_matrix as Call,
             format!(
                 r#"{{"sources": {}, "targets": {}, "profile": "wheeled"}}"#,
-                side(501),
-                side(500)
+                side(1001),
+                side(1000)
             ),
             "request_too_large",
         ),

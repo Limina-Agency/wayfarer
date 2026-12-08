@@ -186,7 +186,7 @@ pub use types::{
     RouteIsochroneOrigin, RouteIsochronePolygonOptions, RouteIsochroneRequest,
     RouteIsochroneResult, RouteLane, RouteLaneIndication, RouteLeg, RouteManeuver,
     RouteManeuverKind, RouteMatrixCell, RouteMatrixCellStatus, RouteMatrixRequest,
-    RouteMatrixResult, RouteOptions, RoutePolicySummary, RouteRecostSummary,
+    RouteMatrixResult, RouteMatrixSummary, RouteOptions, RoutePolicySummary, RouteRecostSummary,
     RouteShapeDynamicOverlay, RouteShapeDynamicOverlayKind, RouteShapeQualityFlag,
     RouteShapeSegment, RouteSpeedPreference, RouteSpeedSource, RouteStatus,
 };

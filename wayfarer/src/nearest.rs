@@ -73,6 +73,8 @@ impl NearestRequest {
             overlays: self.overlays.clone(),
             departure_at_ms: self.departure_at_ms,
             include_edge_ids: self.include_edge_ids,
+            max_duration_s: None,
+            max_distance_m: None,
         }
     }
 }

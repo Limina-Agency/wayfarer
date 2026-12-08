@@ -199,11 +199,13 @@ int32_t wayfarer_route(const WayfarerPackage *package,
                                char **out_json);
 
 /* Answers a RouteMatrixRequest (unreachable cells are reported per cell). A
- * request of more than 250,000 cells, or with invalid coordinates,
+ * request of more than 1,000,000 cells, or with invalid coordinates,
  * overlays or options, fails with "request_too_large" or
  * "invalid_request". "overlays" (as a route's, windows evaluated at
  * "departureAtMs") and "includeEdgeIds": false are optional, here and on
- * isochrone requests. */
+ * isochrone requests. "maxDurationS" or "maxDistanceM" cut a cell off
+ * beyond that limit: it is "unreachable" with failureReason
+ * "beyond_limit". */
 int32_t wayfarer_matrix(const WayfarerPackage *package,
                                 const char *request_json,
                                 char **out_json);
