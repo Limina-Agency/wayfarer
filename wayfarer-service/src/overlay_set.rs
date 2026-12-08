@@ -549,6 +549,32 @@ impl RouteOverlaySet {
     }
 }
 
+/// The live items of `sets` as overlays for a package with `dataset_hash`
+/// (see [`RouteOverlaySet::workflow_overlays`]), with how each set reached
+/// them. Each set is validated first, and sets with one `setId` are merged
+/// ([`RouteOverlaySet::merge`]), in order of their set ids.
+pub fn overlays_from_sets(
+    sets: Vec<RouteOverlaySet>,
+    dataset_hash: &str,
+) -> Result<(Vec<RouteOverlay>, Vec<RouteOverlaySetBinding>), OverlaySetError> {
+    let mut by_set = BTreeMap::<String, Vec<RouteOverlaySet>>::new();
+    for set in sets {
+        set.validate()?;
+        by_set.entry(set.set_id.clone()).or_default().push(set);
+    }
+    let mut overlays = Vec::new();
+    let mut bindings = Vec::new();
+    for sets in by_set.into_values() {
+        let Some(set) = RouteOverlaySet::merge(&sets)? else {
+            continue;
+        };
+        let (set_overlays, binding) = set.workflow_overlays(dataset_hash);
+        overlays.extend(set_overlays);
+        bindings.push(binding);
+    }
+    Ok((overlays, bindings))
+}
+
 /// How a set's items reached a workflow (`RouteWorkflowResult::overlay_sets`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

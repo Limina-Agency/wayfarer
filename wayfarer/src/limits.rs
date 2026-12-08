@@ -39,6 +39,11 @@ pub const MAX_ISOCHRONE_ORIGINS: usize = 64;
 pub const MAX_ISOCHRONE_POLYGON_GRID_NODES: usize = 4_000_000;
 /// The most targets one nearest-targets request may carry.
 pub const MAX_NEAREST_TARGETS: usize = 10_000;
+/// The most candidates one criticality scan may close in turn
+/// (`CriticalityRequest::max_candidates`).
+pub const MAX_CRITICALITY_CANDIDATES: usize = 10_000;
+/// The most points of interest one isochrone scenario may check.
+pub use crate::hazard::MAX_SCENARIO_POINTS_OF_INTEREST;
 /// The most stops one trip optimisation may order. It is solved exactly,
 /// in time and memory that double with each stop (`2^n · n` states): 12
 /// stops take well under a millisecond, after the 144-cell matrix.

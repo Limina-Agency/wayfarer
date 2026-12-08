@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 mod bundle;
 mod compile;
 mod gis;
+mod hazard;
 mod pace;
 mod package;
 mod protocol;
@@ -70,6 +71,8 @@ enum Command {
     Snap(query::SnapArgs),
     Pace(pace::PaceArgs),
     Sar(sar::SarArgs),
+    Scenario(hazard::ScenarioArgs),
+    Criticality(hazard::CriticalityArgs),
     Terrain(terrain::TerrainArgs),
 }
 
@@ -124,6 +127,8 @@ fn main() {
         Command::Snap(args) => query::snap(args),
         Command::Pace(args) => pace::run(args),
         Command::Sar(args) => sar::run(args),
+        Command::Scenario(args) => hazard::scenario(args),
+        Command::Criticality(args) => hazard::criticality(args),
         Command::Terrain(args) => terrain::run(args),
     };
     if let Err(failure) = result {

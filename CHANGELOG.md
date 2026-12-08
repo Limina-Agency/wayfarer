@@ -9,6 +9,41 @@ costing model and the C ABI version a release reads or writes.
 
 ### Changes
 
+- **Added: hazard scenarios.** `RoutingEngine::compare_scenario` (C ABI
+  `wayfarer_scenario`, CLI `wayfarer scenario`) runs a matrix, a nearest
+  places-to-facilities query or an isochrone without and with a scenario's
+  overlays and reports what changed: per matrix cell or place a status
+  (`unchanged`, `slower`, `faster`, `cut_off`, `reconnected`,
+  `unreachable`; `minChangeS`, default 1 s, is the threshold), the time,
+  distance and cost before and after and their deltas, and a summary
+  (counts, total and worst extra time); per isochrone contour the roads lost
+  and gained, the area before, after, lost and gained (m², drawn on one
+  grid) with their polygons, and whether each of the `pointsOfInterest` was
+  cut off. `onlyChanged` keeps the changed cells. The before and after
+  results are exactly what the base request returns without and with the
+  overlays.
+- **Added: criticality scans.** `RoutingEngine::scan_criticality` (C ABI
+  `wayfarer_criticality`, CLI `wayfarer criticality`) closes candidate roads
+  one at a time (listed edges, both directions by default; OSM ways;
+  geometry; or every bridge, tunnel or ford in a box, one candidate per
+  way) and ranks them by the trips each cuts off (`rankBy`: `cut_off`,
+  `total_extra_time`, `worst_extra_time`) over a matrix or a nearest
+  places-to-facilities set, under standing overlays. Candidates run in
+  parallel; only the trips whose baseline path uses a candidate's edges are
+  recomputed (`skipUnaffectedPairs`, on by default: on Monaco's 229 bridges
+  and tunnels, 157 cells recomputed instead of 11,221 and the same
+  ranking). `maxCandidates` (default 1,000, at most
+  `limits::MAX_CRITICALITY_CANDIDATES` = 10,000), `timeBudgetMs` and a
+  cancel token stop a scan with the candidates evaluated so far
+  (`complete: false`, `stopped`, `unevaluatedCandidateIndexes`).
+- **Added: hazard workflows with overlay sets.** `wayfarer-service`'s
+  `compare_scenario` and `scan_criticality` take `overlaySets` beside the
+  engine's request (at most 16), bound to the package by dataset hash, so a
+  flood extent or a set of closed bridges can be shared as one file and
+  give everyone the same answer. Schemas: `schema/scenario-request.json`,
+  `scenario-result.json`, `criticality-request.json`,
+  `criticality-result.json`. Guide: `docs/hazard-scenarios.md`.
+
 - **Added: GIS files in and out of the query commands.** `route`, `matrix`,
   `nearest`, `trip`, `isochrone`, `snap` and `match` read point layers
   (`--sources`, `--targets`, `--stops`, `--origins`, `--areas`, `--points`)

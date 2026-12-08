@@ -56,6 +56,7 @@ use wayfarer::{
 };
 
 pub mod geojson;
+pub mod hazard;
 pub mod include;
 pub mod overlay_set;
 mod source_cache;
@@ -63,6 +64,10 @@ mod workflow;
 
 use source_cache::SourceCache;
 
+pub use hazard::{
+    CriticalityWorkflowRequest, CriticalityWorkflowResult, HazardError, ScenarioWorkflowRequest,
+    ScenarioWorkflowResult, compare_scenario, scan_criticality,
+};
 pub use include::{RouteResultPart, RouteSegmentSummary};
 
 pub use workflow::{

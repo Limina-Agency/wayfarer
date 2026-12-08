@@ -1,0 +1,328 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CriticalityWorkflowResult",
+  "description": "The engine's criticality result (its fields at the top level of the\nJSON) with how each overlay set reached it.",
+  "type": "object",
+  "properties": {
+    "candidateCount": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
+    },
+    "candidates": {
+      "description": "Evaluated candidates, most critical first, at most `limit`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CriticalityImpact"
+      }
+    },
+    "complete": {
+      "description": "Every candidate was evaluated.",
+      "type": "boolean"
+    },
+    "evaluatedCandidateCount": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
+    },
+    "mode": {
+      "$ref": "#/$defs/CriticalityMode"
+    },
+    "overlaySets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RouteOverlaySetBinding"
+      }
+    },
+    "pairCount": {
+      "description": "Origin-destination pairs, or places.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
+    },
+    "reachablePairCount": {
+      "description": "Of those, reachable in the baseline (a place with a reachable\nfacility).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
+    },
+    "recomputedCellCount": {
+      "description": "Matrix cells searched again over all evaluated candidates: per\ncandidate, its affected sources by their targets, or each affected\nplace with every facility.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
+    },
+    "skippedPairCount": {
+      "description": "Reachable pairs (or places) the evaluated candidates left alone\nbecause their baseline paths do not cross them (with\n`skipUnaffectedPairs`).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
+    },
+    "stopped": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CriticalityStop"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "unevaluatedCandidateIndexes": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "format": "uint",
+        "minimum": 0
+      }
+    }
+  },
+  "required": [
+    "mode",
+    "pairCount",
+    "reachablePairCount",
+    "candidateCount",
+    "evaluatedCandidateCount",
+    "complete",
+    "recomputedCellCount",
+    "skippedPairCount",
+    "candidates",
+    "overlaySets"
+  ],
+  "$defs": {
+    "CriticalityCandidateSource": {
+      "description": "Where a candidate came from.",
+      "type": "string",
+      "enum": [
+        "edge",
+        "osm_way",
+        "geometry",
+        "bridge",
+        "tunnel",
+        "ford"
+      ]
+    },
+    "CriticalityImpact": {
+      "description": "What closing one candidate costs the trips.",
+      "type": "object",
+      "properties": {
+        "affectedPairCount": {
+          "description": "Pairs (or places) whose baseline path crosses the candidate.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "candidateIndex": {
+          "description": "The candidate's place in the request's order (see\n[`CriticalityCandidates`]).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "changedPairCount": {
+          "description": "Pairs cut off or at least `minChangeS` slower (or faster).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "cutOffPairCount": {
+          "description": "Of those, the pairs no longer reachable with it closed (places with\nno reachable facility).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "edgeIds": {
+          "description": "The package edges the candidate closes; empty when it names none\n(then nothing changes).",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "facilityChangedCount": {
+          "description": "Places whose nearest facility is another one (or none) with the\ncandidate closed; 0 for origin-destination pairs.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "geometry": {
+          "description": "The candidate's roads, as lines of points (joined where they meet),\nunless the request leaves geometry out.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/GeoPoint"
+            }
+          }
+        },
+        "id": {
+          "description": "A geometry candidate's `id`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "The name of the first of its roads that has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "osmWayId": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "rank": {
+          "description": "1 for the most critical evaluated candidate.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "source": {
+          "$ref": "#/$defs/CriticalityCandidateSource"
+        },
+        "totalExtraDistanceM": {
+          "type": "number",
+          "format": "double"
+        },
+        "totalExtraS": {
+          "description": "Extra travel time summed over the pairs still reachable.",
+          "type": "number",
+          "format": "double"
+        },
+        "worstExtraS": {
+          "description": "The largest extra time of a pair still reachable.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "rank",
+        "candidateIndex",
+        "source",
+        "edgeIds",
+        "affectedPairCount",
+        "cutOffPairCount",
+        "changedPairCount",
+        "totalExtraS",
+        "worstExtraS",
+        "totalExtraDistanceM",
+        "facilityChangedCount"
+      ]
+    },
+    "CriticalityMode": {
+      "description": "Which trips a scan measures.",
+      "oneOf": [
+        {
+          "description": "Every origin-destination pair.",
+          "type": "string",
+          "const": "matrix"
+        },
+        {
+          "description": "Each place to its nearest facility.",
+          "type": "string",
+          "const": "nearest"
+        }
+      ]
+    },
+    "CriticalityStop": {
+      "description": "Why a scan stopped before evaluating every candidate.",
+      "oneOf": [
+        {
+          "description": "The request's `timeBudgetMs` ran out.",
+          "type": "string",
+          "const": "time_budget"
+        },
+        {
+          "description": "A cancel token was cancelled.",
+          "type": "string",
+          "const": "cancelled"
+        },
+        {
+          "description": "The cancellation's own deadline passed.",
+          "type": "string",
+          "const": "deadline_exceeded"
+        }
+      ]
+    },
+    "GeoPoint": {
+      "type": "object",
+      "properties": {
+        "lat": {
+          "type": "number",
+          "format": "double"
+        },
+        "lng": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "lat",
+        "lng"
+      ]
+    },
+    "RouteOverlaySetBinding": {
+      "description": "How a set's items reached a workflow (`RouteWorkflowResult::overlay_sets`).",
+      "type": "object",
+      "properties": {
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "boundItemCount": {
+          "description": "Items applied by their bound edge ids.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "boundToPackage": {
+          "description": "The set's `package.datasetHash` is the routing package's: its edge ids\nare used as they stand.",
+          "type": "boolean"
+        },
+        "reprojectedItemCount": {
+          "description": "Items applied by projecting their geometry.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "setId": {
+          "type": "string"
+        },
+        "setVersion": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "skippedItemIds": {
+          "description": "Items with no geometry whose edges are bound to another package.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tombstoneCount": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "setId",
+        "setVersion",
+        "author",
+        "boundToPackage",
+        "boundItemCount",
+        "reprojectedItemCount",
+        "tombstoneCount",
+        "skippedItemIds"
+      ]
+    }
+  }
+}

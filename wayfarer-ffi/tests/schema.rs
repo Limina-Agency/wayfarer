@@ -18,7 +18,10 @@ use wayfarer_sar::{
     CoverageRequest, CoverageResult, ReachRequest, ReachResult, TeamPlanRequest, TeamPlanResult,
 };
 use wayfarer_service::overlay_set::RouteOverlaySet;
-use wayfarer_service::{RouteWorkflowRequest, RouteWorkflowResult};
+use wayfarer_service::{
+    CriticalityWorkflowRequest, CriticalityWorkflowResult, RouteWorkflowRequest,
+    RouteWorkflowResult, ScenarioWorkflowRequest, ScenarioWorkflowResult,
+};
 
 fn request<T: JsonSchema>() -> Schema {
     SchemaSettings::draft2020_12()
@@ -69,6 +72,13 @@ fn schemas_match_the_types() {
         ),
         ("navigation-progress", result::<RouteNavigationProgress>()),
         ("overlay-set", request::<RouteOverlaySet>()),
+        ("scenario-request", request::<ScenarioWorkflowRequest>()),
+        ("scenario-result", result::<ScenarioWorkflowResult>()),
+        (
+            "criticality-request",
+            request::<CriticalityWorkflowRequest>(),
+        ),
+        ("criticality-result", result::<CriticalityWorkflowResult>()),
         ("compile-request", request::<CompileRequest>()),
         ("compile-progress", result::<CompileProgress>()),
         ("compile-result", result::<CompileResult>()),

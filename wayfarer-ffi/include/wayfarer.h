@@ -339,6 +339,48 @@ int32_t wayfarer_navigation_progress(const WayfarerNavigationRoute *route,
 /* Frees a prepared route once no call on it is in flight. NULL is ignored. */
 void wayfarer_navigation_route_free(WayfarerNavigationRoute *route);
 
+/* ---- Hazard scenarios and criticality ----------------------------------- */
+
+/* Compares a base query with and without a hazard scenario. The request is a
+ * ScenarioRequest (schema/scenario-request.json): {"base": {"matrix":
+ * RouteMatrixRequest} | {"nearest": {"places", "facilities", "k",
+ * "profile", ...}} | {"isochrone": RouteIsochroneRequest}, "overlays":
+ * [RouteOverlay] (the scenario: closures, slow-go areas, ...),
+ * "overlaySets" (optional), "pointsOfInterest" (isochrones, optional),
+ * "onlyChanged" (optional), "minChangeS" (optional, default 1)}. The result
+ * is a ScenarioResult {"kind", "overlayCount", "overlayEdgeCount",
+ * "minChangeS", "overlaySets", and one of "matrix" ({"summary", "cells":
+ * [{"sourceIndex", "targetIndex", "status", "before", "after", "deltaS",
+ * ...}]}), "nearest" ({"summary", "places": [{"placeIndex", "status",
+ * "before", "after", "facilityChanged", "extraS"}]}) or "isochrone"
+ * ({"before", "after", "contours": [{"lostEdgeCount", "areaLostM2",
+ * "lostPolygon", ...}], "pointsOfInterest"})}. Statuses are "unchanged",
+ * "slower", "faster", "cut_off", "reconnected" and "unreachable". `cancel`
+ * (may be NULL) stops it with WAYFARER_CANCELLED. */
+int32_t wayfarer_scenario(const WayfarerPackage *package,
+                          const char *request_json,
+                          const WayfarerCancelToken *cancel,
+                          char **out_json);
+
+/* Closes candidate road segments one at a time and ranks them by what each
+ * closure costs a set of trips. The request is a CriticalityRequest
+ * (schema/criticality-request.json): {"origins", "destinations"} or
+ * {"places", "facilities"}, "profile", "candidates": {"edges",
+ * "osmWayIds", "geometries", "auto": {"bbox", "kinds"}}, "overlays" and
+ * "overlaySets" (standing conditions, optional), "timeBudgetMs", "limit",
+ * "rankBy", "maxCandidates" (optional). The result is a CriticalityResult
+ * {"mode", "pairCount", "candidateCount", "evaluatedCandidateCount",
+ * "complete", "stopped", "candidates": [{"rank", "candidateIndex",
+ * "source", "edgeIds", "geometry", "affectedPairCount", "cutOffPairCount",
+ * "totalExtraS", "worstExtraS", ...}], "overlaySets"}. The time budget or
+ * `cancel` (may be NULL) ends the scan early with the candidates evaluated
+ * so far ("complete": false); only when they stop the baseline does the
+ * call fail with WAYFARER_CANCELLED. */
+int32_t wayfarer_criticality(const WayfarerPackage *package,
+                             const char *request_json,
+                             const WayfarerCancelToken *cancel,
+                             char **out_json);
+
 /* ---- Compiling on the device (compiler build only) ---------------------- */
 
 /* The calls below exist only in the library's compiler build

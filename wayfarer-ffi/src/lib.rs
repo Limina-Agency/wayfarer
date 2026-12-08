@@ -63,8 +63,8 @@ use wayfarer::{
     RoutingPackage, RoutingPackageError, SnapRequest, limits,
 };
 use wayfarer_service::{
-    RouteWorkflowError, RouteWorkflowRequest, RouteWorkflowSourceContext, RoutingSourceId,
-    compile_route_workflow,
+    CriticalityWorkflowRequest, HazardError, RouteWorkflowError, RouteWorkflowRequest,
+    RouteWorkflowSourceContext, RoutingSourceId, ScenarioWorkflowRequest, compile_route_workflow,
 };
 
 // The library's allocator (feature `mimalloc`, on by default): the engine
@@ -257,6 +257,22 @@ impl Failure {
                     serde_json::to_value(&failure.diagnostics).expect("diagnostics serialize");
                 error
             }
+        }
+    }
+
+    fn hazard(error: HazardError) -> Self {
+        match error {
+            HazardError::RequestTooLarge(_) => Self::new(
+                WAYFARER_INVALID_ARGUMENT,
+                "request_too_large",
+                error.to_string(),
+            ),
+            HazardError::OverlaySet(_) => Self::new(
+                WAYFARER_INVALID_ARGUMENT,
+                "invalid_overlay_set",
+                error.to_string(),
+            ),
+            HazardError::Route(error) => Self::route(&error),
         }
     }
 }
@@ -916,6 +932,69 @@ pub unsafe extern "C" fn wayfarer_project(
             }
             request.validate().map_err(|error| Failure::route(&error))?;
             Ok(engine.project(&request))
+        })
+    }
+}
+
+/// Compares a base query with and without a hazard scenario:
+/// `request_json` is a `ScenarioRequest` with optional `overlaySets`
+/// (`{"base": {"matrix" | "nearest" | "isochrone": ...}, "overlays",
+/// "overlaySets", "pointsOfInterest", "onlyChanged", "minChangeS"}`; see
+/// `schema/scenario-request.json`). `*out_json` is the `ScenarioResult`
+/// (`{"kind", "overlayCount", "overlayEdgeCount", "minChangeS", "matrix" |
+/// "nearest" | "isochrone", "overlaySets"}`): per cell or place the travel
+/// before and after with a status (`unchanged`, `slower`, `faster`,
+/// `cut_off`, `reconnected`, `unreachable`), or per isochrone contour the
+/// edges and area lost and gained. `cancel` (null: never) stops it with
+/// [`WAYFARER_CANCELLED`].
+///
+/// # Safety
+/// As for [`wayfarer_route`]; `cancel` is null or a live token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_scenario(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    cancel: *const WayfarerCancelToken,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        respond(out_json, || {
+            let engine = engine(package)?;
+            let mut request: ScenarioWorkflowRequest = read_json(request_json, "request")?;
+            request.scenario.cancellation = cancellation(cancel);
+            wayfarer_service::compare_scenario(engine, request).map_err(Failure::hazard)
+        })
+    }
+}
+
+/// Ranks road segments by what closing each costs a set of trips:
+/// `request_json` is a `CriticalityRequest` with optional `overlaySets`
+/// (`{"origins", "destinations"}` or `{"places", "facilities"}`,
+/// `"profile"`, `"candidates": {"edges", "osmWayIds", "geometries",
+/// "auto"}`, `"timeBudgetMs"`, `"limit"`, ...; see
+/// `schema/criticality-request.json`). `*out_json` is the
+/// `CriticalityResult` (`{"candidates": [{"rank", "candidateIndex",
+/// "edgeIds", "geometry", "cutOffPairCount", "totalExtraS", "worstExtraS",
+/// ...}], "evaluatedCandidateCount", "complete", "stopped", ...}`). The time
+/// budget or `cancel` (null: never) stops the scan with a partial result
+/// (`"complete": false`), not an error; only a baseline they stop fails,
+/// with [`WAYFARER_CANCELLED`].
+///
+/// # Safety
+/// As for [`wayfarer_route`]; `cancel` is null or a live token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_criticality(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    cancel: *const WayfarerCancelToken,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        respond(out_json, || {
+            let engine = engine(package)?;
+            let mut request: CriticalityWorkflowRequest = read_json(request_json, "request")?;
+            request.criticality.cancellation = cancellation(cancel);
+            wayfarer_service::scan_criticality(engine, request).map_err(Failure::hazard)
         })
     }
 }

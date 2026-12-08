@@ -67,6 +67,7 @@ pub mod geometry;
 mod graph_access;
 mod graph_view;
 mod guidance;
+mod hazard;
 mod isochrone;
 pub mod limits;
 mod map_matching;
@@ -137,6 +138,16 @@ pub use direct_leg::DirectRouteLeg;
 pub use geometry::{
     GeoJsonLineString, GeoJsonMultiPolygon, GeoJsonMultiPolygonType, GeometryFormat, PolylineError,
     decode_polyline6, encode_polyline6,
+};
+pub use hazard::{
+    CriticalityAutoCandidates, CriticalityBounds, CriticalityCandidateSource,
+    CriticalityCandidates, CriticalityFeature, CriticalityGeometry, CriticalityImpact,
+    CriticalityMode, CriticalityRank, CriticalityRequest, CriticalityResult, CriticalityStop,
+    DEFAULT_CRITICALITY_MAX_CANDIDATES, DEFAULT_SCENARIO_MIN_CHANGE_S, ScenarioBase, ScenarioCell,
+    ScenarioFacility, ScenarioIsochroneContour, ScenarioIsochroneResult, ScenarioKind,
+    ScenarioMatrixResult, ScenarioMatrixSummary, ScenarioNearestRequest, ScenarioNearestResult,
+    ScenarioNearestSummary, ScenarioPlace, ScenarioPointOfInterest, ScenarioRequest,
+    ScenarioResult, ScenarioStatus, ScenarioTravel,
 };
 pub use map_matching::{
     MapMatchAlternative, MapMatchOptions, MapMatchResult, MapMatchSubPath, MatchedTraceSample,

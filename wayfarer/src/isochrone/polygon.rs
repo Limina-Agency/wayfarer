@@ -124,25 +124,7 @@ pub(crate) fn draw_buckets(
 ) -> RouteIsochronePolygonOptions {
     let denoise = options.denoise.unwrap_or(0.0);
     let mut shape = Vec::new();
-    // The reached area: every reached edge's shape and every fragment's.
-    let mut bounds = Bounds::default();
-    let mut edges = buckets
-        .iter()
-        .flat_map(|bucket| {
-            bucket.edge_ids.iter().copied().chain(
-                bucket
-                    .boundary_fragments
-                    .iter()
-                    .map(|fragment| fragment.edge_id),
-            )
-        })
-        .collect::<Vec<_>>();
-    edges.sort_unstable();
-    edges.dedup();
-    for edge_id in edges {
-        shapes.shape(edge_id, &mut shape);
-        shape.iter().for_each(|point| bounds.add(*point));
-    }
+    let bounds = reached_bounds(shapes, buckets.iter());
     let Some(grid) = Grid::over(&bounds, options) else {
         for bucket in buckets.iter_mut() {
             bucket.polygon = Some(GeoJsonMultiPolygon::from_rings(&[]));
@@ -172,6 +154,132 @@ pub(crate) fn draw_buckets(
         spread_m: Some(grid.spread),
         denoise: Some(denoise),
     }
+}
+
+/// The reached area of `buckets`: every reached edge's shape and every
+/// fragment's.
+fn reached_bounds<'b>(
+    shapes: &impl EdgeShapes,
+    buckets: impl Iterator<Item = &'b RouteIsochroneBucket>,
+) -> Bounds {
+    let mut shape = Vec::new();
+    let mut bounds = Bounds::default();
+    let mut edges = buckets
+        .flat_map(|bucket| {
+            bucket.edge_ids.iter().copied().chain(
+                bucket
+                    .boundary_fragments
+                    .iter()
+                    .map(|fragment| fragment.edge_id),
+            )
+        })
+        .collect::<Vec<_>>();
+    edges.sort_unstable();
+    edges.dedup();
+    for edge_id in edges {
+        shapes.shape(edge_id, &mut shape);
+        shape.iter().for_each(|point| bounds.add(*point));
+    }
+    bounds
+}
+
+/// One bucket's change between two runs of an isochrone, drawn on one grid
+/// (see [`draw_differences`]): the area each run reaches, the area only the
+/// first reaches (lost) and the area only the second reaches (gained).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BucketDifference {
+    pub(crate) area_before_m2: f64,
+    pub(crate) area_after_m2: f64,
+    pub(crate) lost: GeoJsonMultiPolygon,
+    pub(crate) area_lost_m2: f64,
+    pub(crate) gained: GeoJsonMultiPolygon,
+    pub(crate) area_gained_m2: f64,
+}
+
+/// Draws each pair of buckets (`before[i]`, `after[i]`) on one grid over
+/// everything either reaches, with the options' spread and denoise: the
+/// first's field and the second's give, node by node, the region inside the
+/// first and outside the second (the larger of the first's value and the
+/// negated second's) and the reverse, and marching squares draws both as
+/// [`draw_buckets`] draws a bucket. Areas are the polygons' on the grid's
+/// metric frame, so `area_before - area_lost + area_gained` is
+/// `area_after` up to the rings' interpolation. Returns the options as
+/// applied with the differences.
+pub(crate) fn draw_differences(
+    view: SearchGraph<'_>,
+    profile: MobilityProfile,
+    options: &RouteIsochronePolygonOptions,
+    before: &[RouteIsochroneBucket],
+    after: &[RouteIsochroneBucket],
+) -> (RouteIsochronePolygonOptions, Vec<BucketDifference>) {
+    let shapes = Shapes { view };
+    let denoise = options.denoise.unwrap_or(0.0);
+    let bounds = reached_bounds(&shapes, before.iter().chain(after));
+    let empty = || BucketDifference {
+        area_before_m2: 0.0,
+        area_after_m2: 0.0,
+        lost: GeoJsonMultiPolygon::from_rings(&[]),
+        area_lost_m2: 0.0,
+        gained: GeoJsonMultiPolygon::from_rings(&[]),
+        area_gained_m2: 0.0,
+    };
+    let Some(grid) = Grid::over(&bounds, options) else {
+        let cell = options.resolution_m.unwrap_or(DEFAULT_RESOLUTION_M.0);
+        return (
+            RouteIsochronePolygonOptions {
+                resolution_m: Some(cell),
+                spread_m: Some(options.spread_m.unwrap_or(DEFAULT_SPREAD_CELLS * cell)),
+                denoise: Some(denoise),
+            },
+            before.iter().map(|_| empty()).collect(),
+        );
+    };
+    let mut shape = Vec::new();
+    let (mut first, mut second, mut only) = (Vec::new(), Vec::new(), Vec::new());
+    let differences = before
+        .iter()
+        .zip(after)
+        .map(|(before, after)| {
+            grid.fill(
+                &mut first,
+                &shapes,
+                before,
+                walk_rate(before.metric, profile),
+                &mut shape,
+            );
+            grid.fill(
+                &mut second,
+                &shapes,
+                after,
+                walk_rate(after.metric, profile),
+                &mut shape,
+            );
+            let (_, area_before_m2) = grid.polygons_with_area(&first, denoise);
+            let (_, area_after_m2) = grid.polygons_with_area(&second, denoise);
+            only.clear();
+            only.extend(first.iter().zip(&second).map(|(a, b)| a.max(-b)));
+            let (lost, area_lost_m2) = grid.polygons_with_area(&only, denoise);
+            only.clear();
+            only.extend(first.iter().zip(&second).map(|(a, b)| b.max(-a)));
+            let (gained, area_gained_m2) = grid.polygons_with_area(&only, denoise);
+            BucketDifference {
+                area_before_m2,
+                area_after_m2,
+                lost: GeoJsonMultiPolygon::from_rings(&lost),
+                area_lost_m2,
+                gained: GeoJsonMultiPolygon::from_rings(&gained),
+                area_gained_m2,
+            }
+        })
+        .collect();
+    (
+        RouteIsochronePolygonOptions {
+            resolution_m: Some(grid.cell),
+            spread_m: Some(grid.spread),
+            denoise: Some(denoise),
+        },
+        differences,
+    )
 }
 
 /// A latitude/longitude box.
@@ -415,8 +523,22 @@ impl Grid {
     /// its holes, in geographic coordinates (see [`rings`] and
     /// [`assemble`]).
     fn polygons(&self, field: &[f64], denoise: f64) -> Vec<Vec<Vec<GeoPoint>>> {
-        let rings = rings(field, self.nx, self.ny);
-        assemble(rings, denoise)
+        self.polygons_with_area(field, denoise).0
+    }
+
+    /// [`Self::polygons`] with their area in square metres (outer rings
+    /// less their holes).
+    fn polygons_with_area(&self, field: &[f64], denoise: f64) -> (Vec<Vec<Vec<GeoPoint>>>, f64) {
+        let polygons = assemble(rings(field, self.nx, self.ny), denoise);
+        // Holes run clockwise: their signed areas subtract.
+        let area = polygons
+            .iter()
+            .flatten()
+            .map(|ring| signed_area(ring) / 2.0)
+            .sum::<f64>()
+            * self.cell
+            * self.cell;
+        let polygons = polygons
             .into_iter()
             .map(|polygon| {
                 polygon
@@ -430,7 +552,8 @@ impl Grid {
                     })
                     .collect()
             })
-            .collect()
+            .collect();
+        (polygons, area)
     }
 }
 
