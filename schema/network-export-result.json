@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NetworkExportSummary",
+  "description": "What an export wrote.",
+  "type": "object",
+  "properties": {
+    "connectivity": {
+      "description": "Per profile, its connectivity's counts (with the `components` or\n`unreachable` layer).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/NetworkConnectivitySummary"
+      }
+    },
+    "elapsedMs": {
+      "type": "number",
+      "format": "double"
+    },
+    "format": {
+      "$ref": "#/$defs/NetworkExportFormat"
+    },
+    "layers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/NetworkLayerSummary"
+      }
+    },
+    "profiles": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MobilityProfile"
+      }
+    }
+  },
+  "required": [
+    "format",
+    "profiles",
+    "layers",
+    "elapsedMs"
+  ],
+  "$defs": {
+    "MobilityProfile": {
+      "oneOf": [
+        {
+          "description": "Routed and costed exactly as `Wheeled`.",
+          "type": "string",
+          "const": "default"
+        },
+        {
+          "description": "A road vehicle (car, van, truck), costed close to driving time.\nPrivate and destination-only roads only at a route's ends.",
+          "type": "string",
+          "const": "wheeled"
+        },
+        {
+          "description": "A tracked or off-road vehicle on the vehicle network: tracks are\nstrongly preferred, and speeds are capped (30 km/h on tracks, 42 km/h\non main roads). Private and destination-only roads only at a route's\nends.",
+          "type": "string",
+          "const": "tracked"
+        },
+        {
+          "description": "An emergency vehicle: the roads cars may use and busways, and not\nconfined to through roads (it may cross private and destination-only\nroads).",
+          "type": "string",
+          "const": "emergency"
+        },
+        {
+          "description": "A person walking, costed close to walking time (about 5 km/h), as\nValhalla's pedestrian costing: footways, paths and streets alike.",
+          "type": "string",
+          "const": "on_foot"
+        },
+        {
+          "description": "Travel on foot that keeps to tracks and paths: the ways `OnFoot` may\nuse, and bikeable ways `foot=no` closes to it (a cycleway with\n`foot=no`, a track with `access=no, bicycle=yes`). Tracks and paths cost\nhalf as much as streets, main roads are avoided more strongly, and the\npace on tracks and paths is faster (6–6.5 km/h).",
+          "type": "string",
+          "const": "legged"
+        },
+        {
+          "description": "A bicycle: the ways cyclists may use, in the directions they may\nride them (`oneway:bicycle`), costed by a rider's speed on the\nsurface and grade, with cycle lanes and cycle routes preferred and\n`bicycle=dismount` stretches at walking pace. A package has it when\nit was compiled with the `bicycle` attribute group.",
+          "type": "string",
+          "const": "bicycle"
+        },
+        {
+          "description": "A heavy goods vehicle: the roads cars may use less those closed to\nHGVs (`hgv=no`), at truck speeds (`maxspeed:hgv`, at most 90 km/h),\nwith the request's height, width, weight, axle load, length and\nhazardous loads as hard limits. A package has it when it was\ncompiled with the `truck` attribute group.",
+          "type": "string",
+          "const": "truck"
+        }
+      ]
+    },
+    "NetworkConnectivitySummary": {
+      "description": "A profile's connectivity in numbers.",
+      "type": "object",
+      "properties": {
+        "componentCount": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "mainComponentEdgeCount": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "mainComponentNodeCount": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "profile": {
+          "$ref": "#/$defs/MobilityProfile"
+        },
+        "unreachableEdgeCount": {
+          "description": "Usable edges outside the largest component (in the box).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "usableEdgeCount": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "profile",
+        "usableEdgeCount",
+        "componentCount",
+        "mainComponentNodeCount",
+        "mainComponentEdgeCount",
+        "unreachableEdgeCount"
+      ]
+    },
+    "NetworkExportFormat": {
+      "description": "How exported features are encoded.",
+      "oneOf": [
+        {
+          "description": "One GeoJSON FeatureCollection (`.geojson`, `.json`).",
+          "type": "string",
+          "const": "geojson"
+        },
+        {
+          "description": "GeoJSON text sequence, RFC 8142: each feature after an ASCII record\nseparator (0x1E) and before a line feed (`.geojsons`, GDAL's\nconvention).",
+          "type": "string",
+          "const": "geojsonseq"
+        },
+        {
+          "description": "Newline-delimited GeoJSON: one feature per line (`.geojsonl`,\n`.ndjson`, `.jsonl`).",
+          "type": "string",
+          "const": "geojsonl"
+        },
+        {
+          "description": "CSV with a header, the geometry as WKT in the first column (`WKT`).",
+          "type": "string",
+          "const": "csv"
+        }
+      ]
+    },
+    "NetworkLayer": {
+      "description": "A layer of a network export.",
+      "oneOf": [
+        {
+          "description": "Every edge (inside the box) as a line with its attributes and each\nprofile's access, one-way, speed, time and cost.",
+          "type": "string",
+          "const": "edges"
+        },
+        {
+          "description": "Per profile, every strongly connected piece of the network except\nthe largest: islands the profile cannot leave or reach.",
+          "type": "string",
+          "const": "components"
+        },
+        {
+          "description": "Per profile, the edges outside its largest component: those it can\nenter from there but not leave, leave but not enter, or neither.",
+          "type": "string",
+          "const": "unreachable"
+        },
+        {
+          "description": "Turn restrictions, via-way restrictions and conditional\nrestrictions, flagged where they look inconsistent.",
+          "type": "string",
+          "const": "restrictions"
+        }
+      ]
+    },
+    "NetworkLayerSummary": {
+      "description": "One layer written.",
+      "type": "object",
+      "properties": {
+        "featureCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "layer": {
+          "$ref": "#/$defs/NetworkLayer"
+        },
+        "path": {
+          "description": "The file it was written to (exports to a path).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "layer",
+        "featureCount"
+      ]
+    }
+  }
+}

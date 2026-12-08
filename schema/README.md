@@ -19,6 +19,7 @@ result types from them (Swift, Kotlin, TypeScript, …).
 | `project-request.json`, `project-result.json` | `wayfarer_project` |
 | `navigation-input.json` | `wayfarer_navigation_route_new` (`"input"`) |
 | `navigation-sample.json`, `navigation-progress-options.json`, `navigation-progress.json` | `wayfarer_navigation_progress` |
+| `network-export-request.json`, `network-export-result.json` | `wayfarer_export_network` and `wayfarer export --request` |
 | `overlay-set.json` | overlay sets (`"overlaySets"` in a route request) |
 | `traffic-speeds.json` | traffic speeds (`"trafficSpeeds"` in route, matrix, nearest, trip and isochrone requests; `wayfarer … --speeds`) |
 | `compile-request.json`, `compile-progress.json`, `compile-result.json` | `wayfarer_compile_*` (compiler build) and `wayfarer compile --request` |

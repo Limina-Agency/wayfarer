@@ -140,6 +140,38 @@ pub fn segment_intersects_detail_tile(start: GeoPoint, end: GeoPoint, x: i32, y:
     true
 }
 
+/// Whether the straight segment `a`–`b` (in degrees, as drawn on a
+/// longitude/latitude plane) meets the box `(min_lat, min_lng, max_lat,
+/// max_lng)`, boundary included (Liang–Barsky clipping).
+pub fn segment_meets_box(a: GeoPoint, b: GeoPoint, bounds: (f64, f64, f64, f64)) -> bool {
+    let (min_lat, min_lng, max_lat, max_lng) = bounds;
+    let (dx, dy) = (b.lng - a.lng, b.lat - a.lat);
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, q) in [
+        (-dx, a.lng - min_lng),
+        (dx, max_lng - a.lng),
+        (-dy, a.lat - min_lat),
+        (dy, max_lat - a.lat),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// A correlation query envelope and the detail cells it touches.
 #[derive(Clone, Copy)]
 pub struct Envelope {
@@ -1152,6 +1184,22 @@ impl StringsAndClasses {
 #[derive(Default)]
 pub struct LegClassCache(FxHashMap<u32, SharedEdgeInfo>);
 
+impl LegClassCache {
+    /// The number of classes decoded so far.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Forgets every decoded class (a long scan bounds its memory so).
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// Whether each attribute class is an access barrier
 /// ([`RequestView::is_access_barrier`]), by class id.
 #[derive(Default)]
@@ -1619,6 +1667,59 @@ impl RequestView<'_> {
         profile: MobilityProfile,
     ) -> Vec<CorrelationEdge> {
         self.correlation_edges_within(min_lat, min_lng, max_lat, max_lng, profile, None)
+    }
+
+    /// The compact edges, in edge order, whose shape has a segment that
+    /// meets the box (degrees, edges included): every directed edge over a
+    /// shared info that does, found through the request grid without
+    /// reading the rest of the package.
+    pub fn edges_in_envelope(
+        &self,
+        min_lat: f64,
+        min_lng: f64,
+        max_lat: f64,
+        max_lng: f64,
+    ) -> Vec<u32> {
+        let g = &self.graph;
+        let mut entries = Vec::new();
+        self.grid.entries_in(
+            min_lat,
+            min_lng,
+            max_lat,
+            max_lng,
+            self.entries,
+            &mut entries,
+        );
+        entries.sort_unstable();
+        entries.dedup();
+        let meets = |a: GeoPoint, b: GeoPoint| {
+            segment_meets_box(a, b, (min_lat, min_lng, max_lat, max_lng))
+        };
+        let mut shape = Vec::new();
+        let mut selected = Vec::new();
+        for entry in entries {
+            let shared = g.edge_shared_info[entry as usize];
+            g.edge_shape(entry, &mut shape);
+            if !shape.windows(2).any(|window| meets(window[0], window[1]))
+                && !(shape.len() == 1 && meets(shape[0], shape[0]))
+            {
+                continue;
+            }
+            // The shared info's every directed edge: those over it at its
+            // end nodes.
+            let (a, b) = (g.edge_source(entry as usize), g.edge_target[entry as usize]);
+            let ends = if a == b { &[a][..] } else { &[a, b][..] };
+            for node in ends {
+                let node = *node as usize;
+                selected.extend(
+                    (g.first_out[node]..g.first_out[node + 1])
+                        .filter(|edge| g.edge_shared_info[*edge as usize] == shared),
+                );
+            }
+        }
+        selected.sort_unstable();
+        selected.dedup();
+        selected
     }
 
     fn correlation_edges_within(

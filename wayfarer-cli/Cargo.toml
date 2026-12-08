@@ -51,4 +51,5 @@ wayfarer-terrain = { workspace = true }
 wayfarer-terrain-compiler = { workspace = true }
 
 [dev-dependencies]
+# The export tests' scratch directories.
 tempfile = "3"

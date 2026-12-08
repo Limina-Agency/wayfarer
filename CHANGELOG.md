@@ -102,6 +102,34 @@ costing model and the C ABI version a release reads or writes.
   converts other formats. Without the new flags every command prints what it
   printed before.
 
+- **Added: network export and data-quality layers.** `wayfarer export
+  routing.mrt -o network.geojson` writes every package edge as a line with
+  what the router sees on it: road class, length, names, OSM way and node
+  ids, flags, surface, posted and inferred speed, climb and grades on
+  packages with elevation, and per profile its access, one-way, speed,
+  travel time and cost (the router's own column values), keyed by the
+  `edgeId` routes and overlays use. `--layer components,unreachable,
+  restrictions` (or `all`) adds each profile's strongly connected islands,
+  the edges it can enter but not leave (or leave but not enter), and the
+  turn, via-way and conditional restrictions with their issues (an edge the
+  profile can't use, a junction left without a way on, a conditional tag
+  that can't be read or never holds). Output is GeoJSON, an RFC 8142 GeoJSON
+  text sequence, newline-delimited GeoJSON or CSV with WKT (`--format`, or
+  `-o`'s extension), optionally inside `--bbox`, streamed a feature at a
+  time: Małopolskie's 2.6 M edges export in 9 to 15 s with about 24 MiB of
+  heap. The engine exposes the same layers (`wayfarer::network`:
+  `RoutingEngine::network_edges`, `network_connectivity`,
+  `network_restrictions`, `write_network`, `export_network_to_path`), and
+  the C ABI gains `wayfarer_export_network` (ABI version 1, additive), with
+  `schema/network-export-request.json` and `network-export-result.json`.
+  See `docs/network-export.md`. Packages are unchanged.
+- **Added (Rust):** `wayfarer_package::components::strongly_connected_components`
+  (the compiler's reach saturation now uses it; same bytes),
+  `RequestView::edges_in_envelope`, `request::segment_meets_box`,
+  `LegClassCache::len`/`clear`, and in `wayfarer_costing`
+  `condition_can_hold`, `conditional_key_binds_profile` and accessors on
+  `ParsedConditionalRestriction`.
+
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or

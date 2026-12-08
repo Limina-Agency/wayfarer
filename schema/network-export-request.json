@@ -1,0 +1,482 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NetworkExportFileRequest",
+  "description": "A network export to a file (the C ABI's `wayfarer_export_network`):\nthe export request's fields and the path to write to. Several layers go\nto `path` with `-<layer>` added to its name each.",
+  "type": "object",
+  "properties": {
+    "bbox": {
+      "description": "Only what lies in this box: `[minLng, minLat, maxLng, maxLat]` in\ndegrees (GeoJSON's order). An edge is inside when a segment of its\nline meets the box. Connectivity is still worked out on the whole\nnetwork.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "number",
+        "format": "double"
+      },
+      "maxItems": 4,
+      "minItems": 4
+    },
+    "costing": {
+      "description": "The costing options the profiles' values are worked out under, as a\nroute request's (`costing`).",
+      "$ref": "#/$defs/RouteCostingOptions",
+      "default": {
+        "allowFord": true,
+        "avoidAccessRestricted": 0.0,
+        "avoidDestinationOnly": 0.0,
+        "avoidFerries": 0.0,
+        "avoidGates": 0.0,
+        "avoidMotorways": 0.0,
+        "avoidPaths": 0.0,
+        "avoidTolls": 0.0,
+        "avoidTracks": 0.0,
+        "bicycle": {
+          "bicycleType": "hybrid",
+          "cyclingSpeedKph": null,
+          "useHills": 0.5,
+          "useRoads": 0.5
+        },
+        "conditionalRestrictionEvalAtMs": null,
+        "emergencyOverrideStrength": 0.0,
+        "fixedSpeedKph": null,
+        "preferKnownRouteRefs": 0.0,
+        "preferPaved": 0.0,
+        "speedPreference": "posted_or_inferred",
+        "topSpeedKph": null,
+        "truck": {
+          "adrTunnelCode": null,
+          "axleLoadT": 11.5,
+          "hazmat": [],
+          "heightM": 4.0,
+          "lengthM": 16.5,
+          "powerKw": 280.0,
+          "weightT": 40.0,
+          "widthM": 2.55
+        }
+      }
+    },
+    "format": {
+      "description": "How the features are encoded; without it, taken from the output\nfile's extension ([`NetworkExportFormat::from_path`]), else GeoJSON.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NetworkExportFormat"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "layers": {
+      "description": "The layers to export; empty for `edges` alone.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/NetworkLayer"
+      }
+    },
+    "path": {
+      "description": "The file to write (UTF-8).",
+      "type": "string"
+    },
+    "profiles": {
+      "description": "The profiles whose access, speeds and connectivity to report; empty\nfor every profile the package routes. `default` is `wheeled`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MobilityProfile"
+      }
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "$defs": {
+    "AdrTunnelCode": {
+      "description": "An ADR tunnel restriction code of a dangerous load: the tunnel\ncategories it may not pass are its own and every stricter one (a code-C\nload is denied in tunnels of categories C, D and E).",
+      "type": "string",
+      "enum": [
+        "B",
+        "C",
+        "D",
+        "E"
+      ]
+    },
+    "BicycleOptions": {
+      "description": "The bicycle profile's request options.",
+      "type": "object",
+      "properties": {
+        "bicycleType": {
+          "$ref": "#/$defs/BicycleType",
+          "default": "hybrid"
+        },
+        "cyclingSpeedKph": {
+          "description": "Cruising speed on smooth asphalt, km/h (`None`: the bicycle type's).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "maxGradePct": {
+          "description": "The steepest climb allowed over any 100 m, in per cent: steeper edges\nare closed. Needs a package with elevation.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "useHills": {
+          "description": "Willingness to climb, 0 to 1 (as Valhalla's `use_hills`): below 1 a\nclimb costs more than its time (`crate::bicycle_hill_factor`), so 0\ntakes long flat detours and 1 minds hills only for the time they\ntake. Default 0.5. Read only on packages with elevation; any other\nvalue needs one.",
+          "type": "number",
+          "format": "double",
+          "default": 0.5
+        },
+        "useRoads": {
+          "description": "Willingness to ride with cars, 0 to 1 (as Valhalla's `use_roads`):\n0 keeps to cycleways and quiet streets at almost any detour, 1 takes\nmain roads as readily as anything else. Default 0.5.",
+          "type": "number",
+          "format": "double",
+          "default": 0.5
+        }
+      }
+    },
+    "BicycleType": {
+      "description": "The kind of bicycle, which sets the default cruising speed and how much\nrough surfaces slow it.",
+      "oneOf": [
+        {
+          "description": "A road bike: 25 km/h, slow on anything unpaved.",
+          "type": "string",
+          "const": "road"
+        },
+        {
+          "description": "A hybrid or trekking bike: 18 km/h.",
+          "type": "string",
+          "const": "hybrid"
+        },
+        {
+          "description": "A city bike: 16 km/h, upright and heavy.",
+          "type": "string",
+          "const": "city"
+        },
+        {
+          "description": "A mountain bike: 16 km/h, at home on tracks and trails.",
+          "type": "string",
+          "const": "mountain"
+        }
+      ]
+    },
+    "HazmatClass": {
+      "description": "The dangerous goods a truck carries, as [`Hazmat`] bits: any load at all\n([`Hazmat::ALL`], denied by `hazmat=no`), and the classes a way may deny\nseparately.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "explosive",
+            "flammable",
+            "gas"
+          ]
+        },
+        {
+          "description": "Dangerous goods of no class listed here.",
+          "type": "string",
+          "const": "general"
+        },
+        {
+          "description": "Goods that pollute water (`hazmat:water`).",
+          "type": "string",
+          "const": "water"
+        }
+      ]
+    },
+    "MobilityProfile": {
+      "oneOf": [
+        {
+          "description": "Routed and costed exactly as `Wheeled`.",
+          "type": "string",
+          "const": "default"
+        },
+        {
+          "description": "A road vehicle (car, van, truck), costed close to driving time.\nPrivate and destination-only roads only at a route's ends.",
+          "type": "string",
+          "const": "wheeled"
+        },
+        {
+          "description": "A tracked or off-road vehicle on the vehicle network: tracks are\nstrongly preferred, and speeds are capped (30 km/h on tracks, 42 km/h\non main roads). Private and destination-only roads only at a route's\nends.",
+          "type": "string",
+          "const": "tracked"
+        },
+        {
+          "description": "An emergency vehicle: the roads cars may use and busways, and not\nconfined to through roads (it may cross private and destination-only\nroads).",
+          "type": "string",
+          "const": "emergency"
+        },
+        {
+          "description": "A person walking, costed close to walking time (about 5 km/h), as\nValhalla's pedestrian costing: footways, paths and streets alike.",
+          "type": "string",
+          "const": "on_foot"
+        },
+        {
+          "description": "Travel on foot that keeps to tracks and paths: the ways `OnFoot` may\nuse, and bikeable ways `foot=no` closes to it (a cycleway with\n`foot=no`, a track with `access=no, bicycle=yes`). Tracks and paths cost\nhalf as much as streets, main roads are avoided more strongly, and the\npace on tracks and paths is faster (6–6.5 km/h).",
+          "type": "string",
+          "const": "legged"
+        },
+        {
+          "description": "A bicycle: the ways cyclists may use, in the directions they may\nride them (`oneway:bicycle`), costed by a rider's speed on the\nsurface and grade, with cycle lanes and cycle routes preferred and\n`bicycle=dismount` stretches at walking pace. A package has it when\nit was compiled with the `bicycle` attribute group.",
+          "type": "string",
+          "const": "bicycle"
+        },
+        {
+          "description": "A heavy goods vehicle: the roads cars may use less those closed to\nHGVs (`hgv=no`), at truck speeds (`maxspeed:hgv`, at most 90 km/h),\nwith the request's height, width, weight, axle load, length and\nhazardous loads as hard limits. A package has it when it was\ncompiled with the `truck` attribute group.",
+          "type": "string",
+          "const": "truck"
+        }
+      ]
+    },
+    "NetworkExportFormat": {
+      "description": "How exported features are encoded.",
+      "oneOf": [
+        {
+          "description": "One GeoJSON FeatureCollection (`.geojson`, `.json`).",
+          "type": "string",
+          "const": "geojson"
+        },
+        {
+          "description": "GeoJSON text sequence, RFC 8142: each feature after an ASCII record\nseparator (0x1E) and before a line feed (`.geojsons`, GDAL's\nconvention).",
+          "type": "string",
+          "const": "geojsonseq"
+        },
+        {
+          "description": "Newline-delimited GeoJSON: one feature per line (`.geojsonl`,\n`.ndjson`, `.jsonl`).",
+          "type": "string",
+          "const": "geojsonl"
+        },
+        {
+          "description": "CSV with a header, the geometry as WKT in the first column (`WKT`).",
+          "type": "string",
+          "const": "csv"
+        }
+      ]
+    },
+    "NetworkLayer": {
+      "description": "A layer of a network export.",
+      "oneOf": [
+        {
+          "description": "Every edge (inside the box) as a line with its attributes and each\nprofile's access, one-way, speed, time and cost.",
+          "type": "string",
+          "const": "edges"
+        },
+        {
+          "description": "Per profile, every strongly connected piece of the network except\nthe largest: islands the profile cannot leave or reach.",
+          "type": "string",
+          "const": "components"
+        },
+        {
+          "description": "Per profile, the edges outside its largest component: those it can\nenter from there but not leave, leave but not enter, or neither.",
+          "type": "string",
+          "const": "unreachable"
+        },
+        {
+          "description": "Turn restrictions, via-way restrictions and conditional\nrestrictions, flagged where they look inconsistent.",
+          "type": "string",
+          "const": "restrictions"
+        }
+      ]
+    },
+    "RouteCostingOptions": {
+      "type": "object",
+      "properties": {
+        "allowFord": {
+          "type": "boolean",
+          "default": true
+        },
+        "avoidAccessRestricted": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidDestinationOnly": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidFerries": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidGates": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidMotorways": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidPaths": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidTolls": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "avoidTracks": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "bicycle": {
+          "description": "The bicycle profile's options (other profiles ignore them).",
+          "$ref": "#/$defs/BicycleOptions",
+          "default": {
+            "bicycleType": "hybrid",
+            "cyclingSpeedKph": null,
+            "useHills": 0.5,
+            "useRoads": 0.5
+          }
+        },
+        "conditionalRestrictionEvalAtMs": {
+          "description": "When `*:conditional` tags are evaluated (UTC ms); `None`: never, so\nnone applies. The engine sets it from the request's\n`departure_at_ms` when it is absent.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "default": null
+        },
+        "emergencyOverrideStrength": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "fixedSpeedKph": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "preferKnownRouteRefs": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "preferPaved": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "speedPreference": {
+          "$ref": "#/$defs/RouteSpeedPreference",
+          "default": "posted_or_inferred"
+        },
+        "topSpeedKph": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "truck": {
+          "description": "The truck profile's dimensions, weights and load (other profiles\nignore them).",
+          "$ref": "#/$defs/TruckOptions",
+          "default": {
+            "adrTunnelCode": null,
+            "axleLoadT": 11.5,
+            "hazmat": [],
+            "heightM": 4.0,
+            "lengthM": 16.5,
+            "powerKw": 280.0,
+            "weightT": 40.0,
+            "widthM": 2.55
+          }
+        }
+      }
+    },
+    "RouteSpeedPreference": {
+      "type": "string",
+      "enum": [
+        "posted_or_inferred",
+        "posted",
+        "inferred",
+        "free_flow",
+        "constrained",
+        "road_type_default"
+      ]
+    },
+    "TruckOptions": {
+      "description": "The truck profile's request options: the vehicle's dimensions, weights\nand load. The defaults are a 40 t articulated lorry.",
+      "type": "object",
+      "properties": {
+        "adrTunnelCode": {
+          "description": "The load's ADR tunnel restriction code, if it has one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdrTunnelCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "axleLoadT": {
+          "description": "Heaviest axle load in tonnes (default 11.5).",
+          "type": "number",
+          "format": "double",
+          "default": 11.5
+        },
+        "hazmat": {
+          "description": "The dangerous goods carried, as [`Hazmat`] bits (bit 0, any load,\nwhenever some class is carried). Built from a list of\n[`HazmatClass`] names.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HazmatClass"
+          }
+        },
+        "heightM": {
+          "description": "Height in metres (default 4.0).",
+          "type": "number",
+          "format": "double",
+          "default": 4.0
+        },
+        "lengthM": {
+          "description": "Length in metres (default 16.5).",
+          "type": "number",
+          "format": "double",
+          "default": 16.5
+        },
+        "maxGradePct": {
+          "description": "The steepest grade allowed over any 100 m, up or down, in per cent:\nsteeper edges are closed. Needs a package with elevation.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "powerKw": {
+          "description": "Engine power in kW (default 280), which with the weight sets the\nspeed it holds on climbs (on packages with elevation).",
+          "type": "number",
+          "format": "double",
+          "default": 280.0
+        },
+        "weightT": {
+          "description": "Gross weight in tonnes (default 40).",
+          "type": "number",
+          "format": "double",
+          "default": 40.0
+        },
+        "widthM": {
+          "description": "Width in metres (default 2.55).",
+          "type": "number",
+          "format": "double",
+          "default": 2.55
+        }
+      }
+    }
+  }
+}

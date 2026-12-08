@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 
 mod bundle;
 mod compile;
+mod export;
 mod gis;
 mod hazard;
 mod pace;
@@ -77,6 +78,7 @@ enum Command {
     Scenario(hazard::ScenarioArgs),
     Criticality(hazard::CriticalityArgs),
     Terrain(terrain::TerrainArgs),
+    Export(export::ExportArgs),
 }
 
 /// How a command failed: the message for stderr and the exit status.
@@ -134,6 +136,7 @@ fn main() {
         Command::Scenario(args) => hazard::scenario(args),
         Command::Criticality(args) => hazard::criticality(args),
         Command::Terrain(args) => terrain::run(args),
+        Command::Export(args) => export::run(args),
     };
     if let Err(failure) = result {
         if !failure.message.is_empty() {

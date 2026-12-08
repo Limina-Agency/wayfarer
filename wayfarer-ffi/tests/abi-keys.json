@@ -37,6 +37,21 @@
     "reachablePairCount",
     "recomputedCellCount",
     "skippedPairCount"
+  "export network": [
+    "connectivity",
+    "connectivity[].componentCount",
+    "connectivity[].mainComponentEdgeCount",
+    "connectivity[].mainComponentNodeCount",
+    "connectivity[].profile",
+    "connectivity[].unreachableEdgeCount",
+    "connectivity[].usableEdgeCount",
+    "elapsedMs",
+    "format",
+    "layers",
+    "layers[].featureCount",
+    "layers[].layer",
+    "layers[].path",
+    "profiles"
   ],
   "isochrone": [
     "buckets",

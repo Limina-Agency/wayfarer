@@ -845,7 +845,7 @@ fn reach_saturated(input: &RequestBuildInput<'_>, cap: usize) -> Vec<u8> {
 }
 
 /// Nodes of strongly connected components with at least `min_edges` edges,
-/// over edges whose access bits include `bit` (iterative Tarjan).
+/// over edges whose access bits include `bit`.
 fn large_component_nodes(input: &RequestBuildInput<'_>, bit: u8, min_edges: usize) -> Vec<bool> {
     let (first_out, targets, access) = (
         input.first_out,
@@ -853,76 +853,13 @@ fn large_component_nodes(input: &RequestBuildInput<'_>, bit: u8, min_edges: usiz
         input.edge_profile_access,
     );
     let node_count = first_out.len() - 1;
-    let mut index = vec![NONE_U32; node_count];
-    let mut low = vec![0u32; node_count];
-    let mut on_stack = vec![false; node_count];
-    let mut stack = Vec::<u32>::new();
-    let mut calls = Vec::<(u32, u32)>::new(); // (node, next edge to scan)
-    let (mut next_index, mut component_count) = (0u32, 0u32);
-    for root in 0..node_count as u32 {
-        if index[root as usize] != NONE_U32 {
-            continue;
-        }
-        index[root as usize] = next_index;
-        low[root as usize] = next_index;
-        next_index += 1;
-        stack.push(root);
-        on_stack[root as usize] = true;
-        calls.push((root, first_out[root as usize]));
-        while let Some(&(node, mut cursor)) = calls.last() {
-            let end = first_out[node as usize + 1];
-            let mut descended = false;
-            while cursor < end {
-                let edge = cursor as usize;
-                cursor += 1;
-                if access[edge] as u8 & bit == 0 {
-                    continue;
-                }
-                let next = targets[edge];
-                if index[next as usize] == NONE_U32 {
-                    index[next as usize] = next_index;
-                    low[next as usize] = next_index;
-                    next_index += 1;
-                    stack.push(next);
-                    on_stack[next as usize] = true;
-                    descended = true;
-                    if let Some(top) = calls.last_mut() {
-                        top.1 = cursor;
-                    }
-                    calls.push((next, first_out[next as usize]));
-                    break;
-                } else if on_stack[next as usize] {
-                    low[node as usize] = low[node as usize].min(index[next as usize]);
-                }
-            }
-            if descended {
-                continue;
-            }
-            calls.pop();
-            if let Some(&(parent, _)) = calls.last() {
-                low[parent as usize] = low[parent as usize].min(low[node as usize]);
-            }
-            if low[node as usize] == index[node as usize] {
-                // A popped member's `low` is never read again, so it holds
-                // the member's component from here.
-                while let Some(member) = stack.pop() {
-                    on_stack[member as usize] = false;
-                    low[member as usize] = component_count;
-                    if member == node {
-                        break;
-                    }
-                }
-                component_count += 1;
-            }
-        }
-    }
-    drop((index, on_stack, stack, calls));
-    let component = low;
+    let usable = |edge: usize| access[edge] as u8 & bit != 0;
+    let (component, component_count) =
+        wayfarer_package::components::strongly_connected_components(first_out, targets, usable);
     let mut internal_edges = vec![0u32; component_count as usize];
     for node in 0..node_count {
         for edge in first_out[node] as usize..first_out[node + 1] as usize {
-            if access[edge] as u8 & bit != 0 && component[targets[edge] as usize] == component[node]
-            {
+            if usable(edge) && component[targets[edge] as usize] == component[node] {
                 internal_edges[component[node] as usize] += 1;
             }
         }

@@ -321,6 +321,23 @@ int32_t wayfarer_project(const WayfarerPackage *package,
                                  const char *request_json,
                                  char **out_json);
 
+/* Writes the package's network as GIS layers to a file: {"path", "layers":
+ * ["edges" | "components" | "unreachable" | "restrictions"], "profiles",
+ * "bbox": [minLng, minLat, maxLng, maxLat], "format": "geojson" |
+ * "geojsonseq" | "geojsonl" | "csv", "costing"} (a NetworkExportFileRequest;
+ * every field but "path" is optional: the edges layer of every profile in
+ * GeoJSON). Several layers go to "path" with "-<layer>" added to its name
+ * each. Features are streamed, so a country exports in bounded memory; a
+ * cancelled or failed export leaves no file under its name. `cancel` may be
+ * NULL. `*out_json` is a NetworkExportSummary ({"format", "profiles",
+ * "layers": [{"layer", "path", "featureCount"}], "connectivity",
+ * "elapsedMs"}); a file that can't be written fails with "io"
+ * (WAYFARER_INVALID_ARGUMENT). */
+int32_t wayfarer_export_network(const WayfarerPackage *package,
+                                const char *request_json,
+                                const WayfarerCancelToken *cancel,
+                                char **out_json);
+
 /* Prepares a route for navigation progress from {"route": RouteResult} (as
  * wayfarer_route returns it) or {"input": RouteNavigationInput}. On
  * success `*route` is the handle and `*out_json` {"geometryPointCount",

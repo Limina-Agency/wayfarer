@@ -54,6 +54,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use wayfarer::network::{NetworkExportError, NetworkExportFileRequest};
 use wayfarer::{
     CancelToken, MapMatchRequest, NavigationPositionSample, NearestRequest, OptimizeTripRequest,
     PackageQualityStatus, PackageValidation, PreparedNavigationRoute, ProjectRequest,
@@ -995,6 +996,45 @@ pub unsafe extern "C" fn wayfarer_criticality(
             let mut request: CriticalityWorkflowRequest = read_json(request_json, "request")?;
             request.criticality.cancellation = cancellation(cancel);
             wayfarer_service::scan_criticality(engine, request).map_err(Failure::hazard)
+        })
+    }
+}
+
+/// Writes the package's network as GIS layers to a file:
+/// `request_json` is a `NetworkExportFileRequest` (`{"path", "layers",
+/// "profiles", "bbox", "format", "costing"}`; see `wayfarer::network`).
+/// Several layers go to `path` with `-<layer>` added to its name each.
+/// Features are streamed to the file, so a country exports in bounded
+/// memory; a cancelled or failed export leaves no file under its name.
+/// `*out_json` is the `NetworkExportSummary` (`{"format", "profiles",
+/// "layers": [{"layer", "path", "featureCount"}], "connectivity",
+/// "elapsedMs"}`). A file that can't be written fails with `io`.
+///
+/// # Safety
+/// As for [`wayfarer_route`]; `cancel` is null or a live token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_export_network(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    cancel: *const WayfarerCancelToken,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        respond(out_json, || {
+            let engine = engine(package)?;
+            let mut request: NetworkExportFileRequest = read_json(request_json, "request")?;
+            if request.path.is_empty() {
+                return Err(Failure::invalid("request: path"));
+            }
+            request.request.cancellation = cancellation(cancel);
+            engine
+                .export_network_to_path(&request.request, Path::new(&request.path))
+                .map_err(|error| match error {
+                    NetworkExportError::Request(error) => Failure::route(&error),
+                    error @ NetworkExportError::Io { .. } => {
+                        Failure::new(WAYFARER_INVALID_ARGUMENT, "io", error.to_string())
+                    }
+                })
         })
     }
 }

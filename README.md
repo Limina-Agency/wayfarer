@@ -138,7 +138,7 @@ overlap 0.97.
 | `wayfarer-sar` | Search and rescue planning over the engine: reach prediction (probability of area), likely routes, team assignment and track coverage |
 | `wayfarer-ffi` | The C ABI (`include/wayfarer.h`): JSON requests and results |
 | `wayfarer-compiler` | The compiler library: `compile` a `CompileRequest`, with progress and cancellation, or poll a `CompileJob`; partition, split and compile a continent's bundle |
-| `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap`, `pace`, `sar`, `terrain`, and `partition`, `split`, `compile-bundle` and `bundle` for bundles |
+| `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap`, `export`, `pace`, `sar`, `terrain`, and `partition`, `split`, `compile-bundle` and `bundle` for bundles |
 | `wayfarer-road-graph`, `wayfarer-line-network` | The compiler's road graph and line network |
 | `wayfarer-terrain`, `wayfarer-layer`, `wayfarer-terrain-compiler` | Experimental off-road terrain: terrain files and layers on a global lattice, fused into an incident surface for least-cost search, and the compiler of terrain files from elevation and land-cover tiles (`wayfarer terrain compile`) |
 
@@ -300,6 +300,31 @@ request stops it from any thread with `WAYFARER_CANCELLED`;
 `examples/cancel.c` cancels a worker thread's routes. The header,
 `wayfarer.h` (ABI version 1), documents each call, thread safety, and
 which strings and handles the caller frees.
+
+## Export the network for GIS
+
+```sh
+target/release/wayfarer export routing.mrt -o network.geojson
+target/release/wayfarer export routing.mrt --layer all --profile wheeled,on_foot -o qa.csv
+```
+
+`wayfarer export` writes the package's road network as the router sees it:
+every edge as a line with its road class, length, names, OSM way and node
+ids, bridge, tunnel, ferry and surface, climb and grades on packages with
+elevation, and per profile its access, one-way, speed, travel time and cost,
+keyed by the `edgeId` that route results and overlays use. The diagnostics
+layers list what mappers can fix: each profile's islands (`components`), the
+edges it can enter but not leave or the reverse (`unreachable`), and turn
+and conditional restrictions flagged where they look inconsistent
+(`restrictions`). Output is GeoJSON, a GeoJSON text sequence (RFC 8142),
+newline-delimited GeoJSON or CSV with WKT, chosen by `--format` or the
+extension of `-o`, optionally limited to a `--bbox`; features are streamed,
+so Małopolskie's 2.6 M edges export in 9 to 15 s with about 24 MiB of heap.
+From Rust the same layers are `RoutingEngine::network_edges` (an iterator),
+`network_connectivity`, `network_restrictions` and `write_network`
+(`wayfarer::network`), and from C `wayfarer_export_network` writes them to a
+file. `docs/network-export.md` describes every field, how to load and style
+the layers in QGIS, and how mappers can use the diagnostics.
 
 ## Compatibility
 

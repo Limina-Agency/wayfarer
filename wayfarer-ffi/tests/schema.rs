@@ -6,6 +6,7 @@ use std::path::Path;
 
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
+use wayfarer::network::{NetworkExportFileRequest, NetworkExportSummary};
 use wayfarer::raster::{TravelTimeRasterRequest, TravelTimeRasterSummary};
 use wayfarer::{
     MapMatchRequest, MapMatchResult, NavigationPositionSample, NearestRequest, NearestResult,
@@ -90,6 +91,11 @@ fn schemas_match_the_types() {
         ),
         ("criticality-result", result::<CriticalityWorkflowResult>()),
         ("traffic-speeds", request::<TrafficSpeeds>()),
+        (
+            "network-export-request",
+            request::<NetworkExportFileRequest>(),
+        ),
+        ("network-export-result", result::<NetworkExportSummary>()),
         ("compile-request", request::<CompileRequest>()),
         ("compile-progress", result::<CompileProgress>()),
         ("compile-result", result::<CompileResult>()),
