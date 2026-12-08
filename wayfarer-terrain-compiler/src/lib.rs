@@ -326,9 +326,11 @@ pub struct Report {
     pub seconds: f64,
 }
 
-/// Compiles a terrain file for a region into a file at `path`. It writes `<path>.partial` and
-/// moves it into place once complete, so `path` never holds part of a file; on an error or a
-/// cancel the partial file is removed. See [`compile()`] for the rest.
+/// Compiles a terrain file for a region into a file at `path`. It writes a partial file of its
+/// own beside `path` (`<path>.<process>-<n>.partial`) and moves it into place once complete, so
+/// `path` never holds part of a file, and two compiles to the same `path` never write through
+/// one file (the last to finish wins); on an error or a cancel the partial file is removed. See
+/// [`compile()`] for the rest.
 pub fn compile_to_file(
     sources: Sources,
     region: &Region,
@@ -338,11 +340,9 @@ pub fn compile_to_file(
     on_progress: impl FnMut(Progress) + Send,
 ) -> Result<Report> {
     let path = path.as_ref();
-    let mut partial = path.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
     let out = |e: std::io::Error| Error::Output(format!("{}: {e}", path.display()));
-    let file = std::fs::File::create(&partial).map_err(out)?;
+    let (partial, file) =
+        wayfarer_package::temp_file::create_beside(path, "partial").map_err(out)?;
     let done = compile(
         sources,
         region,

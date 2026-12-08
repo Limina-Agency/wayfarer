@@ -86,12 +86,16 @@ worker process can be started):
   `CompileError::InvalidRequest`, any other failure `CompileError::Failed`;
   `code()` gives a stable id for each (`invalid_request`, `cancelled`,
   `failed`), and the error serializes as `{"code", "message"}`.
-- **Files.** The package is written to `<output>.tmp` and renamed into place:
+- **Files.** The package is written to a temp file of the compile's own
+  beside the output (`<output>.<process>-<n>.tmp`) and renamed into place:
   a package already at `output` is replaced only by a complete one and kept
-  when the compile fails or is cancelled. Scratch files go to a fresh
+  when the compile fails or is cancelled, and two compiles to one output
+  never write through one file (the last to finish wins; each reports the
+  package it wrote). Scratch files go to a fresh
   directory inside `scratch_dir` (default: the output's directory), removed
   whatever the outcome; on cancel and on error the `.tmp` file and any
-  directory the compile created are removed too.
+  directory the compile created are removed too. An output that is the
+  input file by another path (`..`, a link) is refused.
 - **Replacing an open package.** The rename replaces a package an engine
   has open (the engine keeps reading the old one) on Linux, macOS, and
   Windows on NTFS and ReFS (Wayfarer opens packages with delete sharing).

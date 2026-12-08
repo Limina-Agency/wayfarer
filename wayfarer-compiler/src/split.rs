@@ -593,8 +593,36 @@ struct Source<'a> {
     relations: &'a PackedRelations,
 }
 
+/// Writes a container's input to `path` through a partial file of its own
+/// beside it, removed again on an error.
 fn write_container(
     path: &Path,
+    source: &Source<'_>,
+    blocks: &ContainerBlocks<'_>,
+    way_indices: &[u32],
+    relation_indices: &[u32],
+) -> Result<SplitContainer, String> {
+    let (partial, file) = wayfarer_package::temp_file::create_beside(path, "partial")
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let result = write_container_through(
+        path,
+        &partial,
+        file,
+        source,
+        blocks,
+        way_indices,
+        relation_indices,
+    );
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result
+}
+
+fn write_container_through(
+    path: &Path,
+    partial: &Path,
+    file: std::fs::File,
     source: &Source<'_>,
     blocks: &ContainerBlocks<'_>,
     way_indices: &[u32],
@@ -621,9 +649,6 @@ fn write_container(
     })?;
     nodes_at.sort_unstable_by_key(|(at, _, _)| *at);
     nodes_at.dedup_by_key(|(at, _, _)| *at);
-    let partial = path.with_extension("pbf.partial");
-    let file =
-        std::fs::File::create(&partial).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut out = std::io::BufWriter::new(file);
     let io = |error: std::io::Error| format!("{}: {error}", path.display());
     pbf::write_header(&mut out).map_err(io)?;
@@ -713,14 +738,15 @@ fn write_container(
     }
     let file = out.into_inner().map_err(|error| io(error.into_error()))?;
     file.sync_all().map_err(io)?;
+    let byte_len = file.metadata().map_err(io)?.len();
     drop(file);
-    std::fs::rename(&partial, path).map_err(io)?;
+    std::fs::rename(partial, path).map_err(io)?;
     Ok(SplitContainer {
         path: path.to_path_buf(),
         way_count: way_indices.len(),
         node_count,
         relation_count: relation_indices.len(),
-        byte_len: std::fs::metadata(path).map_err(io)?.len(),
+        byte_len,
     })
 }
 

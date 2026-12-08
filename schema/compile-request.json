@@ -43,7 +43,7 @@
       "default": "standard"
     },
     "output": {
-      "description": "Where the package (`routing.mrt`) is written. It is written to\n`<output>.tmp` and renamed into place at the very end, so a package\nalready there is replaced only by a complete one, and kept if the\ncompile fails or is cancelled. Missing parent directories are created\n(and removed again if the compile fails). On Windows a package that\nis open (memory-mapped by an engine in any process) can't be replaced:\nthe compile fails with access denied and leaves it intact, so compile\nto a new path and switch the engine over.",
+      "description": "Where the package (`routing.mrt`) is written. It is written to a temp\nfile of the compile's own beside it (`<output>.<process>-<n>.tmp`)\nand renamed into place at the very end, so a package\nalready there is replaced only by a complete one, and kept if the\ncompile fails or is cancelled. Missing parent directories are created\n(and removed again if the compile fails). On Windows a package that\nis open (memory-mapped by an engine in any process) can't be replaced:\nthe compile fails with access denied and leaves it intact, so compile\nto a new path and switch the engine over.",
       "type": "string"
     },
     "profiles": {

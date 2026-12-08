@@ -2238,23 +2238,58 @@ pub fn write_package_consuming(
     path: &std::path::Path,
     options: &PackageBuildOptions,
 ) -> Result<PackageBuildReport, RoutingPackageError> {
-    without_job(|job| write_package_for_job(graph, manifest, path, options, None, job))
+    without_job(|job| {
+        write_package_for_job(graph, manifest, path, options, None, false, job)
+            .map(|(report, _)| report)
+    })
+}
+
+/// What a written package holds, read from the file this write made before
+/// it was moved into place: another compile to the same path may replace it
+/// at any moment after.
+#[derive(Debug, Clone)]
+pub(crate) struct WrittenPackage {
+    pub byte_len: u64,
+    pub dataset_hash: String,
+    pub content_hash: String,
+    pub format_version: u32,
+    pub costing_model_version: u32,
+    pub node_count: u64,
+    pub edge_count: u64,
+}
+
+impl WrittenPackage {
+    fn of(file: &PackageFile) -> Self {
+        let counts = file.counts();
+        Self {
+            byte_len: file.byte_len() as u64,
+            dataset_hash: file.dataset_hash().to_string(),
+            content_hash: file.content_hash().to_string(),
+            format_version: file.format_version(),
+            costing_model_version: file.metadata().costing_model_version,
+            node_count: counts.node_count as u64,
+            edge_count: counts.edge_count as u64,
+        }
+    }
 }
 
 /// [`write_package_consuming`] for a compile job: reports the build, CCH
 /// order and write stages, and stops within about a second of a cancel, leaving no
-/// file at `path` (nor its `.tmp`). After a cancel the error says only that;
+/// file at `path` (nor a temp file beside it). After a cancel the error says only that;
 /// the job tells the caller it was a cancel. With a `spill_dir` the sections
 /// go to a file there as they are built (removed after the write), instead
-/// of staying in memory until the write.
+/// of staying in memory until the write. With `open_written` the finished
+/// file is opened (every check) before it is moved into place, and what it
+/// holds returned; a file that doesn't open is not moved into place.
 pub(crate) fn write_package_for_job(
     graph: RoadGraph,
     manifest: Option<&RoadGraphPackageManifest>,
     path: &std::path::Path,
     options: &PackageBuildOptions,
     spill_dir: Option<&std::path::Path>,
+    open_written: bool,
     job: &Job<'_>,
-) -> Result<PackageBuildReport, RoutingPackageError> {
+) -> Result<(PackageBuildReport, Option<WrittenPackage>), RoutingPackageError> {
     let metadata = package_metadata(&graph, manifest);
     let spill_path = spill_dir.map(|dir| dir.join("package-sections.spill"));
     let spill = match &spill_path {
@@ -2283,9 +2318,11 @@ pub(crate) fn write_package_for_job(
         )?;
         let mut report = report;
         let mut clock = PhaseClock::new(job);
-        report.container = write_file(path, &writer, options.container.as_ref(), job)?;
+        let (container, written) =
+            write_file(path, &writer, options.container.as_ref(), open_written, job)?;
+        report.container = container;
         clock.time("write");
-        Ok(report)
+        Ok((report, written))
     })();
     if let Some(spill_path) = &spill_path {
         let _ = std::fs::remove_file(spill_path);
@@ -2297,19 +2334,24 @@ pub(crate) fn write_package_for_job(
 /// or a progress report never waits on more than this.
 const WRITE_CHUNK: usize = 4 << 20;
 
+/// What [`write_file`] returns: the cut's report and what the package holds.
+type Written = (Option<ContainerReport>, Option<WrittenPackage>);
+
 /// Writes `writer` to `path` as [`PackageFile::write_encoded`] does (the same
-/// bytes, through `path.tmp`, synced, then moved into place with
-/// [`PackageFile::move_into_place`], which replaces an open package), reporting
-/// [`CompileStage::WritePackage`] and checking the job between chunks.
-/// On any error or cancel the `.tmp` file is removed and `path` is untouched.
-/// With a `container` the synced package is cut ([`cut_container`]) before
-/// it is moved into place.
+/// bytes, through a temp file of its own beside `path`, synced, then moved
+/// into place with [`PackageFile::move_into_place`], which replaces an open
+/// package), reporting [`CompileStage::WritePackage`] and checking the job
+/// between chunks. On any error or cancel the temp file is removed and
+/// `path` is untouched. With a `container` the synced package is cut
+/// ([`cut_container`]) before it is moved into place; with `open_written`
+/// it is then opened and read ([`WrittenPackage`]) first.
 fn write_file(
     path: &std::path::Path,
     writer: &PackageWriter,
     container: Option<&ContainerOptions>,
+    open_written: bool,
     job: &Job<'_>,
-) -> Result<Option<ContainerReport>, RoutingPackageError> {
+) -> Result<Written, RoutingPackageError> {
     let total = writer.byte_len();
     job.report(
         CompileStage::WritePackage,
@@ -2336,14 +2378,20 @@ fn write_file(
         }
         std::fs::create_dir_all(parent)?;
     }
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(".tmp");
-    let temp = std::path::PathBuf::from(temp);
+    // A temp file of this write's own: another compile to the same path
+    // writes through one of its own.
+    let (temp, file) = match wayfarer_package::temp_file::create_beside(path, "tmp") {
+        Ok(created) => created,
+        Err(error) => {
+            remove_created(&created);
+            return Err(error.into());
+        }
+    };
     let mut cut_temp = temp.clone().into_os_string();
     cut_temp.push(".cut");
     let cut_temp = std::path::PathBuf::from(cut_temp);
-    let result = (|| -> Result<Option<ContainerReport>, RoutingPackageError> {
-        let mut file = std::fs::File::create(&temp)?;
+    let result = (|| -> Result<Written, RoutingPackageError> {
+        let mut file = file;
         let mut out = ProgressFile {
             file: &mut file,
             written: 0,
@@ -2376,17 +2424,24 @@ fn write_file(
             }
             None => None,
         };
+        let written = if open_written {
+            let file = PackageFile::open(&temp).map_err(|error| {
+                RoutingPackageError::Invalid(format!(
+                    "the written package cannot be opened: {error}"
+                ))
+            })?;
+            Some(WrittenPackage::of(&file))
+        } else {
+            None
+        };
         // Replaces a package that is open, on Windows too.
         PackageFile::move_into_place(&temp, path)?;
-        Ok(report)
+        Ok((report, written))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
         let _ = std::fs::remove_file(&cut_temp);
-        for dir in &created {
-            // Only if empty: something else may have been put there meanwhile.
-            let _ = std::fs::remove_dir(dir);
-        }
+        remove_created(&created);
         if job.cancelled() {
             return Err(cancelled_error());
         }
@@ -2399,6 +2454,14 @@ fn write_file(
         "Routing package written",
     );
     Ok(report)
+}
+
+/// Removes the directories a failed write created, deepest first.
+fn remove_created(created: &[std::path::PathBuf]) {
+    for dir in created {
+        // Only if empty: something else may have been put there meanwhile.
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 /// Cuts the package at `temp` as `container` says, through `cut_temp`

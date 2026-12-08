@@ -97,7 +97,8 @@ with `-municode`), or pass a `wchar_t` path to `wayfarer_open_w` or
 `wayfarer_verify_w` (Windows only).
 
 **Replacing a package that is open.** A compile, or any other package write
-through Wayfarer, writes `<path>.tmp` and moves it over the old file: an
+through Wayfarer, writes a temp file of its own beside it
+(`<path>.<process>-<n>.tmp`) and moves it over the old file: an
 open handle keeps reading the old package and the next `wayfarer_open` gets
 the new one. Where Windows can't rename with POSIX semantics (FAT32,
 exFAT, some network shares), a rename over an open, memory-mapped package

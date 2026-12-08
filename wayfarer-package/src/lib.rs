@@ -85,6 +85,8 @@ pub mod region;
 #[doc(hidden)]
 pub mod request;
 pub mod sar;
+#[doc(hidden)]
+pub mod temp_file;
 pub mod time_zone;
 
 pub use cancel::CancelToken;
