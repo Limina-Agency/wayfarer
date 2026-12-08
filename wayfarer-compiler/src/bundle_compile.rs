@@ -302,8 +302,13 @@ pub fn compile_bundle(
     let text = serde_json::to_string_pretty(&manifest)
         .map_err(|error| failed(format!("Failed to encode the manifest: {error}")))?;
     let staged_manifest = staging.dir.join("manifest.json");
-    std::fs::write(&staged_manifest, text + "\n")
-        .and_then(|()| std::fs::File::open(&staged_manifest)?.sync_all())
+    // Synced through the handle that wrote it: Windows refuses to flush a
+    // file opened only for reading.
+    std::fs::File::create(&staged_manifest)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, (text + "\n").as_bytes())?;
+            file.sync_all()
+        })
         .map_err(|error| failed(format!("{}: {error}", staged_manifest.display())))?;
     // The last moment a cancel leaves the bundle in `out_dir` as it was.
     if cancel.is_cancelled() {
