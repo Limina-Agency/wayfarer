@@ -37,6 +37,7 @@
     "reachablePairCount",
     "recomputedCellCount",
     "skippedPairCount"
+  ],
   "export network": [
     "connectivity",
     "connectivity[].componentCount",

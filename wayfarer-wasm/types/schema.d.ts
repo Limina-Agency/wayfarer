@@ -62,6 +62,12 @@ export type MobilityProfile =
  */
 export type RouteOverlayPolicy = "no_go" | "slow_go" | "warning" | "discount" | "open";
 /**
+ * Which way along its OSM way an edge must run (see
+ * [`TrafficSpeedRule::direction`]).
+ */
+export type TrafficDirection = "both" | "forward" | "backward";
+export type RoadType = "motorway" | "primary" | "secondary" | "tertiary" | "residential" | "track" | "path" | "other";
+/**
  * Which way a nearest-targets request measures travel.
  */
 export type NearestDirection = "from_source" | "to_source";
@@ -108,7 +114,6 @@ export type CorrelationRejectReason =
  */
 export type GeoJsonLineStringType = "LineString";
 export type RouteAlternativeLabel = "alternative" | "safer" | "warning_bearing" | "blocked_primary_fallback";
-export type RoadType = "motorway" | "primary" | "secondary" | "tertiary" | "residential" | "track" | "path" | "other";
 export type RouteSpeedSource =
   "posted" | "inferred" | "free_flow" | "constrained" | "conditional" | "fixed" | "default";
 export type TraversalDirection = "forward" | "backward";
@@ -262,6 +267,13 @@ export interface RouteWorkflowRequest {
    */
   overlays?: RouteOverlay[];
   profile: MobilityProfile;
+  /**
+   * Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+   * road class, area, edge or OSM way, in weekly time bands of the
+   * package's local time, evaluated once at the request's evaluation time
+   * (`departure_at_ms`). Absent: the profile's own speeds.
+   */
+  trafficSpeeds?: TrafficSpeeds | null;
 }
 /**
  * This interface was referenced by `undefined`'s JSON-Schema definition
@@ -819,6 +831,115 @@ export interface RouteOverlaySource {
   setId: string;
   setVersion: number;
 }
+/**
+ * A traffic speeds document (see the [module docs](self)).
+ */
+export interface TrafficSpeeds {
+  /**
+   * The dataset hash of the package the rules' `edgeIds` name: on another
+   * package they are not applied. Absent: edge ids apply on any package.
+   */
+  datasetHash?: string | null;
+  /**
+   * [`TRAFFIC_SPEEDS_FORMAT`] when present.
+   */
+  format?: string | null;
+  /**
+   * [`TRAFFIC_SPEEDS_FORMAT_VERSION`] when present.
+   */
+  formatVersion?: number | null;
+  /**
+   * A label for reports.
+   */
+  name?: string | null;
+  rules: TrafficSpeedRule[];
+}
+/**
+ * One rule: which edges, what speed, and when.
+ */
+export interface TrafficSpeedRule {
+  /**
+   * Only edges running this way along their OSM way's drawing direction.
+   */
+  direction?: TrafficDirection;
+  /**
+   * These package edges (see [`TrafficSpeeds::dataset_hash`]).
+   */
+  edgeIds?: number[];
+  /**
+   * The speed as a factor of the speed the request's profile would
+   * otherwise drive on each edge (0.5: half as fast; above 1: faster, up
+   * to 10, and never above 300 km/h).
+   */
+  factor?: number | null;
+  /**
+   * Edges an area or line covers, projected as an overlay's geometry is.
+   */
+  geometry?: TrafficSpeedGeometry | null;
+  /**
+   * Edges whose OSM `highway` value is one of these (`trunk`,
+   * `primary_link`, …).
+   */
+  highways?: string[];
+  /**
+   * A label for reports.
+   */
+  id?: string | null;
+  /**
+   * Edges on these OSM ways.
+   */
+  osmWayIds?: number[];
+  /**
+   * The profiles the rule applies to; empty: the motor vehicles
+   * (`default`, `wheeled`, `tracked`, `emergency`, `truck`).
+   */
+  profiles?: MobilityProfile[];
+  /**
+   * Edges of these road classes.
+   */
+  roadClasses?: RoadType[];
+  /**
+   * The speed on the selected edges, km/h (up to 300). Exactly one of
+   * `speedKph` and `factor`.
+   */
+  speedKph?: number | null;
+  /**
+   * When the rule holds, in the package's local time; empty: always.
+   */
+  times?: TrafficTimeBand[];
+}
+/**
+ * A rule's area or line (see [`TrafficSpeedRule::geometry`]).
+ */
+export interface TrafficSpeedGeometry {
+  kind: RouteOverlayGeometryKind;
+  points: GeoPoint[];
+  /**
+   * How far from a point or line an edge may lie, metres (default 20;
+   * a polygon selects the edges inside or crossing it).
+   */
+  projectionDistanceM?: number;
+}
+/**
+ * A weekly time band in the package's local time (see the
+ * [module docs](self)).
+ */
+export interface TrafficTimeBand {
+  /**
+   * Weekdays the band starts on, OSM style: `Mo-Fr`, `Sa,Su`, `Mo,We-Fr`.
+   * Absent: every day.
+   */
+  days?: string | null;
+  /**
+   * `HH:MM`, from `00:00` to `24:00`; not after `start`: the band runs
+   * past midnight into the next day.
+   */
+  end: string;
+  /**
+   * `HH:MM`, from `00:00` to `23:59`.
+   */
+  start: string;
+}
 export interface RouteMatrixRequest {
   /**
    * The time overlay windows and conditional restrictions (read in the
@@ -842,6 +963,13 @@ export interface RouteMatrixRequest {
   profile: MobilityProfile;
   sources: GeoPoint[];
   targets: GeoPoint[];
+  /**
+   * Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+   * road class, area, edge or OSM way, in weekly time bands of the
+   * package's local time, evaluated once at the request's evaluation time
+   * (`departure_at_ms`). Absent: the profile's own speeds.
+   */
+  trafficSpeeds?: TrafficSpeeds | null;
 }
 /**
  * The `k` targets cheapest to travel to from `source` (or from which to
@@ -875,6 +1003,13 @@ export interface NearestRequest {
   profile: MobilityProfile;
   source: GeoPoint;
   targets: GeoPoint[];
+  /**
+   * Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+   * road class, area, edge or OSM way, in weekly time bands of the
+   * package's local time, evaluated once at the request's evaluation time
+   * (`departure_at_ms`). Absent: the profile's own speeds.
+   */
+  trafficSpeeds?: TrafficSpeeds | null;
 }
 /**
  * Stops to visit in the order that costs least
@@ -916,6 +1051,13 @@ export interface OptimizeTripRequest {
    * 2 to [`MAX_TRIP_STOPS`] stops, each visited once.
    */
   stops: GeoPoint[];
+  /**
+   * Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+   * road class, area, edge or OSM way, in weekly time bands of the
+   * package's local time, evaluated once at the request's evaluation time
+   * (`departure_at_ms`). Absent: the profile's own speeds.
+   */
+  trafficSpeeds?: TrafficSpeeds | null;
 }
 export interface RouteIsochroneRequest {
   contours: RouteIsochroneContour[];
@@ -987,6 +1129,13 @@ export interface RouteIsochroneRequest {
    */
   polygons?: RouteIsochronePolygonOptions | null;
   profile: MobilityProfile;
+  /**
+   * Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+   * road class, area, edge or OSM way, in weekly time bands of the
+   * package's local time, evaluated once at the request's evaluation time
+   * (`departure_at_ms`). Absent: the profile's own speeds.
+   */
+  trafficSpeeds?: TrafficSpeeds | null;
 }
 export interface RouteIsochroneContour {
   contour: number;
@@ -1072,6 +1221,13 @@ export interface RouteAreaIsochroneRequest {
   overlays?: RouteOverlay[];
   polygons?: RouteIsochronePolygonOptions | null;
   profile: MobilityProfile;
+  /**
+   * Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+   * road class, area, edge or OSM way, in weekly time bands of the
+   * package's local time, evaluated once at the request's evaluation time
+   * (`departure_at_ms`). Absent: the profile's own speeds.
+   */
+  trafficSpeeds?: TrafficSpeeds | null;
 }
 /**
  * A point to snap onto the roads `profile` may use ([`RoutingEngine::snap`]).

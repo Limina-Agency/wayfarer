@@ -55,11 +55,11 @@
 //! ```
 
 use std::io;
-use std::time::Instant;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::clock;
 use crate::correlator::Correlator;
 use crate::isochrone::{OriginCandidates, access_role, origin_candidates, origin_fallbacks};
 use crate::limits::{MAX_RASTER_CELLS, MAX_RASTER_FACILITIES};
@@ -818,7 +818,7 @@ impl RoutingEngine {
         ground: Ground<'_>,
         sink: &mut dyn RasterSink,
     ) -> Result<TravelTimeRasterSummary, RasterError> {
-        let started = Instant::now();
+        let started = clock::Stopwatch::start();
         let grid = validate(&request)?;
         let mut isochrone = isochrone_request(&request);
         self.ready_for(&isochrone)?;
@@ -826,6 +826,7 @@ impl RoutingEngine {
         apply_query_overlays(
             self,
             &isochrone.overlays,
+            None,
             isochrone.profile,
             isochrone.departure_at_ms,
             &mut isochrone.options,
@@ -854,10 +855,10 @@ impl RoutingEngine {
             other => other,
         })?;
         let outcomes = self.raster_outcomes(&isochrone, &origins)?;
-        let search_ms = elapsed_ms(started);
+        let search_ms = started.elapsed_ms();
 
         // Timed road pieces near the grid, indexed.
-        let indexed = Instant::now();
+        let indexed = clock::Stopwatch::start();
         let (pace, factor, max_m) = request.off_road.resolve();
         let off_road = OffRoad {
             s_per_m: factor / pace,
@@ -892,7 +893,7 @@ impl RoutingEngine {
         );
         let road_piece_count = pieces.len();
         let index = PieceIndex::new(pieces);
-        let index_ms = elapsed_ms(indexed);
+        let index_ms = indexed.elapsed_ms();
 
         let facility_ids = request
             .facilities
@@ -904,7 +905,7 @@ impl RoutingEngine {
         #[cfg(feature = "terrain")]
         let (field, terrain_ms) = match &ground {
             Ground::Terrain(pricer) => {
-                let at = Instant::now();
+                let at = clock::Stopwatch::start();
                 let field = terrain::Field::build(
                     pricer,
                     &index,
@@ -913,7 +914,7 @@ impl RoutingEngine {
                     request.max_time_s,
                     &cancellation,
                 )?;
-                (Some(field), Some(elapsed_ms(at)))
+                (Some(field), Some(at.elapsed_ms()))
             }
             _ => (None, None),
         };
@@ -922,7 +923,7 @@ impl RoutingEngine {
 
         let layout = layout(&request, &grid, terrain_on);
         sink.begin(&layout)?;
-        let cells_started = Instant::now();
+        let cells_started = clock::Stopwatch::start();
         let context = RowContext {
             layout: &layout,
             index: &index,
@@ -955,7 +956,7 @@ impl RoutingEngine {
             row = end;
         }
         sink.finish()?;
-        let cells_ms = elapsed_ms(cells_started);
+        let cells_ms = cells_started.elapsed_ms();
 
         let mut facilities = origins.snapped.clone();
         facilities.truncate(request.facilities.len());
@@ -1001,7 +1002,7 @@ impl RoutingEngine {
                 index_ms,
                 terrain_ms,
                 cells_ms,
-                total_ms: elapsed_ms(started),
+                total_ms: started.elapsed_ms(),
             },
         })
     }
@@ -1120,10 +1121,6 @@ fn json_name(value: &impl Serialize) -> String {
         Ok(other) => other.to_string(),
         Err(_) => String::new(),
     }
-}
-
-fn elapsed_ms(since: Instant) -> f64 {
-    since.elapsed().as_secs_f64() * 1e3
 }
 
 /// One computed row.

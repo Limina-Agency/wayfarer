@@ -16,7 +16,9 @@
 //! again, to measure or check that.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock;
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -777,16 +779,15 @@ impl RoutingEngine {
         request: CriticalityRequest,
     ) -> Result<CriticalityResult, RouteError> {
         request.validate()?;
-        let started = Instant::now();
         let budget = request
             .time_budget_ms
-            .and_then(|ms| started.checked_add(Duration::from_millis(ms)));
+            .and_then(|ms| clock::now()?.checked_add(Duration::from_millis(ms)));
         let mut cancellation = request
             .cancellation
             .clone()
             .joined(&request.options.cancellation);
-        if let Some(budget) = budget {
-            cancellation = cancellation.with_deadline(budget);
+        if let Some(ms) = request.time_budget_ms {
+            cancellation = cancellation.with_timeout(Duration::from_millis(ms));
         }
         let mode = request.mode();
         let mut base = request.baseline();
@@ -803,6 +804,7 @@ impl RoutingEngine {
             apply_query_overlays(
                 self,
                 &base.overlays,
+                None,
                 base.profile,
                 base.departure_at_ms,
                 &mut base.options,
@@ -886,7 +888,7 @@ impl RoutingEngine {
             self.describe_candidate(impact, request.include_geometry);
         }
         let stopped = (!unevaluated.is_empty()).then(|| {
-            if budget.is_some_and(|budget| Instant::now() >= budget) {
+            if budget.is_some_and(|budget| clock::now().is_some_and(|now| now >= budget)) {
                 CriticalityStop::TimeBudget
             } else if cancellation.token_cancelled() {
                 CriticalityStop::Cancelled

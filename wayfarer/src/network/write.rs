@@ -9,7 +9,6 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +17,7 @@ use super::diagnostics::{
     profile_name,
 };
 use super::{NetworkEdge, NetworkExportRequest, NetworkLayer};
+use crate::clock;
 use crate::search::RoutingEngine;
 use crate::types::{GeoPoint, MobilityProfile, RouteError};
 
@@ -946,7 +946,7 @@ impl RoutingEngine {
         request: &NetworkExportRequest,
         out: &mut dyn Write,
     ) -> Result<NetworkExportSummary, NetworkExportError> {
-        let started = Instant::now();
+        let started = clock::Stopwatch::start();
         request.validate()?;
         let layers = request.resolved_layers();
         let format = request.format.unwrap_or_default();
@@ -991,7 +991,7 @@ impl RoutingEngine {
                 .flatten()
                 .map(NetworkConnectivitySummary::from)
                 .collect(),
-            elapsed_ms: started.elapsed().as_secs_f64() * 1e3,
+            elapsed_ms: started.elapsed_ms(),
         })
     }
 
@@ -1005,7 +1005,7 @@ impl RoutingEngine {
         request: &NetworkExportRequest,
         path: &Path,
     ) -> Result<NetworkExportSummary, NetworkExportError> {
-        let started = Instant::now();
+        let started = clock::Stopwatch::start();
         request.validate()?;
         let layers = request.resolved_layers();
         let format = request
@@ -1064,7 +1064,7 @@ impl RoutingEngine {
                 .flatten()
                 .map(NetworkConnectivitySummary::from)
                 .collect(),
-            elapsed_ms: started.elapsed().as_secs_f64() * 1e3,
+            elapsed_ms: started.elapsed_ms(),
         })
     }
 }
