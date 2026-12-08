@@ -41,7 +41,6 @@ pub(crate) mod search;
 #[cfg(test)]
 mod tests;
 
-use rayon::prelude::*;
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -690,8 +689,11 @@ impl ProfileAttrTable {
                 per_class: Vec::new(),
             };
         };
+        // Sequential: it is built inside a `OnceLock` that the derived
+        // columns' parallel costing reads, and a rayon worker waiting in
+        // this build could steal one of those tasks and wait on the lock it
+        // holds.
         let per_class = (0..request.attr_class_count())
-            .into_par_iter()
             .map(|class| {
                 request.class_leg_info(class).map_or_else(
                     || [ProfileEdgeAttrs::default(); 2],
