@@ -183,24 +183,27 @@ stores, and `wayfarer info` lists them under `region.portalBoundColumns`.
 ## Routing on a package
 
 ```sh
-wayfarer route <routing.mrt> --from LAT,LNG [--via LAT,LNG ...] --to LAT,LNG
-               [--profile wheeled|on_foot|tracked|emergency|legged] [--geojson]
-wayfarer matrix <routing.mrt> --source LAT,LNG ... --target LAT,LNG ... [--profile P]
-wayfarer nearest <routing.mrt> --source LAT,LNG --target LAT,LNG ... [-k N]
-                 [--direction from_source|to_source] [--profile P]
-wayfarer trip <routing.mrt> --stop LAT,LNG --stop LAT,LNG ... [--start first|any]
+wayfarer route <routing.mrt> (--from LAT,LNG [--via LAT,LNG ...] --to LAT,LNG | --stops FILE)
+               [--profile wheeled|on_foot|tracked|emergency|legged|bicycle|truck]
+wayfarer matrix <routing.mrt> (--source LAT,LNG ... --target LAT,LNG ... | --sources FILE [--targets FILE])
+wayfarer nearest <routing.mrt> (--source LAT,LNG | --sources FILE) (--target LAT,LNG ... | --targets FILE)
+                 [-k N] [--direction from_source|to_source]
+wayfarer trip <routing.mrt> (--stop LAT,LNG --stop LAT,LNG ... | --stops FILE) [--start first|any]
               [--end last|any|return_to_start] [--metric cost|time_seconds|distance_m]
-              [--profile P]
-wayfarer isochrone <routing.mrt> (--from LAT,LNG | --area LAT,LNG --area LAT,LNG --area LAT,LNG ...)
-                   [--minutes N ...] [--distance-m M ...] [--reverse] [--profile P]
-wayfarer snap <routing.mrt> --at LAT,LNG [--max-distance-m M] [--profile P]
-wayfarer match <routing.mrt> --request <trace.json | ->
+wayfarer isochrone <routing.mrt> (--from LAT,LNG | --area LAT,LNG ... | --origins FILE [--each] | --areas FILE)
+                   [--minutes N ...] [--distance-m M ...] [--reverse] [--resolution-m M]
+wayfarer snap <routing.mrt> (--at LAT,LNG | --points FILE) [--max-distance-m M]
+wayfarer match <routing.mrt> (--request <trace.json | -> | --track FILE [--profile P]) [--samples]
 ```
+
+Every command also takes `--profile P`, `--format json|geojson|csv` (or
+`--geojson`) and `-o FILE`; every command but `snap` and `match` takes
+`--closures FILE`. See [GIS files in and out](#gis-files-in-and-out).
 
 Each prints the engine's result as JSON on stdout (keys camelCase, as the C
 ABI returns them). `route --geojson` prints a GeoJSON FeatureCollection
 instead: the route's line and where each location snapped, ready for QGIS or
-geojson.io. `nearest` returns the `k` targets (1 by default) cheapest to reach
+geojson.io; every other command has a GeoJSON and a CSV form too. `nearest` returns the `k` targets (1 by default) cheapest to reach
 from the source by route cost, cheapest first, each named by its index among
 the `--target`s; with `--direction to_source`, the targets that reach the
 source soonest. `trip` returns the order to visit 2 to 12 stops in that costs
@@ -214,7 +217,7 @@ returns one bucket per contour; with `--reverse` it measures travel to
 the polygon starts at zero; with `--reverse` too, the buckets say how soon one
 reaches the area from anywhere (how fast any team can reach a search area). Every command except `match` also takes `--request <file | ->`
 with the request JSON the C ABI takes (`schema/` in the repository describes
-each), which reaches what the flags don't: closures and other overlays,
+each), which reaches what the flags don't: overlays beyond closure layers,
 overlay sets, costing options, alternatives. For example, a route around a
 closed area:
 
@@ -229,6 +232,101 @@ closed area:
 
 A request that cannot be answered (no road near a point, no path) exits with
 status 1 and the error on stderr.
+
+## GIS files in and out
+
+The query commands read point layers, closure layers and GPS tracks, and
+write their results as GIS layers, so QGIS models, `ogr2ogr` pipelines and
+shell scripts can use them with no binding. There is no GDAL dependency:
+the formats are GeoJSON, CSV and GPX, and `ogr2ogr` converts anything else
+(`ogr2ogr sites.geojson sites.gpkg`, `ogr2ogr out.gpkg result.geojson`).
+
+```sh
+# A drive-time matrix between every pair of sites, as a long CSV table
+wayfarer matrix routing.mrt --sources sites.csv -o matrix.csv
+# The two nearest hospitals from every address, with the road paths
+wayfarer nearest routing.mrt --sources addresses.geojson --targets hospitals.geojson -k 2 \
+                 --lines paths -o nearest.geojson
+# 10- and 20-minute catchments of each fire station, with a flood extent closed
+wayfarer isochrone routing.mrt --origins stations.geojson --each --minutes 10 --minutes 20 \
+                   --closures flood.geojson -o catchments.geojson
+# A field team's GPX track matched onto the paths
+wayfarer match routing.mrt --track team1.gpx --profile on_foot --samples -o matched.geojson
+```
+
+**Input layers.** A layer flag (`--sources`, `--targets`, `--stops`,
+`--origins`, `--areas`, `--points`, `--track`, `--closures`) takes a file, or
+`-` for stdin. The format follows the extension (`.geojson` or `.json`,
+`.csv`, `.tsv` or `.txt`, `.gpx`), else the content.
+
+- GeoJSON: a FeatureCollection, a Feature, a bare geometry, a
+  GeometryCollection or newline-delimited features. A legacy `crs` member
+  must name WGS 84.
+- CSV: a header row, comma, semicolon or tab separated. Coordinates come
+  from `lat`/`latitude`/`y` and `lng`/`lon`/`long`/`longitude`/`x` columns
+  (any case; `--lat-column` and `--lng-column` name others, and a decimal
+  comma is read), or from a WKT column (`wkt`, `geometry`, `geom`) as QGIS
+  writes it. Every other column is a property; plain numbers become
+  numbers and codes such as `007` stay text.
+- GPX: waypoints are points named by their `<name>`; each track and route
+  is a line, with its points' `<time>`s.
+
+Coordinates must be WGS 84 longitude and latitude (EPSG:4326); a layer in a
+projected system is refused with the `ogr2ogr -t_srs EPSG:4326` that fixes
+it. A point layer's features must be points (or one-point MultiPoints).
+Results name each point by its id: the `--id-field` property or column if
+given, else a GeoJSON feature's `id`, else an `id` property or column, else
+its index from 0.
+
+**Output.** `--format json` (the default) prints the result JSON as before.
+`--format geojson` (or `--geojson`) writes a FeatureCollection, one feature
+per line; `--format csv` writes one row per feature with the properties as
+columns, and `lat` and `lng` for points. `-o FILE` writes to a file and,
+without `--format`, takes the format from its extension (`.geojson`,
+`.csv`; anything else is JSON). Property names are camelCase, as in the
+result JSON; times are seconds and distances metres.
+
+| Command | Features | Properties |
+| --- | --- | --- |
+| `matrix` | one per source and target pair (long format) | `sourceId`, `targetId`, `status` (`reachable`, `unreachable`, `no_candidate`, `failed`), `distanceM`, `durationS`, `cost`, `failureReason` |
+| `nearest` | one per hit; a point with `error` for a source that reached none | `sourceId`, `targetId`, `rank` (from 1), `cost`, `distanceM`, `durationS` |
+| `trip` | each stop in visiting order, then each leg (a CSV is the stops alone) | stops: `stopId`, `sequence` (from 1), `distanceM` and `durationS` travelled so far, the stop's own properties; legs: `sequence`, `fromId`, `toId`, `cost`, `distanceM`, `durationS` |
+| `isochrone` | one MultiPolygon per contour (and per origin or area with `--each` or `--areas`) | `originId` or `areaId`, `metric` (`time_seconds`, `distance_m`), `contour` (in the metric's unit), `minutes` |
+| `snap` | one point per input point, where it snapped | `id`, `snapped`, `snapDistanceM`, `edgeId`, the point's own properties |
+| `match` | each matched stretch's line, and with `--samples` each matched sample (a CSV is the samples) | lines: `kind` = `path`, `trackId`, `subPath`, `distanceM`, `matchedSamples`, `breakReason`; samples: `kind` = `sample`, `trackId`, `sampleIndex`, `subPath`, `edgeId`, `distanceM`, `rawLat`, `rawLng` |
+| `route` | the route's line and each location's snapped point (unchanged); a CSV is one summary row | as before, plus `stopId` with `--stops` |
+
+`--lines straight|paths|none` picks how `matrix`, `nearest` and `trip` draw
+the way between two points: a straight desire line (the default), the road
+shapes of the cheapest path (whole edges, from its edge ids), or no
+geometry. A pair of a point with itself has no geometry. Isochrone layers
+draw the buckets' polygons (`--resolution-m` sets the grid cell).
+
+With a layer of sources, `nearest` answers for each source; `isochrone
+--origins` gives one isochrone for all the origins together (at most 64), or
+one each with `--each`; `--areas` gives one per polygon. In JSON these print
+a list of `{"id", "result"}` (or `"error"`) entries; a source that fails
+doesn't stop the others.
+
+**Closures.** `--closures FILE` (repeatable) turns a layer into the
+request's overlays, so a flood extent or fire perimeter closes roads with no
+recompile. Each point, line and polygon (each part of a Multi geometry) is
+one overlay. Polygons close the roads inside their exterior ring (holes are
+dropped with a warning); lines and points close the roads within
+`--closure-distance-m` (default 20 m). `--closure-policy`
+makes them `slow_go` (with `--closure-cost-multiplier`), `warning`,
+`discount` or `open` instead of `no_go`. A feature's own `policy`,
+`costMultiplier`, `speedKph`, `projectionDistanceM` and `profiles` (a list,
+or names separated by commas) override the flags. A request takes at most
+256 overlays and 100,000 points: dissolve or simplify a bigger layer first.
+
+**Tracks.** `match --track` matches each GPX track or GeoJSON line on its
+own. A layer of points (GeoJSON or CSV rows) is one track in file order, or
+one per value of `--group-field` (a vehicle or team id). Times come from
+GPX `<time>`, a GeoJSON line's `coordTimes`, or a point's `time`,
+`timestamp`, `datetime` or `sampled_at` property (`--time-field` names
+another), as ISO 8601 or epoch seconds or milliseconds; `heading` or
+`course`, `speed` (m/s) and `accuracy` (m) properties are read too.
 
 ## Walking pace: `wayfarer pace`
 

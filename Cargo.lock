@@ -1158,12 +1158,14 @@ dependencies = [
 name = "wayfarer-cli"
 version = "0.7.0"
 dependencies = [
+ "chrono",
  "clap",
  "ctrlc",
  "libmimalloc-sys",
  "mimalloc",
  "serde",
  "serde_json",
+ "tempfile",
  "wayfarer",
  "wayfarer-compiler",
  "wayfarer-package",

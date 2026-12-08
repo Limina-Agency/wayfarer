@@ -191,6 +191,21 @@ truck weight and engine power), `costing.bicycle.useHills` prices climbs
 beyond their time, `maxGradePct` closes steeper roads, and routes report
 their total ascent and descent (`elevation`).
 
+## GIS files in and out
+
+The query commands read point layers, GPS tracks and closure layers from
+GeoJSON, CSV and GPX, and write their results as GeoJSON or CSV layers, so
+QGIS, `ogr2ogr` and shell scripts can use them directly:
+
+```sh
+target/release/wayfarer matrix routing.mrt --sources sites.csv -o matrix.csv
+target/release/wayfarer isochrone routing.mrt --origins stations.geojson --each \
+    --minutes 10 --closures flood.geojson -o catchments.geojson
+```
+
+See [`wayfarer-cli`](wayfarer-cli/README.md#gis-files-in-and-out) for every
+format, flag and output property.
+
 ## Route from Rust
 
 (`wayfarer/examples/route.rs`)

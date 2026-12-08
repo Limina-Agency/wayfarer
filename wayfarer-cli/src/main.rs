@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 
 mod bundle;
 mod compile;
+mod gis;
 mod pace;
 mod package;
 mod protocol;
@@ -73,6 +74,7 @@ enum Command {
 }
 
 /// How a command failed: the message for stderr and the exit status.
+#[derive(Debug)]
 pub(crate) struct Failure {
     pub(crate) message: String,
     pub(crate) status: i32,
@@ -267,6 +269,188 @@ mod tests {
         assert!(parse(&["snap", "a.mrt", "--at", "1,1"]).is_ok());
         assert!(parse(&["match", "a.mrt", "--request", "trace.json"]).is_ok());
         assert!(parse(&["match", "a.mrt"]).is_err());
+    }
+
+    #[test]
+    fn queries_take_layers_closures_and_outputs() {
+        assert!(parse(&["matrix", "a.mrt", "--sources", "s.csv"]).is_ok());
+        assert!(
+            parse(&[
+                "matrix",
+                "a.mrt",
+                "--sources",
+                "s.csv",
+                "--targets",
+                "t.geojson"
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse(&[
+                "matrix",
+                "a.mrt",
+                "--source",
+                "1,1",
+                "--targets",
+                "t.geojson"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["matrix", "a.mrt", "--sources", "s.csv", "--source", "1,1"]).is_err());
+        assert!(
+            parse(&[
+                "matrix",
+                "a.mrt",
+                "--sources",
+                "s.csv",
+                "--closures",
+                "f.geojson",
+                "--closures",
+                "g.gpx",
+                "--closure-policy",
+                "slow_go",
+                "--closure-cost-multiplier",
+                "3",
+                "--lines",
+                "paths",
+                "-o",
+                "m.geojson"
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse(&[
+                "matrix",
+                "a.mrt",
+                "--sources",
+                "s.csv",
+                "--closure-policy",
+                "no_go"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "matrix",
+                "a.mrt",
+                "--sources",
+                "s.csv",
+                "--closures",
+                "f.geojson",
+                "--closure-distance-m",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["matrix", "a.mrt", "--sources", "s.csv", "--format", "shp"]).is_err());
+        assert!(
+            parse(&[
+                "matrix",
+                "a.mrt",
+                "--sources",
+                "s.csv",
+                "--format",
+                "csv",
+                "--geojson"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "nearest",
+                "a.mrt",
+                "--sources",
+                "s.csv",
+                "--targets",
+                "t.csv",
+                "-k",
+                "3"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["nearest", "a.mrt", "--sources", "s.csv"]).is_err());
+        assert!(parse(&["trip", "a.mrt", "--stops", "s.gpx", "--format", "csv"]).is_ok());
+        assert!(parse(&["route", "a.mrt", "--stops", "s.csv", "--id-field", "code"]).is_ok());
+        assert!(parse(&["route", "a.mrt", "--stops", "s.csv", "--from", "1,1"]).is_err());
+        assert!(
+            parse(&[
+                "isochrone",
+                "a.mrt",
+                "--origins",
+                "s.csv",
+                "--each",
+                "--minutes",
+                "5"
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse(&[
+                "isochrone",
+                "a.mrt",
+                "--from",
+                "1,1",
+                "--each",
+                "--minutes",
+                "5"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "isochrone",
+                "a.mrt",
+                "--areas",
+                "a.geojson",
+                "--minutes",
+                "5"
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse(&[
+                "isochrone",
+                "a.mrt",
+                "--areas",
+                "a.geojson",
+                "--origins",
+                "s.csv",
+                "--minutes",
+                "5"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "snap",
+                "a.mrt",
+                "--points",
+                "p.csv",
+                "--lat-column",
+                "N",
+                "--lng-column",
+                "E"
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse(&[
+                "match",
+                "a.mrt",
+                "--track",
+                "t.csv",
+                "--profile",
+                "on_foot",
+                "--group-field",
+                "van",
+                "--time-field",
+                "ts",
+                "--samples",
+                "--geojson"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["match", "a.mrt", "--track", "t.gpx", "--request", "r.json"]).is_err());
     }
 
     #[test]
