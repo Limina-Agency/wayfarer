@@ -501,6 +501,9 @@ pub struct EdgeCostInputs<'a> {
     /// open an edge its profile may not legally use.
     pub sar_access: u8,
     pub legal_reason: u8,
+    /// What the bicycle and truck profiles read beyond the classes, in the
+    /// edge's direction of travel.
+    pub profile_attrs: crate::ProfileEdgeAttrs,
 }
 
 impl<'a> EdgeCostInputs<'a> {
@@ -523,6 +526,10 @@ impl<'a> EdgeCostInputs<'a> {
                 edge.mobility_mode_mask,
             ),
             legal_reason: info.legal_reason,
+            profile_attrs: crate::ProfileEdgeAttrs::from_shared_info(
+                info,
+                edge.traversal_direction,
+            ),
         }
     }
 

@@ -33,9 +33,10 @@ pub struct RoadGraphBuildReport {
     pub barrier_nodes_seen: usize,
     /// Barrier nodes that affect some profile in normal routing.
     pub barrier_constraints_applied: usize,
-    /// Of those, the barriers that close some profile.
+    /// Of those, the barriers that close one of the six profiles every
+    /// package has (bicycle and truck not counted).
     pub barrier_hard_block_count: usize,
-    /// Of those, the barriers some profile passes as a gate.
+    /// Of those, the barriers one of those six profiles passes as a gate.
     pub barrier_conditional_count: usize,
     /// Barrier nodes with an unrecognised value (no effect in normal routing).
     pub barrier_unknown_value_count: usize,
@@ -155,10 +156,12 @@ pub struct RoadGraphRestrictionReport {
     pub unresolved_missing_to_edge_count: usize,
     pub unresolved_missing_via_node_or_path_count: usize,
     pub unsupported_via_relation_count: usize,
-    /// Restrictions left out because they bind only modes no profile routes
+    /// Restrictions that bind none of the six profiles every package has
     /// (`restriction:hgv`, `:bus`, `:bicycle`, or a plain restriction whose
-    /// `except` leaves only those). Neither resolved nor unresolved; left out
-    /// of the report when zero, so packages without any keep their bytes.
+    /// `except` leaves only those). Those for the bicycle or truck mode still
+    /// resolve, for packages with those profiles' slots, but the other counts
+    /// (resolved rows included) leave them out; left out of the report when
+    /// zero, so packages without any keep their bytes.
     #[serde(skip_serializing_if = "is_zero")]
     pub mode_not_routed_restriction_count: usize,
     pub restriction_kind_counts: Vec<RoadGraphNamedCount>,

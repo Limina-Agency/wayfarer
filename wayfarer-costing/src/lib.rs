@@ -50,6 +50,7 @@ mod options;
 pub mod pace;
 mod policy;
 mod speed;
+mod vehicles;
 
 pub use classes::*;
 pub use conditional::*;
@@ -57,6 +58,7 @@ pub use junction::{JunctionDelay, JunctionTransition, edge_speed_mps};
 pub use options::*;
 pub use policy::*;
 pub use speed::*;
+pub use vehicles::*;
 
 /// Phase 0 time metric: legacy turn/transition penalties were expressed in the
 /// distance cost domain (meter-equivalents, since the old base edge cost equaled
@@ -114,6 +116,11 @@ pub fn profile_off_road_speed_mps(profile: MobilityProfile) -> f64 {
         ProfilePolicy::Emergency(_) => wheeled_kph.max(tracked_kph),
         ProfilePolicy::OnFoot(_) => walking_speed_kph(classes, false),
         ProfilePolicy::Legged(_) => legged_speed_kph(classes, false),
+        ProfilePolicy::Bicycle(_) => {
+            BicycleOptions::default().cruising_speed_kph()
+                * bicycle_surface_factor(BicycleType::default(), classes, RoadType::Track)
+        }
+        ProfilePolicy::Truck(_) => wheeled_kph.min(20.0),
     };
     speed_kph.max(1.0) * 1000.0 / 3600.0
 }
@@ -148,9 +155,11 @@ pub struct AccessPricing {
 pub fn profile_access(profile: MobilityProfile) -> AccessPricing {
     let cost_factor = match ProfilePolicy::from_profile(profile) {
         ProfilePolicy::OnFoot(_) | ProfilePolicy::Legged(_) => ACCESS_COST_FACTOR_WALKING,
-        ProfilePolicy::Wheeled(_) | ProfilePolicy::Tracked(_) | ProfilePolicy::Emergency(_) => {
-            ACCESS_COST_FACTOR_VEHICLE
-        }
+        ProfilePolicy::Wheeled(_)
+        | ProfilePolicy::Tracked(_)
+        | ProfilePolicy::Emergency(_)
+        | ProfilePolicy::Bicycle(_)
+        | ProfilePolicy::Truck(_) => ACCESS_COST_FACTOR_VEHICLE,
     };
     AccessPricing {
         pace_mps: profile_off_road_speed_mps(profile),
@@ -325,6 +334,13 @@ impl<'a> CostModel<'a> {
         if record.has_ford() && !self.costing_options().allow_ford {
             return EdgeCostDecision::NotAccessible;
         }
+        // A truck's dimensions, weights and load against the way's limits.
+        if !opened
+            && matches!(self.profile_policy, ProfilePolicy::Truck(_))
+            && truck_exceeds_limits(&record.profile_attrs, &self.costing_options().truck)
+        {
+            return EdgeCostDecision::NotAccessible;
+        }
         if !opened && flags.has(EdgeCostFlags::DESTINATION_ONLY) && !self.allow_destination_only {
             return EdgeCostDecision::NotAccessible;
         }
@@ -337,15 +353,17 @@ impl<'a> CostModel<'a> {
             self.profile_policy
                 .edge_duration_s(record, self.costing_options()),
         );
-        let road_type_factor = self.profile_policy.road_type_cost_factor(
-            record.road_type,
-            classes,
-            self.costing_options(),
+        let road_type_factor = self
+            .profile_policy
+            .road_type_cost_factor(record, self.costing_options());
+        // Walking and cycling pace already slow on rough surfaces
+        // (`walking_speed_kph`, `bicycle_speed_kph`); the vehicle surface,
+        // track-grade and smoothness penalties on top would steer walks off
+        // tracks Valhalla's pedestrian costing uses.
+        let walking = matches!(
+            self.profile_policy,
+            ProfilePolicy::OnFoot(_) | ProfilePolicy::Bicycle(_)
         );
-        // Walking pace already slows on rough surfaces (`walking_speed_kph`);
-        // the vehicle surface, track-grade and smoothness penalties on top
-        // would steer walks off tracks Valhalla's pedestrian costing uses.
-        let walking = matches!(self.profile_policy, ProfilePolicy::OnFoot(_));
         let surface_factor =
             if walking {
                 1.0

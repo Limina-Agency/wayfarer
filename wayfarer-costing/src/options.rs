@@ -49,6 +49,13 @@ pub struct RouteCostingOptions {
     /// is not part of the JSON request.
     #[serde(skip)]
     pub conditional_restriction_utc_offset_s: i32,
+    /// The bicycle profile's options (other profiles ignore them).
+    #[serde(default)]
+    pub bicycle: crate::BicycleOptions,
+    /// The truck profile's dimensions, weights and load (other profiles
+    /// ignore them).
+    #[serde(default)]
+    pub truck: crate::TruckOptions,
 }
 
 impl Default for RouteCostingOptions {
@@ -71,6 +78,8 @@ impl Default for RouteCostingOptions {
             top_speed_kph: None,
             conditional_restriction_eval_at_ms: None,
             conditional_restriction_utc_offset_s: 0,
+            bicycle: crate::BicycleOptions::default(),
+            truck: crate::TruckOptions::default(),
         }
     }
 }
@@ -97,6 +106,8 @@ impl RouteCostingOptions {
                 .conditional_restriction_eval_at_ms
                 .filter(|value| *value >= 0),
             conditional_restriction_utc_offset_s: self.conditional_restriction_utc_offset_s,
+            bicycle: self.bicycle.normalized(),
+            truck: self.truck.normalized(),
         }
     }
 

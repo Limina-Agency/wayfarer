@@ -40,7 +40,7 @@ pub(crate) fn parse_point(text: &str) -> Result<GeoPoint, String> {
 /// A mobility profile by its JSON name (`wheeled`, `on_foot`, …).
 pub(crate) fn parse_profile(text: &str) -> Result<MobilityProfile, String> {
     serde_json::from_value(Value::String(text.to_string())).map_err(|_| {
-        format!("unknown profile `{text}` (wheeled, on_foot, tracked, emergency, legged)")
+        format!("unknown profile `{text}` (wheeled, on_foot, tracked, emergency, legged, bicycle, truck)")
     })
 }
 
@@ -50,7 +50,9 @@ pub(crate) struct Common {
     /// The routing package.
     #[arg(value_name = "routing.mrt")]
     package: PathBuf,
-    /// The mobility profile: wheeled, on_foot, tracked, emergency or legged.
+    /// The mobility profile: wheeled, on_foot, tracked, emergency, legged,
+    /// bicycle or truck (the last two on packages compiled with their
+    /// attribute group).
     #[arg(long, default_value = "wheeled", value_parser = parse_profile)]
     profile: MobilityProfile,
     /// The request as JSON (a file, or `-` for stdin), as the C ABI takes it,

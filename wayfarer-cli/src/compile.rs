@@ -78,8 +78,9 @@ pub(crate) struct CompileArgs {
     #[arg(long, value_name = "N", conflicts_with = "request")]
     threads: Option<NonZeroUsize>,
     /// The profiles whose costs the package stores, comma-separated
-    /// (wheeled, on_foot, tracked, emergency, legged); the engine derives the
-    /// others' on first use. Each stored profile adds about 8 bytes an edge
+    /// (wheeled, on_foot, tracked, emergency, legged, bicycle, truck); the
+    /// engine derives the others' on first use. Bicycle and truck need their
+    /// attribute group (`--attributes`). Each stored profile adds about 8 bytes an edge
     /// [default: wheeled,on_foot].
     #[arg(
         long,
@@ -102,9 +103,10 @@ pub(crate) struct CompileArgs {
         conflicts_with = "request"
     )]
     stored_potentials: Option<StoredPotentials>,
-    /// The optional attribute groups the package stores for future
-    /// bicycle, truck and lane-level features: all, none, or any of bicycle,
-    /// truck, road-flags and lane-connectivity, comma-separated. All four
+    /// The optional attribute groups the package stores: all, none, or any
+    /// of bicycle, truck, road-flags and lane-connectivity, comma-separated.
+    /// The bicycle and truck groups also give the package those routing
+    /// profiles. All four
     /// add about 0.4 % to a package. `elevation` (not part of all) stores
     /// climb, descent and grades per road segment from `--terrain`, about
     /// 3.3 % [default: none].

@@ -2686,11 +2686,15 @@ mod tests {
             };
             assert_eq!(*from_edge_id, from);
             assert_eq!(osm_mode_mask & wayfarer_road_graph::OsmMode::FOOT, 0);
+            // Every vehicle: the cars and, in packages with their slots, the
+            // bicycle and the truck.
             assert_eq!(
                 *mobility_mode_mask,
                 wayfarer_road_graph::MobilityMode::WHEELED
                     | wayfarer_road_graph::MobilityMode::TRACKED
                     | wayfarer_road_graph::MobilityMode::EMERGENCY
+                    | wayfarer_road_graph::MobilityMode::BICYCLE
+                    | wayfarer_road_graph::MobilityMode::TRUCK
             );
             banned.push(*to_edge_id);
         }
@@ -2911,22 +2915,65 @@ mod tests {
     }
 
     #[test]
-    fn restrictions_for_modes_no_profile_routes_ban_no_turn() {
+    fn restrictions_for_modes_no_base_profile_routes_ban_no_base_turn() {
+        use wayfarer_road_graph::MobilityMode;
+        let bicycle_or_truck = MobilityMode::BICYCLE | MobilityMode::TRUCK;
+        for (tags, modes) in [
+            (
+                &[("restriction:hgv", "no_left_turn")][..],
+                MobilityMode::TRUCK,
+            ),
+            (&[("restriction:bus", "no_left_turn")], 0),
+            (&[("restriction:psv", "no_left_turn")], 0),
+            (&[("restriction:emergency", "no_left_turn")], 0),
+            (
+                &[("restriction:bicycle", "no_left_turn")],
+                MobilityMode::BICYCLE,
+            ),
+            // `except=motorcar` excepts HGVs too: only the bicycle is left.
+            (
+                &[("restriction", "no_left_turn"), ("except", "motorcar")],
+                MobilityMode::BICYCLE,
+            ),
+        ] {
+            let (resolved, report) = resolve_left_turn_ban(tags);
+            let masks: Vec<_> = resolved
+                .iter()
+                .map(|restriction| match restriction {
+                    ResolvedEdgeRestriction::Simple {
+                        mobility_mode_mask, ..
+                    }
+                    | ResolvedEdgeRestriction::Complex {
+                        mobility_mode_mask, ..
+                    } => *mobility_mode_mask,
+                })
+                .collect();
+            let expected = if modes == 0 { vec![] } else { vec![modes] };
+            assert_eq!(masks, expected, "{tags:?}");
+            // The report counts the six base profiles' restrictions only.
+            assert_eq!(report.mode_not_routed_restriction_count, 1, "{tags:?}");
+            assert_eq!(report.resolved_restriction_count, 0, "{tags:?}");
+            assert_eq!(report.unresolved_restriction_count, 0, "{tags:?}");
+            assert_eq!(report.raw_restriction_count, 1, "{tags:?}");
+        }
         for tags in [
-            &[("restriction:hgv", "no_left_turn")][..],
-            &[("restriction:bus", "no_left_turn")],
-            &[("restriction:psv", "no_left_turn")],
-            &[("restriction:goods", "no_left_turn")],
-            &[("restriction:emergency", "no_left_turn")],
-            &[("restriction:bicycle", "no_left_turn")],
-            &[("restriction", "no_left_turn"), ("except", "motorcar")],
+            &[("restriction:goods", "no_left_turn")][..],
             &[("restriction", "no_left_turn"), ("except", "motor_vehicle")],
         ] {
             let (resolved, report) = resolve_left_turn_ban(tags);
-            assert!(resolved.is_empty(), "{tags:?} resolved to {resolved:?}");
+            assert!(
+                resolved.iter().all(|restriction| match restriction {
+                    ResolvedEdgeRestriction::Simple {
+                        mobility_mode_mask, ..
+                    }
+                    | ResolvedEdgeRestriction::Complex {
+                        mobility_mode_mask, ..
+                    } => mobility_mode_mask & !bicycle_or_truck == 0,
+                }),
+                "{tags:?} resolved to {resolved:?}"
+            );
             assert_eq!(report.mode_not_routed_restriction_count, 1, "{tags:?}");
-            assert_eq!(report.unresolved_restriction_count, 0, "{tags:?}");
-            assert_eq!(report.raw_restriction_count, 1, "{tags:?}");
+            assert_eq!(report.resolved_restriction_count, 0, "{tags:?}");
         }
     }
 
@@ -2951,7 +2998,9 @@ mod tests {
             else {
                 panic!("{tags:?} resolved to {resolved:?}");
             };
-            assert_eq!(*mobility_mode_mask, wheeled, "{tags:?}");
+            let bicycle_or_truck = wayfarer_road_graph::MobilityMode::BICYCLE
+                | wayfarer_road_graph::MobilityMode::TRUCK;
+            assert_eq!(mobility_mode_mask & !bicycle_or_truck, wheeled, "{tags:?}");
             assert_eq!(report.mode_not_routed_restriction_count, 0, "{tags:?}");
         }
     }

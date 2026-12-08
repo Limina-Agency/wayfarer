@@ -1191,6 +1191,62 @@ fn a_profile_without_a_slot_is_refused() {
     assert!(route(MobilityProfile::Wheeled).is_ok());
 }
 
+/// The bicycle and truck groups give a package those profiles' slots: both
+/// route there, at their own speeds, and a truck's dimensions keep it off
+/// roads whose limits it exceeds. A package without the groups refuses them
+/// and says why.
+#[test]
+fn the_bicycle_and_truck_groups_give_their_profiles_a_slot() {
+    let bytes = monaco_with_attributes();
+    let file = open(bytes).unwrap();
+    for profile in [MobilityProfile::Bicycle, MobilityProfile::Truck] {
+        assert_ne!(file.profile_bit(profile), 0, "{profile:?}");
+        assert_eq!(open(&monaco().1).unwrap().profile_bit(profile), 0);
+    }
+    let engine = RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(bytes).unwrap()));
+    let points = points();
+    let route = |request: RouteRequest| engine.route(request);
+    let duration = |profile| {
+        route(RouteRequest::new(points[0], points[1], profile))
+            .unwrap_or_else(|failure| panic!("{profile:?}: {:?}", failure.error))
+            .duration_s
+    };
+    let (wheeled, on_foot, bicycle, truck) = (
+        duration(MobilityProfile::Wheeled),
+        duration(MobilityProfile::OnFoot),
+        duration(MobilityProfile::Bicycle),
+        duration(MobilityProfile::Truck),
+    );
+    assert!(
+        wheeled < bicycle && bicycle < on_foot,
+        "{wheeled} {bicycle} {on_foot}"
+    );
+    assert!(truck >= wheeled, "{truck} {wheeled}");
+
+    // A road train of the largest dimensions: no road it uses may set a
+    // limit below them, so its route costs at least the default truck's.
+    let mut request = RouteRequest::new(points[0], points[1], MobilityProfile::Truck);
+    let normal = route(request.clone()).unwrap().cost;
+    let truck = &mut request.options.costing.truck;
+    (truck.length_m, truck.weight_t, truck.height_m) = (60.0, 400.0, 10.0);
+    if let Ok(result) = route(request) {
+        assert!(result.cost >= normal, "{} {normal}", result.cost);
+    }
+
+    let plain =
+        RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(&monaco().1).unwrap()));
+    for (profile, group) in [
+        (MobilityProfile::Bicycle, "--attributes bicycle"),
+        (MobilityProfile::Truck, "--attributes truck"),
+    ] {
+        let refused = plain
+            .route(RouteRequest::new(points[0], points[1], profile))
+            .unwrap_err()
+            .error;
+        assert!(refused.to_string().contains(group), "{refused}");
+    }
+}
+
 /// Barrier access names only bits of the package's slots.
 #[test]
 fn barrier_access_is_checked_against_the_slot_count() {
@@ -1331,6 +1387,14 @@ fn attribute_groups_are_stored_and_listed_when_chosen() {
         Section::Metadata,
         // Derived: its cell hashes cover the shared-info sections above.
         Section::CellDirectory,
+        // The bicycle and truck groups add those profiles' slots, and their
+        // bits to every mask.
+        Section::ProfileSlots,
+        Section::EdgeAccess,
+        Section::SimpleMask16,
+        Section::ComplexMask16,
+        Section::BarrierAccess32,
+        Section::NodeReachSaturated16,
     ]
     .map(Section::id);
     assert!(

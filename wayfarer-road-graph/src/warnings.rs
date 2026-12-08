@@ -450,7 +450,8 @@ pub(crate) fn add_topology_integrity_warnings(
                 TraversalDirection::Backward => info.attrs.osm_reverse_mode_mask,
             };
             if expected_mask == 0
-                || edge.mobility_mode_mask != mobility_mode_mask_from_osm(expected_mask)
+                || edge.mobility_mode_mask
+                    != edge_mobility_mode_mask(expected_mask, info.attrs, edge.traversal_direction)
             {
                 failed |= DIRECTIONAL_MISMATCH;
             }

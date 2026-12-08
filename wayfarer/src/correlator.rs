@@ -1253,6 +1253,20 @@ fn profile_road_score(profile: MobilityProfile, road_type: RoadType) -> f64 {
             RoadType::Primary | RoadType::Secondary => 0.25,
             RoadType::Motorway => 0.05,
         },
+        MobilityProfile::Bicycle => match road_type {
+            RoadType::Residential => 1.0,
+            RoadType::Path | RoadType::Tertiary => 0.9,
+            RoadType::Track | RoadType::Other => 0.7,
+            RoadType::Primary | RoadType::Secondary => 0.6,
+            RoadType::Motorway => 0.05,
+        },
+        MobilityProfile::Truck => match road_type {
+            RoadType::Motorway | RoadType::Primary | RoadType::Secondary => 1.0,
+            RoadType::Tertiary => 0.8,
+            RoadType::Residential | RoadType::Other => 0.5,
+            RoadType::Track => 0.2,
+            RoadType::Path => 0.05,
+        },
     }
 }
 

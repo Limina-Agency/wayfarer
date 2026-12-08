@@ -142,10 +142,14 @@ its checksum. From Rust, `wayfarer_compiler::compile` does the same in
 your process.
 
 `--attributes bicycle,truck,road-flags,lane-connectivity` (or `all`) also
-stores attributes for future bicycle and truck profiles: cycle networks and
-lanes, `maxlength`, `hgv` and hazmat, HOV, indoor and cash-only tolls, and
-lane connectivity. No profile reads them yet. They add about 0.3 % to a
-package, are off by default, and `info` lists the groups a package stores.
+stores cycle networks and lanes, `maxlength`, `hgv` and hazmat, HOV, indoor
+and cash-only tolls, and lane connectivity. The `bicycle` and `truck` groups
+also give the package the `bicycle` and `truck` profiles, which read them: a
+bicycle type and speed and how much to use roads, and a truck's dimensions,
+weight, axle load and hazardous load (`costing.bicycle`, `costing.truck` in a
+request), which keep it off roads whose limits it exceeds. They add about
+0.3 % to a package, are off by default, and `info` lists the groups a package
+stores.
 
 `--attributes elevation --terrain region.wtr` stores climb, descent and
 grades per road segment, sampled from a terrain file made by

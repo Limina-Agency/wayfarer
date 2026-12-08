@@ -99,9 +99,11 @@ impl JunctionDelay {
     /// The model of `profile`; `None` for walking profiles.
     pub fn for_profile(profile: MobilityProfile) -> Option<Self> {
         match profile {
-            MobilityProfile::Default | MobilityProfile::Wheeled | MobilityProfile::Tracked => {
-                Some(Self { wait_factor: 1.0 })
-            }
+            MobilityProfile::Default
+            | MobilityProfile::Wheeled
+            | MobilityProfile::Tracked
+            | MobilityProfile::Bicycle
+            | MobilityProfile::Truck => Some(Self { wait_factor: 1.0 }),
             MobilityProfile::Emergency => Some(Self {
                 wait_factor: EMERGENCY_WAIT_FACTOR,
             }),

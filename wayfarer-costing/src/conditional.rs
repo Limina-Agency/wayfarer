@@ -201,13 +201,20 @@ pub fn split_conditional_clause(value: &str) -> (&str, Option<&str>) {
         })
 }
 
-/// Whether a conditional access key binds `profile`. The profiles are cars
-/// (and other motor vehicles) and walkers: `bicycle`, `hgv`, `goods`, `bus`
-/// and `psv` bind none of them.
+/// Whether a conditional access key binds `profile`: `vehicle` binds the
+/// vehicles (bicycles too), `motor_vehicle` the motor vehicles, `motorcar`
+/// the cars, `hgv` and `goods` trucks, `bicycle` bicycles and `foot`
+/// walkers. `bus` and `psv` bind no profile.
 pub fn conditional_key_blocks_profile(key: &str, profile: ProfilePolicy) -> bool {
+    let truck = matches!(profile, ProfilePolicy::Truck(_));
+    let bicycle = matches!(profile, ProfilePolicy::Bicycle(_));
     match key {
         "access" => true,
-        "vehicle" | "motor_vehicle" | "motorcar" => profile.is_vehicle_like(),
+        "vehicle" => profile.is_vehicle_like() || bicycle,
+        "motor_vehicle" => profile.is_vehicle_like(),
+        "motorcar" => profile.is_vehicle_like() && !truck,
+        "hgv" | "goods" => truck,
+        "bicycle" => bicycle,
         "foot" | "pedestrian" => profile.is_pedestrian_like(),
         _ => false,
     }

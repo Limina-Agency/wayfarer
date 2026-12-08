@@ -123,13 +123,27 @@
           "avoidPaths": 0.0,
           "avoidTolls": 0.0,
           "avoidTracks": 0.0,
+          "bicycle": {
+            "bicycleType": "hybrid",
+            "cyclingSpeedKph": null,
+            "useRoads": 0.5
+          },
           "conditionalRestrictionEvalAtMs": null,
           "emergencyOverrideStrength": 0.0,
           "fixedSpeedKph": null,
           "preferKnownRouteRefs": 0.0,
           "preferPaved": 0.0,
           "speedPreference": "posted_or_inferred",
-          "topSpeedKph": null
+          "topSpeedKph": null,
+          "truck": {
+            "adrTunnelCode": null,
+            "axleLoadT": 11.5,
+            "hazmat": [],
+            "heightM": 4.0,
+            "lengthM": 16.5,
+            "weightT": 40.0,
+            "widthM": 2.55
+          }
         },
         "edgeCostMultiplierRanges": [],
         "edgeCostMultipliers": {},
@@ -235,6 +249,66 @@
     "lastKnown"
   ],
   "$defs": {
+    "AdrTunnelCode": {
+      "description": "An ADR tunnel restriction code of a dangerous load: the tunnel\ncategories it may not pass are its own and every stricter one (a code-C\nload is denied in tunnels of categories C, D and E).",
+      "type": "string",
+      "enum": [
+        "B",
+        "C",
+        "D",
+        "E"
+      ]
+    },
+    "BicycleOptions": {
+      "description": "The bicycle profile's request options.",
+      "type": "object",
+      "properties": {
+        "bicycleType": {
+          "$ref": "#/$defs/BicycleType",
+          "default": "hybrid"
+        },
+        "cyclingSpeedKph": {
+          "description": "Cruising speed on smooth asphalt, km/h (`None`: the bicycle type's).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "useRoads": {
+          "description": "Willingness to ride with cars, 0 to 1 (as Valhalla's `use_roads`):\n0 keeps to cycleways and quiet streets at almost any detour, 1 takes\nmain roads as readily as anything else. Default 0.5.",
+          "type": "number",
+          "format": "double",
+          "default": 0.5
+        }
+      }
+    },
+    "BicycleType": {
+      "description": "The kind of bicycle, which sets the default cruising speed and how much\nrough surfaces slow it.",
+      "oneOf": [
+        {
+          "description": "A road bike: 25 km/h, slow on anything unpaved.",
+          "type": "string",
+          "const": "road"
+        },
+        {
+          "description": "A hybrid or trekking bike: 18 km/h.",
+          "type": "string",
+          "const": "hybrid"
+        },
+        {
+          "description": "A city bike: 16 km/h, upright and heavy.",
+          "type": "string",
+          "const": "city"
+        },
+        {
+          "description": "A mountain bike: 16 km/h, at home on tracks and trails.",
+          "type": "string",
+          "const": "mountain"
+        }
+      ]
+    },
     "DistanceRing": {
       "description": "One point of a cumulative distance distribution: `probability` of lost\npersons of the category are found within `distance_m` of the LKP.",
       "type": "object",
@@ -271,6 +345,29 @@
         "lng"
       ]
     },
+    "HazmatClass": {
+      "description": "The dangerous goods a truck carries, as [`Hazmat`] bits: any load at all\n([`Hazmat::ALL`], denied by `hazmat=no`), and the classes a way may deny\nseparately.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "explosive",
+            "flammable",
+            "gas"
+          ]
+        },
+        {
+          "description": "Dangerous goods of no class listed here.",
+          "type": "string",
+          "const": "general"
+        },
+        {
+          "description": "Goods that pollute water (`hazmat:water`).",
+          "type": "string",
+          "const": "water"
+        }
+      ]
+    },
     "MobilityProfile": {
       "oneOf": [
         {
@@ -302,6 +399,16 @@
           "description": "Travel on foot that keeps to tracks and paths: the ways `OnFoot` may\nuse, and bikeable ways `foot=no` closes to it (a cycleway with\n`foot=no`, a track with `access=no, bicycle=yes`). Tracks and paths cost\nhalf as much as streets, main roads are avoided more strongly, and the\npace on tracks and paths is faster (6–6.5 km/h).",
           "type": "string",
           "const": "legged"
+        },
+        {
+          "description": "A bicycle: the ways cyclists may use, in the directions they may\nride them (`oneway:bicycle`), costed by a rider's speed on the\nsurface and grade, with cycle lanes and cycle routes preferred and\n`bicycle=dismount` stretches at walking pace. A package has it when\nit was compiled with the `bicycle` attribute group.",
+          "type": "string",
+          "const": "bicycle"
+        },
+        {
+          "description": "A heavy goods vehicle: the roads cars may use less those closed to\nHGVs (`hgv=no`), at truck speeds (`maxspeed:hgv`, at most 90 km/h),\nwith the request's height, width, weight, axle load, length and\nhazardous loads as hard limits. A package has it when it was\ncompiled with the `truck` attribute group.",
+          "type": "string",
+          "const": "truck"
         }
       ]
     },
@@ -611,6 +718,15 @@
           "format": "double",
           "default": 0.0
         },
+        "bicycle": {
+          "description": "The bicycle profile's options (other profiles ignore them).",
+          "$ref": "#/$defs/BicycleOptions",
+          "default": {
+            "bicycleType": "hybrid",
+            "cyclingSpeedKph": null,
+            "useRoads": 0.5
+          }
+        },
         "conditionalRestrictionEvalAtMs": {
           "description": "When `*:conditional` tags are evaluated (UTC ms); `None`: never, so\nnone applies. The engine sets it from the request's\n`departure_at_ms` when it is absent.",
           "type": [
@@ -654,6 +770,19 @@
           ],
           "format": "double",
           "default": null
+        },
+        "truck": {
+          "description": "The truck profile's dimensions, weights and load (other profiles\nignore them).",
+          "$ref": "#/$defs/TruckOptions",
+          "default": {
+            "adrTunnelCode": null,
+            "axleLoadT": 11.5,
+            "hazmat": [],
+            "heightM": 4.0,
+            "lengthM": 16.5,
+            "weightT": 40.0,
+            "widthM": 2.55
+          }
         }
       }
     },
@@ -1144,13 +1273,27 @@
             "avoidPaths": 0.0,
             "avoidTolls": 0.0,
             "avoidTracks": 0.0,
+            "bicycle": {
+              "bicycleType": "hybrid",
+              "cyclingSpeedKph": null,
+              "useRoads": 0.5
+            },
             "conditionalRestrictionEvalAtMs": null,
             "emergencyOverrideStrength": 0.0,
             "fixedSpeedKph": null,
             "preferKnownRouteRefs": 0.0,
             "preferPaved": 0.0,
             "speedPreference": "posted_or_inferred",
-            "topSpeedKph": null
+            "topSpeedKph": null,
+            "truck": {
+              "adrTunnelCode": null,
+              "axleLoadT": 11.5,
+              "hazmat": [],
+              "heightM": 4.0,
+              "lengthM": 16.5,
+              "weightT": 40.0,
+              "widthM": 2.55
+            }
           }
         },
         "dynamicOverlay": {
@@ -1740,6 +1883,62 @@
           "const": "never"
         }
       ]
+    },
+    "TruckOptions": {
+      "description": "The truck profile's request options: the vehicle's dimensions, weights\nand load. The defaults are a 40 t articulated lorry.",
+      "type": "object",
+      "properties": {
+        "adrTunnelCode": {
+          "description": "The load's ADR tunnel restriction code, if it has one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdrTunnelCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "axleLoadT": {
+          "description": "Heaviest axle load in tonnes (default 11.5).",
+          "type": "number",
+          "format": "double",
+          "default": 11.5
+        },
+        "hazmat": {
+          "description": "The dangerous goods carried, as [`Hazmat`] bits (bit 0, any load,\nwhenever some class is carried). Built from a list of\n[`HazmatClass`] names.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HazmatClass"
+          }
+        },
+        "heightM": {
+          "description": "Height in metres (default 4.0).",
+          "type": "number",
+          "format": "double",
+          "default": 4.0
+        },
+        "lengthM": {
+          "description": "Length in metres (default 16.5).",
+          "type": "number",
+          "format": "double",
+          "default": 16.5
+        },
+        "weightT": {
+          "description": "Gross weight in tonnes (default 40).",
+          "type": "number",
+          "format": "double",
+          "default": 40.0
+        },
+        "widthM": {
+          "description": "Width in metres (default 2.55).",
+          "type": "number",
+          "format": "double",
+          "default": 2.55
+        }
+      }
     }
   }
 }

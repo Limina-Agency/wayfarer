@@ -287,7 +287,7 @@ slot's bit in every access and restriction mask.
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 2 | profile code: 1 wheeled, 2 tracked, 3 emergency, 4 on foot, 5 legged; reserved 6 bicycle, 7 HGV, 8 motorcycle, 9 bus; `0x8000` and up private |
+| 0 | 2 | profile code: 1 wheeled, 2 tracked, 3 emergency, 4 on foot, 5 legged, 6 bicycle, 7 HGV (the truck profile); reserved 8 motorcycle, 9 bus; `0x8000` and up private |
 | 2 | 2 | flags, zero |
 | 4 | 4 | stored column, or `u32::MAX` when the engine derives the profile's costs (as `NO_COLUMN` today) |
 | 8 | 8 | heuristic cost per metre (f64), as `HEADER_HEURISTIC` today |
@@ -299,7 +299,8 @@ column 0, *measured*). A request for a profile the package has no slot for is
 refused with a typed error. An engine keeps a slot whose profile code it
 doesn't know and never matches it, so a 1.x compiler can add a bicycle, HGV
 or motorcycle slot and older engines still read the package, as long as the
-masks have a free bit: hence u16, with 5 of its 16 bits used today.
+masks have a free bit: hence u16, with 5 of its 16 bits used by a default
+package (7 with the bicycle and truck slots).
 
 As built: `EdgeAccess` also carries format 2's two SAR bits (physically
 drivable, against a vehicle one-way), in its top two bits (14 and 15), so a
@@ -308,6 +309,20 @@ count numbers them all. A compile writes the five slots in code order
 (wheeled, tracked, emergency, on foot, legged: bits 0 to 4), and the
 compiler, which builds every mask in format 2's bits, moves each down one
 and drops `Default`'s, which always equals `Wheeled`'s.
+
+The bicycle (code 6) and truck (code 7, HGV) slots follow, at bits 5 and 6,
+only in a package compiled with the matching attribute group (`--attributes
+bicycle`, `truck` or `all`), whose attributes their costs read: a package
+without them is the same bytes as before those profiles, and an engine
+refuses a bicycle or truck request there with `ImpossibleMobilityProfile`.
+The compiler builds their access in build bits 6 and 7 (bicycle from the OSM
+bicycle mode, `bicycle=dismount` ways walked; truck from the HGV mode and the
+`hgv` tag) and drops those bits from every mask, the metadata's mode union
+and its access-mask tally when their slot isn't written. Neither stores a
+cost column: the engine derives their costs (per request, from the
+`bicycle` and `truck` costing options: bicycle type and speed, how much to
+use roads; truck dimensions, weight, axle load and hazardous load, which
+close the roads whose limits they exceed).
 
 ### 5.2 u16 masks (new ids, old ids retired)
 
@@ -437,7 +452,8 @@ As built (draft revision 3, `LEG_ATTRS_REVISION` = 2):
 - Revision 2 (`LEG_ATTRS_REVISION` = 2) appends one field, index 62
   `groups: Option<LegGroupAttrs>`: the attributes bicycle, truck and
   motorcycle profiles read (from `analysis/valhalla-content.md`, items E,
-  F, I and J). No stored profile reads them yet. They are a compile
+  F, I and J). The bicycle and truck profiles read their groups (section
+  5.1); no stored column does. They are a compile
   option, in four groups (`CompileRequest::attribute_groups`, `wayfarer
   compile --attributes bicycle,truck,road-flags,lane-connectivity|all`),
   off by default. A build stores only the groups it was asked for (the

@@ -1024,6 +1024,8 @@ pub fn rebuilt_mode_mask(profiles: &crate::format::ProfileMap, profile_access: u
         (MobilityProfile::Emergency, MobilityMode::EMERGENCY),
         (MobilityProfile::OnFoot, MobilityMode::ON_FOOT),
         (MobilityProfile::Legged, MobilityMode::LEGGED),
+        (MobilityProfile::Bicycle, MobilityMode::BICYCLE),
+        (MobilityProfile::Truck, MobilityMode::TRUCK),
     ]
     .into_iter()
     .filter(|(profile, _)| profile_access & profiles.bit(*profile) != 0)
@@ -1452,6 +1454,22 @@ impl RequestView<'_> {
         let correlation_len = usize::try_from(get_varint(bytes, &mut at)?).ok()?;
         let split = at.checked_add(correlation_len)?;
         Some((bytes.get(at..split)?, bytes.get(split..)?))
+    }
+
+    /// The number of attribute classes.
+    pub fn attr_class_count(&self) -> usize {
+        self.class_start.len().saturating_sub(1)
+    }
+
+    /// Attribute class `class`'s leg shared info, as
+    /// [`Self::leg_shared_info`] reads it for a shared info of the class.
+    pub fn class_leg_info(&self, class: usize) -> Option<SharedEdgeInfo> {
+        let bytes = self.class_bytes.get(self.class_start.range(class)?)?;
+        let mut at = 0;
+        let correlation_len = usize::try_from(get_varint(bytes, &mut at)?).ok()?;
+        let leg = bytes.get(at.checked_add(correlation_len)?..)?;
+        decode_leg_attrs(leg, self.leg_attrs_revision)?
+            .into_info(&|id| self.string(u64::from(id) + 1))
     }
 
     /// The full shared info legs report (without id, way id and geometry).

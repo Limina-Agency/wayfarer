@@ -252,6 +252,20 @@ fn apply_osm_access_override(
     }
 }
 
+/// What a way's `hgv` tag says about trucks: `Some(true)` for a grant
+/// (an allowing or destination-only value), `Some(false)` for a denial,
+/// `None` without one (or an unknown value).
+pub fn hgv_access(value: Option<&str>) -> Option<bool> {
+    let value = value.map(str::trim).filter(|value| !value.is_empty())?;
+    if osm_access_allows(value) || osm_access_limits_to_destination(value) {
+        Some(true)
+    } else if osm_access_denies(value) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn osm_access_allows(value: &str) -> bool {
     matches!(
         value,
@@ -321,25 +335,21 @@ impl NodeBarrier {
         self.blocks_any() || self.has_conditional()
     }
 
-    /// The barrier's effect per profile in normal routing: Default, Wheeled
-    /// and Tracked follow motor vehicles, Emergency emergency vehicles,
-    /// OnFoot and Legged walkers.
+    /// The barrier's effect per profile in normal routing, in build bits
+    /// ([`wayfarer_package::format::format_2_profile_bit`]): Default,
+    /// Wheeled and Tracked follow motor vehicles, Emergency emergency
+    /// vehicles, OnFoot and Legged walkers, Bicycle bicycles and Truck HGVs.
     pub fn profile_access(&self) -> wayfarer_package::barrier::BarrierAccess {
         use wayfarer_package::MobilityProfile as P;
         use wayfarer_package::format::format_2_profile_bit as profile_bit;
         let (mut closed, mut gate) = (0u8, 0u8);
-        for profile in [
-            P::Default,
-            P::Wheeled,
-            P::Tracked,
-            P::Emergency,
-            P::OnFoot,
-            P::Legged,
-        ] {
+        for profile in wayfarer_package::format::KNOWN_PROFILES {
             let mode = match profile {
                 P::Default | P::Wheeled | P::Tracked => OsmMode::MOTOR_VEHICLE,
                 P::Emergency => OsmMode::EMERGENCY,
                 P::OnFoot | P::Legged => OsmMode::FOOT,
+                P::Bicycle => OsmMode::BICYCLE,
+                P::Truck => OsmMode::HGV,
             };
             if self.passable_mask & mode == 0 {
                 closed |= profile_bit(profile);
