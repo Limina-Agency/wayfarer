@@ -19,12 +19,15 @@ exclude = [
     "tests/package_formats.rs",
     "tests/qualified_access.rs",
     "tests/routing_acceptance.rs",
+    "tests/travel_time_raster.rs",
 ]
 
 
 [lints]
 workspace = true
 [dependencies]
+# Deflate strips of travel-time GeoTIFFs (`wayfarer::raster::geotiff`).
+flate2 = { workspace = true }
 schemars = { workspace = true, optional = true }
 wayfarer-road-graph = { workspace = true, optional = true }
 wayfarer-package = { workspace = true }
@@ -32,7 +35,9 @@ wayfarer-costing = { workspace = true }
 # The reference oracle's graph and segment index; not linked otherwise.
 petgraph = { workspace = true, optional = true }
 rayon = { workspace = true }
-rstar = { workspace = true, optional = true }
+# The travel-time raster's index of reached roads, and the reference
+# oracle's segment index.
+rstar = { workspace = true }
 rustc-hash = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -50,7 +55,6 @@ reference = [
     "dep:wayfarer-road-graph",
     "wayfarer-road-graph/snapshot",
     "dep:petgraph",
-    "dep:rstar",
 ]
 # Debug switches read from the environment (WAYFARER_DEBUG, _VERIFY,
 # _UNIDIRECTIONAL) for the parity harnesses and profiling.
@@ -76,6 +80,8 @@ wayfarer-road-graph = { workspace = true, features = ["snapshot"] }
 wayfarer = { path = ".", features = ["reference", "debug-env", "terrain", "experimental-regions"] }
 petgraph = { workspace = true }
 tempfile = "3"
+# Reads back the travel-time GeoTIFFs in tests. Path only, as above.
+wayfarer-terrain-compiler = { path = "../wayfarer-terrain-compiler" }
 
 # mincore and page-cache eviction in examples/paged_probe.
 [target.'cfg(target_os = "linux")'.dev-dependencies]

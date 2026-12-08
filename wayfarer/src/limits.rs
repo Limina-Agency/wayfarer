@@ -43,6 +43,13 @@ pub const MAX_NEAREST_TARGETS: usize = 10_000;
 /// in time and memory that double with each stop (`2^n · n` states): 12
 /// stops take well under a millisecond, after the 144-cell matrix.
 pub const MAX_TRIP_STOPS: usize = 12;
+/// The most cells one travel-time raster may have (`crate::raster`): 100
+/// million, a region at 1″ (Małopolskie is about 60 million). A request
+/// may set a lower `maxCells`.
+pub const MAX_RASTER_CELLS: usize = 100_000_000;
+/// The most facilities one travel-time raster may start from. They are
+/// searched together in one fastest-time expansion.
+pub const MAX_RASTER_FACILITIES: usize = 10_000;
 
 #[cfg(test)]
 mod tests {

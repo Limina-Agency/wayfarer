@@ -1136,6 +1136,7 @@ version = "0.7.0"
 dependencies = [
  "blake3",
  "chrono",
+ "flate2",
  "libc",
  "petgraph",
  "rayon",
@@ -1152,6 +1153,7 @@ dependencies = [
  "wayfarer-package",
  "wayfarer-road-graph",
  "wayfarer-terrain",
+ "wayfarer-terrain-compiler",
 ]
 
 [[package]]
