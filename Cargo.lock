@@ -1299,6 +1299,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wayfarer-server"
+version = "0.7.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "wayfarer",
+ "wayfarer-compiler",
+ "wayfarer-package",
+ "wayfarer-service",
+]
+
+[[package]]
 name = "wayfarer-service"
 version = "0.7.0"
 dependencies = [

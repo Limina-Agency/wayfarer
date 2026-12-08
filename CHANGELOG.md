@@ -9,6 +9,25 @@ costing model and the C ABI version a release reads or writes.
 
 ### Changes
 
+- **Added (experimental): `wayfarer-server`, an optional HTTP server**
+  (EXP-4). A separate crate and binary nothing else depends on: the engine,
+  the `wayfarer` binary and the C library are unchanged. `wayfarer-server
+  --package routing.mrt [--package name=other.mrt] [--bind 127.0.0.1:5000]
+  [--threads N] [--max-body-bytes N] [--timeout-ms N] [--cors-origin ORIGIN]`
+  serves Wayfarer's own JSON API (`POST /v1/route`, `/v1/matrix`,
+  `/v1/nearest`, `/v1/trip`, `/v1/isochrone`, `/v1/match`, `/v1/snap` with
+  the request JSON `--request` and the C ABI take, the same result JSON, and
+  the C ABI's error object; `GET /v1/info`, `GET /health`) and a subset of
+  OSRM's v1 HTTP API (`route` with alternatives, steps mapped from the
+  structured guidance, `polyline`/`polyline6`/`geojson` geometries,
+  overviews and annotations; `table`; `nearest`; `trip`; `match`), with
+  OSRM's response shapes and error codes, so the QGIS OSRM plugin and
+  Leaflet Routing Machine can use an offline package. Each request runs on a
+  worker pool with a cancel token carrying the timeout; it listens on
+  localhost by default. `docs/server.md` lists every OSRM parameter and what
+  happens to it. Experimental: outside the 1.0 contract, not published to
+  crates.io, not in the release archives yet, and it does not answer open
+  question 7.
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or

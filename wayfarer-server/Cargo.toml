@@ -1,0 +1,36 @@
+[package]
+name = "wayfarer-server"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+description = "An optional, experimental HTTP server for wayfarer routing packages: the JSON API the C ABI and CLI take, and a subset of OSRM's v1 HTTP API"
+readme = "README.md"
+keywords = ["routing", "openstreetmap", "osrm", "offline", "http"]
+categories = ["science::geo", "web-programming::http-server"]
+# Experimental (ROADMAP EXP-4): not published to crates.io; install it from
+# the repository (`cargo install --path wayfarer-server`).
+publish = false
+
+[[bin]]
+name = "wayfarer-server"
+path = "src/main.rs"
+# Its docs would collide with the library's (same name).
+doc = false
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wayfarer = { workspace = true }
+wayfarer-service = { workspace = true }
+# Portable math (`wayfarer_package::math`) for bearings.
+wayfarer-package = { workspace = true }
+
+[dev-dependencies]
+# Compiles the Monaco fixture for the integration tests.
+wayfarer-compiler = { workspace = true }
