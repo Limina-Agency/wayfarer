@@ -39,7 +39,6 @@ use std::cell::RefCell;
 
 use std::ops::Deref;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::time::Instant;
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -197,11 +196,9 @@ impl StoredMetric {
         // Clears `building` and wakes the waiters when this returns, or
         // unwinds: one of them then customizes.
         let _done = owner.then_some(Built(self));
-        let started = Instant::now();
+        let started = crate::clock::Stopwatch::start();
         let metric = topology.customize(g, cost);
-        let _ = self
-            .ready
-            .set((metric, started.elapsed().as_secs_f64() * 1e3));
+        let _ = self.ready.set((metric, started.elapsed_ms()));
         &self.ready.get().expect("a metric is stored").0
     }
 }
@@ -433,7 +430,7 @@ impl CchTopology {
             node_count: g.node_count,
             ..Default::default()
         };
-        let started = Instant::now();
+        let started = crate::clock::Stopwatch::start();
         if !g.cch_first_up.is_empty() {
             // SAFETY: the package checked the arrays at open
             // (`check_stored_arcs`), and outlives its potentials: a
@@ -442,7 +439,7 @@ impl CchTopology {
             // out borrow it.
             let arcs = unsafe { CchArcs::stored(g.cch_first_up, g.cch_up_head) };
             stats.arc_count = arcs.arc_count();
-            stats.topology_ms = started.elapsed().as_secs_f64() * 1e3;
+            stats.topology_ms = started.elapsed_ms();
             let topology = Self {
                 arcs,
                 customization: Mutex::new(None),
@@ -473,7 +470,7 @@ impl CchTopology {
             .customization
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(arrays));
-        stats.topology_ms = started.elapsed().as_secs_f64() * 1e3;
+        stats.topology_ms = started.elapsed_ms();
         Some((topology, stats))
     }
 
@@ -486,7 +483,7 @@ impl CchTopology {
             node_count: g.node_count,
             ..Default::default()
         };
-        let started = Instant::now();
+        let started = crate::clock::Stopwatch::start();
         let graph = wayfarer_package::cch_order::NodeGraph::new(g.first_out, g.edge_target);
         let rank = g.cch_ranks()?;
         if rank.len() != g.node_count || !is_permutation(&rank) {
@@ -496,9 +493,9 @@ impl CchTopology {
         for (node, r) in rank.iter().enumerate() {
             order[*r as usize] = node as u32;
         }
-        stats.order_ms = started.elapsed().as_secs_f64() * 1e3;
+        stats.order_ms = started.elapsed_ms();
 
-        let started = Instant::now();
+        let started = crate::clock::Stopwatch::start();
         let n = g.node_count;
         let mut rank = vec![0u32; n];
         for (r, node) in order.iter().enumerate() {
@@ -619,7 +616,7 @@ impl CchTopology {
         }
         stats.elimination_tree_height = depth.iter().copied().max().unwrap_or(0) as usize;
         stats.arc_count = arcs;
-        stats.topology_ms = started.elapsed().as_secs_f64() * 1e3;
+        stats.topology_ms = started.elapsed_ms();
         let mut node = vec![0u32; n];
         for (v, r) in rank.iter().enumerate() {
             node[*r as usize] = v as u32;

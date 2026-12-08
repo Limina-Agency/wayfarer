@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["wayfarer-package", "wayfarer-costing", "wayfarer", "wayfarer-service", "wayfarer-sar", "wayfarer-ffi", "wayfarer-compiler", "wayfarer-cli", "wayfarer-road-graph", "wayfarer-line-network", "wayfarer-layer", "wayfarer-terrain", "wayfarer-terrain-compiler"]
+members = ["wayfarer-package", "wayfarer-costing", "wayfarer", "wayfarer-service", "wayfarer-sar", "wayfarer-ffi", "wayfarer-compiler", "wayfarer-cli", "wayfarer-road-graph", "wayfarer-line-network", "wayfarer-layer", "wayfarer-terrain", "wayfarer-terrain-compiler", "wayfarer-server", "wayfarer-wasm"]
+# The Python package is a workspace of its own (see its Cargo.toml).
+exclude = ["wayfarer-python"]
 
 [workspace.package]
 version = "0.7.0"

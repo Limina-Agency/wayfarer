@@ -6,6 +6,10 @@ that turns an `.osm.pbf` extract into one memory-mappable routing package
 requests on it, in Rust or through a C ABI. A continent compiles as a bundle
 of such packages.
 
+GIS analysts: see [Wayfarer for GIS work](docs/gis.md) for what fits a GIS
+workflow, which tool to use (CLI, Python, QGIS, HTTP, WebAssembly) and the
+limits to know before a study.
+
 ## Built for search and rescue
 
 Wayfarer was designed around search-and-rescue (SAR) and disaster-response
@@ -34,10 +38,13 @@ connectivity, on roads that change by the hour.
   milliseconds: on Małopolskie on a 4-core cloud machine, drives p95 6–7 ms,
   walks p95 21–22 ms and two alternatives p95 37–40 ms (0.2.0 on the same
   machine: 8–11, 23–29 and 79–87 ms), and a 100×100 vehicle matrix took
-  2.2 s on an 8-core laptop with 0.2 (`benchmarks/gates`). Searches are
-  bounded by CCH potentials, and the package stores their topology and the
-  drive metric, so the first drive reads them in place instead of building
-  them. A first request reads only the pages it needs: on Małopolskie with a
+  2.2 s on an 8-core laptop with 0.2 (`benchmarks/gates`). Over random
+  points of the whole region on 4 cores, a 1,000×1,000 vehicle matrix takes
+  about 6 minutes and a 2,000×300 walking catchment cut off at 30 minutes
+  1.3 s, and larger matrices stream their cells (`benchmarks/matrix`).
+  Searches are bounded by CCH potentials, and the package stores their
+  topology and the drive metric, so the first drive reads them in place
+  instead of building them. A first request reads only the pages it needs: on Małopolskie with a
   cold page cache, the first drive reads 0.8 MiB of the package and takes
   12–14 ms (17 MiB and 214 ms before the paged package). A package that
   `verify` has checked opens with its trust token without checking again (2
@@ -114,10 +121,11 @@ overlap 0.97.
   costed. A host that cares can add cost overlays.
 - **SAR is for vehicles.** The SAR relaxations apply to the `Default`,
   `Wheeled`, `Tracked` and `Emergency` profiles, not `OnFoot` or `Legged`.
-- **Packages are compiled whole**: no incremental updates, no
-  traffic data and no departure-time routing (conditional restrictions, in
-  the package's local time, and overlay time windows are evaluated at one
-  time per request).
+- **Packages are compiled whole**: no incremental updates and no live
+  traffic feed. Time-of-day speeds come per request instead (traffic
+  speeds, below), and a request is evaluated at one time: its departure.
+  Conditional restrictions (in the package's local time), overlay windows
+  and traffic speeds don't change along the route.
 - **Replacing an open package on FAT32 or exFAT leaves a file for a while.**
   Where Windows can't rename with POSIX semantics (FAT32, exFAT, some
   network shares), the open package is renamed aside to
@@ -136,8 +144,15 @@ overlap 0.97.
 | `wayfarer-service` | Routing sources, readiness checks and route workflows (waypoints, direct legs) over the engine |
 | `wayfarer-sar` | Search and rescue planning over the engine: reach prediction (probability of area), likely routes, team assignment and track coverage |
 | `wayfarer-ffi` | The C ABI (`include/wayfarer.h`): JSON requests and results |
+| `wayfarer-wasm` | The engine as WebAssembly for browsers and Node: open a package from bytes, the same JSON requests as JavaScript objects ([README](wayfarer-wasm/README.md)) |
 | `wayfarer-compiler` | The compiler library: `compile` a `CompileRequest`, with progress and cancellation, or poll a `CompileJob`; partition, split and compile a continent's bundle |
+| `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap`, `export`, `pace`, `sar`, `terrain`, and `partition`, `split`, `compile-bundle` and `bundle` for bundles |
+
+| `wayfarer-python` | The Python package (`wayfarer-routing` on PyPI, imported as `wayfarer`): the engine and compiler with GeoPandas and DuckDB helpers; a Cargo workspace of its own, built with maturin |
+
 | `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap`, `pace`, `sar`, `terrain`, and `partition`, `split`, `compile-bundle` and `bundle` for bundles |
+| `wayfarer-server` | Experimental, optional HTTP server: the JSON API the C ABI takes and a subset of OSRM's v1 API, for the QGIS OSRM plugin, Leaflet Routing Machine and other OSRM clients ([`docs/server.md`](docs/server.md)) |
+
 | `wayfarer-road-graph`, `wayfarer-line-network` | The compiler's road graph and line network |
 | `wayfarer-terrain`, `wayfarer-layer`, `wayfarer-terrain-compiler` | Experimental off-road terrain: terrain files and layers on a global lattice, fused into an incident surface for least-cost search, and the compiler of terrain files from elevation and land-cover tiles (`wayfarer terrain compile`) |
 
@@ -191,6 +206,69 @@ truck weight and engine power), `costing.bicycle.useHills` prices climbs
 beyond their time, `maxGradePct` closes steeper roads, and routes report
 their total ascent and descent (`elevation`).
 
+## GIS files in and out
+
+The query commands read point layers, GPS tracks and closure layers from
+GeoJSON, CSV and GPX, and write their results as GeoJSON or CSV layers, so
+QGIS, `ogr2ogr` and shell scripts can use them directly:
+
+```sh
+target/release/wayfarer matrix routing.mrt --sources sites.csv -o matrix.csv
+target/release/wayfarer isochrone routing.mrt --origins stations.geojson --each \
+    --minutes 10 --closures flood.geojson -o catchments.geojson
+```
+
+See [`wayfarer-cli`](wayfarer-cli/README.md#gis-files-in-and-out) for every
+format, flag and output property.
+
+## Hazard scenarios and critical roads
+
+`wayfarer scenario` compares a matrix, nearest facilities or an isochrone
+with and without a hazard (a flood extent, a fire perimeter, closed bridges)
+and says, per trip, place or contour, what was cut off or slowed and by how
+much; `wayfarer criticality` closes candidate roads one at a time (every
+bridge in a box, say) and ranks them by what each closure costs a set of
+trips. Both take the same JSON as the C ABI (`wayfarer_scenario`,
+`wayfarer_criticality`) and closure layers:
+
+```sh
+target/release/wayfarer scenario routing.mrt --request hospitals.json \
+    --closures flood.geojson -o after-the-flood.geojson
+```
+
+See [docs/hazard-scenarios.md](docs/hazard-scenarios.md) for a worked flood
+example and how to share a scenario as an overlay set file.
+
+## Time-of-day speeds
+
+A traffic speeds document (JSON or CSV) gives roads a speed or a factor of
+their speed by road class, area, edge or OSM way, in weekly time bands of
+the package's local time, so the same package answers a peak-hour and an
+off-peak question:
+
+```sh
+target/release/wayfarer isochrone routing.mrt --from 50.0614,19.9366 --minutes 15 \
+    --speeds peak.json --depart-at 2026-12-08T08:00
+```
+
+Route, matrix, nearest, trip and isochrone requests take it
+(`trafficSpeeds` in JSON, `with_traffic_speeds` in Rust), exact with the
+CCH potentials. See [`docs/time-of-day.md`](docs/time-of-day.md) for a peak
+versus off-peak study, the format and the limits.
+
+`wayfarer raster` writes a travel-time GeoTIFF: minutes to the nearest
+facility for every cell of a grid, over the roads and the ground between
+them, with an optional band for which facility is nearest:
+
+```sh
+target/release/wayfarer raster routing.mrt --points hospitals.geojson \
+    --max-minutes 60 --bbox 19.6,49.9,20.4,50.3 --cell-arcsec 3 \
+    --band time --band facility -o er-access.tif
+```
+
+See [`docs/travel-time-rasters.md`](docs/travel-time-rasters.md) for the
+off-road model, loading the file in QGIS and the limits.
+
 ## Route from Rust
 
 (`wayfarer/examples/route.rs`)
@@ -222,7 +300,8 @@ Open a package, then send requests as JSON and get JSON back: routes through
 two or more locations with closures and other overlays (as geometry or package
 edges), matrices, trip optimisation, isochrones (forward or reverse, from a
 point or from an area: `wayfarer_area_isochrone`), map matching, snapping a
-point to the road and projecting geometry onto package edges. The open
+point to the road, projecting geometry onto package edges, and hazard
+scenarios and criticality scans (`wayfarer_scenario`, `wayfarer_criticality`). The open
 options take a trust token from `wayfarer_verify` (`"validation"`) and a
 memory budget (`"memoryBudgetBytes"`), and `wayfarer_info` reports which
 checks the open ran and the memory the package holds. Errors are `{"code", "message"}` with a
@@ -235,6 +314,88 @@ request stops it from any thread with `WAYFARER_CANCELLED`;
 `examples/cancel.c` cancels a worker thread's routes. The header,
 `wayfarer.h` (ABI version 1), documents each call, thread safety, and
 which strings and handles the caller frees.
+
+## Export the network for GIS
+
+```sh
+target/release/wayfarer export routing.mrt -o network.geojson
+target/release/wayfarer export routing.mrt --layer all --profile wheeled,on_foot -o qa.csv
+```
+
+`wayfarer export` writes the package's road network as the router sees it:
+every edge as a line with its road class, length, names, OSM way and node
+ids, bridge, tunnel, ferry and surface, climb and grades on packages with
+elevation, and per profile its access, one-way, speed, travel time and cost,
+keyed by the `edgeId` that route results and overlays use. The diagnostics
+layers list what mappers can fix: each profile's islands (`components`), the
+edges it can enter but not leave or the reverse (`unreachable`), and turn
+and conditional restrictions flagged where they look inconsistent
+(`restrictions`). Output is GeoJSON, a GeoJSON text sequence (RFC 8142),
+newline-delimited GeoJSON or CSV with WKT, chosen by `--format` or the
+extension of `-o`, optionally limited to a `--bbox`; features are streamed,
+so Małopolskie's 2.6 M edges export in 9 to 15 s with about 24 MiB of heap.
+From Rust the same layers are `RoutingEngine::network_edges` (an iterator),
+`network_connectivity`, `network_restrictions` and `write_network`
+(`wayfarer::network`), and from C `wayfarer_export_network` writes them to a
+file. `docs/network-export.md` describes every field, how to load and style
+the layers in QGIS, and how mappers can use the diagnostics.
+
+## Serve over HTTP (experimental)
+
+```sh
+cargo build --release -p wayfarer-server
+target/release/wayfarer-server --package routing.mrt
+curl 'http://127.0.0.1:5000/route/v1/driving/7.4275,43.7397;7.4160,43.7290?steps=true'
+```
+
+An optional binary for tools that speak HTTP: `POST /v1/route` (and
+`matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap`) with the C ABI's
+request JSON, and a subset of OSRM's v1 API (`route`, `table`, `nearest`,
+`trip`, `match`), so the QGIS OSRM plugin and Leaflet Routing Machine can use
+an offline package. It listens on localhost by default and is outside the
+1.0 contract; [`docs/server.md`](docs/server.md) has the endpoints and the
+OSRM compatibility table.
+
+## Route from Python
+
+```sh
+pip install "wayfarer-routing[geo]"     # from source: wayfarer-python/README.md
+```
+
+```python
+import wayfarer, wayfarer.geo as wg
+
+wayfarer.compile("malopolskie-latest.osm.pbf", "malopolskie.mrt", country="PL")
+engine = wayfarer.Engine("malopolskie.mrt")
+route = engine.route_points([(50.0614, 19.9366), (50.0496, 19.9445)], profile="on_foot")
+
+walksheds = wg.isochrones(engine, schools_gdf, minutes=[15], profile="on_foot")
+od = wg.matrix(engine, schools_gdf, hospitals_gdf)   # originId, destinationId, durationS, distanceM
+```
+
+The Python package (`wayfarer-python/`) binds the engine and the compiler
+in-process: requests and results are the C library's JSON shapes as dicts,
+searches release the GIL, and `wayfarer.geo` and `wayfarer.duckdb` run
+isochrones, matrices, nearest facilities, routes and map matching on
+GeoDataFrames and from SQL. Wheels are abi3 (CPython 3.10 and later);
+`wayfarer-python/README.md` has a notebook-style walkthrough.
+
+## Route in the browser (WebAssembly)
+
+```sh
+scripts/wasm.sh                       # or: wasm-pack build --target web wayfarer-wasm
+python3 -m http.server -d wayfarer-wasm 8000
+# http://localhost:8000/examples/maplibre/: open a .mrt, click two points
+```
+
+`wayfarer-wasm` builds the engine for `wasm32-unknown-unknown`: a page opens
+a package from its bytes (`Engine.fromBytes`, fetched once and kept in
+IndexedDB or the origin private file system) and routes, computes matrices,
+nearest targets, trips and isochrones, snaps and map-matches with no server.
+Requests and results are the C ABI's JSON as JavaScript objects, typed from
+`schema/`; failures throw a `WayfarerError` with the engine's error code. The
+module is about 2.8 MB, 1.0 MB gzipped. See
+[wayfarer-wasm/README.md](wayfarer-wasm/README.md).
 
 ## Compatibility
 
@@ -286,7 +447,9 @@ the CLI, a route and cancelled routes through the C ABI
 (`wayfarer-ffi/examples/route.c` and `cancel.c`), and the Kraków centre regression gate. CI runs it on Linux
 and macOS (Apple silicon), runs the tests and the Monaco package check on
 Windows and a 32-bit Linux target, and builds the crates with the oldest Rust
-they claim (`rust-version`).
+they claim (`rust-version`). `scripts/wasm.sh` checks the WebAssembly build
+(CI's `wasm` job): every call under Node, each answer equal to the native
+CLI's.
 `benchmarks/gates/` holds the change gates (byte-identical packages, identical
 route, matrix and isochrone dumps, timings) on a Małopolskie extract; see
 `benchmarks/README.md`. The nightly workflow runs them with the fuzz

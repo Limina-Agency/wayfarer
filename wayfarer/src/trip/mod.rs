@@ -480,6 +480,12 @@ pub struct RouteRequest {
     /// "now".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
+    /// Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+    /// road class, area, edge or OSM way, in weekly time bands of the
+    /// package's local time, evaluated once at the request's evaluation time
+    /// (`departure_at_ms`). Absent: the profile's own speeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_speeds: Option<crate::TrafficSpeedsRef>,
     /// Dynamic overlays (split edges, connectors) for one routed leg only,
     /// keyed by leg index, so a leg's connectors are not exposed to the
     /// others' endpoints.
@@ -509,6 +515,7 @@ impl RouteRequest {
             legs: Vec::new(),
             overlays: Vec::new(),
             departure_at_ms: None,
+            traffic_speeds: None,
             leg_dynamic_overlays: BTreeMap::new(),
             geometry_format: GeometryFormat::Points,
         }
@@ -562,6 +569,7 @@ pub(crate) fn route(
         overlays,
         departure_at_ms,
         leg_dynamic_overlays,
+        traffic_speeds,
         ..
     } = request;
     // Overlay windows and conditional tags are evaluated at one time for
@@ -593,6 +601,10 @@ pub(crate) fn route(
         &mut overlay_diagnostics,
     );
     validate_options(&options)?;
+    // Traffic speeds at the same evaluation time, after the request's own
+    // edge constraints were checked (see `traffic::apply_traffic_speeds`).
+    crate::traffic::apply_traffic_speeds(engine, traffic_speeds.as_ref(), profile, &mut options)
+        .map_err(|error| RouteFailure::new(error, RouteDiagnostics::default()))?;
 
     let mut segments = Vec::<Option<RouteSegment>>::with_capacity(legs.len());
     for (segment_index, leg) in legs.iter().copied().enumerate() {

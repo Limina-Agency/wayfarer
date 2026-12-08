@@ -34,6 +34,7 @@ impl RoutingEngine {
         apply_query_overlays(
             self,
             &request.overlays,
+            request.traffic_speeds.as_ref(),
             request.profile,
             request.departure_at_ms,
             &mut request.options,
@@ -582,6 +583,26 @@ impl RoutingEngine {
         allow_destination_only: bool,
         budget: Option<usize>,
     ) -> Result<IsochroneOutcome, RouteError> {
+        self.isochrone_outcome_with(
+            request,
+            origin_candidates,
+            allow_destination_only,
+            budget,
+            false,
+        )
+    }
+
+    /// [`Self::isochrone_outcome`], with `edge_durations` also recording
+    /// each reached edge's whole duration as the search priced it
+    /// (`IsochroneOutcome::edge_durations_s`), for travel-time rasters.
+    pub(crate) fn isochrone_outcome_with(
+        &self,
+        request: &RouteIsochroneRequest,
+        origin_candidates: &OriginCandidates,
+        allow_destination_only: bool,
+        budget: Option<usize>,
+        edge_durations: bool,
+    ) -> Result<IsochroneOutcome, RouteError> {
         let budget = match (request.max_expansion_edge_count, budget) {
             (Some(request), Some(budget)) => Some(request.min(budget)),
             (request, budget) => request.or(budget),
@@ -696,9 +717,9 @@ impl RoutingEngine {
             offsets_s: &offsets_s,
             reverse: request.direction == RouteIsochroneDirection::Reverse,
         };
-        let started = std::time::Instant::now();
+        let started = crate::clock::Stopwatch::start();
         let mut state = graph.take_state();
-        let outcome = match &patch {
+        let mut outcome = match &patch {
             Some(patch) => {
                 let origin_edges = origins.iter().map(|point| point.edge).collect::<Vec<_>>();
                 // A reverse isochrone's origins are where its paths end: the
@@ -758,13 +779,17 @@ impl RoutingEngine {
             ),
         };
         graph.return_state(state);
+        if edge_durations {
+            outcome.edge_durations_s = outcome
+                .reached
+                .iter()
+                .map(|edge| query.column.duration(edge.edge))
+                .collect();
+        }
         // A cancelled search stops as if out of budget.
         request.options.cancellation.check()?;
         if crate::debug::trace() {
-            eprintln!(
-                "package isochrone: search {:.1} ms",
-                started.elapsed().as_secs_f64() * 1e3
-            );
+            eprintln!("package isochrone: search {:.1} ms", started.elapsed_ms());
         }
         Ok(outcome)
     }
@@ -776,7 +801,7 @@ impl RoutingEngine {
         origin_candidates: &OriginCandidates,
         outcome: IsochroneOutcome,
     ) -> RouteIsochroneResult {
-        let started = std::time::Instant::now();
+        let started = crate::clock::Stopwatch::start();
         let view = self.route_graph_view().routing_package().view();
 
         // Boundary points interpolate along the edge shapes stored in the
@@ -810,7 +835,7 @@ impl RoutingEngine {
         if crate::debug::trace() {
             eprintln!(
                 "package isochrone: geometry {:.1} ms ({} crossings)",
-                started.elapsed().as_secs_f64() * 1e3,
+                started.elapsed_ms(),
                 outcome.crossings.len(),
             );
         }

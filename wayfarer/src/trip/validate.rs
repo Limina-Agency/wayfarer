@@ -149,28 +149,30 @@ pub(crate) fn validate_query_overlays(overlays: &[RouteOverlay]) -> Result<(), R
 /// conditional tags evaluated at one time (`conditional_restriction_eval_at_ms`,
 /// else `departure_at_ms`; a windowed overlay without either is refused),
 /// overlays for other profiles left out. The options are checked again,
-/// since overlays add edge constraints.
+/// since overlays add edge constraints. Then its traffic speeds at the same
+/// time (see `traffic::apply_traffic_speeds`).
 pub(crate) fn apply_query_overlays(
     engine: &RoutingEngine,
     overlays: &[RouteOverlay],
+    traffic: Option<&crate::TrafficSpeedsRef>,
     profile: MobilityProfile,
     departure_at_ms: Option<i64>,
     options: &mut RouteOptions,
 ) -> Result<(), RouteError> {
     let evaluation_at_ms = crate::time::resolve_evaluation_time(engine, departure_at_ms, options);
-    if overlays.is_empty() {
-        return Ok(());
+    if !overlays.is_empty() {
+        let evaluated_at_ms = window_evaluation_time(overlays, evaluation_at_ms)?;
+        apply_overlays(
+            engine,
+            overlays,
+            profile,
+            evaluated_at_ms,
+            options,
+            &mut RouteOverlayDiagnostics::default(),
+        );
+        validate_query_options(options)?;
     }
-    let evaluated_at_ms = window_evaluation_time(overlays, evaluation_at_ms)?;
-    apply_overlays(
-        engine,
-        overlays,
-        profile,
-        evaluated_at_ms,
-        options,
-        &mut RouteOverlayDiagnostics::default(),
-    );
-    validate_query_options(options)
+    crate::traffic::apply_traffic_speeds(engine, traffic, profile, options)
 }
 
 pub(super) fn validate_options(options: &RouteOptions) -> Result<(), RouteFailure> {

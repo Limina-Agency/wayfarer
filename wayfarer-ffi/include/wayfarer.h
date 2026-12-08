@@ -188,7 +188,9 @@ int32_t wayfarer_verify_w(const wchar_t *path, char **out_json);
  * RouteEndpointOptions (optional)}, ...] (2 to 34), "profile", "options":
  * RouteOptions, "legs": ["routed" | "direct", ...] (optional, one per pair
  * of locations), "overlays": [RouteOverlay] (closures and other overlays as
- * geometry or edges), "departureAtMs", "overlaySets", "mobility"} gives a
+ * geometry or edges), "departureAtMs", "trafficSpeeds" (TrafficSpeeds,
+ * schema/traffic-speeds.json: time-banded speeds evaluated at
+ * "departureAtMs"), "overlaySets", "mobility"} gives a
  * RouteResult: "segments" (one per leg), "locationMatches", "geometry",
  * "maneuvers", "distanceM", "durationS", "cost", "overlayUses",
  * "explanations", ..., with "sourceId" (the graph id) and "revision" (the
@@ -199,11 +201,13 @@ int32_t wayfarer_route(const WayfarerPackage *package,
                                char **out_json);
 
 /* Answers a RouteMatrixRequest (unreachable cells are reported per cell). A
- * request of more than 250,000 cells, or with invalid coordinates,
+ * request of more than 1,000,000 cells, or with invalid coordinates,
  * overlays or options, fails with "request_too_large" or
  * "invalid_request". "overlays" (as a route's, windows evaluated at
- * "departureAtMs") and "includeEdgeIds": false are optional, here and on
- * isochrone requests. */
+ * "departureAtMs"), "trafficSpeeds" (as a route's) and "includeEdgeIds":
+ * false are optional, here and on isochrone requests. "maxDurationS" or
+ * "maxDistanceM" cut a cell off beyond that limit: it is "unreachable"
+ * with failureReason "beyond_limit". */
 int32_t wayfarer_matrix(const WayfarerPackage *package,
                                 const char *request_json,
                                 char **out_json);
@@ -270,7 +274,7 @@ int32_t wayfarer_map_match(const WayfarerPackage *package,
 /* The k targets cheapest to travel to from a source, cheapest first:
  * {"source", "targets", "k", "profile", "direction": "from_source" (default)
  * | "to_source", "options": RouteOptions, "overlays", "departureAtMs",
- * "includeEdgeIds" (all optional)} gives a NearestResult,
+ * "trafficSpeeds", "includeEdgeIds" (all optional)} gives a NearestResult,
  * {"targetCount", "hits": [{"targetIndex", "cost", "distanceM",
  * "durationS", "edgeIds"}], "noCandidateTargetIndexes", ...}: the cheapest
  * reachable cells of the matrix between the source and every target. More
@@ -287,7 +291,7 @@ int32_t wayfarer_nearest(const WayfarerPackage *package,
  * "profile", "start": "first" (default) | "any", "end": "last" (default) |
  * "any" | "return_to_start", "metric": "cost" (default) | "time_seconds" |
  * "distance_m", "options": RouteOptions, "overlays", "departureAtMs",
- * "includeEdgeIds" (all optional)} gives an OptimizeTripResult,
+ * "trafficSpeeds", "includeEdgeIds" (all optional)} gives an OptimizeTripResult,
  * {"stopCount", "order", "legs": [{"fromIndex", "toIndex", "cost",
  * "distanceM", "durationS", "edgeIds"}], "cost", "distanceM", "durationS",
  * ...}: exact over the matrix between the stops, ties to the smallest order.
@@ -319,6 +323,23 @@ int32_t wayfarer_project(const WayfarerPackage *package,
                                  const char *request_json,
                                  char **out_json);
 
+/* Writes the package's network as GIS layers to a file: {"path", "layers":
+ * ["edges" | "components" | "unreachable" | "restrictions"], "profiles",
+ * "bbox": [minLng, minLat, maxLng, maxLat], "format": "geojson" |
+ * "geojsonseq" | "geojsonl" | "csv", "costing"} (a NetworkExportFileRequest;
+ * every field but "path" is optional: the edges layer of every profile in
+ * GeoJSON). Several layers go to "path" with "-<layer>" added to its name
+ * each. Features are streamed, so a country exports in bounded memory; a
+ * cancelled or failed export leaves no file under its name. `cancel` may be
+ * NULL. `*out_json` is a NetworkExportSummary ({"format", "profiles",
+ * "layers": [{"layer", "path", "featureCount"}], "connectivity",
+ * "elapsedMs"}); a file that can't be written fails with "io"
+ * (WAYFARER_INVALID_ARGUMENT). */
+int32_t wayfarer_export_network(const WayfarerPackage *package,
+                                const char *request_json,
+                                const WayfarerCancelToken *cancel,
+                                char **out_json);
+
 /* Prepares a route for navigation progress from {"route": RouteResult} (as
  * wayfarer_route returns it) or {"input": RouteNavigationInput}. On
  * success `*route` is the handle and `*out_json` {"geometryPointCount",
@@ -338,6 +359,48 @@ int32_t wayfarer_navigation_progress(const WayfarerNavigationRoute *route,
 
 /* Frees a prepared route once no call on it is in flight. NULL is ignored. */
 void wayfarer_navigation_route_free(WayfarerNavigationRoute *route);
+
+/* ---- Hazard scenarios and criticality ----------------------------------- */
+
+/* Compares a base query with and without a hazard scenario. The request is a
+ * ScenarioRequest (schema/scenario-request.json): {"base": {"matrix":
+ * RouteMatrixRequest} | {"nearest": {"places", "facilities", "k",
+ * "profile", ...}} | {"isochrone": RouteIsochroneRequest}, "overlays":
+ * [RouteOverlay] (the scenario: closures, slow-go areas, ...),
+ * "overlaySets" (optional), "pointsOfInterest" (isochrones, optional),
+ * "onlyChanged" (optional), "minChangeS" (optional, default 1)}. The result
+ * is a ScenarioResult {"kind", "overlayCount", "overlayEdgeCount",
+ * "minChangeS", "overlaySets", and one of "matrix" ({"summary", "cells":
+ * [{"sourceIndex", "targetIndex", "status", "before", "after", "deltaS",
+ * ...}]}), "nearest" ({"summary", "places": [{"placeIndex", "status",
+ * "before", "after", "facilityChanged", "extraS"}]}) or "isochrone"
+ * ({"before", "after", "contours": [{"lostEdgeCount", "areaLostM2",
+ * "lostPolygon", ...}], "pointsOfInterest"})}. Statuses are "unchanged",
+ * "slower", "faster", "cut_off", "reconnected" and "unreachable". `cancel`
+ * (may be NULL) stops it with WAYFARER_CANCELLED. */
+int32_t wayfarer_scenario(const WayfarerPackage *package,
+                          const char *request_json,
+                          const WayfarerCancelToken *cancel,
+                          char **out_json);
+
+/* Closes candidate road segments one at a time and ranks them by what each
+ * closure costs a set of trips. The request is a CriticalityRequest
+ * (schema/criticality-request.json): {"origins", "destinations"} or
+ * {"places", "facilities"}, "profile", "candidates": {"edges",
+ * "osmWayIds", "geometries", "auto": {"bbox", "kinds"}}, "overlays" and
+ * "overlaySets" (standing conditions, optional), "timeBudgetMs", "limit",
+ * "rankBy", "maxCandidates" (optional). The result is a CriticalityResult
+ * {"mode", "pairCount", "candidateCount", "evaluatedCandidateCount",
+ * "complete", "stopped", "candidates": [{"rank", "candidateIndex",
+ * "source", "edgeIds", "geometry", "affectedPairCount", "cutOffPairCount",
+ * "totalExtraS", "worstExtraS", ...}], "overlaySets"}. The time budget or
+ * `cancel` (may be NULL) ends the scan early with the candidates evaluated
+ * so far ("complete": false); only when they stop the baseline does the
+ * call fail with WAYFARER_CANCELLED. */
+int32_t wayfarer_criticality(const WayfarerPackage *package,
+                             const char *request_json,
+                             const WayfarerCancelToken *cancel,
+                             char **out_json);
 
 /* ---- Compiling on the device (compiler build only) ---------------------- */
 

@@ -22,10 +22,28 @@ pub struct RouteMatrixRequest {
     /// refused: the engine doesn't read the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
+    /// Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+    /// road class, area, edge or OSM way, in weekly time bands of the
+    /// package's local time, evaluated once at the request's evaluation time
+    /// (`departure_at_ms`). Absent: the profile's own speeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_speeds: Option<crate::TrafficSpeedsRef>,
     /// `false` leaves out the cells' `edge_ids` (the search is the same; the
     /// output is smaller).
     #[serde(default = "include_edge_ids", skip_serializing_if = "is_true")]
     pub include_edge_ids: bool,
+    /// A cut-off in seconds: a cell whose path takes longer is not needed,
+    /// and is reported `unreachable` with the failure reason
+    /// `beyond_limit` (see [`RouteMatrixCell::beyond_limit`]). Every other
+    /// cell is the one the matrix gives without the cut-off. Searches stop
+    /// once nothing within it is left, so a catchment matrix (every school
+    /// within 30 minutes) costs a fraction of the full one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_s: Option<f64>,
+    /// A cut-off in metres along the path, as [`Self::max_duration_s`] is
+    /// in seconds; with both, a cell must be within both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_distance_m: Option<f64>,
 }
 
 impl RouteMatrixRequest {
@@ -37,8 +55,23 @@ impl RouteMatrixRequest {
             options: RouteOptions::default(),
             overlays: Vec::new(),
             departure_at_ms: None,
+            traffic_speeds: None,
             include_edge_ids: true,
+            max_duration_s: None,
+            max_distance_m: None,
         }
+    }
+
+    /// The request with a cut-off in seconds ([`Self::max_duration_s`]).
+    pub fn with_max_duration_s(mut self, max_duration_s: Option<f64>) -> Self {
+        self.max_duration_s = max_duration_s;
+        self
+    }
+
+    /// The request with a cut-off in metres ([`Self::max_distance_m`]).
+    pub fn with_max_distance_m(mut self, max_distance_m: Option<f64>) -> Self {
+        self.max_distance_m = max_distance_m;
+        self
     }
 }
 
@@ -83,6 +116,22 @@ pub struct RouteMatrixCell {
     pub failure_reason: Option<String>,
 }
 
+impl RouteMatrixCell {
+    /// The failure reason of a cell beyond the request's cut-off
+    /// ([`RouteMatrixRequest::max_duration_s`] and `max_distance_m`).
+    pub const BEYOND_LIMIT: &'static str = "beyond_limit";
+
+    /// Whether the cell has no path within the request's cut-off: its path
+    /// takes longer or is longer than the cut-off allows, or there is none
+    /// at all (a search that stops at the cut-off cannot tell the two
+    /// apart). Its status is `unreachable`, its reason
+    /// [`Self::BEYOND_LIMIT`].
+    pub fn beyond_limit(&self) -> bool {
+        self.status == RouteMatrixCellStatus::Unreachable
+            && self.failure_reason.as_deref() == Some(Self::BEYOND_LIMIT)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -108,6 +157,28 @@ pub struct RouteMatrixResult {
     /// [`Self::source_expanded_correlation_distances_m`] for the targets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_expanded_correlation_distances_m: Vec<Option<u32>>,
+}
+
+/// What [`crate::RoutingEngine::matrix_for_each`] returns once it has
+/// handed over every cell: a [`RouteMatrixResult`] without its cells, and
+/// the request's failure. A library type (the cells themselves are the
+/// wire's [`RouteMatrixCell`]s).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteMatrixSummary {
+    pub source_count: usize,
+    pub target_count: usize,
+    /// [`RouteMatrixResult::source_expansion_count`].
+    pub source_expansion_count: usize,
+    /// [`RouteMatrixResult::visited_edge_count`].
+    pub visited_edge_count: usize,
+    pub settled_node_count: usize,
+    /// [`RouteMatrixResult::source_expanded_correlation_distances_m`].
+    pub source_expanded_correlation_distances_m: Vec<Option<u32>>,
+    /// [`RouteMatrixResult::target_expanded_correlation_distances_m`].
+    pub target_expanded_correlation_distances_m: Vec<Option<u32>>,
+    /// Why the request failed as a whole (every cell handed over failed with
+    /// it, or, for one too large, none was), or none.
+    pub error: Option<RouteError>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +282,12 @@ pub struct RouteIsochroneRequest {
     /// refused: the engine doesn't read the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
+    /// Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+    /// road class, area, edge or OSM way, in weekly time bands of the
+    /// package's local time, evaluated once at the request's evaluation time
+    /// (`departure_at_ms`). Absent: the profile's own speeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_speeds: Option<crate::TrafficSpeedsRef>,
     /// `false` leaves out the buckets' `edge_ids`; boundary fragments keep
     /// theirs (the search is the same; the output is smaller).
     #[serde(default = "include_edge_ids", skip_serializing_if = "is_true")]
@@ -312,6 +389,7 @@ impl RouteIsochroneRequest {
             max_expansion_edge_count: None,
             overlays: Vec::new(),
             departure_at_ms: None,
+            traffic_speeds: None,
             include_edge_ids: true,
             order: RouteIsochroneOrder::Cost,
             include_origins: false,
@@ -415,6 +493,12 @@ pub struct RouteAreaIsochroneRequest {
     pub overlays: Vec<crate::RouteOverlay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
+    /// Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+    /// road class, area, edge or OSM way, in weekly time bands of the
+    /// package's local time, evaluated once at the request's evaluation time
+    /// (`departure_at_ms`). Absent: the profile's own speeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_speeds: Option<crate::TrafficSpeedsRef>,
     #[serde(default = "include_edge_ids", skip_serializing_if = "is_true")]
     pub include_edge_ids: bool,
     #[serde(default, skip_serializing_if = "RouteIsochroneOrder::is_cost")]
@@ -439,6 +523,7 @@ impl RouteAreaIsochroneRequest {
             max_expansion_edge_count: None,
             overlays: Vec::new(),
             departure_at_ms: None,
+            traffic_speeds: None,
             include_edge_ids: true,
             order: RouteIsochroneOrder::Cost,
             polygons: None,
@@ -503,6 +588,12 @@ pub struct NearestRequest {
     /// refused: the engine doesn't read the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
+    /// Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+    /// road class, area, edge or OSM way, in weekly time bands of the
+    /// package's local time, evaluated once at the request's evaluation time
+    /// (`departure_at_ms`). Absent: the profile's own speeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_speeds: Option<crate::TrafficSpeedsRef>,
     /// `false` leaves out the hits' `edge_ids` (the search is the same; the
     /// output is smaller).
     #[serde(default = "include_edge_ids", skip_serializing_if = "is_true")]
@@ -525,6 +616,7 @@ impl NearestRequest {
             options: RouteOptions::default(),
             overlays: Vec::new(),
             departure_at_ms: None,
+            traffic_speeds: None,
             include_edge_ids: true,
         }
     }

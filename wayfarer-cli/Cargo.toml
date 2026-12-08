@@ -31,6 +31,8 @@ benchmark-profiling = ["wayfarer-compiler/benchmark-profiling"]
 debug-env = ["wayfarer-compiler/debug-env"]
 
 [dependencies]
+# Track and CSV timestamps (ISO 8601) in the GIS readers; no clock.
+chrono = { workspace = true }
 clap = { version = "4.5", features = ["derive"] }
 # SIGINT and SIGTERM cancel a compile, so it removes its scratch on the way out.
 ctrlc = { version = "3.4", features = ["termination"] }
@@ -41,9 +43,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 wayfarer-compiler = { workspace = true }
-wayfarer = { workspace = true }
+wayfarer = { workspace = true, features = ["terrain"] }
 wayfarer-package = { workspace = true }
 wayfarer-sar = { workspace = true }
 wayfarer-service = { workspace = true }
 wayfarer-terrain = { workspace = true }
 wayfarer-terrain-compiler = { workspace = true }
+
+[dev-dependencies]
+# The export tests' scratch directories.
+tempfile = "3"

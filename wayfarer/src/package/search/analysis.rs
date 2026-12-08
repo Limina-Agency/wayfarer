@@ -548,6 +548,13 @@ pub(crate) struct MatrixRow {
     /// with a lower bound on its path's cost. Those targets have no path in
     /// `paths`, found or not.
     pub open_bounds: Vec<(usize, f64)>,
+    /// When the row stopped at its cut-off ([`RowDetail::limit`]): the
+    /// targets it left open, whose paths (if any) are all beyond it. They
+    /// have no path in `paths`.
+    pub limited: Vec<usize>,
+    /// When the row stopped at its cost cap: the open targets it could not
+    /// rule out, to be searched as cells. They have no path in `paths`.
+    pub left: Vec<usize>,
 }
 
 /// The outcome of one matrix cell searched on its own.
@@ -727,6 +734,9 @@ pub(crate) struct IsochroneOutcome {
     pub counters: AnalysisCounters,
     /// The search stopped at `max_visited_edge_count`.
     pub truncated: bool,
+    /// When asked for (travel-time rasters), each reached edge's whole
+    /// duration as the search priced it, parallel to `reached`; else empty.
+    pub edge_durations_s: Vec<f32>,
 }
 
 struct Finish {
@@ -743,6 +753,19 @@ struct Expansion<'a, 'g> {
     automata: &'g ComplexAutomata,
     state: &'a mut SearchState,
     seq: u32,
+    /// A matrix row's cut-off (see [`RowLimit`]), or none.
+    limit: Option<RowLimit>,
+    /// With a cut-off: the heap entries whose label is within it. Durations
+    /// and distances only grow along a path, so once none is left (and the
+    /// label being expanded is beyond it too), no path still to be found is
+    /// within the cut-off.
+    within_queued: usize,
+    /// With a cut-off: per label (from `first_label`), whether it was within
+    /// it when queued, which `within_queued` counted.
+    within_flags: Vec<bool>,
+    first_label: u32,
+    /// Whether the next label pushed is within the cut-off.
+    pending_within: bool,
 }
 
 impl Expansion<'_, '_> {
@@ -861,6 +884,12 @@ impl Expansion<'_, '_> {
         }
         self.state.set_slot(edge, state, label);
         self.seq = self.seq.wrapping_add(1);
+        if self.limit.is_some() {
+            self.within_flags.push(self.pending_within);
+            if self.pending_within {
+                self.within_queued += 1;
+            }
+        }
         self.state.heap.push(HeapEntry {
             priority,
             seq: self.seq,
@@ -874,6 +903,10 @@ impl Expansion<'_, '_> {
     fn pop(&mut self) -> Option<(u32, AnalysisLabel, u32, f64)> {
         while let Some(entry) = self.state.heap.pop() {
             let label = self.state.analysis_labels[entry.label as usize];
+            if self.limit.is_some() && self.within_flags[(entry.label - self.first_label) as usize]
+            {
+                self.within_queued -= 1;
+            }
             let state = self.label_state(entry.label);
             if self.state.slot(label.edge, state) == entry.label {
                 return Some((entry.label, label, state, entry.priority));
@@ -897,6 +930,12 @@ impl Expansion<'_, '_> {
             if entry.priority.is_finite() {
                 live.push(entry);
             }
+        }
+        if self.limit.is_some() {
+            self.within_queued = live
+                .iter()
+                .filter(|entry| self.within_flags[(entry.label - self.first_label) as usize])
+                .count();
         }
         self.state.heap = BinaryHeap::from(live);
     }
@@ -1107,6 +1146,304 @@ pub(crate) fn matrix_cell(
     }
 }
 
+/// How fast a request's paths can go at best, for a matrix row's cut-off
+/// (see [`TargetField`]): at least `seconds_per_m` seconds and
+/// `metres_per_m` metres of road per metre of straight line, from every
+/// edge the query can use (its chord between [`SearchGraph::xyz`] end
+/// points). A path is at least as long as the straight line between its
+/// ends, so these bound any path's duration and distance from below.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PathPace {
+    pub seconds_per_m: f64,
+    pub metres_per_m: f64,
+}
+
+impl PathPace {
+    /// The pace over every edge `cost` allows (finite), with `duration`.
+    pub(crate) fn of(
+        graph: SearchGraph<'_>,
+        cost: impl Fn(u32) -> f32 + Sync,
+        duration: impl Fn(u32) -> f32 + Sync,
+    ) -> Self {
+        use rayon::prelude::*;
+        /// Rounding of the f32 lengths and durations.
+        const MARGIN: f64 = 1.0 - 1e-6;
+        let (seconds_per_m, metres_per_m) = (0..graph.edge_count as u32)
+            .into_par_iter()
+            .with_min_len(1 << 14)
+            .filter(|edge| cost(*edge).is_finite())
+            .map(|edge| {
+                let index = edge as usize;
+                let chord = crate::package::chord_m(
+                    graph.xyz(graph.edge_source(index)),
+                    graph.xyz(graph.edge_target[index]),
+                );
+                if chord <= 0.0 {
+                    return (f64::INFINITY, f64::INFINITY);
+                }
+                let length = f64::from(graph.edge_length[index]);
+                (
+                    f64::from(duration(edge)).max(0.0) / length.max(chord),
+                    (length / chord).min(1.0),
+                )
+            })
+            .reduce(
+                || (f64::INFINITY, f64::INFINITY),
+                |a, b| (a.0.min(b.0), a.1.min(b.1)),
+            );
+        let finite = |value: f64| {
+            if value.is_finite() {
+                value * MARGIN
+            } else {
+                0.0
+            }
+        };
+        Self {
+            seconds_per_m: finite(seconds_per_m),
+            metres_per_m: finite(metres_per_m),
+        }
+    }
+}
+
+/// A row with a cut-off stops at this cost per second of its duration
+/// limit, or per metre of its distance limit times the least cost per
+/// metre (see `cost_cap` in [`matrix_row`]).
+const ROW_CAP_PER_SECOND: f64 = 1.5;
+const ROW_CAP_PER_M: f64 = 3.0;
+
+/// Cells of a [`TargetField`] on each side.
+const FIELD_SIDE: usize = 64;
+/// Targets beyond which a [`TargetField`] looks for the nearest from each
+/// cell in the cells around it rather than among all targets.
+const FIELD_BUCKETED_TARGETS: usize = 256;
+
+/// Lower bounds on the straight line from any node to the nearest of a
+/// matrix row's open targets, on a 64 x 64 grid in the plane tangent to the
+/// Earth at the points' centre. Projecting onto a plane never lengthens a
+/// distance, and a point outside the grid is at least as far from every
+/// target as its nearest point in the grid (the targets lie inside it), so
+/// the bounds hold for every node. Rebuilt as the open targets dwindle.
+struct TargetField {
+    centre: [f64; 3],
+    east: [f64; 3],
+    north: [f64; 3],
+    min: (f64, f64),
+    cell: (f64, f64),
+    bounds: Vec<f64>,
+    /// Open targets when the bounds were last built.
+    built_for: usize,
+}
+
+impl TargetField {
+    fn project(&self, xyz: [f64; 3]) -> (f64, f64) {
+        let d = [
+            xyz[0] - self.centre[0],
+            xyz[1] - self.centre[1],
+            xyz[2] - self.centre[2],
+        ];
+        let dot = |axis: [f64; 3]| {
+            (d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2]) * crate::package::EARTH_RADIUS_M
+        };
+        (dot(self.east), dot(self.north))
+    }
+
+    /// A field over `points` (unit vectors; never empty), bounds unset.
+    fn new(points: &[[f64; 3]]) -> Self {
+        let mut centre = points.iter().fold([0.0; 3], |sum, point| {
+            [sum[0] + point[0], sum[1] + point[1], sum[2] + point[2]]
+        });
+        let norm = (centre[0] * centre[0] + centre[1] * centre[1] + centre[2] * centre[2]).sqrt();
+        centre = if norm > 0.0 {
+            [centre[0] / norm, centre[1] / norm, centre[2] / norm]
+        } else {
+            points[0]
+        };
+        // East: the pole cross the centre (any axis across it at a pole).
+        let pole = if centre[2].abs() < 0.99 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let cross = |a: [f64; 3], b: [f64; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let unit = |v: [f64; 3]| {
+            let norm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            [v[0] / norm, v[1] / norm, v[2] / norm]
+        };
+        let east = unit(cross(pole, centre));
+        let north = unit(cross(centre, east));
+        let mut field = Self {
+            centre,
+            east,
+            north,
+            min: (0.0, 0.0),
+            cell: (1.0, 1.0),
+            bounds: vec![0.0; FIELD_SIDE * FIELD_SIDE],
+            built_for: usize::MAX,
+        };
+        let projected = points
+            .iter()
+            .map(|point| field.project(*point))
+            .collect::<Vec<_>>();
+        let (mut low, mut high) = (
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY),
+        );
+        for (x, y) in &projected {
+            low = (low.0.min(*x), low.1.min(*y));
+            high = (high.0.max(*x), high.1.max(*y));
+        }
+        field.min = low;
+        field.cell = (
+            ((high.0 - low.0) / FIELD_SIDE as f64).max(1.0),
+            ((high.1 - low.1) / FIELD_SIDE as f64).max(1.0),
+        );
+        field
+    }
+
+    /// The cell of a projected point, clamped into the grid.
+    fn cell_of(&self, (x, y): (f64, f64)) -> usize {
+        let column = ((x - self.min.0) / self.cell.0)
+            .floor()
+            .clamp(0.0, FIELD_SIDE as f64 - 1.0);
+        let row = ((y - self.min.1) / self.cell.1)
+            .floor()
+            .clamp(0.0, FIELD_SIDE as f64 - 1.0);
+        row as usize * FIELD_SIDE + column as usize
+    }
+
+    /// Rebuilds the bounds for `targets` (unit vectors of the open
+    /// targets' nodes).
+    fn build(&mut self, targets: &[[f64; 3]]) {
+        let projected = targets
+            .iter()
+            .map(|target| self.project(*target))
+            .collect::<Vec<_>>();
+        let half_diagonal = 0.5 * (self.cell.0 * self.cell.0 + self.cell.1 * self.cell.1).sqrt();
+        let distance = |centre: (f64, f64), (x, y): (f64, f64)| {
+            ((x - centre.0).powi(2) + (y - centre.1).powi(2)).sqrt()
+        };
+        // Many targets: by cell, so that each cell centre looks at the
+        // targets in rings of cells around it until the next ring is
+        // farther than the nearest found (the same nearest, sooner).
+        let buckets = (projected.len() > FIELD_BUCKETED_TARGETS).then(|| {
+            let mut start = vec![0usize; FIELD_SIDE * FIELD_SIDE + 1];
+            let cells = projected
+                .iter()
+                .map(|point| self.cell_of(*point))
+                .collect::<Vec<_>>();
+            for cell in &cells {
+                start[cell + 1] += 1;
+            }
+            for cell in 0..FIELD_SIDE * FIELD_SIDE {
+                start[cell + 1] += start[cell];
+            }
+            let mut next = start.clone();
+            let mut order = vec![(0.0, 0.0); projected.len()];
+            for (point, cell) in projected.iter().zip(&cells) {
+                order[next[*cell]] = *point;
+                next[*cell] += 1;
+            }
+            (start, order)
+        });
+        let side = self.cell.0.min(self.cell.1);
+        for row in 0..FIELD_SIDE {
+            for column in 0..FIELD_SIDE {
+                let centre = (
+                    self.min.0 + (column as f64 + 0.5) * self.cell.0,
+                    self.min.1 + (row as f64 + 0.5) * self.cell.1,
+                );
+                let nearest = match &buckets {
+                    None => projected
+                        .iter()
+                        .map(|point| distance(centre, *point))
+                        .fold(f64::INFINITY, f64::min),
+                    Some((start, order)) => {
+                        let mut nearest = f64::INFINITY;
+                        for ring in 0..FIELD_SIDE {
+                            // A point `ring` cells away (or on that ring's
+                            // border) is at least `ring - 0.5` cells from the
+                            // centre: a whole cell of margin here.
+                            if ring > 0 && (ring - 1) as f64 * side >= nearest {
+                                break;
+                            }
+                            let (low_row, high_row) =
+                                (row.saturating_sub(ring), (row + ring).min(FIELD_SIDE - 1));
+                            let (low_column, high_column) = (
+                                column.saturating_sub(ring),
+                                (column + ring).min(FIELD_SIDE - 1),
+                            );
+                            for cell_row in low_row..=high_row {
+                                let edge_row = cell_row.abs_diff(row) == ring;
+                                for cell_column in low_column..=high_column {
+                                    if !edge_row && cell_column.abs_diff(column) != ring {
+                                        continue;
+                                    }
+                                    let cell = cell_row * FIELD_SIDE + cell_column;
+                                    for point in &order[start[cell]..start[cell + 1]] {
+                                        nearest = nearest.min(distance(centre, *point));
+                                    }
+                                }
+                            }
+                        }
+                        nearest
+                    }
+                };
+                // Less a millimetre for the projection's rounding.
+                self.bounds[row * FIELD_SIDE + column] = (nearest - half_diagonal - 1e-3).max(0.0);
+            }
+        }
+        self.built_for = targets.len();
+    }
+
+    /// A lower bound on the straight line from `xyz` to the nearest open
+    /// target, in metres.
+    fn bound(&self, xyz: [f64; 3]) -> f64 {
+        self.bounds[self.cell_of(self.project(xyz))]
+    }
+}
+
+/// A matrix row's cut-off: the most seconds and metres a cell's path may
+/// take (infinite: none). Paths beyond it are not needed, so a row stops
+/// once no path within it can still be found (see [`MatrixRow::limited`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RowLimit {
+    pub max_duration_s: f64,
+    pub max_distance_m: f64,
+}
+
+impl RowLimit {
+    /// Whether a path of `duration_s` and `distance_m` is within the
+    /// cut-off.
+    #[inline]
+    pub(crate) fn within(&self, duration_s: f64, distance_m: f64) -> bool {
+        duration_s <= self.max_duration_s && distance_m <= self.max_distance_m
+    }
+}
+
+/// What a matrix row reports besides each target's cost, distance and
+/// duration.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RowDetail<'a> {
+    /// Every path's edges (else none, which saves walking each path back).
+    pub edges: bool,
+    /// Without `edges`: the edges whose paths still need theirs. A path that
+    /// traverses one keeps its edges (the pocket check after a strict pass
+    /// reads them, see `matrix::confine_to_own_pockets`).
+    pub marked: Option<&'a (dyn Fn(u32) -> bool + Sync)>,
+    /// A cut-off, or none.
+    pub limit: Option<RowLimit>,
+    /// With a cut-off: how fast the query's paths can go at best, which
+    /// lets the row tell, from the straight line, labels that cannot reach
+    /// an open target within it.
+    pub pace: Option<PathPace>,
+}
+
 /// Shortest paths from one matrix source (its correlated candidates) to every
 /// target (each a set of candidates), sharing one expansion across targets.
 ///
@@ -1115,6 +1452,12 @@ pub(crate) fn matrix_cell(
 /// costs, ties together), and reports a lower bound for each target still
 /// open (see [`MatrixRow::open_bounds`]). Rows that stop are searched with
 /// no approach costs, so a bound holds for every candidate pair.
+///
+/// With a cut-off (`detail.limit`), the row also stops once neither a label
+/// in its queue nor an open target's best path so far is within it: every
+/// path still to be found is beyond it. The targets it left open are listed
+/// in [`MatrixRow::limited`]. Up to that point the row searches exactly as
+/// without the cut-off, so every target it settled has the same path.
 pub(crate) fn matrix_row(
     graph: SearchGraph<'_>,
     state: &mut SearchState,
@@ -1123,6 +1466,7 @@ pub(crate) fn matrix_row(
     candidates: &[MatrixTargetCandidate],
     target_count: usize,
     stop_after: Option<usize>,
+    detail: RowDetail<'_>,
 ) -> MatrixRow {
     let scratch = std::mem::take(&mut state.cch_scratch).map(std::cell::RefCell::new);
     let row = matrix_row_with(
@@ -1133,11 +1477,41 @@ pub(crate) fn matrix_row(
         candidates,
         target_count,
         stop_after,
+        detail,
         &scratch,
     );
     state.cch_scratch = scratch.map(std::cell::RefCell::into_inner);
     row
 }
+
+/// A target's best cost so far in the row's settle queue (least first).
+#[derive(Clone, Copy, PartialEq)]
+struct OpenBest {
+    cost: f64,
+    target: usize,
+}
+
+impl Eq for OpenBest {}
+
+impl PartialOrd for OpenBest {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OpenBest {
+    // Min-heap on (cost, target).
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .cost
+            .total_cmp(&self.cost)
+            .then_with(|| other.target.cmp(&self.target))
+    }
+}
+
+/// A label's origin (its seed's index in `origins`) and whether its path
+/// traversed a marked edge ([`RowDetail::marked`]), one per label of a row.
+const LABEL_MARKED: u32 = 1 << 31;
 
 /// [`matrix_row`] with the CCH potential scratch taken out of `state`.
 fn matrix_row_with(
@@ -1148,6 +1522,7 @@ fn matrix_row_with(
     candidates: &[MatrixTargetCandidate],
     target_count: usize,
     stop_after: Option<usize>,
+    detail: RowDetail<'_>,
     scratch: &[std::cell::RefCell<PotentialScratch>; 4],
 ) -> MatrixRow {
     let mut search = Expansion {
@@ -1156,27 +1531,61 @@ fn matrix_row_with(
         automata: graph.complex_automata(query.profile_bit),
         state,
         seq: 0,
+        limit: detail.limit,
+        within_queued: 0,
+        within_flags: Vec::new(),
+        first_label: 0,
+        pending_within: false,
     };
     let mut row = MatrixRow {
         paths: vec![None; target_count],
         counters: AnalysisCounters::default(),
         budget_exceeded: false,
         open_bounds: Vec::new(),
+        limited: Vec::new(),
+        left: Vec::new(),
+    };
+    // Labels of this row are numbered from `first_label` on.
+    let first_label = search.state.analysis_labels.len() as u32;
+    search.first_label = first_label;
+    // Per label: its origin, and `LABEL_MARKED`.
+    let mut label_meta = Vec::<u32>::new();
+    let marked = detail.marked.filter(|_| !detail.edges);
+
+    // Each target's candidates (indexes into `candidates`), in order.
+    let mut target_start = vec![0usize; target_count + 1];
+    for candidate in candidates {
+        target_start[candidate.target + 1] += 1;
+    }
+    for target in 0..target_count {
+        target_start[target + 1] += target_start[target];
+    }
+    let mut target_candidates = vec![0usize; candidates.len()];
+    {
+        let mut next = target_start.clone();
+        for (index, candidate) in candidates.iter().enumerate() {
+            target_candidates[next[candidate.target]] = index;
+            next[candidate.target] += 1;
+        }
+    }
+    let candidates_of = |target: usize| {
+        target_candidates[target_start[target]..target_start[target + 1]]
+            .iter()
+            .map(|index| &candidates[*index])
     };
 
     // A destination ahead of an origin on the same edge is reached directly;
     // that path (its cost with both approach costs) competes with the search
     // and wins ties.
-    let mut searched = vec![false; target_count];
-    for candidate in candidates {
-        searched[candidate.target] = true;
-    }
+    let searched = (0..target_count)
+        .map(|target| target_start[target + 1] > target_start[target])
+        .collect::<Vec<_>>();
     let direct = (0..target_count)
         .map(|target| {
-            let points = candidates
-                .iter()
-                .filter(move |candidate| candidate.target == target)
-                .map(|candidate| candidate.point);
+            if !searched[target] {
+                return None;
+            }
+            let points = candidates_of(target).map(|candidate| candidate.point);
             direct_same_edge(graph, query, origins, points)
         })
         .collect::<Vec<_>>();
@@ -1207,23 +1616,39 @@ fn matrix_row_with(
     // most expensive target gets a focused search rather than a flood.
     // Each candidate's node counts at what its finish adds there: the rest
     // of its edge and its approach cost (the least of them per node).
+    let target_node = |candidate: &MatrixTargetCandidate| {
+        let point = candidate.point;
+        // A finish never crosses an impassable edge.
+        let cost = f64::from(query.edge_cost(graph, point.edge));
+        let offset = cost * point.fraction.clamp(0.0, 1.0) + point.approach;
+        (cost.is_finite() && !offset.is_nan())
+            .then_some((graph.edge_source(point.edge as usize), offset))
+    };
     let open_target_nodes = |open: &[bool]| {
-        let mut nodes = candidates
-            .iter()
-            .filter(|candidate| open[candidate.target])
-            .filter_map(|candidate| {
-                let point = candidate.point;
-                // A finish never crosses an impassable edge.
-                let cost = f64::from(query.edge_cost(graph, point.edge));
-                let offset = cost * point.fraction.clamp(0.0, 1.0) + point.approach;
-                (cost.is_finite() && !offset.is_nan())
-                    .then_some((graph.edge_source(point.edge as usize), offset))
-            })
+        let mut nodes = (0..target_count)
+            .filter(|target| open[*target])
+            .flat_map(&candidates_of)
+            .filter_map(target_node)
             .collect::<Vec<_>>();
         nodes.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
         nodes.dedup_by_key(|(node, _)| *node);
         nodes
     };
+    // How many open targets have a candidate at each target node, and how
+    // many nodes that is: the potentials are built only once few are left.
+    let mut node_open = FxHashMap::<u32, u32>::default();
+    for target in (0..target_count).filter(|target| searched[*target]) {
+        let mut nodes = candidates_of(target)
+            .filter_map(target_node)
+            .map(|(node, _)| node)
+            .collect::<Vec<_>>();
+        nodes.sort_unstable();
+        nodes.dedup();
+        for node in nodes {
+            *node_open.entry(node).or_default() += 1;
+        }
+    }
+    let mut open_node_count = node_open.len();
     let mut open = searched;
     let plan = match &query.request_metric {
         Some(metric) => super::request_plan(graph, metric),
@@ -1234,8 +1659,8 @@ fn matrix_row_with(
             !query.gates.is_empty(),
         ),
     };
-    let potential_for = |open: &[bool]| match &plan {
-        Some(plan) => {
+    let potential_for = |open: &[bool], open_node_count: usize| match &plan {
+        Some(plan) if open_node_count <= cch_max_target_nodes() => {
             let targets = open_target_nodes(open);
             if targets.is_empty() || targets.len() > cch_max_target_nodes() {
                 TargetPotential::None
@@ -1249,9 +1674,62 @@ fn matrix_row_with(
                 ))
             }
         }
-        None => TargetPotential::None,
+        _ => TargetPotential::None,
     };
-    let mut potential = potential_for(&open);
+    let mut potential = potential_for(&open, open_node_count);
+    // Durations only report the paths found (the search orders by cost), so
+    // without a cut-off labels leave them out and each found path's are
+    // added up afterwards, once per label on any of them, in the same order
+    // and so to the same bits: a junction delay and a duration per edge
+    // relaxed were a third of a row's time.
+    let lazy_durations = detail.limit.is_none();
+    // With a cut-off: the straight line to the open targets, which no path
+    // to one can beat (see `TargetField`), and how fast a path can cover it.
+    let limit = detail.limit;
+    let pace = detail.pace.unwrap_or(PathPace {
+        seconds_per_m: 0.0,
+        metres_per_m: 0.0,
+    });
+    let open_target_xyz = |open: &[bool]| {
+        (0..target_count)
+            .filter(|target| open[*target])
+            .flat_map(&candidates_of)
+            .filter_map(target_node)
+            .map(|(node, _)| graph.xyz(node))
+            .collect::<Vec<_>>()
+    };
+    let mut field = None::<TargetField>;
+    let mut field_open = open_targets;
+    if limit.is_some() && (pace.seconds_per_m > 0.0 || pace.metres_per_m > 0.0) {
+        let points = open_target_xyz(&open);
+        if !points.is_empty() {
+            let mut built = TargetField::new(&points);
+            built.build(&points);
+            field = Some(built);
+        }
+    }
+    // With a cut-off, the row also stops at this cost: past it, labels
+    // within the cut-off are mostly penalised roads (destination-only
+    // pockets, tracks) that keep a flood going for the few targets behind
+    // them, which a cell searches far more cheaply (see `MatrixRow::left`).
+    let cost_cap = limit.map(|limit| {
+        let by_duration = limit.max_duration_s * ROW_CAP_PER_SECOND;
+        let by_distance = limit.max_distance_m * query.column.heuristic_cost_per_m * ROW_CAP_PER_M;
+        by_duration.min(by_distance)
+    });
+    // Whether a label of `duration_s` and `distance_m` ending at `node` may
+    // still reach an open target within the cut-off.
+    let within_from = |field: &Option<TargetField>, duration_s: f64, distance_m: f64, node: u32| {
+        limit.is_some_and(|limit| {
+            let bound = field
+                .as_ref()
+                .map_or(0.0, |field| field.bound(graph.xyz(node)));
+            limit.within(
+                duration_s + bound * pace.seconds_per_m,
+                distance_m + bound * pace.metres_per_m,
+            )
+        })
+    };
 
     // Seeds as in the route search: a seed that traverses nothing is outside
     // every restriction context and turns onto a destination edge for free.
@@ -1274,16 +1752,31 @@ fn matrix_row_with(
             ROOT
         };
         let label = search.state.analysis_labels.len() as u32;
+        let duration_s = if lazy_durations {
+            0.0
+        } else {
+            search.duration(origin.edge) * remaining
+        };
+        let distance_m = f64::from(graph.edge_length[origin.edge as usize]) * remaining;
+        search.pending_within = within_from(
+            &field,
+            duration_s,
+            distance_m,
+            graph.edge_target[origin.edge as usize],
+        );
         if search.push(
             origin.edge,
             NO_LABEL,
             start,
-            search.duration(origin.edge) * remaining,
-            f64::from(graph.edge_length[origin.edge as usize]) * remaining,
+            duration_s,
+            distance_m,
             priority,
             state,
         ) {
             seeds.insert(label, index);
+            let traversed = remaining > SEED_TRAVERSED_FRACTION_EPSILON;
+            let mark = marked.is_some_and(|marked| traversed && marked(origin.edge));
+            label_meta.push(index as u32 | if mark { LABEL_MARKED } else { 0 });
         }
     }
     // Whether label `label` (on its own edge) traversed it.
@@ -1324,6 +1817,25 @@ fn matrix_row_with(
             }
             false
         };
+    let meta_of = |label_meta: &[u32], label: u32| label_meta[(label - first_label) as usize];
+    // The duration and distance of finishing at `finish` (with both access
+    // stretches), as the reported path has them.
+    let finish_totals = |finish: &Finish, analysis_labels: &[AnalysisLabel], label_meta: &[u32]| {
+        let label = analysis_labels[finish.label as usize];
+        let destination = candidates[finish.candidate].point;
+        let fraction = destination.fraction.clamp(0.0, 1.0);
+        let origin = origins[(meta_of(label_meta, finish.label) & !LABEL_MARKED) as usize];
+        let access = origin.access.plus(destination.access);
+        (
+            label.duration_s
+                + finish.junction_s
+                + f64::from(query.column.duration(destination.edge)) * fraction
+                + access.duration_s,
+            label.distance_m
+                + f64::from(graph.edge_length[destination.edge as usize]) * fraction
+                + access.distance_m,
+        )
+    };
 
     let mut best = (0..target_count)
         .map(|_| None::<Finish>)
@@ -1335,18 +1847,46 @@ fn matrix_row_with(
             .map_or(f64::INFINITY, |finish| finish.cost)
             .min(direct_total[target])
     };
-    // Least best among open targets: nothing settles before the queue
-    // reaches it.
-    let least_open_best = |best: &[Option<Finish>], open: &[bool]| {
-        (0..best.len())
-            .filter(|target| open[*target])
-            .map(|target| best_cost(best, target))
-            .fold(f64::INFINITY, f64::min)
+    // Open targets by their best so far (stale entries skipped): nothing
+    // settles before the queue reaches the least.
+    let mut open_bests = std::collections::BinaryHeap::<OpenBest>::new();
+    for target in (0..target_count).filter(|target| open[*target]) {
+        let cost = best_cost(&best, target);
+        if cost.is_finite() {
+            open_bests.push(OpenBest { cost, target });
+        }
+    }
+    let least_open_best = |open_bests: &mut std::collections::BinaryHeap<OpenBest>,
+                           best: &[Option<Finish>],
+                           open: &[bool]| {
+        while let Some(top) = open_bests.peek() {
+            if open[top.target] && best_cost(best, top.target) == top.cost {
+                return top.cost;
+            }
+            open_bests.pop();
+        }
+        f64::INFINITY
     };
-    let mut settle_at = least_open_best(&best, &open);
+    let mut settle_at = least_open_best(&mut open_bests, &best, &open);
+    // With a cut-off: whether each target's best so far is within it, and
+    // how many open targets that holds for.
+    let mut best_within = (0..target_count)
+        .map(|target| {
+            limit.is_some_and(|limit| {
+                direct[target]
+                    .as_ref()
+                    .is_some_and(|(_, path)| limit.within(path.duration_s, path.distance_m))
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut open_within = (0..target_count)
+        .filter(|target| open[*target] && best_within[*target])
+        .count();
     // Targets settled with a path, and the priority the row stopped at.
     let mut found = 0;
     let mut stopped_at = None;
+    let mut limited = false;
+    let mut capped = false;
     // With `stop_after`: per target, the least cost of any finish evaluated.
     let mut floor = vec![
         f64::INFINITY;
@@ -1356,17 +1896,55 @@ fn matrix_row_with(
             0
         }
     ];
+    // Closes target `target`, which settled.
+    let close = |target: usize,
+                 open: &mut [bool],
+                 node_open: &mut FxHashMap<u32, u32>,
+                 open_node_count: &mut usize,
+                 open_within: &mut usize,
+                 best_within: &[bool]| {
+        open[target] = false;
+        if best_within[target] {
+            *open_within -= 1;
+        }
+        let mut nodes = candidates_of(target)
+            .filter_map(target_node)
+            .map(|(node, _)| node)
+            .collect::<Vec<_>>();
+        nodes.sort_unstable();
+        nodes.dedup();
+        for node in nodes {
+            if let Some(count) = node_open.get_mut(&node) {
+                *count -= 1;
+                if *count == 0 {
+                    *open_node_count -= 1;
+                }
+            }
+        }
+    };
     'search: while let Some((label_index, label, label_state, priority)) = search.pop() {
         if priority >= settle_at {
             let was_open = open_targets;
-            for (target, open) in open.iter_mut().enumerate() {
-                // Ties are searched too, so the tie-break sees them all.
-                let best = best_cost(&best, target);
-                if *open && best + tie_window(best) < priority {
-                    *open = false;
-                    open_targets -= 1;
-                    found += 1;
+            // Ties are searched too, so the tie-break sees them all.
+            while let Some(top) = open_bests.peek().copied() {
+                if !open[top.target] || best_cost(&best, top.target) != top.cost {
+                    open_bests.pop();
+                    continue;
                 }
+                if top.cost + tie_window(top.cost) >= priority {
+                    break;
+                }
+                open_bests.pop();
+                close(
+                    top.target,
+                    &mut open,
+                    &mut node_open,
+                    &mut open_node_count,
+                    &mut open_within,
+                    &best_within,
+                );
+                open_targets -= 1;
+                found += 1;
             }
             if open_targets == 0 {
                 break;
@@ -1375,14 +1953,50 @@ fn matrix_row_with(
                 stopped_at = Some(priority);
                 break;
             }
-            settle_at = least_open_best(&best, &open);
+            settle_at = least_open_best(&mut open_bests, &best, &open);
             // Within a best's tie window nothing settles yet: keep the queue.
             if open_targets < was_open {
-                potential = potential_for(&open);
-                search.rekey(&potential);
+                let next = potential_for(&open, open_node_count);
+                // Without potentials before and after, the queue's keys stay.
+                if !matches!(
+                    (&potential, &next),
+                    (TargetPotential::None, TargetPotential::None)
+                ) {
+                    potential = next;
+                    search.rekey(&potential);
+                }
+                // Half the targets settled since the straight lines were
+                // drawn: draw them to the rest (labels already queued keep
+                // what they were counted as).
+                if let Some(field) = field.as_mut()
+                    && open_targets * 2 <= field_open
+                {
+                    field.build(&open_target_xyz(&open));
+                    field_open = open_targets;
+                }
             }
             // This label was the minimum under the previous potential, so it
             // is exact and is settled below as usual.
+        }
+        // Beyond the cut-off, with nothing within it left in the queue or
+        // among the open targets' best paths: every path still to be found
+        // is beyond it too (durations and distances only grow along a path).
+        if limit.is_some()
+            && search.within_queued == 0
+            && open_within == 0
+            && !within_from(
+                &field,
+                label.duration_s,
+                label.distance_m,
+                graph.edge_target[label.edge as usize],
+            )
+        {
+            limited = true;
+            break;
+        }
+        if cost_cap.is_some_and(|cap| label.cost > cap) {
+            capped = true;
+            break;
         }
         row.counters.settled_edge_count += 1;
         let node = graph.edge_target[label.edge as usize];
@@ -1396,9 +2010,6 @@ fn matrix_row_with(
                 let destination = candidate.point.edge;
                 let labels = &search.state.analysis_labels;
                 let label_traversed = traversed(label_index, labels);
-                if finish_repeats(label_index, candidate.point, labels) {
-                    continue;
-                }
                 let Some(penalty) = search.restriction_penalty(
                     label_state,
                     label.edge,
@@ -1420,16 +2031,31 @@ fn matrix_row_with(
                 if !turn.is_finite() {
                     continue;
                 }
-                let junction_s = if label_traversed {
-                    search.junction_delay(label.edge, destination)
-                } else {
-                    0.0
-                };
                 let cost = label.cost
                     + turn
                     + edge_cost * candidate.point.fraction.clamp(0.0, 1.0)
                     + candidate.point.approach
                     + penalty;
+                // A finish that neither lowers the target's floor nor can
+                // beat its best so far changes nothing: its path is not
+                // walked.
+                let lowers_floor = floor
+                    .get(candidate.target)
+                    .is_some_and(|floor| cost < *floor);
+                // (As `better` below: no direct path leaves NaN, which
+                // excludes nothing.)
+                #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                let may_beat = !(cost
+                    >= direct_total[candidate.target] - tie_window(direct_total[candidate.target]))
+                    && best[candidate.target]
+                        .as_ref()
+                        .is_none_or(|current| cost <= current.cost + tie_window(current.cost));
+                if !lowers_floor && !may_beat {
+                    continue;
+                }
+                if finish_repeats(label_index, candidate.point, labels) {
+                    continue;
+                }
                 if let Some(floor) = floor.get_mut(candidate.target) {
                     *floor = floor.min(cost);
                 }
@@ -1460,17 +2086,41 @@ fn matrix_row_with(
                     }
                 };
                 if better {
-                    best[candidate.target] = Some(Finish {
+                    let junction_s = if label_traversed {
+                        search.junction_delay(label.edge, destination)
+                    } else {
+                        0.0
+                    };
+                    let finish = Finish {
                         label: label_index,
                         candidate: index,
                         cost,
                         junction_s,
+                    };
+                    if let Some(limit) = limit {
+                        let (duration_s, distance_m) = finish_totals(&finish, labels, &label_meta);
+                        let within = limit.within(duration_s, distance_m);
+                        if within != best_within[candidate.target] {
+                            best_within[candidate.target] = within;
+                            if within {
+                                open_within += 1;
+                            } else {
+                                open_within -= 1;
+                            }
+                        }
+                    }
+                    best[candidate.target] = Some(finish);
+                    open_bests.push(OpenBest {
+                        cost,
+                        target: candidate.target,
                     });
                     settle_at = settle_at.min(cost);
                 }
             }
         }
 
+        let label_traversed = traversed(label_index, &search.state.analysis_labels);
+        let label_mark = meta_of(&label_meta, label_index);
         for next in search.out_edges(node) {
             row.counters.visited_edge_count += 1;
             if query
@@ -1483,12 +2133,9 @@ fn matrix_row_with(
                 row.budget_exceeded = true;
                 break 'search;
             }
-            let Some(penalty) = search.restriction_penalty(
-                label_state,
-                label.edge,
-                traversed(label_index, &search.state.analysis_labels),
-                next,
-            ) else {
+            let Some(penalty) =
+                search.restriction_penalty(label_state, label.edge, label_traversed, next)
+            else {
                 continue;
             };
             let edge_cost = search.cost(next);
@@ -1496,23 +2143,41 @@ fn matrix_row_with(
                 continue;
             }
             let cost = label.cost + edge_cost + graph.turn_cost(label.edge, next) + penalty;
-            let duration_s =
-                label.duration_s + search.junction_delay(label.edge, next) + search.duration(next);
+            // Without a cut-off, durations wait for the paths found (see
+            // `lazy_durations`).
+            let duration_s = if lazy_durations {
+                0.0
+            } else {
+                label.duration_s + search.junction_delay(label.edge, next) + search.duration(next)
+            };
             let priority = cost + potential.bound(graph.edge_target[next as usize]);
             // The potentials prove no open target is reachable through `next`; the
             // open set only shrinks, so that stays true.
             if !priority.is_finite() {
                 continue;
             }
-            search.push(
+            let distance_m = label.distance_m + f64::from(graph.edge_length[next as usize]);
+            if limit.is_some() {
+                search.pending_within = within_from(
+                    &field,
+                    duration_s,
+                    distance_m,
+                    graph.edge_target[next as usize],
+                );
+            }
+            if search.push(
                 next,
                 label_index,
                 cost,
                 duration_s,
-                label.distance_m + f64::from(graph.edge_length[next as usize]),
+                distance_m,
                 priority,
                 search.next_state(label_state, next),
-            );
+            ) {
+                let mark =
+                    label_mark & LABEL_MARKED != 0 || marked.is_some_and(|marked| marked(next));
+                label_meta.push((label_mark & !LABEL_MARKED) | if mark { LABEL_MARKED } else { 0 });
+            }
         }
     }
 
@@ -1528,9 +2193,7 @@ fn matrix_row_with(
         let later = priority - tie_window(priority);
         for target in (0..target_count).filter(|target| open[*target]) {
             best[target] = None;
-            let direct = candidates
-                .iter()
-                .filter(|candidate| candidate.target == target)
+            let direct = candidates_of(target)
                 .flat_map(|candidate| {
                     origins
                         .iter()
@@ -1548,8 +2211,95 @@ fn matrix_row_with(
             row.open_bounds.push((target, bound - tie_window(bound)));
         }
     }
+    // Stopped at the cut-off: the open targets' paths are all beyond it.
+    if limited {
+        row.limited = (0..target_count).filter(|target| open[*target]).collect();
+    }
+    // Stopped at the cost cap: an open target is beyond the cut-off if no
+    // queued label could reach it within it (its duration and distance so
+    // far plus the straight line to the target at the best pace) and its
+    // best path so far is beyond it too; the others are left to cells.
+    if capped && let Some(limit) = limit {
+        let queued = search
+            .state
+            .heap
+            .iter()
+            .filter(|entry| search.within_flags[(entry.label - first_label) as usize])
+            .map(|entry| search.state.analysis_labels[entry.label as usize])
+            .map(|label| {
+                (
+                    graph.xyz(graph.edge_target[label.edge as usize]),
+                    label.duration_s,
+                    label.distance_m,
+                )
+            })
+            .filter(|(xyz, duration_s, distance_m)| {
+                let bound = field.as_ref().map_or(0.0, |field| field.bound(*xyz));
+                limit.within(
+                    duration_s + bound * pace.seconds_per_m,
+                    distance_m + bound * pace.metres_per_m,
+                )
+            })
+            .collect::<Vec<_>>();
+        for target in (0..target_count).filter(|target| open[*target]) {
+            let nodes = candidates_of(target)
+                .filter_map(target_node)
+                .map(|(node, _)| graph.xyz(node))
+                .collect::<Vec<_>>();
+            let reachable_within = best_within[target]
+                || queued.iter().any(|(xyz, duration_s, distance_m)| {
+                    let chord = nodes
+                        .iter()
+                        .map(|node| crate::package::chord_m(*xyz, *node))
+                        .fold(f64::INFINITY, f64::min);
+                    limit.within(
+                        duration_s + chord * pace.seconds_per_m,
+                        distance_m + chord * pace.metres_per_m,
+                    )
+                });
+            if reachable_within {
+                row.left.push(target);
+            } else {
+                row.limited.push(target);
+            }
+        }
+    }
+    // The durations of the labels on found paths, from their seed on,
+    // computed once each when first needed: only the paths' labels, not one
+    // slot per label of a flood (tens of megabytes a row on foot).
+    let mut durations = FxHashMap::<u32, f64>::default();
+    let mut duration_of = |label: u32, labels: &[AnalysisLabel]| {
+        if !lazy_durations {
+            return labels[label as usize].duration_s;
+        }
+        let mut chain = Vec::new();
+        let mut current = label;
+        while !durations.contains_key(&current) {
+            chain.push(current);
+            let pred = labels[current as usize].pred;
+            if pred == NO_LABEL {
+                break;
+            }
+            current = pred;
+        }
+        for current in chain.into_iter().rev() {
+            let entry = labels[current as usize];
+            let duration_s = if entry.pred == NO_LABEL {
+                let origin = origins[(meta_of(&label_meta, current) & !LABEL_MARKED) as usize];
+                let remaining = (1.0 - origin.fraction).clamp(0.0, 1.0);
+                f64::from(query.column.duration(entry.edge)) * remaining
+            } else {
+                let pred = labels[entry.pred as usize];
+                durations[&entry.pred]
+                    + graph.junction_delay(&query.column, pred.edge, entry.edge)
+                    + f64::from(query.column.duration(entry.edge))
+            };
+            durations.insert(current, duration_s);
+        }
+        durations[&label]
+    };
     for (target, finish) in best.into_iter().enumerate() {
-        if stopped_at.is_some() && open[target] {
+        if (stopped_at.is_some() || limited || capped) && open[target] {
             continue;
         }
         let Some(finish) = finish else {
@@ -1560,28 +2310,29 @@ fn matrix_row_with(
         let label = labels[finish.label as usize];
         let destination = candidates[finish.candidate].point;
         let fraction = destination.fraction.clamp(0.0, 1.0);
-        let mut seed = finish.label;
-        while labels[seed as usize].pred != NO_LABEL {
-            seed = labels[seed as usize].pred;
-        }
-        let origin = seeds.get(&seed).map(|origin| origins[*origin]);
-        let origin_approach = origin.map_or(0.0, |origin| origin.approach);
-        let mut edges = traversed_path(finish.label, labels);
-        edges.push(destination.edge);
+        let meta = meta_of(&label_meta, finish.label);
+        let origin = origins[(meta & !LABEL_MARKED) as usize];
+        let keeps_edges = detail.edges
+            || meta & LABEL_MARKED != 0
+            || marked.is_some_and(|marked| marked(destination.edge));
+        let edges = if keeps_edges {
+            let mut edges = traversed_path(finish.label, labels);
+            edges.push(destination.edge);
+            edges
+        } else {
+            Vec::new()
+        };
         row.paths[target] = Some(
             AnalysisPath {
                 edges,
-                cost: finish.cost - origin_approach - destination.approach,
+                cost: finish.cost - origin.approach - destination.approach,
                 distance_m: label.distance_m
                     + f64::from(graph.edge_length[destination.edge as usize]) * fraction,
-                duration_s: label.duration_s
+                duration_s: duration_of(finish.label, labels)
                     + finish.junction_s
                     + search.duration(destination.edge) * fraction,
             }
-            .with_access(
-                origin.map(|origin| origin.access).unwrap_or_default(),
-                destination.access,
-            ),
+            .with_access(origin.access, destination.access),
         );
     }
     row
@@ -1639,6 +2390,11 @@ pub(crate) fn isochrone(
         automata: graph.complex_automata(query.profile_bit),
         state,
         seq: 0,
+        limit: None,
+        within_queued: 0,
+        within_flags: Vec::new(),
+        first_label: 0,
+        pending_within: false,
     };
     let mut outcome = IsochroneOutcome::default();
     // The origin of each label, by label index.
@@ -1877,6 +2633,11 @@ pub(crate) fn reverse_isochrone(
         automata,
         state,
         seq: 0,
+        limit: None,
+        within_queued: 0,
+        within_flags: Vec::new(),
+        first_label: 0,
+        pending_within: false,
     };
     let mut outcome = IsochroneOutcome::default();
     let mut label_origin = Vec::<u16>::new();
@@ -2041,4 +2802,62 @@ pub(crate) fn reverse_isochrone(
         }
     }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Many targets take the bucketed nearest search, which must give every
+    /// cell the bound the search over all targets gives, bit for bit.
+    #[test]
+    fn target_field_buckets_give_the_nearest_of_all_targets() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for count in [FIELD_BUCKETED_TARGETS + 1, 1_000, 5_000] {
+            // Clustered and spread points over a region the size of a
+            // province.
+            let points = (0..count)
+                .map(|index| {
+                    let spread = if index % 3 == 0 { 0.05 } else { 1.0 };
+                    let lat = (50.0 + spread * unit()).to_radians();
+                    let lng = (19.5 + 1.5 * spread * unit()).to_radians();
+                    [lat.cos() * lng.cos(), lat.cos() * lng.sin(), lat.sin()]
+                })
+                .collect::<Vec<_>>();
+            let mut field = TargetField::new(&points);
+            for subset in [&points[..], &points[..count / 2 + 1]] {
+                field.build(subset);
+                let projected = subset
+                    .iter()
+                    .map(|point| field.project(*point))
+                    .collect::<Vec<_>>();
+                let half_diagonal =
+                    0.5 * (field.cell.0 * field.cell.0 + field.cell.1 * field.cell.1).sqrt();
+                for row in 0..FIELD_SIDE {
+                    for column in 0..FIELD_SIDE {
+                        let centre = (
+                            field.min.0 + (column as f64 + 0.5) * field.cell.0,
+                            field.min.1 + (row as f64 + 0.5) * field.cell.1,
+                        );
+                        let nearest = projected
+                            .iter()
+                            .map(|(x, y)| ((x - centre.0).powi(2) + (y - centre.1).powi(2)).sqrt())
+                            .fold(f64::INFINITY, f64::min);
+                        let expected = (nearest - half_diagonal - 1e-3).max(0.0);
+                        assert_eq!(
+                            field.bounds[row * FIELD_SIDE + column].to_bits(),
+                            expected.to_bits(),
+                            "{count} targets, cell {row} {column}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

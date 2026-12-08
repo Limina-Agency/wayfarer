@@ -1,0 +1,68 @@
+# The Python package (`pip install wayfarer-routing`, imported as `wayfarer`):
+# a PyO3 extension module over the engine, compiler and SAR crates, built with
+# maturin (pyproject.toml).
+#
+# Not a member of the repository's workspace: it is a workspace of its own,
+# with its own Cargo.lock and target/. PyO3 links libpython when it builds
+# anything but a wheel, so as a member every `cargo test --workspace`,
+# clippy and MSRV build, the 32-bit and Windows jobs and the iOS and Android
+# cross-builds would need a Python for their target. Built on its own, only
+# the Python workflow (.github/workflows/python.yml) needs one. maturin
+# (1.9.4 or later) sets PYO3_BUILD_EXTENSION_MODULE for wheels, so no
+# `extension-module` feature is needed.
+[workspace]
+
+[package]
+name = "wayfarer-python"
+version = "0.7.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/Limina-Agency/wayfarer"
+rust-version = "1.95"
+description = "Python bindings for the offline routing engine (the wayfarer-routing package)"
+publish = false
+
+[lib]
+name = "_wayfarer"
+crate-type = ["cdylib"]
+
+[dependencies]
+# abi3: one wheel per platform for CPython 3.10 and later.
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
+pythonize = "0.30"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+wayfarer = { path = "../wayfarer" }
+wayfarer-compiler = { path = "../wayfarer-compiler" }
+wayfarer-costing = { path = "../wayfarer-costing" }
+wayfarer-package = { path = "../wayfarer-package" }
+wayfarer-service = { path = "../wayfarer-service" }
+wayfarer-sar = { path = "../wayfarer-sar", optional = true }
+mimalloc = { version = "0.1", default-features = false, optional = true }
+libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"], optional = true }
+
+[features]
+default = ["sar", "mimalloc"]
+# Engine.sar_reach, sar_plan_teams and sar_coverage (wayfarer-sar).
+sar = ["dep:wayfarer-sar"]
+# The extension's Rust allocations on mimalloc, as the C library's are.
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
+
+[lints.rust]
+dead_code = "warn"
+unused_imports = "warn"
+unused_must_use = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+too_many_arguments = "allow"
+
+# As the repository's workspace: unoptimized BLAKE3 makes package opens crawl.
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

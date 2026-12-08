@@ -16,6 +16,16 @@ impl RoutingEngine {
         self.package().file().time_zone()
     }
 
+    /// The UTC time (ms since the epoch) of a wall-clock time in the
+    /// package's time zone, written as milliseconds since the epoch read on
+    /// the local clock (see `PosixTimeZone::utc_ms_from_local_ms`): what a
+    /// host passes as `departure_at_ms` for "Tuesday 08:00 local".
+    pub fn utc_ms_from_local_ms(&self, local_ms: i64) -> i64 {
+        self.time_zone()
+            .unwrap_or(PosixTimeZone::UTC)
+            .utc_ms_from_local_ms(local_ms)
+    }
+
     /// The package's offset from UTC at `utc_ms`, in seconds.
     pub(crate) fn utc_offset_s(&self, utc_ms: i64) -> i32 {
         self.time_zone()

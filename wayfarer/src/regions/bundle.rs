@@ -502,7 +502,7 @@ impl Bundle {
                 return Err(BundleError::NoRegion(location.region));
             }
         }
-        let started = std::time::Instant::now();
+        let started = crate::clock::Stopwatch::start();
         let handles = self
             .regions
             .iter()
@@ -677,7 +677,7 @@ impl Bundle {
                 .map_or(f64::INFINITY, |potential| potential.get(node))
         };
 
-        let searched = std::time::Instant::now();
+        let searched = crate::clock::Stopwatch::start();
         let (path, counters) = if bidirectional {
             let search = bundle_bidir::Search {
                 bundle: self,

@@ -54,6 +54,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use wayfarer::network::{NetworkExportError, NetworkExportFileRequest};
 use wayfarer::{
     CancelToken, MapMatchRequest, NavigationPositionSample, NearestRequest, OptimizeTripRequest,
     PackageQualityStatus, PackageValidation, PreparedNavigationRoute, ProjectRequest,
@@ -63,8 +64,8 @@ use wayfarer::{
     RoutingPackage, RoutingPackageError, SnapRequest, limits,
 };
 use wayfarer_service::{
-    RouteWorkflowError, RouteWorkflowRequest, RouteWorkflowSourceContext, RoutingSourceId,
-    compile_route_workflow,
+    CriticalityWorkflowRequest, HazardError, RouteWorkflowError, RouteWorkflowRequest,
+    RouteWorkflowSourceContext, RoutingSourceId, ScenarioWorkflowRequest, compile_route_workflow,
 };
 
 // The library's allocator (feature `mimalloc`, on by default): the engine
@@ -257,6 +258,22 @@ impl Failure {
                     serde_json::to_value(&failure.diagnostics).expect("diagnostics serialize");
                 error
             }
+        }
+    }
+
+    fn hazard(error: HazardError) -> Self {
+        match error {
+            HazardError::RequestTooLarge(_) => Self::new(
+                WAYFARER_INVALID_ARGUMENT,
+                "request_too_large",
+                error.to_string(),
+            ),
+            HazardError::OverlaySet(_) => Self::new(
+                WAYFARER_INVALID_ARGUMENT,
+                "invalid_overlay_set",
+                error.to_string(),
+            ),
+            HazardError::Route(error) => Self::route(&error),
         }
     }
 }
@@ -652,7 +669,7 @@ pub unsafe extern "C" fn wayfarer_route_with_cancel(
 
 /// Answers `request_json` (a `RouteMatrixRequest`). Unreachable cells are
 /// reported per cell in the `RouteMatrixResult`, not as an error; a request
-/// beyond the limits (more than 250,000 cells, invalid coordinates or
+/// beyond the limits (more than 1,000,000 cells, invalid coordinates or
 /// options) fails with `request_too_large` or `invalid_request`.
 ///
 /// # Safety
@@ -916,6 +933,108 @@ pub unsafe extern "C" fn wayfarer_project(
             }
             request.validate().map_err(|error| Failure::route(&error))?;
             Ok(engine.project(&request))
+        })
+    }
+}
+
+/// Compares a base query with and without a hazard scenario:
+/// `request_json` is a `ScenarioRequest` with optional `overlaySets`
+/// (`{"base": {"matrix" | "nearest" | "isochrone": ...}, "overlays",
+/// "overlaySets", "pointsOfInterest", "onlyChanged", "minChangeS"}`; see
+/// `schema/scenario-request.json`). `*out_json` is the `ScenarioResult`
+/// (`{"kind", "overlayCount", "overlayEdgeCount", "minChangeS", "matrix" |
+/// "nearest" | "isochrone", "overlaySets"}`): per cell or place the travel
+/// before and after with a status (`unchanged`, `slower`, `faster`,
+/// `cut_off`, `reconnected`, `unreachable`), or per isochrone contour the
+/// edges and area lost and gained. `cancel` (null: never) stops it with
+/// [`WAYFARER_CANCELLED`].
+///
+/// # Safety
+/// As for [`wayfarer_route`]; `cancel` is null or a live token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_scenario(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    cancel: *const WayfarerCancelToken,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        respond(out_json, || {
+            let engine = engine(package)?;
+            let mut request: ScenarioWorkflowRequest = read_json(request_json, "request")?;
+            request.scenario.cancellation = cancellation(cancel);
+            wayfarer_service::compare_scenario(engine, request).map_err(Failure::hazard)
+        })
+    }
+}
+
+/// Ranks road segments by what closing each costs a set of trips:
+/// `request_json` is a `CriticalityRequest` with optional `overlaySets`
+/// (`{"origins", "destinations"}` or `{"places", "facilities"}`,
+/// `"profile"`, `"candidates": {"edges", "osmWayIds", "geometries",
+/// "auto"}`, `"timeBudgetMs"`, `"limit"`, ...; see
+/// `schema/criticality-request.json`). `*out_json` is the
+/// `CriticalityResult` (`{"candidates": [{"rank", "candidateIndex",
+/// "edgeIds", "geometry", "cutOffPairCount", "totalExtraS", "worstExtraS",
+/// ...}], "evaluatedCandidateCount", "complete", "stopped", ...}`). The time
+/// budget or `cancel` (null: never) stops the scan with a partial result
+/// (`"complete": false`), not an error; only a baseline they stop fails,
+/// with [`WAYFARER_CANCELLED`].
+///
+/// # Safety
+/// As for [`wayfarer_route`]; `cancel` is null or a live token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_criticality(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    cancel: *const WayfarerCancelToken,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        respond(out_json, || {
+            let engine = engine(package)?;
+            let mut request: CriticalityWorkflowRequest = read_json(request_json, "request")?;
+            request.criticality.cancellation = cancellation(cancel);
+            wayfarer_service::scan_criticality(engine, request).map_err(Failure::hazard)
+        })
+    }
+}
+
+/// Writes the package's network as GIS layers to a file:
+/// `request_json` is a `NetworkExportFileRequest` (`{"path", "layers",
+/// "profiles", "bbox", "format", "costing"}`; see `wayfarer::network`).
+/// Several layers go to `path` with `-<layer>` added to its name each.
+/// Features are streamed to the file, so a country exports in bounded
+/// memory; a cancelled or failed export leaves no file under its name.
+/// `*out_json` is the `NetworkExportSummary` (`{"format", "profiles",
+/// "layers": [{"layer", "path", "featureCount"}], "connectivity",
+/// "elapsedMs"}`). A file that can't be written fails with `io`.
+///
+/// # Safety
+/// As for [`wayfarer_route`]; `cancel` is null or a live token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_export_network(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    cancel: *const WayfarerCancelToken,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        respond(out_json, || {
+            let engine = engine(package)?;
+            let mut request: NetworkExportFileRequest = read_json(request_json, "request")?;
+            if request.path.is_empty() {
+                return Err(Failure::invalid("request: path"));
+            }
+            request.request.cancellation = cancellation(cancel);
+            engine
+                .export_network_to_path(&request.request, Path::new(&request.path))
+                .map_err(|error| match error {
+                    NetworkExportError::Request(error) => Failure::route(&error),
+                    error @ NetworkExportError::Io { .. } => {
+                        Failure::new(WAYFARER_INVALID_ARGUMENT, "io", error.to_string())
+                    }
+                })
         })
     }
 }

@@ -102,6 +102,12 @@ pub struct OptimizeTripRequest {
     /// both, the time of the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
+    /// Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+    /// road class, area, edge or OSM way, in weekly time bands of the
+    /// package's local time, evaluated once at the request's evaluation time
+    /// (`departure_at_ms`). Absent: the profile's own speeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_speeds: Option<crate::TrafficSpeedsRef>,
     /// `false` leaves out the legs' `edge_ids` (the search is the same; the
     /// output is smaller).
     #[serde(default = "include_edge_ids", skip_serializing_if = "is_true")]
@@ -129,6 +135,7 @@ impl OptimizeTripRequest {
             options: RouteOptions::default(),
             overlays: Vec::new(),
             departure_at_ms: None,
+            traffic_speeds: None,
             include_edge_ids: true,
         }
     }
@@ -174,6 +181,7 @@ impl OptimizeTripRequest {
         request.options = self.options.clone();
         request.overlays = self.overlays.clone();
         request.departure_at_ms = self.departure_at_ms;
+        request.traffic_speeds = self.traffic_speeds.clone();
         request
     }
 
@@ -186,7 +194,10 @@ impl OptimizeTripRequest {
             options: self.options.clone(),
             overlays: self.overlays.clone(),
             departure_at_ms: self.departure_at_ms,
+            traffic_speeds: self.traffic_speeds.clone(),
             include_edge_ids: self.include_edge_ids,
+            max_duration_s: None,
+            max_distance_m: None,
         }
     }
 }
@@ -259,11 +270,13 @@ impl RoutingEngine {
         apply_query_overlays(
             self,
             &request.overlays,
+            request.traffic_speeds.as_ref(),
             request.profile,
             request.departure_at_ms,
             &mut request.options,
         )?;
         request.overlays.clear();
+        request.traffic_speeds = None;
         request.options.cancellation.check()?;
 
         let matrix = self.matrix(request.matrix());

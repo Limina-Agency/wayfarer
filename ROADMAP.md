@@ -199,7 +199,7 @@ RoutingKit/CCH (customizable contraction hierarchies).
 | Per-request dynamic costing | limited | ✓ | ✓ custom models | ✓ overlays + options | ✓, one unified model |
 | Elevation | – | ✓ | ✓ | – | ✓ (P1) |
 | Time-dependent / departure / arrive-by | – | ✓ | partial | one evaluation time | departure + arrive-by (P1) |
-| Traffic / historical speeds | ✓ (CSV) | ✓ | ✓ | – | speed overlay input (P2) |
+| Traffic / historical speeds | ✓ (CSV) | ✓ | ✓ | traffic speeds per request (time bands, one evaluation time) | speed overlay input (P2) |
 | Bicycle / truck / motorcycle | ✓ (Lua) | ✓ | ✓ | – | bicycle + truck (P1) |
 | Custom profiles | Lua at build | JSON costing | custom model | closed enum + options | parametric profiles (P1) |
 | Localized guidance, voice, lanes, signs | ✓ | ✓ rich | ✓ | English text, lanes stored | localization + lanes + signs (P1) |
@@ -209,7 +209,7 @@ RoutingKit/CCH (customizable contraction hierarchies).
 | Streamed, cached hierarchical tiles | – | ✓ `tile_url`, tile cache | – | – | after 1.0 (`REG`) |
 | Off-network start or end blended with the network | – | – (nearest road) | – | approach penalty; SAR straight legs not costed | costed access legs, terrain-aware on foot (`FEAT-X`, P1) |
 | Incremental / diff updates | – | partial | – | – | post-1.0 |
-| HTTP server | ✓ | ✓ | ✓ | – (by design) | optional, see open questions |
+| HTTP server | ✓ | ✓ | ✓ | – (by design) | optional, see open questions; experimental `wayfarer-server` (EXP-4) |
 | In-process, offline, on-device compile | – | – | partial | ✓ | ✓ (keep) |
 | Deterministic packages | – | – | – | ✓ | ✓ (keep) |
 | SAR relaxations, qualified access | – | – | – | ✓ | ✓ (keep) |
@@ -447,8 +447,22 @@ PERF-13, PERF-14 and PERF-16 landed in 0.3 and 0.4 (2.2); what is left is in
   exactness guarantee and the `reference` oracle stay.
 - **Package size.** Landmarks are 34%. A hierarchy may replace most landmark
   rows; otherwise make landmark count a compile option.
-- **Matrix scaling.** Bucket-based many-to-many on the hierarchy for
-  1000×1000.
+- **Matrix scaling.** Bucket-based many-to-many on the hierarchy is not
+  exact here: the CCH potentials are node-based lower bounds, and turn
+  costs, turn restrictions and partial endpoint edges are not in the
+  hierarchy, so buckets could only bound cells, not give them. Measured on
+  Małopolskie instead (2026-12-08, 4 threads, `benchmarks/matrix`):
+  matrices search pairwise cells (about 1.5 ms of CPU a vehicle cell) or
+  one-to-many rows (about 1 s of CPU a region-wide walking row, whatever
+  the targets), so an unlimited matrix over a whole region costs about 25
+  minutes of CPU at 1,000 x 1,000 by car (17 on foot), 4 to 7 minutes on 4
+  cores, and 2,000 x 75 on foot nearly as much as 2,000 x 300. What a GIS
+  study gets now: cut-offs (`maxDurationS`, `maxDistanceM`) that stop each
+  search at the limit, streamed cells (`matrix_for_each`) up to 25
+  million, and 1,000,000 cells in one result. Next: rows searched backwards
+  from the targets when sources far outnumber them (2,000 x 75 on foot
+  would search 75 rows, not 2,000), and a cheaper priority queue for
+  region-wide rows.
 - **Latency budget in CI.** p50 and p95 on Małopolskie as gates, not only
   "within 3% of the previous release".
 
@@ -477,6 +491,12 @@ PERF-13, PERF-14 and PERF-16 landed in 0.3 and 0.4 (2.2); what is left is in
   SAR end.
 - **Traffic input (P2).** Speed overlays already exist; a bulk speed-file
   input would cover live or historical traffic without a recompile.
+  **Done after 0.7** (`docs/time-of-day.md`): traffic speeds documents (JSON
+  or CSV) select edges by road class, `highway`, geometry, edge id or OSM
+  way, set a speed or a factor in weekly time bands of the package's local
+  time, and apply to route, matrix, nearest, trip and isochrone requests at
+  their one evaluation time, bound once per package for a study. A live
+  feed stays the host's; evaluation along the route is FEAT-W1.
 
 #### 6.2.1 Off-network legs blended with the network (`FEAT-X`)
 
@@ -557,7 +577,8 @@ it. The plan grows it in stages, each usable on its own:
 5. **X5, off the network beyond the endpoints.** X5a, isochrones that
    spread off the network from every reached node (team coverage on foot),
    becomes a joint road-and-surface Dijkstra on the incident surface
-   (FEAT-X12). X5b (1.x, research): routes that leave the network mid-route
+   (FEAT-X12; travel-time rasters, FEAT-A12, already price a one-way
+   version of it). X5b (1.x, research): routes that leave the network mid-route
    and rejoin it; the CCH bounds can't cover the surface, so this needs a
    new bound model.
 
@@ -609,7 +630,8 @@ cells anchored at 0°, 0°), so neighbouring regions tile exactly.
   Apple platforms and an AAR for Android.
 - First-party bindings generated from the C ABI and the JSON Schemas: Swift
   and Kotlin first (field apps), Python second (analysis, benchmarks),
-  TypeScript/WASM third (browser offline). Each with a small typed request
+  TypeScript/WASM third (browser offline; `wayfarer-wasm`, EXP-3, wraps
+  the engine directly with the C ABI's JSON). Each with a small typed request
   layer over the schemas.
 - MSRV declared (1.95 today) and tested.
 
@@ -806,14 +828,14 @@ of **gates** at fixed versions says when breaking changes stop.
 | PERF-5 | Point-to-point on the hierarchy, exact against the `reference` oracle; p95 under 30 ms on Małopolskie (proposal) | P0 | PERF-4 |
 | PERF-6 | Overlays and SAR relaxations on the hierarchy, still exact | P0 | PERF-5, API-6 |
 | PERF-7 | Alternatives on the new search | P1 | PERF-5 |
-| PERF-8 | Bucket many-to-many; 1000×1000 measured. Changed: pairwise cells instead of buckets; vehicle matrices pairwise at any size on `main` (#79) | P1 | PERF-5 |
+| PERF-8 | Bucket many-to-many; 1000×1000 measured. Changed: pairwise cells instead of buckets; vehicle matrices pairwise at any size on `main` (#79). **1000×1000 measured** (2026-12-08, 6.1); buckets dropped as inexact; cut-offs, streamed cells and 1,000,000-cell results instead; backward rows for many sources and few targets open | P1 | PERF-5 |
 | PERF-9 | Isochrones and map matching on the new structure where it helps | P2 | PERF-5 |
 | PERF-10 | Package size: landmark rows trimmed or optional; not larger than 0.1 | P1 | PERF-5 |
 | PERF-11 | p50/p95 budgets enforced in CI | P0 | PERF-5 |
 | PERF-12 | Moved to REG-1 and REG-2 | — | — |
 | PERF-13 | Faster leg building: a found path to geometry, maneuvers and attributes (profile first). **Done in 0.3** (#43) | P0 | — |
 | PERF-14 | Alternatives p95 ≤ 60 ms on Małopolskie (74 ms on `main`). **Done in 0.3** (#38: 41 ms) | P1 | PERF-13 |
-| PERF-15 | 100x100 vehicle matrix ≤ 2 s (2.2 s on `main`); 1000x1000 measured. Faster in 0.3 (#39, #40) and on `main` (#79); 2 s not re-measured | P1 | PERF-13 |
+| PERF-15 | 100x100 vehicle matrix ≤ 2 s (2.2 s on `main`); 1000x1000 measured. Faster in 0.3 (#39, #40) and on `main` (#79). Re-measured 2026-12-08 on random region points (4 threads): 100x100 by car 4.6 s (17.9 s of CPU); the 2 s target was Kraków points; 1000x1000 measured (6.1) | P1 | PERF-13 |
 | PERF-16 | Potentials memory (about 135 MB on Małopolskie) and open-to-first-route time (0.7 s): leaner topology and weights, columns customized lazily, or customized weights as an optional section (bigger package, faster open on mobile). **Open to first route done in 0.4** (#72); parallel customization on `main` (#86) | P1 | — |
 
 Status on `main` (2026-11-19): PERF-2 to PERF-7 and PERF-10 are done (CCH
@@ -833,6 +855,14 @@ PERF-15's matrices are faster (#39, #40, and #79 on `main` drops the
 400-target cut-off) but the 2 s target has not been re-measured. PERF-1 and
 PERF-11 wait for a scheduled gate (QA-2).
 
+Status with large matrices (2026-12-08): measured on Małopolskie (PERF-8,
+PERF-15; numbers in 6.1, `benchmarks/matrix`). Bucket many-to-many is
+dropped: it cannot be exact with turn costs and restrictions. Matrices gain
+exact cut-offs, streamed cells and a 1,000,000-cell limit, and rows lose
+their per-target bookkeeping. Unlimited region-wide vehicle matrices cost
+about what they did (walks up to a third less): the open item is backward
+rows for many sources and few targets.
+
 ### 7.5 Lane: FFI, bindings and portability (`FFI`)
 
 | Id | Item | Pri | Depends on |
@@ -845,8 +875,8 @@ PERF-11 wait for a scheduled gate (QA-2).
 | FFI-6 | Encoded polyline (precision 6) and GeoJSON geometry options. **Done in 0.4** (#71) | P0 | — |
 | FFI-7 | Swift binding over the C ABI and schemas | P1 | FFI-4 |
 | FFI-8 | Kotlin binding | P1 | FFI-4 |
-| FFI-9 | Python binding | P1 | FFI-4 |
-| FFI-10 | TypeScript types from the schemas | P2 | API-4 |
+| FFI-9 | Python binding. **Started** (unreleased): `wayfarer-python/` (`wayfarer-routing` on PyPI), a PyO3 binding of the crates (not of the C ABI) with GeoPandas and DuckDB helpers; moves to the C ABI 2 request shapes with FFI-4 | P1 | FFI-4 |
+| FFI-10 | TypeScript types from the schemas. Generated for the WebAssembly module's calls (`wayfarer-wasm/types/`, EXP-3) | P2 | API-4 |
 | FFI-11 | Examples per binding, tested in CI | P1 | FFI-7..9 |
 | FFI-12 | One compile request format; host protocol's own format deprecated (5.7). **Deprecated in 0.4** (#76); removal before 1.0 | P1 | — |
 
@@ -934,7 +964,7 @@ Format 4 freezes the layouts X14 writes.
 | FEAT-W0 | One evaluation time in local time: `departure_at_ms` drives conditionals, package `timeZone` (POSIX rule) or a request offset, per-leg departure; parser fixes (`;` in parentheses, `AND`, `24:00`). Parser fixes done in 0.3 (#28). One time zone per package (`--time-zone`, defaulted from `--country`), `departure_at_ms` driving conditionals and no wall clock in the engine done after 0.7; a request offset for multi-zone extracts and per-leg departure remain | P0 | — |
 | FEAT-W1 | Depart-at with restrictions and overlay windows evaluated along the route | P1 | FEAT-W0, API-7a |
 | FEAT-W2 | Arrive-by | P1 | FEAT-W1 |
-| FEAT-W3 | Bulk speed layer (engine-level derived column) for traffic and historical speeds | P2 | API-6 |
+| FEAT-W3 | Bulk speed layer (engine-level derived column) for traffic and historical speeds. Per-request traffic speeds done after 0.7 (`docs/time-of-day.md`): rules by road class, area, edge or OSM way with weekly time bands, as speed overrides; a derived column for very large documents remains | P2 | API-6 |
 | FEAT-W4 | Conditional turn restrictions (`restriction:conditional`, ignored today) | P2 | format 3, FEAT-W0 |
 
 **`FEAT-A` Analysis (SAR field tools)**
@@ -952,6 +982,7 @@ Format 4 freezes the layouts X14 writes.
 | FEAT-A9 | Distance contours. **Done in 0.4** (#77); CLI flag on `main` (#84) | P1 | — |
 | FEAT-A10 | Fastest-time (duration-ordered) isochrones as an option. On `main` (#91) | P1 | FEAT-A2 |
 | FEAT-A11 | Overlays on matrix and isochrone requests. **Done in 0.4** (#77) | P1 | — |
+| FEAT-A12 | Travel-time rasters (GIS idea 7): minutes to the nearest facility for every cell of a grid on the global lattice, written as a GeoTIFF with optional road-distance and facility-allocation bands; a multi-origin fastest-time isochrone plus an off-road walking leg (straight line, or over a terrain surface). Built on `feat/travel-time-raster` (`wayfarer raster`, `RoutingEngine::travel_time_raster`, `docs/travel-time-rasters.md`). Its terrain mode is a one-way stand-in for FEAT-X12 (paths never rejoin the network) and moves onto X12's joint search when that lands | P2 | FEAT-A2, FEAT-A10; FEAT-X12 for the joint search |
 
 **`FEAT-G` Guidance**
 
@@ -1033,8 +1064,9 @@ and a user who needs it.
 |---|---|---|
 | EXP-1 | Speed-up prototypes from PERF-2 that lose the comparison, kept for reference or removed | — |
 | EXP-2 | Cross-country movement: terrain cost surface joined to the graph, for SAR on foot | FEAT-X (X9 to X12) |
-| EXP-3 | WASM build for browser offline routing | FFI |
-| EXP-4 | Optional HTTP server binary (own API, maybe a Valhalla/OSRM-compatible subset) | REG-8 |
+| EXP-3 | WASM build for browser offline routing. **Built** (`wayfarer-wasm`): the engine on `wasm32-unknown-unknown` without threads, packages opened from bytes, every query call with the C ABI's JSON, TypeScript types from the schemas, a MapLibre example, Node tests against the native CLI in CI. Open: a worker wrapper, packages larger than wasm32's 4 GiB, region bundles, compile in the browser | FFI |
+| EXP-3a | Clock module: no `Instant::now` or `SystemTime::now` outside one module, so the engine runs where std has no clock. **Done** (`wayfarer::clock`, a host-installed clock on wasm32) | EXP-3 |
+| EXP-4 | Optional HTTP server binary (own API, maybe a Valhalla/OSRM-compatible subset). Prototyped: `wayfarer-server` (own JSON API and an OSRM v1 subset: route, table, nearest, trip, match; `docs/server.md`), experimental and outside the 1.0 contract; open question 7 stays open | REG-8 |
 | EXP-5 | Multiple packages per engine, routing across adjacent packages | REG-5a |
 | EXP-5b | Two steps before format 3 is frozen: (1) the potential-guided search across a virtual seam inside one package (cut at the top separator), checked against the single-package search and the oracle; (2) two halves compiled separately with a halo and a banded cut, portals matched by reference. Step 1 prototyped in 0.3 (#29, `experimental-regions`) | REG-3, REG-5a |
 | EXP-6 | Incremental updates from OSM change files or per-partition rebuilds | FEAT-D |
@@ -1161,7 +1193,9 @@ entries are collected in the release PR.
 6. ~~Package compatibility across 1.x.~~ Answered in API-0 and the format-3
    decisions: every 1.x engine reads every 1.x package.
 7. **HTTP server.** Wanted at all? If so, our own API only, or a
-   Valhalla/OSRM-compatible subset for drop-in use?
+   Valhalla/OSRM-compatible subset for drop-in use? (EXP-4's experimental
+   `wayfarer-server` serves both, to learn whether anyone uses it; it does
+   not commit 1.0 to either.)
 8. **Bindings.** Which languages and platforms do current users actually
    embed from?
 9. **`wayfarer-line-network` render fields** (`min_zoom`, `max_zoom`,

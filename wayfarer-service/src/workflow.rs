@@ -18,7 +18,7 @@ use wayfarer::{
 
 use crate::RoutingSourceId;
 use crate::include::{RouteResultPart, RouteSegmentSummary};
-use crate::overlay_set::{RouteOverlaySet, RouteOverlaySetBinding};
+use crate::overlay_set::{RouteOverlaySet, RouteOverlaySetBinding, overlays_from_sets};
 
 /// The most mobility adjustments (edge ids, ranges, connectors) one request
 /// may carry.
@@ -265,21 +265,9 @@ pub fn compile_route_workflow(
         include,
     } = request;
     // Overlay sets join the request's overlays, merged per set id.
-    let dataset_hash = engine.package().dataset_hash().to_string();
-    let mut set_bindings = Vec::new();
-    let mut by_set = BTreeMap::<String, Vec<RouteOverlaySet>>::new();
-    for set in overlay_sets {
-        set.validate()?;
-        by_set.entry(set.set_id.clone()).or_default().push(set);
-    }
-    for sets in by_set.into_values() {
-        let Some(set) = RouteOverlaySet::merge(&sets)? else {
-            continue;
-        };
-        let (set_overlays, binding) = set.workflow_overlays(&dataset_hash);
-        route.overlays.extend(set_overlays);
-        set_bindings.push(binding);
-    }
+    let (set_overlays, set_bindings) =
+        overlays_from_sets(overlay_sets, engine.package().dataset_hash())?;
+    route.overlays.extend(set_overlays);
     let mobility_adjustment_count = mobility
         .as_ref()
         .map(mobility_adjustment_count_of)

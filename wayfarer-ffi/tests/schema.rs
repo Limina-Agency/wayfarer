@@ -6,19 +6,25 @@ use std::path::Path;
 
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
+use wayfarer::network::{NetworkExportFileRequest, NetworkExportSummary};
+use wayfarer::raster::{TravelTimeRasterRequest, TravelTimeRasterSummary};
 use wayfarer::{
     MapMatchRequest, MapMatchResult, NavigationPositionSample, NearestRequest, NearestResult,
     OptimizeTripRequest, OptimizeTripResult, ProjectRequest, RouteAreaIsochroneRequest,
     RouteAreaIsochroneResult, RouteIsochroneRequest, RouteIsochroneResult, RouteMatrixRequest,
     RouteMatrixResult, RouteNavigationInput, RouteNavigationProgress,
     RouteNavigationProgressOptions, RouteOverlayGeometryProjection, SnapRequest, SnapResult,
+    TrafficSpeeds,
 };
 use wayfarer_compiler::{CompileProgress, CompileRequest, CompileResult};
 use wayfarer_sar::{
     CoverageRequest, CoverageResult, ReachRequest, ReachResult, TeamPlanRequest, TeamPlanResult,
 };
 use wayfarer_service::overlay_set::RouteOverlaySet;
-use wayfarer_service::{RouteWorkflowRequest, RouteWorkflowResult};
+use wayfarer_service::{
+    CriticalityWorkflowRequest, CriticalityWorkflowResult, RouteWorkflowRequest,
+    RouteWorkflowResult, ScenarioWorkflowRequest, ScenarioWorkflowResult,
+};
 
 fn request<T: JsonSchema>() -> Schema {
     SchemaSettings::draft2020_12()
@@ -51,6 +57,14 @@ fn schemas_match_the_types() {
             "area-isochrone-result",
             result::<RouteAreaIsochroneResult>(),
         ),
+        (
+            "travel-time-raster-request",
+            request::<TravelTimeRasterRequest>(),
+        ),
+        (
+            "travel-time-raster-summary",
+            result::<TravelTimeRasterSummary>(),
+        ),
         ("map-match-request", request::<MapMatchRequest>()),
         ("map-match-result", result::<MapMatchResult>()),
         ("nearest-request", request::<NearestRequest>()),
@@ -69,6 +83,19 @@ fn schemas_match_the_types() {
         ),
         ("navigation-progress", result::<RouteNavigationProgress>()),
         ("overlay-set", request::<RouteOverlaySet>()),
+        ("scenario-request", request::<ScenarioWorkflowRequest>()),
+        ("scenario-result", result::<ScenarioWorkflowResult>()),
+        (
+            "criticality-request",
+            request::<CriticalityWorkflowRequest>(),
+        ),
+        ("criticality-result", result::<CriticalityWorkflowResult>()),
+        ("traffic-speeds", request::<TrafficSpeeds>()),
+        (
+            "network-export-request",
+            request::<NetworkExportFileRequest>(),
+        ),
+        ("network-export-result", result::<NetworkExportSummary>()),
         ("compile-request", request::<CompileRequest>()),
         ("compile-progress", result::<CompileProgress>()),
         ("compile-result", result::<CompileResult>()),

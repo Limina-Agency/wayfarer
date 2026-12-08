@@ -1,0 +1,61 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+# "wayfarer" on PyPI is another project (spatial functions for networkx), so
+# the distribution is wayfarer-routing; the import name is `wayfarer`.
+name = "wayfarer-routing"
+description = "Offline road and walk routing in-process: compile OpenStreetMap extracts and query routes, matrices, isochrones and map matching, with GeoPandas and DuckDB helpers"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Limina" }]
+keywords = ["routing", "openstreetmap", "isochrone", "gis", "geopandas", "offline"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: GIS",
+    "Typing :: Typed",
+]
+dynamic = ["version"]
+dependencies = ["typing_extensions>=4.6; python_version < '3.11'"]
+
+[project.optional-dependencies]
+geo = ["geopandas>=0.14", "shapely>=2.0", "pandas>=2.0"]
+duckdb = ["duckdb>=1.1", "numpy>=1.24", "pyarrow>=14"]
+test = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://github.com/Limina-Agency/wayfarer"
+Source = "https://github.com/Limina-Agency/wayfarer/tree/main/wayfarer-python"
+Changelog = "https://github.com/Limina-Agency/wayfarer/blob/main/CHANGELOG.md"
+
+[tool.maturin]
+python-source = "python"
+module-name = "wayfarer._wayfarer"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+# zip() pairs lists built to the same length.
+ignore = ["B905"]
+
+[tool.ruff.lint.per-file-ignores]
+# Generated from schema/: long lines, Union for the 3.10 runtime.
+"python/wayfarer/types.py" = ["E501", "UP007", "I001"]
+
+[tool.ruff.format]
+exclude = ["python/wayfarer/types.py"]

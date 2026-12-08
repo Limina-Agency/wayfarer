@@ -58,6 +58,7 @@
 
 pub mod access;
 mod cancellation;
+pub mod clock;
 mod correlator;
 mod costing;
 mod debug;
@@ -67,17 +68,20 @@ pub mod geometry;
 mod graph_access;
 mod graph_view;
 mod guidance;
+mod hazard;
 mod isochrone;
 pub mod limits;
 mod map_matching;
 mod matrix;
 mod navigation;
 mod nearest;
+pub mod network;
 mod optimize_trip;
 mod overlay;
 pub mod pace_calibration;
 mod package;
 mod queries;
+pub mod raster;
 #[cfg(feature = "reference")]
 #[doc(hidden)]
 pub mod reference;
@@ -94,6 +98,7 @@ mod search;
 #[cfg(test)]
 mod test_support;
 mod time;
+pub mod traffic;
 mod transitions;
 mod trip;
 mod types;
@@ -126,10 +131,10 @@ pub mod internals {
 }
 pub use package::cch::PotentialStats;
 pub use package::{
-    PackageCounts, PackageQuality, PackageQualityStatus, PackageValidation,
-    ROUTING_PACKAGE_FORMAT_VERSION, RoutePackageMemoryProfile, RoutePackageMemoryStats,
-    RoutingPackage, RoutingPackageError, RoutingPackageMetadata, RoutingPackageSection,
-    RoutingPackageVerification, ValidationMode, WarmUp,
+    PackageBytes, PackageCounts, PackageQuality, PackageQualityStatus, PackageSource,
+    PackageValidation, ROUTING_PACKAGE_FORMAT_VERSION, RoutePackageMemoryProfile,
+    RoutePackageMemoryStats, RoutingPackage, RoutingPackageError, RoutingPackageMetadata,
+    RoutingPackageSection, RoutingPackageVerification, ValidationMode, WarmUp,
 };
 
 pub use cancellation::{CancelToken, RouteCancellation};
@@ -137,6 +142,16 @@ pub use direct_leg::DirectRouteLeg;
 pub use geometry::{
     GeoJsonLineString, GeoJsonMultiPolygon, GeoJsonMultiPolygonType, GeometryFormat, PolylineError,
     decode_polyline6, encode_polyline6,
+};
+pub use hazard::{
+    CriticalityAutoCandidates, CriticalityBounds, CriticalityCandidateSource,
+    CriticalityCandidates, CriticalityFeature, CriticalityGeometry, CriticalityImpact,
+    CriticalityMode, CriticalityRank, CriticalityRequest, CriticalityResult, CriticalityStop,
+    DEFAULT_CRITICALITY_MAX_CANDIDATES, DEFAULT_SCENARIO_MIN_CHANGE_S, ScenarioBase, ScenarioCell,
+    ScenarioFacility, ScenarioIsochroneContour, ScenarioIsochroneResult, ScenarioKind,
+    ScenarioMatrixResult, ScenarioMatrixSummary, ScenarioNearestRequest, ScenarioNearestResult,
+    ScenarioNearestSummary, ScenarioPlace, ScenarioPointOfInterest, ScenarioRequest,
+    ScenarioResult, ScenarioStatus, ScenarioTravel,
 };
 pub use map_matching::{
     MapMatchAlternative, MapMatchOptions, MapMatchResult, MapMatchSubPath, MatchedTraceSample,
@@ -161,6 +176,11 @@ pub use sar::{
     SarRelaxationKind,
 };
 pub use search::RoutingEngine;
+pub use traffic::{
+    BoundTrafficSpeeds, TrafficDirection, TrafficRuleReport, TrafficSpeedGeometry,
+    TrafficSpeedRule, TrafficSpeeds, TrafficSpeedsError, TrafficSpeedsRef, TrafficSpeedsReport,
+    TrafficTimeBand,
+};
 pub use transitions::{GATE_ON_FOOT_S, GATE_VEHICLE_S};
 pub use trip::{
     RouteAlternatives, RouteExplanation, RouteExplanationKind, RouteExplanationSeverity,
@@ -186,7 +206,7 @@ pub use types::{
     RouteIsochroneOrigin, RouteIsochronePolygonOptions, RouteIsochroneRequest,
     RouteIsochroneResult, RouteLane, RouteLaneIndication, RouteLeg, RouteManeuver,
     RouteManeuverKind, RouteMatrixCell, RouteMatrixCellStatus, RouteMatrixRequest,
-    RouteMatrixResult, RouteOptions, RoutePolicySummary, RouteRecostSummary,
+    RouteMatrixResult, RouteMatrixSummary, RouteOptions, RoutePolicySummary, RouteRecostSummary,
     RouteShapeDynamicOverlay, RouteShapeDynamicOverlayKind, RouteShapeQualityFlag,
     RouteShapeSegment, RouteSpeedPreference, RouteSpeedSource, RouteStatus,
 };

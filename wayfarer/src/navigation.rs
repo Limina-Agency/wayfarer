@@ -480,9 +480,9 @@ impl<'a> PreparedNavigationRoute<'a> {
             .accuracy_meters
             .map(|accuracy| accuracy > LOW_ACCURACY_THRESHOLD_M)
             .unwrap_or(false);
-        let sample_age_ms = sample
-            .sampled_at_ms
-            .and_then(|sampled_at| current_time_ms().map(|now| now.saturating_sub(sampled_at)));
+        let sample_age_ms = sample.sampled_at_ms.and_then(|sampled_at| {
+            crate::clock::unix_ms().map(|now| now.saturating_sub(sampled_at))
+        });
         let off_route_candidate = snap.distance_m > effective_off_route_threshold_meters;
         let (off_route_candidate_since_ms, off_route_candidate_sample_count) =
             if off_route_candidate {
@@ -864,13 +864,6 @@ fn effective_off_route_threshold(base_threshold_m: f64, accuracy_meters: Option<
         return base_threshold_m;
     }
     base_threshold_m.max((accuracy * 1.5).min(LOW_ACCURACY_THRESHOLD_M))
-}
-
-fn current_time_ms() -> Option<i64> {
-    let duration = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    Some(duration.as_millis().min(i64::MAX as u128) as i64)
 }
 
 fn default_off_route_threshold_m() -> f64 {

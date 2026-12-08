@@ -56,6 +56,7 @@ use wayfarer::{
 };
 
 pub mod geojson;
+pub mod hazard;
 pub mod include;
 pub mod overlay_set;
 mod source_cache;
@@ -63,6 +64,10 @@ mod workflow;
 
 use source_cache::SourceCache;
 
+pub use hazard::{
+    CriticalityWorkflowRequest, CriticalityWorkflowResult, HazardError, ScenarioWorkflowRequest,
+    ScenarioWorkflowResult, compare_scenario, scan_criticality,
+};
 pub use include::{RouteResultPart, RouteSegmentSummary};
 
 pub use workflow::{
@@ -1069,6 +1074,7 @@ mod tests {
                         options,
                         overlays: Vec::new(),
                         departure_at_ms: None,
+                        traffic_speeds: None,
                         leg_dynamic_overlays: Default::default(),
                         geometry_format: Default::default(),
                     },
@@ -1343,6 +1349,7 @@ mod tests {
                             25,
                         )],
                         departure_at_ms: None,
+                        traffic_speeds: None,
                         leg_dynamic_overlays: Default::default(),
                         geometry_format: Default::default(),
                     },
@@ -1420,6 +1427,7 @@ mod tests {
                         options,
                         overlays: Vec::new(),
                         departure_at_ms: None,
+                        traffic_speeds: None,
                         leg_dynamic_overlays: Default::default(),
                         geometry_format: Default::default(),
                     },

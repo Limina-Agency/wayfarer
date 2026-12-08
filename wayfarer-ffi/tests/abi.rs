@@ -98,6 +98,43 @@ fn routes_matrices_and_isochrones_round_trip_as_json() {
     unsafe { wayfarer_close(package) };
 }
 
+/// Traffic speeds ride a JSON request inline, evaluated at its
+/// `departureAtMs` in the package's local time.
+#[test]
+fn requests_carry_traffic_speeds_inline() {
+    let package = open();
+    let route = |extra: &str| {
+        call(
+            wayfarer_route,
+            package,
+            &format!(
+                r#"{{"locations": [{{"point": {{"lat": 52.0, "lng": 21.0002}}}}, {{"point": {{"lat": 52.0, "lng": 21.0018}}}}], "profile": "wheeled"{extra}}}"#
+            ),
+        )
+    };
+    let speeds = r#", "trafficSpeeds": {"rules": [{"roadClasses": ["motorway", "primary", "secondary", "tertiary", "residential", "track", "path", "other"], "speedKph": 5, "times": [{"days": "Mo-Fr", "start": "07:00", "end": "09:00"}]}]}"#;
+    let (status, free) = route("");
+    assert_eq!(status, WAYFARER_OK, "{free}");
+    // Tuesday 2026-12-08, 08:00 and 12:00 UTC (the package has no zone).
+    let (status, peak) = route(&format!(r#"{speeds}, "departureAtMs": 1796716800000"#));
+    assert_eq!(status, WAYFARER_OK, "{peak}");
+    let (status, noon) = route(&format!(r#"{speeds}, "departureAtMs": 1796731200000"#));
+    assert_eq!(status, WAYFARER_OK, "{noon}");
+    assert!(peak["durationS"].as_f64() > free["durationS"].as_f64());
+    assert_eq!(noon["durationS"], free["durationS"]);
+    // Bands without a time, and a rule without a selector, are refused.
+    let (status, error) = route(speeds);
+    assert_ne!(status, WAYFARER_OK, "{error}");
+    assert_eq!(error["code"], "invalid_request", "{error}");
+    let (status, error) = route(r#", "trafficSpeeds": {"rules": [{"factor": 0.5}]}"#);
+    assert_ne!(status, WAYFARER_OK, "{error}");
+    assert!(
+        error["message"].as_str().unwrap().contains("selector"),
+        "{error}"
+    );
+    unsafe { wayfarer_close(package) };
+}
+
 #[test]
 fn failures_carry_a_status_and_a_code() {
     let package = open();
@@ -363,7 +400,12 @@ const NEAREST: &str = r#"{"source": {"lat": 52.0, "lng": 21.0002}, "targets": [{
 
 const OPTIMIZE_TRIP: &str = r#"{"stops": [{"lat": 52.0, "lng": 21.0002}, {"lat": 52.0, "lng": 21.0018}, {"lat": 52.0, "lng": 21.0009}], "profile": "wheeled", "end": "any"}"#;
 
-const CANCELLABLE: [(&str, CancellableCall, &str); 8] = [
+/// The second street closed between the source and the target.
+const SCENARIO: &str = r#"{"base": {"matrix": {"sources": [{"lat": 52.0, "lng": 21.0002}], "targets": [{"lat": 52.0, "lng": 21.0018}, {"lat": 52.0, "lng": 21.0006}], "profile": "wheeled"}}, "overlays": [{"geometryKind": "polygon", "points": [{"lat": 51.9995, "lng": 21.0013}, {"lat": 51.9995, "lng": 21.0016}, {"lat": 52.0005, "lng": 21.0016}, {"lat": 52.0005, "lng": 21.0013}], "policy": "no_go", "projectionDistanceM": 1}]}"#;
+
+const CRITICALITY: &str = r#"{"origins": [{"lat": 52.0, "lng": 21.0002}], "destinations": [{"lat": 52.0, "lng": 21.0018}, {"lat": 52.0, "lng": 21.0006}], "profile": "wheeled", "candidates": {"geometries": [{"id": "second street", "geometryKind": "point", "points": [{"lat": 52.0, "lng": 21.0015}], "projectionDistanceM": 5}]}}"#;
+
+const CANCELLABLE: [(&str, CancellableCall, &str); 10] = [
     ("route", wayfarer_route_with_cancel, ROUTE),
     ("matrix", wayfarer_matrix_with_cancel, MATRIX),
     ("isochrone", wayfarer_isochrone_with_cancel, ISOCHRONE),
@@ -376,7 +418,52 @@ const CANCELLABLE: [(&str, CancellableCall, &str); 8] = [
     ("map match", wayfarer_map_match, MAP_MATCH),
     ("nearest", wayfarer_nearest, NEAREST),
     ("optimize trip", wayfarer_optimize_trip, OPTIMIZE_TRIP),
+    ("scenario", wayfarer_scenario, SCENARIO),
+    ("criticality", wayfarer_criticality, CRITICALITY),
 ];
+
+#[test]
+fn hazard_scenarios_and_criticality_scans_round_trip_as_json() {
+    let package = open();
+    let (status, scenario) = call_with_cancel(wayfarer_scenario, package, SCENARIO, ptr::null());
+    assert_eq!(status, WAYFARER_OK, "{scenario}");
+    assert_eq!(scenario["kind"], "matrix");
+    assert_eq!(scenario["overlaySets"], json!([]));
+    let cells = scenario["matrix"]["cells"].as_array().unwrap();
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells[0]["status"], "cut_off", "{scenario}");
+    assert_eq!(cells[0]["before"]["status"], "reachable");
+    // The fixture is one road: closing it cuts off both targets.
+    assert_eq!(cells[1]["status"], "cut_off", "{scenario}");
+    assert_eq!(scenario["matrix"]["summary"]["cutOffCount"], 2);
+
+    let (status, scan) = call_with_cancel(wayfarer_criticality, package, CRITICALITY, ptr::null());
+    assert_eq!(status, WAYFARER_OK, "{scan}");
+    assert_eq!(scan["complete"], true);
+    let candidate = &scan["candidates"][0];
+    assert_eq!(candidate["rank"], 1);
+    assert_eq!(candidate["id"], "second street");
+    assert_eq!(candidate["cutOffPairCount"], 2, "{scan}");
+    assert!(!candidate["geometry"].as_array().unwrap().is_empty());
+
+    // A malformed request, and one beyond the limits.
+    let (status, error) = call_with_cancel(
+        wayfarer_scenario,
+        package,
+        r#"{"base": {"route": {}}}"#,
+        ptr::null(),
+    );
+    assert_eq!(status, WAYFARER_INVALID_ARGUMENT, "{error}");
+    let (status, error) = call_with_cancel(
+        wayfarer_criticality,
+        package,
+        &CRITICALITY.replace(r#""profile""#, r#""maxCandidates": 10001, "profile""#),
+        ptr::null(),
+    );
+    assert_eq!(status, WAYFARER_INVALID_ARGUMENT, "{error}");
+    assert_eq!(error["code"], "request_too_large");
+    unsafe { wayfarer_close(package) };
+}
 
 #[test]
 fn cancel_tokens_stop_every_request_that_takes_one() {
@@ -798,6 +885,16 @@ fn response_keys_are_pinned() {
     let (status, error) = call_with_cancel(wayfarer_route_with_cancel, package, &far, ptr::null());
     assert_eq!(status, WAYFARER_ROUTE_ERROR);
     responses.push(("workflow error", error));
+    let dir = tempfile::tempdir().unwrap();
+    let request = json!({
+        "path": dir.path().join("network.geojson").to_str().unwrap(),
+        "layers": ["edges", "components", "unreachable", "restrictions"],
+    })
+    .to_string();
+    let (status, summary) =
+        call_with_cancel(wayfarer_export_network, package, &request, ptr::null());
+    assert_eq!(status, WAYFARER_OK, "{summary}");
+    responses.push(("export network", summary));
     let (_, route) = call(wayfarer_route, package, ROUTE);
     unsafe { wayfarer_close(package) };
     let (status, prepared, info) = prepare(&serde_json::json!({ "route": route }).to_string());
@@ -896,8 +993,8 @@ fn requests_beyond_the_limits_fail_as_a_whole() {
             wayfarer_matrix as Call,
             format!(
                 r#"{{"sources": {}, "targets": {}, "profile": "wheeled"}}"#,
-                side(501),
-                side(500)
+                side(1001),
+                side(1000)
             ),
             "request_too_large",
         ),
@@ -953,3 +1050,44 @@ fn requests_beyond_the_limits_fail_as_a_whole() {
 }
 
 type Call = unsafe extern "C" fn(*const WayfarerPackage, *const c_char, *mut *mut c_char) -> i32;
+
+#[test]
+fn exports_the_network_to_files() {
+    let package = open();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("network.csv");
+    let request = json!({
+        "path": path.to_str().unwrap(),
+        "profiles": ["wheeled"],
+    })
+    .to_string();
+    let (status, summary) =
+        call_with_cancel(wayfarer_export_network, package, &request, ptr::null());
+    assert_eq!(status, WAYFARER_OK, "{summary}");
+    assert_eq!(summary["format"], "csv");
+    assert_eq!(summary["layers"][0]["layer"], "edges");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("WKT,edgeId,"));
+    assert_eq!(
+        text.lines().count() as u64 - 1,
+        summary["layers"][0]["featureCount"].as_u64().unwrap()
+    );
+
+    let (status, error) = call_with_cancel(
+        wayfarer_export_network,
+        package,
+        r#"{"layers": ["edges"]}"#,
+        ptr::null(),
+    );
+    assert_eq!(status, WAYFARER_INVALID_ARGUMENT, "{error}");
+
+    let cancel = wayfarer_cancel_token_new(0);
+    unsafe { wayfarer_cancel_token_cancel(cancel) };
+    let cancelled = dir.path().join("cancelled.geojson");
+    let request = json!({ "path": cancelled.to_str().unwrap() }).to_string();
+    let (status, error) = call_with_cancel(wayfarer_export_network, package, &request, cancel);
+    assert_eq!(status, WAYFARER_CANCELLED, "{error}");
+    assert!(!cancelled.exists());
+    unsafe { wayfarer_cancel_token_free(cancel) };
+    unsafe { wayfarer_close(package) };
+}

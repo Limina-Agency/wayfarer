@@ -9,6 +9,198 @@ costing model and the C ABI version a release reads or writes.
 
 ### Changes
 
+- **Added: hazard scenarios.** `RoutingEngine::compare_scenario` (C ABI
+  `wayfarer_scenario`, CLI `wayfarer scenario`) runs a matrix, a nearest
+  places-to-facilities query or an isochrone without and with a scenario's
+  overlays and reports what changed: per matrix cell or place a status
+  (`unchanged`, `slower`, `faster`, `cut_off`, `reconnected`,
+  `unreachable`; `minChangeS`, default 1 s, is the threshold), the time,
+  distance and cost before and after and their deltas, and a summary
+  (counts, total and worst extra time); per isochrone contour the roads lost
+  and gained, the area before, after, lost and gained (m², drawn on one
+  grid) with their polygons, and whether each of the `pointsOfInterest` was
+  cut off. `onlyChanged` keeps the changed cells. The before and after
+  results are exactly what the base request returns without and with the
+  overlays.
+- **Added: criticality scans.** `RoutingEngine::scan_criticality` (C ABI
+  `wayfarer_criticality`, CLI `wayfarer criticality`) closes candidate roads
+  one at a time (listed edges, both directions by default; OSM ways;
+  geometry; or every bridge, tunnel or ford in a box, one candidate per
+  way) and ranks them by the trips each cuts off (`rankBy`: `cut_off`,
+  `total_extra_time`, `worst_extra_time`) over a matrix or a nearest
+  places-to-facilities set, under standing overlays. Candidates run in
+  parallel; only the trips whose baseline path uses a candidate's edges are
+  recomputed (`skipUnaffectedPairs`, on by default: on Monaco's 229 bridges
+  and tunnels, 157 cells recomputed instead of 11,221 and the same
+  ranking). `maxCandidates` (default 1,000, at most
+  `limits::MAX_CRITICALITY_CANDIDATES` = 10,000), `timeBudgetMs` and a
+  cancel token stop a scan with the candidates evaluated so far
+  (`complete: false`, `stopped`, `unevaluatedCandidateIndexes`).
+- **Added: hazard workflows with overlay sets.** `wayfarer-service`'s
+  `compare_scenario` and `scan_criticality` take `overlaySets` beside the
+  engine's request (at most 16), bound to the package by dataset hash, so a
+  flood extent or a set of closed bridges can be shared as one file and
+  give everyone the same answer. Schemas: `schema/scenario-request.json`,
+  `scenario-result.json`, `criticality-request.json`,
+  `criticality-result.json`. Guide: `docs/hazard-scenarios.md`.
+
+- **Added: time-of-day traffic speeds.** A traffic speeds document
+  (`wayfarer::traffic`, JSON or CSV, `schema/traffic-speeds.json`) is a list
+  of rules that select edges by road class, OSM `highway` value, an area or
+  line (projected as overlays are), package edge ids or OSM way ids (with a
+  direction), and give them a speed in km/h or a factor of the profile's own
+  speed, optionally in weekly time bands (`Mo-Fr 07:00-09:30`, past midnight
+  allowed) in the package's local time. Route, matrix, nearest, trip and
+  isochrone requests (area isochrones too) take it as `trafficSpeeds` (Rust:
+  `traffic_speeds` and `with_traffic_speeds`), evaluated once at the
+  request's `departureAtMs`; a banded document without a time is refused.
+  `RoutingEngine::bind_traffic_speeds` resolves a document on a package once
+  for reuse across a study and reports unresolved selectors. The speeds
+  become the request's speed overrides, so faster-than-stored speeds are
+  costed exactly with discount gates, as discount overlays are.
+  `RoutingEngine::utc_ms_from_local_ms` (and
+  `PosixTimeZone::utc_ms_from_local_ms`) converts a local wall-clock time to
+  UTC. The CLI's route, matrix, nearest, trip and isochrone commands take
+  `--speeds FILE` and `--depart-at TIME` (ISO 8601, local in the package's
+  zone or with an offset). See `docs/time-of-day.md`. Requests without the
+  field route as before; results are unchanged.
+
+- **Added: travel-time rasters (GeoTIFF).** `wayfarer raster` and
+  `RoutingEngine::travel_time_raster` write the time to or from the
+  nearest facility (`--from`, `--points`, `--reverse`) for every cell of a
+  grid on the global arc-second lattice (EPSG:4326). A cell's time is the
+  network time from one multi-origin fastest-time expansion, plus a walked
+  off-road leg to the road point that minimises the total. That leg is a
+  straight line at the pace model's flat speed times the access leg's
+  walking factor (2) by default, or is priced over a terrain file's
+  surface with `--terrain` (feature `terrain`). The summary names the model
+  used. Optional bands: distance to the nearest road (m) and the nearest
+  facility's id (UInt32 alone). Rows are computed in parallel and streamed
+  to a pure-Rust GeoTIFF writer (strips, Deflate, GDAL_NODATA,
+  GDAL_METADATA, EPSG:4326 GeoKeys), and output is byte-identical across
+  runs and thread counts. There is a cancel token, a 100-million-cell
+  limit, `--closures`, and `--request FILE` with schemas
+  `travel-time-raster-request` and `travel-time-raster-summary`. See
+  `docs/travel-time-rasters.md`. `rstar` is no longer optional in the
+  engine, and `flate2` is a new dependency.
+
+- **Added: GIS files in and out of the query commands.** `route`, `matrix`,
+  `nearest`, `trip`, `isochrone`, `snap` and `match` read point layers
+  (`--sources`, `--targets`, `--stops`, `--origins`, `--areas`, `--points`)
+  and GPS tracks (`match --track`) from GeoJSON, CSV (latitude and longitude
+  columns or WKT) and GPX, naming results by the layer's ids (`--id-field`).
+  `--format geojson|csv` (or `--geojson`) and `-o FILE` write the result as a
+  GIS layer: matrices as a long table (`sourceId`, `targetId`, `status`,
+  `distanceM`, `durationS`, `cost`), nearest hits, trip stops and legs,
+  isochrone polygons, snapped points and matched tracks, with straight,
+  path or no lines between points (`--lines`). `--closures FILE` turns a
+  layer's points, lines and polygons into `no_go` overlays (or another
+  `--closure-policy`, with per-feature overrides) on every query but `snap`
+  and `match`. `nearest --sources` answers for every source, `isochrone
+  --origins` draws one isochrone for all the origins or, with `--each`, one
+  for each, and `isochrone --areas` one per polygon. No GDAL: `ogr2ogr`
+  converts other formats. Without the new flags every command prints what it
+  printed before.
+
+- **Added: network export and data-quality layers.** `wayfarer export
+  routing.mrt -o network.geojson` writes every package edge as a line with
+  what the router sees on it: road class, length, names, OSM way and node
+  ids, flags, surface, posted and inferred speed, climb and grades on
+  packages with elevation, and per profile its access, one-way, speed,
+  travel time and cost (the router's own column values), keyed by the
+  `edgeId` routes and overlays use. `--layer components,unreachable,
+  restrictions` (or `all`) adds each profile's strongly connected islands,
+  the edges it can enter but not leave (or leave but not enter), and the
+  turn, via-way and conditional restrictions with their issues (an edge the
+  profile can't use, a junction left without a way on, a conditional tag
+  that can't be read or never holds). Output is GeoJSON, an RFC 8142 GeoJSON
+  text sequence, newline-delimited GeoJSON or CSV with WKT (`--format`, or
+  `-o`'s extension), optionally inside `--bbox`, streamed a feature at a
+  time: Małopolskie's 2.6 M edges export in 9 to 15 s with about 24 MiB of
+  heap. The engine exposes the same layers (`wayfarer::network`:
+  `RoutingEngine::network_edges`, `network_connectivity`,
+  `network_restrictions`, `write_network`, `export_network_to_path`), and
+  the C ABI gains `wayfarer_export_network` (ABI version 1, additive), with
+  `schema/network-export-request.json` and `network-export-result.json`.
+  See `docs/network-export.md`. Packages are unchanged.
+- **Added (Rust):** `wayfarer_package::components::strongly_connected_components`
+  (the compiler's reach saturation now uses it; same bytes),
+  `RequestView::edges_in_envelope`, `request::segment_meets_box`,
+  `LegClassCache::len`/`clear`, and in `wayfarer_costing`
+  `condition_can_hold`, `conditional_key_binds_profile` and accessors on
+  `ParsedConditionalRestriction`.
+
+- **Added (experimental): `wayfarer-server`, an optional HTTP server**
+  (EXP-4). A separate crate and binary nothing else depends on: the engine,
+  the `wayfarer` binary and the C library are unchanged. `wayfarer-server
+  --package routing.mrt [--package name=other.mrt] [--bind 127.0.0.1:5000]
+  [--threads N] [--max-body-bytes N] [--timeout-ms N] [--cors-origin ORIGIN]`
+  serves Wayfarer's own JSON API (`POST /v1/route`, `/v1/matrix`,
+  `/v1/nearest`, `/v1/trip`, `/v1/isochrone`, `/v1/match`, `/v1/snap` with
+  the request JSON `--request` and the C ABI take, the same result JSON, and
+  the C ABI's error object; `GET /v1/info`, `GET /health`) and a subset of
+  OSRM's v1 HTTP API (`route` with alternatives, steps mapped from the
+  structured guidance, `polyline`/`polyline6`/`geojson` geometries,
+  overviews and annotations; `table`; `nearest`; `trip`; `match`), with
+  OSRM's response shapes and error codes, so the QGIS OSRM plugin and
+  Leaflet Routing Machine can use an offline package. Each request runs on a
+  worker pool with a cancel token carrying the timeout; it listens on
+  localhost by default. `docs/server.md` lists every OSRM parameter and what
+  happens to it. Experimental: outside the 1.0 contract, not published to
+  crates.io, not in the release archives yet, and it does not answer open
+  question 7.
+
+- **Added: a Python package** (`wayfarer-python/`, `pip install
+  wayfarer-routing`, imported as `wayfarer`): a PyO3 extension over the
+  engine, the compiler and SAR planning, with abi3 wheels for CPython 3.10
+  and later. `wayfarer.compile` compiles an extract in the calling process
+  (the same bytes as `wayfarer compile`), and `wayfarer.Engine` answers
+  route, matrix, nearest, trip, isochrone, area isochrone, map matching,
+  snap, project and SAR requests: the C library's JSON shapes as dicts, plus
+  keyword forms (`route_points`, `matrix_points`, ...) and `pairwise`.
+  Searches release the GIL, so one engine serves many threads; requests take
+  a timeout and a `CancelToken`, and Ctrl-C stops them. Errors raise a
+  `WayfarerError` subclass per C status, carrying the error code and object.
+  `wayfarer.geo` (extra `geo`) runs isochrones, long-format matrices,
+  nearest facilities, routes and map matching on GeoDataFrames, reprojecting
+  to EPSG:4326; `wayfarer.duckdb` (extra `duckdb`) registers
+  `wayfarer_duration`, `wayfarer_distance` and `wayfarer_route_geojson` SQL
+  functions and writes matrices between two queries into a table.
+  `wayfarer.types` has every request and result as a `TypedDict`, generated
+  from `schema/`. A Cargo workspace of its own, built and tested by the new
+  `python.yml` workflow; `wayfarer-python-v*` tags build wheels for Linux,
+  macOS and Windows and publish them through PyPI trusted publishing.
+
+- **Added: a WebAssembly build for offline web maps (`wayfarer-wasm`,
+  EXP-3).** The engine builds for `wasm32-unknown-unknown`, and the new
+  `wayfarer-wasm` crate (wasm-bindgen) opens a package from its bytes in a
+  browser or Node (`Engine.fromBytes`) and answers `route`, `matrix`,
+  `nearest`, `trip`, `isochrone`, `areaIsochrone`, `snap`, `match` and
+  `project` with the C ABI's JSON as JavaScript objects; failures throw a
+  `WayfarerError` carrying the engine's error code. TypeScript types are
+  generated from `schema/` (FFI-10). `wayfarer-wasm/examples/maplibre/` is a
+  static MapLibre page that routes and draws isochrones from a package
+  picked from disk. The module is 2.84 MB, 1.00 MB gzipped.
+  `scripts/wasm.sh` and CI's new `wasm` job test every call under Node on
+  the Monaco package against the native CLI's answers. Native builds,
+  packages and results are unchanged.
+- **Added: opening a package from a source (`RoutingPackage::open_source`).**
+  `PackageSource` is a file path or `PackageBytes`, an 8-byte-aligned buffer
+  a host fills in place (one copy from a JavaScript array or a reader);
+  bytes open with every check. `RoutingPackage::from_bytes` is unchanged.
+- **Added: the engine's clock (`wayfarer::clock`, EXP-3a).** Every time the
+  engine reads (durations in diagnostics and stats, cancellation deadlines,
+  a navigation sample's age) goes through it. Natively it is
+  `std::time::Instant` and `SystemTime` as before; on
+  `wasm32-unknown-unknown`, where those panic, it is a clock the host
+  installs (`install_host_clock`), and without one durations are zero and
+  timeouts never pass.
+
+- **Docs: Wayfarer for GIS work** (`docs/gis.md`): what Wayfarer does in a
+  GIS workflow, which way in to use (CLI layers, Python, QGIS, HTTP,
+  WebAssembly), a first catchment study, and the limits to know before a
+  study (transit, time of day, large matrices, formats, extent).
+
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or
@@ -37,6 +229,53 @@ costing model and the C ABI version a release reads or writes.
   `InvalidRequest` on a package without elevation. Routes and routed legs
   gain `elevation` (`ascentM`, `descentM`) on packages with elevation. A
   package with elevation can't store a bicycle or truck column.
+- **Added: matrix cut-offs.** Matrix requests take `maxDurationS` and
+  `maxDistanceM` (Rust: `with_max_duration_s`, `with_max_distance_m`; the
+  C ABI and `wayfarer matrix --request` take them as JSON). A cell within
+  the limit is the cell the matrix gives without it; every other cell is
+  `unreachable` with the failure reason `beyond_limit`
+  (`RouteMatrixCell::BEYOND_LIMIT`, `RouteMatrixCell::beyond_limit`), which
+  also covers a pair with no path at all, since a search that stops at the
+  limit cannot tell the two apart. Cells across components (`disconnected`)
+  and unsnapped points are reported as before. Searches stop once nothing
+  within the limit is left, so catchment matrices cost a fraction of the
+  full one. On Małopolskie (4 threads, random points over the region),
+  2,000 x 300 walks within 30 minutes take 4.6 s of CPU and 1,000 x 1,000
+  drives within 10 km 28.5 s, against about 1,800 s and 1,500 s for the
+  full matrices. A negative or NaN limit is `InvalidRequest`
+  (`matrix cut-off`).
+- **Added: streamed matrices.** `RoutingEngine::matrix_for_each` hands each
+  cell to a callback as soon as its block of sources (about 1,000,000
+  cells) is searched, in the order `matrix` returns them, and returns a
+  `RouteMatrixSummary` (the counters, and the request error, if any):
+  memory stays that of one block, so a GIS study can write a 5,000 x 5,000
+  matrix as it goes. Streamed requests are checked by
+  `RouteMatrixRequest::validate_streamed`, up to the new
+  `limits::MAX_STREAMED_MATRIX_CELLS` (25,000,000). A cell does not depend
+  on the other points, so blocks give the cells one search would;
+  `matrix` searches its cells in one block, as before.
+- **Changed: larger matrices.** `limits::MAX_MATRIX_CELLS` is 1,000,000
+  (was 250,000): 1,000 x 1,000 or 2,000 x 500 in one result, about 120
+  bytes a cell in memory before edge ids. Larger requests still fail with
+  `request_too_large` and no cells.
+- **Faster, leaner matrices.** A row's bookkeeping per target is constant
+  instead of growing with the targets, durations are computed only for the
+  labels on found paths, and the retry passes (destination-only pockets,
+  relaxed access) choose rows or pairwise cells by their own number of
+  targets per row. Without `includeEdgeIds`, a pairwise cell keeps only the
+  destination-only pocket edges of its path (all the pocket check reads)
+  instead of the whole path, so memory no longer grows with the cells
+  searched: 2,000 x 75 drives peak at 571 MB instead of 1.6 GB. With a cut-off, a cell whose ends lie farther
+  apart than any path within it could cover is not searched. Vehicles search rows from 1,500 targets (pairwise at
+  any size before); with a cut-off, from 300 targets (vehicles) and 16
+  (walking). Results are byte-identical to 0.7 on the measured Małopolskie
+  matrices. A 1,000 x 1,000 walk takes 989 s of CPU instead of about
+  1,460 s; vehicle matrices below 1,500 targets cost what they did.
+  `benchmarks/matrix/matrix.sh` and
+  `examples/matrix_scale` time them (not part of the checks).
+- **Rust API (breaking):** `RouteMatrixRequest` gains `max_duration_s` and
+  `max_distance_m` (struct literals need them; `::new` sets both to
+  `None`).
 - **Rust API (breaking):** `MobilityProfile`, `ProfilePolicy` and
   `MobilityMode` gain variants and bits; `RouteCostingOptions` gains
   `bicycle` and `truck`; `EdgeCostInputs` gains `profile_attrs` and

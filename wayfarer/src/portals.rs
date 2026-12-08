@@ -27,7 +27,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use wayfarer_package::{GeoPoint, MobilityProfile, RoadType, directed_geometry, haversine_m};
+use wayfarer_package::{GeoPoint, MobilityProfile, directed_geometry, haversine_m};
 use wayfarer_terrain::lattice::{BlockId, TICKS_PER_DEG, div_round_i64, ticks_of_deg};
 use wayfarer_terrain::search::{Graph, Grid, Search, Toward, path, path_to, route_conf};
 use wayfarer_terrain::surface::Surface;
@@ -206,6 +206,19 @@ impl TerrainPricer {
     /// The surface the pricer searches.
     pub fn surface(&self) -> &Arc<Surface> {
         &self.surface
+    }
+
+    /// The surface's search grid.
+    pub(crate) fn grid(&self) -> &Arc<Grid> {
+        &self.grid
+    }
+
+    /// The surface profile `profile` is priced with, if any.
+    pub(crate) fn profile_index(&self, profile: MobilityProfile) -> Option<usize> {
+        self.profiles
+            .iter()
+            .find(|(known, _)| *known == profile)
+            .map(|&(_, index)| index)
     }
 
     fn class(&self, profile: MobilityProfile) -> &PortalClass {
@@ -508,45 +521,7 @@ fn is_walker(profile: MobilityProfile) -> bool {
 /// from a motorway, motorroad, bridge, tunnel, ferry or a layer other than 0,
 /// and vehicles only from tracks, unpaved roads and minor roads.
 pub fn edge_allows_exit(edge: &GraphViewEdge, walker: bool) -> bool {
-    let info = &edge.shared_info;
-    let highway = info.highway.as_deref().unwrap_or("");
-    if info.road_type == RoadType::Motorway
-        || highway.starts_with("motorway")
-        || info.is_motorroad
-        || info.is_bridge
-        || info.is_tunnel
-        || info.is_ferry
-        || info.layer.unwrap_or(0) != 0
-    {
-        return false;
-    }
-    walker
-        || matches!(
-            info.road_type,
-            RoadType::Residential | RoadType::Track | RoadType::Path | RoadType::Other
-        )
-        || is_unpaved(info.surface.as_deref(), info.tracktype.as_deref())
-}
-
-fn is_unpaved(surface: Option<&str>, tracktype: Option<&str>) -> bool {
-    const UNPAVED: [&str; 14] = [
-        "unpaved",
-        "compacted",
-        "gravel",
-        "fine_gravel",
-        "pebblestone",
-        "rock",
-        "ground",
-        "dirt",
-        "earth",
-        "grass",
-        "mud",
-        "sand",
-        "woodchips",
-        "grass_paver",
-    ];
-    surface.is_some_and(|surface| UNPAVED.contains(&surface))
-        || tracktype.is_some_and(|grade| grade != "grade1")
+    crate::access::exit_allowed_on(edge, walker)
 }
 
 /// The edge's time in µs: a vehicle's at the edge's own speed where it states
