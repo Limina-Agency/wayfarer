@@ -156,6 +156,11 @@ overlap 0.97.
 | `wayfarer-road-graph`, `wayfarer-line-network` | The compiler's road graph and line network |
 | `wayfarer-terrain`, `wayfarer-layer`, `wayfarer-terrain-compiler` | Experimental off-road terrain: terrain files and layers on a global lattice, fused into an incident surface for least-cost search, and the compiler of terrain files from elevation and land-cover tiles (`wayfarer terrain compile`) |
 
+Beside the crates, `wayfarer-qgis/` is a QGIS plugin over the C library:
+Processing tools (compile, routes, OD matrix, nearest facilities, service
+areas, map matching, hazard impact, missing person reach) and a routing
+panel, offline (`wayfarer-qgis/README.md`).
+
 The compiler reads PBF through [`osm-pbf-ingest`](https://github.com/Limina-Agency/osm-pbf-ingest),
 published from its own repository.
 

@@ -212,6 +212,20 @@ costing model and the C ABI version a release reads or writes.
   placeholders), so a language is added or corrected without code
   (`docs/guidance-languages.md`). `wayfarer::guidance_languages()` and the
   C ABI's `wayfarer_versions` (`guidanceLanguages`) list them.
+
+- **Added: a QGIS plugin** (`wayfarer-qgis/`, experimental). Processing
+  algorithms that run offline on one routing package: compile a package from
+  an `.osm.pbf`, package information, routes through points, shortest paths
+  between layers, best order to visit stops, OD matrix, nearest facilities,
+  service areas from points or polygons, map matching, snapping, hazard
+  impact on access (nearest facility and coverage with and without a hazard
+  layer) and missing person reach. A routing panel computes routes with
+  turn-by-turn directions and service areas from clicks on the map. Any
+  layer can be closures or other overlays. The plugin calls the C library
+  through `ctypes`; release tags attach `wayfarer-qgis-<version>.zip` with the
+  library (compiler and SAR build) for Linux x86-64 and ARM64, Windows x86-64
+  and macOS on Apple silicon. CI runs its tests headless in QGIS 3.34.
+
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or

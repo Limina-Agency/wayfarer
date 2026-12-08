@@ -1,0 +1,389 @@
+"""Every Processing algorithm, run headless in QGIS on a real package."""
+
+import json
+
+import pytest
+
+from conftest import point_layer, polygon_layer
+
+
+@pytest.fixture(scope="module")
+def run(qgis_app, package_path):
+    import processing
+    from qgis.core import QgsProcessingContext, QgsProcessingFeedback
+
+    class Feedback(QgsProcessingFeedback):
+        def __init__(self):
+            super().__init__()
+            self.warnings = []
+
+        def pushWarning(self, text):  # noqa: N802
+            self.warnings.append(text)
+            super().pushWarning(text)
+
+    def _run(name, params):
+        params = dict(params)
+        params.setdefault("PACKAGE", package_path)
+        feedback = Feedback()
+        context = QgsProcessingContext()
+        result = processing.run("wayfarer:" + name, params, feedback=feedback, context=context)
+        result["_warnings"] = feedback.warnings
+        result["_context"] = context
+        return result
+
+    return _run
+
+
+def layer_of(result, key):
+    value = result[key]
+    if isinstance(value, str):
+        return result["_context"].getMapLayer(value)
+    return value
+
+
+def features(layer):
+    return list(layer.getFeatures())
+
+
+def test_provider_lists_every_algorithm(qgis_app):
+    from qgis.core import QgsApplication
+
+    names = {a.name() for a in QgsApplication.processingRegistry().providerById("wayfarer").algorithms()}
+    assert {
+        "compile_package",
+        "package_info",
+        "route_through_points",
+        "routes_between_layers",
+        "optimize_trip",
+        "od_matrix",
+        "nearest_facilities",
+        "service_areas",
+        "area_reach",
+        "hazard_impact",
+        "map_match",
+        "snap_points",
+        "sar_reach",
+    } <= names
+
+
+def test_compile_package(run, tmp_path, library):
+    if not library.has_compiler:
+        pytest.skip("library without compiler")
+    from conftest import MONACO_PBF
+
+    out = str(tmp_path / "compiled.mrt")
+    result = run(
+        "compile_package",
+        {"INPUT": MONACO_PBF, "OUTPUT": out, "PROFILES": [0, 1, 2], "MAKE_DEFAULT": False, "PACKAGE": None},
+    )
+    report = json.loads(result["REPORT"])
+    assert report["edgeCount"] > 1000
+    assert result["OUTPUT"] == out
+
+
+def test_package_info(run):
+    result = run("package_info", {"VERIFY": True})
+    info = json.loads(result["INFO"])
+    assert info["verified"]["datasetHash"] == info["datasetHash"]
+    assert len(result["DATASET_HASH"]) == 64
+
+
+def test_route_through_points_in_order_and_groups(run, points):
+    from qgis.PyQt.QtCore import QVariant
+
+    layer = point_layer(
+        [(lat, lng, {"seq": 5 - i, "team": "a" if i < 3 else "b"}) for i, (lat, lng) in enumerate(points)],
+        fields=[("seq", QVariant.Int), ("team", QVariant.String)],
+    )
+    result = run(
+        "route_through_points",
+        {"INPUT": layer, "ORDER_FIELD": "seq", "GROUP_FIELD": "team", "PROFILE": 0, "OUTPUT": "memory:"},
+    )
+    out = layer_of(result, "OUTPUT")
+    rows = {f["group"]: f for f in features(out)}
+    assert set(rows) == {"a", "b"}
+    assert rows["a"]["status"] == "ok" and rows["a"]["pointCount"] == 3
+    assert rows["a"]["distanceM"] > 0 and rows["a"].geometry().length() > 0
+    assert rows["b"]["pointCount"] == 2
+
+
+def test_routes_between_layers_with_alternatives(run, points):
+    starts = point_layer(points[:2])
+    ends = point_layer(points[2:4])
+    result = run(
+        "routes_between_layers",
+        {"START": starts, "START_ID": "name", "END": ends, "END_ID": "name", "MODE": 1, "ALTERNATIVES": 1, "OUTPUT": "memory:"},
+    )
+    out = features(layer_of(result, "OUTPUT"))
+    pairs = {(f["sourceId"], f["targetId"]) for f in out}
+    assert len(pairs) == 4
+    assert all(f["status"] == "ok" for f in out)
+    assert all(f["minutes"] > 0 for f in out)
+
+
+def test_unreachable_pair_is_kept_with_status(run, points):
+    starts = point_layer(points[:1])
+    ends = point_layer([(10.0, 10.0)])
+    result = run("routes_between_layers", {"START": starts, "END": ends, "OUTPUT": "memory:"})
+    out = features(layer_of(result, "OUTPUT"))
+    assert len(out) == 1 and out[0]["status"] != "ok" and not out[0].hasGeometry()
+
+
+def test_od_matrix_square_and_lines(run, points):
+    layer = point_layer(points)
+    result = run("od_matrix", {"SOURCES": layer, "SOURCE_ID": "name", "GEOMETRY": 1, "PROFILE": 3, "OUTPUT": "memory:"})
+    out = features(layer_of(result, "OUTPUT"))
+    assert len(out) == len(points) ** 2
+    diagonal = [f for f in out if f["sourceId"] == f["targetId"]]
+    assert all(f["distanceM"] < 50 for f in diagonal)
+    assert all(f["status"] == "reachable" for f in out)
+
+
+def test_od_matrix_in_another_crs(run, points):
+    """A layer in Web Mercator gives the same answer as in WGS 84."""
+    from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsProject, QgsPointXY
+
+    transform = QgsCoordinateTransform(
+        QgsCoordinateReferenceSystem("EPSG:4326"), QgsCoordinateReferenceSystem("EPSG:3857"), QgsProject.instance()
+    )
+    projected = []
+    for lat, lng in points[:2]:
+        p = transform.transform(QgsPointXY(lng, lat))
+        projected.append((p.y(), p.x()))
+    a = run("od_matrix", {"SOURCES": point_layer(points[:2]), "OUTPUT": "memory:"})
+    b = run("od_matrix", {"SOURCES": point_layer(projected, crs="EPSG:3857"), "OUTPUT": "memory:"})
+    da = sorted(f["durationS"] for f in features(layer_of(a, "OUTPUT")))
+    db = sorted(f["durationS"] for f in features(layer_of(b, "OUTPUT")))
+    assert da == pytest.approx(db, abs=1.0)
+
+
+def test_nearest_facilities(run, points):
+    incidents = point_layer(points[:2])
+    facilities = point_layer(points[2:])
+    result = run(
+        "nearest_facilities",
+        {"INCIDENTS": incidents, "INCIDENT_ID": "name", "FACILITIES": facilities, "FACILITY_ID": "name", "K": 2, "OUTPUT": "memory:"},
+    )
+    out = features(layer_of(result, "OUTPUT"))
+    assert len(out) == 4
+    for incident in ("p0", "p1"):
+        hits = sorted((f for f in out if f["sourceId"] == incident), key=lambda f: f["rank"])
+        assert [f["rank"] for f in hits] == [1, 2]
+        assert hits[0]["cost"] <= hits[1]["cost"]
+        assert hits[0].hasGeometry()
+
+
+def test_service_areas_per_point_and_together(run, points):
+    layer = point_layer(points[:3])
+    result = run(
+        "service_areas",
+        {"INPUT": layer, "ID_FIELD": "name", "CONTOURS": "2,4", "METRIC": 0, "MODE": 0, "OUTPUT": "memory:"},
+    )
+    out = features(layer_of(result, "OUTPUT"))
+    assert len(out) == 6
+    by_origin = {}
+    for f in out:
+        by_origin.setdefault(f["originId"], {})[f["minutes"]] = f.geometry().area()
+    for areas in by_origin.values():
+        assert areas[4.0] >= areas[2.0] > 0
+    together = run(
+        "service_areas",
+        {"INPUT": layer, "CONTOURS": "3", "MODE": 1, "DIRECTION": 1, "OUTPUT": "memory:"},
+    )
+    out = features(layer_of(together, "OUTPUT"))
+    assert len(out) == 1 and out[0]["direction"] == "reverse" and out[0].geometry().area() > 0
+
+
+def test_service_areas_by_distance(run, points):
+    result = run(
+        "service_areas",
+        {"INPUT": point_layer(points[:1]), "CONTOURS": "1", "METRIC": 1, "PROFILE": 3, "OUTPUT": "memory:"},
+    )
+    out = features(layer_of(result, "OUTPUT"))
+    assert out[0]["metric"] == "distance_m" and out[0]["contour"] == 1000.0
+
+
+def test_area_reach(run, points):
+    lat, lng = points[1]
+    d = 0.002
+    ring = [(lat - d, lng - d), (lat - d, lng + d), (lat + d, lng + d), (lat + d, lng - d), (lat - d, lng - d)]
+    result = run("area_reach", {"INPUT": polygon_layer([ring]), "CONTOURS": "2", "OUTPUT": "memory:"})
+    out = features(layer_of(result, "OUTPUT"))
+    assert len(out) == 1 and out[0].geometry().area() > 0
+
+
+def test_optimize_trip(run, points):
+    layer = point_layer(points)
+    result = run("optimize_trip", {"INPUT": layer, "ID_FIELD": "name", "END": 2, "STOPS": "memory:", "LEGS": "memory:"})
+    stops = sorted(features(layer_of(result, "STOPS")), key=lambda f: f["sequence"])
+    legs = features(layer_of(result, "LEGS"))
+    assert stops[0]["stopId"] == "p0"
+    assert sorted(f["stopId"] for f in stops) == sorted("p{}".format(i) for i in range(len(points)))
+    assert len(legs) == len(points)  # round trip
+    assert legs[-1]["toId"] == "p0"
+    assert all(f.hasGeometry() for f in legs)
+
+
+def test_map_match_points_and_lines(run, points, package_path):
+    from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsVectorLayer
+    from qgis.PyQt.QtCore import QVariant
+
+    # A trace along a real route, with a little noise.
+    import wayfarer_routing.engine as engine
+
+    package = engine.open_package(package_path)
+    route = package.route(
+        {"locations": [{"point": {"lat": points[0][0], "lng": points[0][1]}}, {"point": {"lat": points[2][0], "lng": points[2][1]}}],
+         "profile": "wheeled", "include": []}
+    )
+    geometry = route["geometry"][:: max(1, len(route["geometry"]) // 25)]
+    fixes = [
+        (p["lat"] + (0.00003 if i % 2 else -0.00003), p["lng"], {"track": "t1", "t": i * 5})
+        for i, p in enumerate(geometry)
+    ]
+    layer = point_layer(fixes, fields=[("track", QVariant.String), ("t", QVariant.Int)])
+    result = run(
+        "map_match",
+        {"INPUT": layer, "TRACK_FIELD": "track", "ORDER_FIELD": "t", "PATHS": "memory:", "SAMPLES": "memory:"},
+    )
+    paths = features(layer_of(result, "PATHS"))
+    samples = features(layer_of(result, "SAMPLES"))
+    assert paths and paths[0].geometry().length() > 0
+    assert len(samples) == len(fixes)
+    assert sum(1 for s in samples if s["status"] == "matched") >= len(fixes) * 0.8
+
+    lines = QgsVectorLayer("LineString?crs=EPSG:4326", "tracks", "memory")
+    feature = QgsFeature()
+    feature.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(lng, lat) for lat, lng, _ in fixes]))
+    lines.dataProvider().addFeatures([feature])
+    result = run("map_match", {"INPUT": lines, "PATHS": "memory:", "SAMPLES": "memory:"})
+    assert features(layer_of(result, "PATHS"))
+
+
+def test_snap_points(run, points):
+    layer = point_layer(points[:2] + [(10.0, 10.0)])
+    result = run("snap_points", {"INPUT": layer, "ID_FIELD": "name", "RADIUS": 300, "OUTPUT": "memory:"})
+    out = {f["id"]: f for f in features(layer_of(result, "OUTPUT"))}
+    assert out["p0"]["snapped"] == 1 and out["p0"]["snapDistanceM"] < 300
+    assert out["p2"]["snapped"] == 0
+
+
+def test_closures_change_the_answer(run, points):
+    """A no-go polygon around the destination's roads cuts it off."""
+    lat, lng = points[2]
+    d = 0.0015
+    ring = [(lat - d, lng - d), (lat - d, lng + d), (lat + d, lng + d), (lat + d, lng - d), (lat - d, lng - d)]
+    starts = point_layer(points[:1])
+    ends = point_layer(points[2:3])
+    open_run = run("routes_between_layers", {"START": starts, "END": ends, "OUTPUT": "memory:"})
+    closed_run = run(
+        "routes_between_layers",
+        {"START": starts, "END": ends, "OVERLAYS": polygon_layer([ring]), "OUTPUT": "memory:"},
+    )
+    before = features(layer_of(open_run, "OUTPUT"))[0]
+    after = features(layer_of(closed_run, "OUTPUT"))[0]
+    assert before["status"] == "ok"
+    assert after["status"] != "ok" or after["durationS"] > before["durationS"]
+
+
+def test_slow_go_policy_field(run, points):
+    from qgis.PyQt.QtCore import QVariant
+
+    lat, lng = points[1]
+    d = 0.01
+    ring = [(lat - d, lng - d), (lat - d, lng + d), (lat + d, lng + d), (lat + d, lng - d), (lat - d, lng - d)]
+    slow = polygon_layer([ring], fields=[("policy", QVariant.String), ("costMultiplier", QVariant.Double)],
+                         values=[{"policy": "slow_go", "costMultiplier": 3.0}])
+    starts, ends = point_layer(points[:1]), point_layer(points[2:3])
+    plain = run("routes_between_layers", {"START": starts, "END": ends, "OUTPUT": "memory:"})
+    slowed = run("routes_between_layers", {"START": starts, "END": ends, "OVERLAYS": slow, "OUTPUT": "memory:"})
+    a = features(layer_of(plain, "OUTPUT"))[0]
+    b = features(layer_of(slowed, "OUTPUT"))[0]
+    assert b["cost"] > a["cost"] * 1.5
+
+
+def test_hazard_impact(run, points):
+    lat, lng = points[2]
+    d = 0.0015
+    ring = [(lat - d, lng - d), (lat - d, lng + d), (lat + d, lng + d), (lat + d, lng - d), (lat - d, lng - d)]
+    hazard = polygon_layer([ring])
+    facilities = point_layer(points[:1])
+    places = point_layer(points[1:])
+    result = run(
+        "hazard_impact",
+        {
+            "OVERLAYS": hazard,
+            "FACILITIES": facilities,
+            "PLACES": places,
+            "PLACE_ID": "name",
+            "CONTOURS": "3",
+            "PLACES_OUT": "memory:",
+            "COVERAGE_OUT": "memory:",
+        },
+    )
+    rows = {f["placeId"]: f for f in features(layer_of(result, "PLACES_OUT"))}
+    assert set(rows) == {"p0", "p1", "p2", "p3"}
+    # The place inside the closed polygon is cut off or slower; the others
+    # are known before and after.
+    assert rows["p1"]["status"] in ("cut_off", "slower")
+    assert all(r["beforeMinutes"] is not None for r in rows.values())
+    cover = features(layer_of(result, "COVERAGE_OUT"))
+    scenarios = {f["scenario"] for f in cover}
+    assert {"before", "after"} <= scenarios
+
+
+def test_sar_reach(run, library, points):
+    if not library.has_sar:
+        pytest.skip("library without SAR")
+    from qgis.PyQt.QtCore import QVariant
+
+    lat, lng = points[4]
+    d = 0.001
+    zone = polygon_layer(
+        [[(lat - d, lng - d), (lat - d, lng + d), (lat + d, lng + d), (lat + d, lng - d), (lat - d, lng - d)]],
+        fields=[("kind", QVariant.String), ("id", QVariant.String)],
+        values=[{"kind": "avoid", "id": "quarry"}],
+    )
+    destinations = point_layer(points[:1])
+    result = run(
+        "sar_reach",
+        {
+            "LKP": "{},{} [EPSG:4326]".format(lng, lat),
+            "ELAPSED_H": 0.25,
+            "ZONES": zone,
+            "DESTINATIONS": destinations,
+            "DESTINATION_ID": "name",
+            "SECTORS": 8,
+            "AREAS": "memory:",
+            "ROUTES": "memory:",
+        },
+    )
+    areas = features(layer_of(result, "AREAS"))
+    assert {f["person"] for f in areas} == {"fast", "typical", "slow"}
+    assert all(f.geometry().area() > 0 for f in areas)
+    routes = features(layer_of(result, "ROUTES"))
+    assert any(f["kind"] == "destination" and f["target"] == "p0" for f in routes)
+    assert all(f.hasGeometry() for f in routes)
+
+
+def test_extra_options_json_and_bad_json(run, points):
+    from qgis.core import QgsProcessingException
+
+    starts, ends = point_layer(points[:1]), point_layer(points[2:3])
+    ok = run(
+        "routes_between_layers",
+        {"START": starts, "END": ends, "OPTIONS_JSON": '{"costing": {"avoidMotorways": 1.0}}', "OUTPUT": "memory:"},
+    )
+    assert features(layer_of(ok, "OUTPUT"))[0]["status"] == "ok"
+    with pytest.raises(QgsProcessingException):
+        run("routes_between_layers", {"START": starts, "END": ends, "OPTIONS_JSON": "{not json", "OUTPUT": "memory:"})
+
+
+def test_failed_origin_is_an_error_feature(run, points):
+    layer = point_layer([points[0], (10.0, 10.0)])
+    result = run("service_areas", {"INPUT": layer, "ID_FIELD": "name", "CONTOURS": "2", "OUTPUT": "memory:"})
+    out = features(layer_of(result, "OUTPUT"))
+    failed = [f for f in out if f["error"]]
+    assert len(failed) == 1 and failed[0]["originId"] == "p1" and not failed[0].hasGeometry()
+    assert any(f.hasGeometry() for f in out)
+    assert result["_warnings"]
