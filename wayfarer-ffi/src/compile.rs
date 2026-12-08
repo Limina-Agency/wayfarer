@@ -5,6 +5,7 @@ use std::ffi::c_char;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
+use wayfarer::wire::Warning;
 use wayfarer_compiler::{CancelToken, CompileError, CompileJob, CompileProgress, CompileRequest};
 
 use super::{
@@ -24,6 +25,8 @@ pub struct WayfarerCompileJob {
     outcome: Mutex<Option<(i32, serde_json::Value)>>,
     /// Stops the deadline watcher when the job ends.
     done: CancelToken,
+    /// The warnings the request drew, repeated in the result.
+    warnings: Vec<Warning>,
 }
 
 impl Failure {
@@ -55,11 +58,11 @@ pub unsafe extern "C" fn wayfarer_compile_start(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |warnings| {
             if job.is_null() {
                 return Err(Failure::invalid("job out-pointer is null"));
             }
-            let request: CompileRequest = read_json(request_json, "request")?;
+            let request: CompileRequest = read_json(request_json, "request", warnings)?;
             let (token, deadline) = if cancel.is_null() {
                 (CancelToken::new(), None)
             } else {
@@ -83,6 +86,7 @@ pub unsafe extern "C" fn wayfarer_compile_start(
                 last: Mutex::new(None),
                 outcome: Mutex::new(None),
                 done,
+                warnings: warnings.clone(),
             }));
             Ok(progress)
         })
@@ -133,7 +137,7 @@ pub unsafe extern "C" fn wayfarer_compile_progress(
     out_json: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        respond(out_json, || {
+        respond(out_json, |_| {
             let job = job
                 .as_ref()
                 .ok_or_else(|| Failure::invalid("job is null"))?;
@@ -182,7 +186,7 @@ pub unsafe extern "C" fn wayfarer_compile_wait(
 ) -> i32 {
     unsafe {
         let Some(handle) = job.as_ref() else {
-            return respond(out_json, || -> Result<(), Failure> {
+            return respond(out_json, |_| -> Result<(), Failure> {
                 Err(Failure::invalid("job is null"))
             });
         };
@@ -227,8 +231,9 @@ pub unsafe extern "C" fn wayfarer_compile_wait(
             });
         }
         let (status, value) = outcome.clone().expect("set above");
-        respond(out_json, move || {
+        respond(out_json, move |warnings| {
             if status == super::WAYFARER_OK {
+                warnings.extend(handle.warnings.iter().cloned());
                 Ok(value)
             } else {
                 Err(Failure {

@@ -827,6 +827,7 @@ fn with_params(edit: impl FnOnce(&mut Vec<(u32, u32, u64)>)) -> RawPackage {
     raw
 }
 
+#[allow(deprecated)]
 #[test]
 fn package_params_are_checked_and_drafts_are_refused() {
     // Released format 3 writes no draft revision.
@@ -918,6 +919,7 @@ fn package_params_are_checked_and_drafts_are_refused() {
     assert!(RoutingPackage::from_bytes(&newer_model.encode()).is_err());
 }
 
+#[allow(deprecated)]
 const ALL_PROFILES: [MobilityProfile; 6] = [
     MobilityProfile::Default,
     MobilityProfile::Wheeled,
@@ -1954,6 +1956,7 @@ fn format_3_stores_the_wheeled_potentials_outside_the_identity() {
     PackageFile::verify(&path).unwrap();
 }
 
+#[allow(deprecated)]
 #[test]
 fn stored_potentials_route_as_built_ones_do() {
     let (_, v3) = monaco();

@@ -34,6 +34,14 @@ pub struct CorrelationPolicy {
     pub access: Option<crate::access::RouteOffNetworkOptions>,
 }
 
+wayfarer_package::with_setters!(CorrelationPolicy {
+    with_max_distance_m(max_distance_m: u32),
+    with_candidate_limit(candidate_limit: usize),
+    with_off_network_max_distance_m(off_network_max_distance_m: Some(u32)),
+    with_sar_open(sar_open: Some(crate::sar::SarOpenEdges)),
+    with_access(access: Some(crate::access::RouteOffNetworkOptions)),
+});
+
 impl Default for CorrelationPolicy {
     fn default() -> Self {
         Self {

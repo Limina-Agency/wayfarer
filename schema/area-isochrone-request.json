@@ -4,6 +4,11 @@
   "description": "An isochrone whose origin is an area (polygon reachability): every road\nwith a stretch inside the polygon starts at zero, so the buckets say how\nfar one gets from anywhere in the area (`forward`) or, with `reverse`,\nhow soon one reaches the area from anywhere (how fast any team can reach\na search area). A road is covered at no cost over its stretch inside;\nforward, it is left from where its last stretch inside ends, and in\nreverse it is arrived at up to where its first stretch inside starts.\nEvery other field means what it does on [`RouteIsochroneRequest`].",
   "type": "object",
   "properties": {
+    "apiVersion": {
+      "description": "The wire version the request is written for; any other value fails with `unsupported_api_version`.",
+      "type": "integer",
+      "const": 1
+    },
     "area": {
       "description": "The area: a ring of 3 to 4096 points\n(`limits::MAX_REQUEST_DYNAMIC_GEOMETRY_POINTS`), closed or not, that\nspans some area. A ring that crosses itself counts by the even-odd\nrule. A request whose area no road of the profile enters fails with\n`no_candidate` for endpoint `area`.",
       "type": "array",
@@ -255,7 +260,8 @@
         {
           "description": "Routed and costed exactly as `Wheeled`.",
           "type": "string",
-          "const": "default"
+          "const": "default",
+          "deprecated": true
         },
         {
           "description": "A road vehicle (car, van, truck), costed close to driving time.\nPrivate and destination-only roads only at a route's ends.",

@@ -219,6 +219,7 @@ fn route_pieces<'r>(
     pieces
 }
 
+#[allow(deprecated)]
 fn build_route_result_from_steps(
     access: &PackageGraphView,
     route: SearchRoute,
@@ -713,6 +714,7 @@ fn connector_segment_kind(
     }
 }
 
+#[allow(deprecated)]
 fn record_used_dynamic_overlay_segments(
     diagnostics: &mut crate::types::RouteDiagnostics,
     shape_segments: &[RouteShapeSegment],
@@ -751,6 +753,7 @@ fn record_used_dynamic_overlay_segments(
     }
 }
 
+#[allow(deprecated)]
 fn record_connector_distance_and_cost(
     diagnostics: &mut crate::types::RouteDiagnostics,
     dynamic_overlay: &RouteShapeDynamicOverlay,

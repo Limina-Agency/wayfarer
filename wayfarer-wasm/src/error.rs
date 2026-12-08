@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use wasm_bindgen::{JsCast, JsValue};
+use wayfarer::wire::{self, WireError};
 use wayfarer::{RouteError, RoutingPackageError};
 use wayfarer_service::RouteWorkflowError;
 
@@ -42,30 +43,19 @@ impl Failure {
         Self::new(code, error.to_string())
     }
 
-    /// The C ABI's codes for route errors. To be replaced by
-    /// `RouteError::code()` when the engine has it.
+    /// Request JSON that could not be read; `unsupported_api_version` also
+    /// names the version this module speaks (`"apiVersion"`).
+    pub(crate) fn wire(what: &str, error: WireError) -> Self {
+        let mut failure = Self::new(error.code(), format!("{what}: {error}"));
+        if let WireError::UnsupportedApiVersion { .. } = error {
+            failure.error[wire::API_VERSION_KEY] = json!(wire::API_VERSION);
+        }
+        failure
+    }
+
+    /// The C ABI's codes for route errors (`RouteError::code()`).
     pub(crate) fn route(error: &RouteError) -> Self {
-        let code = match error {
-            RouteError::GraphNotReady => "graph_not_ready",
-            RouteError::NoCandidate { .. } => "no_candidate",
-            RouteError::ImpossibleMobilityProfile { .. } => "impossible_mobility_profile",
-            RouteError::Disconnected => "disconnected",
-            RouteError::BlockedCorridor { .. } => "blocked_corridor",
-            RouteError::NoPath { .. } => "no_path",
-            RouteError::SearchBudgetExceeded { .. } => "search_budget_exceeded",
-            RouteError::MissingEdgeMetadata { .. } => "missing_edge_metadata",
-            RouteError::Cancelled {
-                deadline_exceeded: false,
-            } => "cancelled",
-            RouteError::Cancelled {
-                deadline_exceeded: true,
-            } => "deadline_exceeded",
-            RouteError::SarUnavailable { .. } => "sar_unavailable",
-            RouteError::InvalidRequest { .. } => "invalid_request",
-            RouteError::RequestTooLarge { .. } => "request_too_large",
-            RouteError::NoMatch => "no_match",
-        };
-        let mut failure = Self::new(code, error.to_string());
+        let mut failure = Self::new(error.code(), error.to_string());
         if let RouteError::SarUnavailable { relaxation } = error {
             failure.error["relaxation"] = json!(relaxation);
         }

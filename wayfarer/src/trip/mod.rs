@@ -64,6 +64,11 @@ pub struct RouteLocation {
     pub options: RouteEndpointOptions,
 }
 
+wayfarer_package::with_setters!(RouteLocation {
+    with_point(point: GeoPoint),
+    with_options(options: RouteEndpointOptions),
+});
+
 impl RouteLocation {
     pub fn new(point: GeoPoint) -> Self {
         Self {
@@ -121,6 +126,29 @@ pub struct RouteOverlaySource {
     pub author: Option<String>,
 }
 
+impl RouteOverlaySource {
+    /// Item `item_id` at `item_version` of overlay set `set_id` at
+    /// `set_version`.
+    pub fn new(
+        set_id: impl Into<String>,
+        set_version: u64,
+        item_id: impl Into<String>,
+        item_version: u64,
+    ) -> Self {
+        Self {
+            set_id: set_id.into(),
+            set_version,
+            item_id: item_id.into(),
+            item_version,
+            author: None,
+        }
+    }
+}
+
+wayfarer_package::with_setters!(RouteOverlaySource {
+    with_author(author: Some(impl Into<String>)),
+});
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -150,6 +178,20 @@ pub struct RouteOverlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<RouteOverlaySource>,
 }
+
+wayfarer_package::with_setters!(RouteOverlay {
+    with_geometry_kind(geometry_kind: RouteOverlayGeometryKind),
+    with_points(points: impl IntoIterator<Item = GeoPoint>),
+    with_policy(policy: RouteOverlayPolicy),
+    with_projection_distance_m(projection_distance_m: u32),
+    with_cost_multiplier(cost_multiplier: Some(f64)),
+    with_speed_kph(speed_kph: Some(f64)),
+    with_profiles(profiles: impl IntoIterator<Item = MobilityProfile>),
+    with_valid_from_ms(valid_from_ms: Some(i64)),
+    with_valid_to_ms(valid_to_ms: Some(i64)),
+    with_edges(edges: impl IntoIterator<Item = RouteEdgeRange>),
+    with_source(source: Some(RouteOverlaySource)),
+});
 
 impl RouteOverlay {
     /// A geometry overlay with no time window, profile list or source.
@@ -270,11 +312,35 @@ pub struct RouteSummaryDiagnostics {
     pub access_restriction_penalty_count: usize,
     pub overlay_multiplier_count: usize,
     pub warning_edge_count: usize,
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_partial_edge_fragment_used_count: usize,
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_connector_used_count: usize,
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_endpoint_connector_used_count: usize,
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_road_entry_connector_used_count: usize,
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_road_bypass_connector_used_count: usize,
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_cross_country_connector_used_count: usize,
     pub origin_candidate_count: usize,
     pub destination_candidate_count: usize,
@@ -500,6 +566,17 @@ pub struct RouteRequest {
     pub geometry_format: GeometryFormat,
 }
 
+wayfarer_package::with_setters!(RouteRequest {
+    with_locations(locations: impl IntoIterator<Item = RouteLocation>),
+    with_profile(profile: MobilityProfile),
+    with_options(options: RouteOptions),
+    with_legs(legs: impl IntoIterator<Item = RouteLegMode>),
+    with_departure_at_ms(departure_at_ms: Some(i64)),
+    with_leg_dynamic_overlays(leg_dynamic_overlays: impl IntoIterator<Item = (usize, RouteDynamicOverlay)>),
+    with_geometry_format(geometry_format: GeometryFormat),
+    with_overlays(overlays: impl IntoIterator<Item = RouteOverlay>),
+});
+
 impl RouteRequest {
     /// A routed trip from `origin` to `destination`.
     pub fn new(origin: GeoPoint, destination: GeoPoint, profile: MobilityProfile) -> Self {
@@ -522,7 +599,7 @@ impl RouteRequest {
         }
     }
 
-    /// Adds an overlay.
+    /// Adds an overlay (`with_overlays` replaces them all).
     pub fn with_overlay(mut self, overlay: RouteOverlay) -> Self {
         self.overlays.push(overlay);
         self
@@ -1229,6 +1306,7 @@ mod tests {
         assert!(arrival.is_none_or(|arrival| arrival.leg_index == Some(0)));
     }
 
+    #[allow(deprecated)]
     #[test]
     fn product_diagnostics_aggregate_engine_counts_without_phase_timings() {
         let engine = RouteDiagnostics {

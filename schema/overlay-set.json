@@ -71,7 +71,8 @@
         {
           "description": "Routed and costed exactly as `Wheeled`.",
           "type": "string",
-          "const": "default"
+          "const": "default",
+          "deprecated": true
         },
         {
           "description": "A road vehicle (car, van, truck), costed close to driving time.\nPrivate and destination-only roads only at a route's ends.",

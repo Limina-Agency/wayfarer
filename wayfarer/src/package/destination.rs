@@ -172,6 +172,7 @@ impl DestinationPockets {
 /// through traffic, and a SAR request whose R1 names `private` or
 /// `customers` may cross them, see `sar::lifts_destination_only`), and any
 /// profile with `avoid_destination_only >= 1`.
+#[allow(deprecated)]
 pub(crate) fn strict_destination_only(options: &RouteOptions, profile: MobilityProfile) -> bool {
     let confined = matches!(
         profile,

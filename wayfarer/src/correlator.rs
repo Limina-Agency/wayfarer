@@ -1228,6 +1228,7 @@ fn level_matches(preferred_level: &str, candidate_level: &str) -> bool {
         .eq_ignore_ascii_case(candidate_level.trim())
 }
 
+#[allow(deprecated)]
 fn profile_road_score(profile: MobilityProfile, road_type: RoadType) -> f64 {
     match profile {
         MobilityProfile::Default | MobilityProfile::Wheeled | MobilityProfile::Emergency => {

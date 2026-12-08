@@ -1096,3 +1096,78 @@ fn exports_the_network_to_files() {
     unsafe { wayfarer_cancel_token_free(cancel) };
     unsafe { wayfarer_close(package) };
 }
+
+/// Every result carries the wire version and the warnings its request drew;
+/// a request may name the version, and another version is refused.
+#[test]
+fn results_carry_the_api_version_and_the_request_warnings() {
+    let package = open();
+    let (status, route) = call(wayfarer_route, package, ROUTE);
+    assert_eq!(status, WAYFARER_OK, "{route}");
+    assert_eq!(route["apiVersion"], 1);
+    assert_eq!(route["warnings"], json!([]));
+
+    // An alias spelling, a misspelt option and the deprecated profile name,
+    // each found at its depth (the route's fields sit beside the workflow's).
+    let request = r#"{"apiVersion": 1, "locations": [{"point": {"lat": 52.0, "lng": 21.0002}}, {"point": {"lat": 52.0, "lng": 21.0018}, "options": {"heading_deg": 90}}], "profile": "default", "options": {"max_correlation_distance_m": 30, "maxCorelationDistanceM": 5}, "overlaySets": [], "colour": "red"}"#;
+    let (status, route) = call(wayfarer_route, package, request);
+    assert_eq!(status, WAYFARER_OK, "{route}");
+    let warnings = route["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|warning| {
+            (
+                warning["code"].as_str().unwrap(),
+                warning["path"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        warnings,
+        [
+            ("unknown_key", "colour"),
+            ("alias", "locations[1].options.heading_deg"),
+            ("unknown_key", "options.maxCorelationDistanceM"),
+            ("alias", "options.max_correlation_distance_m"),
+            ("deprecated", "profile"),
+        ],
+        "{route}"
+    );
+
+    // Requests whose top level refuses unknown keys take `apiVersion` too.
+    let snap =
+        r#"{"apiVersion": 1, "point": {"lat": 52.0001, "lng": 21.001}, "profile": "wheeled"}"#;
+    let (status, snapped) = call(wayfarer_snap, package, snap);
+    assert_eq!(status, WAYFARER_OK, "{snapped}");
+    assert_eq!(snapped["apiVersion"], 1);
+
+    let (status, error) = call(
+        wayfarer_matrix,
+        package,
+        &MATRIX.replacen('{', r#"{"apiVersion": 2, "#, 1),
+    );
+    assert_eq!(status, WAYFARER_INVALID_ARGUMENT);
+    assert_eq!(error["code"], "unsupported_api_version", "{error}");
+    assert_eq!(error["apiVersion"], 1);
+
+    // A route passed back for navigation is a result, and results are open.
+    let (_, route) = call(wayfarer_route, package, ROUTE);
+    unsafe { wayfarer_close(package) };
+    let (status, prepared, info) = prepare(&json!({ "route": route }).to_string());
+    assert_eq!(status, WAYFARER_OK, "{info}");
+    assert_eq!(info["warnings"], json!([]), "{info}");
+    let sample = r#"{"sample": {"position": {"lat": 52.0, "lng": 21.0006}, "sampledAtMs": 1000}}"#;
+    let (_, first) = progress(prepared, sample);
+    let next = json!({
+        "sample": {"position": {"lat": 52.0, "lng": 21.0009}, "sampledAtMs": 2000},
+        "previous": first,
+    });
+    let (status, second) = progress(prepared, &next.to_string());
+    assert_eq!(status, WAYFARER_OK, "{second}");
+    assert_eq!(second["warnings"], json!([]), "{second}");
+    unsafe { wayfarer_navigation_route_free(prepared) };
+
+    let versions = take(wayfarer_versions());
+    assert_eq!(versions["apiVersion"], 1);
+}

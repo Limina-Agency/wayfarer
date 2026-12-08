@@ -81,6 +81,35 @@ pub struct RouteOverlaySet {
     pub content_hash: Option<String>,
 }
 
+impl RouteOverlaySet {
+    /// An empty set `set_id` at `version`, in this build's format.
+    pub fn new(set_id: impl Into<String>, version: u64) -> Self {
+        Self {
+            format: OVERLAY_SET_FORMAT.to_string(),
+            format_version: OVERLAY_SET_FORMAT_VERSION,
+            set_id: set_id.into(),
+            version,
+            created_at_ms: None,
+            author: None,
+            package: None,
+            items: Vec::new(),
+            content_hash: None,
+        }
+    }
+}
+
+wayfarer::with_setters!(RouteOverlaySet {
+    with_format(format: impl Into<String>),
+    with_format_version(format_version: u32),
+    with_set_id(set_id: impl Into<String>),
+    with_version(version: u64),
+    with_created_at_ms(created_at_ms: Some(i64)),
+    with_author(author: Some(impl Into<String>)),
+    with_package(package: Some(RouteOverlaySetPackage)),
+    with_items(items: impl IntoIterator<Item = RouteOverlaySetItem>),
+    with_content_hash(content_hash: Some(impl Into<String>)),
+});
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +120,23 @@ pub struct RouteOverlaySetPackage {
     #[serde(default)]
     pub format_version: Option<u32>,
 }
+
+impl RouteOverlaySetPackage {
+    /// The package with `dataset_hash`.
+    pub fn new(dataset_hash: impl Into<String>) -> Self {
+        Self {
+            graph_id: None,
+            dataset_hash: dataset_hash.into(),
+            format_version: None,
+        }
+    }
+}
+
+wayfarer::with_setters!(RouteOverlaySetPackage {
+    with_graph_id(graph_id: Some(impl Into<String>)),
+    with_dataset_hash(dataset_hash: impl Into<String>),
+    with_format_version(format_version: Some(u32)),
+});
 
 /// What an item does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +203,45 @@ pub struct RouteOverlaySetItem {
     pub author: Option<String>,
 }
 
+impl RouteOverlaySetItem {
+    /// Item `item_id` at `version`, with no kind, target or effect yet.
+    pub fn new(item_id: impl Into<String>, version: u64) -> Self {
+        Self {
+            item_id: item_id.into(),
+            version,
+            kind: None,
+            deleted: false,
+            profiles: Vec::new(),
+            valid_from_ms: None,
+            valid_to_ms: None,
+            geometry: None,
+            edges: Vec::new(),
+            cost_multiplier: None,
+            speed_kph: None,
+            note: None,
+            provenance: None,
+            author: None,
+        }
+    }
+}
+
+wayfarer::with_setters!(RouteOverlaySetItem {
+    with_item_id(item_id: impl Into<String>),
+    with_version(version: u64),
+    with_kind(kind: Some(RouteOverlaySetItemKind)),
+    with_deleted(deleted: bool),
+    with_profiles(profiles: impl IntoIterator<Item = MobilityProfile>),
+    with_valid_from_ms(valid_from_ms: Some(i64)),
+    with_valid_to_ms(valid_to_ms: Some(i64)),
+    with_geometry(geometry: Some(RouteOverlaySetGeometry)),
+    with_edges(edges: impl IntoIterator<Item = RouteOverlaySetEdge>),
+    with_cost_multiplier(cost_multiplier: Some(f64)),
+    with_speed_kph(speed_kph: Some(f64)),
+    with_note(note: Some(impl Into<String>)),
+    with_provenance(provenance: Some(impl Into<String>)),
+    with_author(author: Some(impl Into<String>)),
+});
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -166,6 +251,22 @@ pub struct RouteOverlaySetGeometry {
     pub points: Vec<[f64; 2]>,
     #[serde(default = "default_projection_distance_m")]
     pub projection_distance_m: u32,
+}
+
+impl RouteOverlaySetGeometry {
+    /// `points` (`[lat, lng]` pairs) of a `kind`, onto the roads within
+    /// `projection_distance_m` of it.
+    pub fn new(
+        kind: RouteOverlayGeometryKind,
+        points: Vec<[f64; 2]>,
+        projection_distance_m: u32,
+    ) -> Self {
+        Self {
+            kind,
+            points,
+            projection_distance_m,
+        }
+    }
 }
 
 fn default_projection_distance_m() -> u32 {
@@ -181,6 +282,17 @@ pub struct RouteOverlaySetEdge {
     pub start_fraction: f64,
     #[serde(default = "one")]
     pub end_fraction: f64,
+}
+
+impl RouteOverlaySetEdge {
+    /// The stretch of `edge_id` from `start_fraction` to `end_fraction`.
+    pub fn new(edge_id: u64, start_fraction: f64, end_fraction: f64) -> Self {
+        Self {
+            edge_id,
+            start_fraction,
+            end_fraction,
+        }
+    }
 }
 
 fn one() -> f64 {
@@ -495,10 +607,8 @@ impl RouteOverlaySet {
             let edges = if bound {
                 item.edges
                     .iter()
-                    .map(|edge| RouteEdgeRange {
-                        edge_id: edge.edge_id,
-                        start_fraction: edge.start_fraction,
-                        end_fraction: edge.end_fraction,
+                    .map(|edge| {
+                        RouteEdgeRange::new(edge.edge_id, edge.start_fraction, edge.end_fraction)
                     })
                     .collect::<Vec<_>>()
             } else {
@@ -525,25 +635,19 @@ impl RouteOverlaySet {
             } else {
                 binding.bound_item_count += 1;
             }
-            overlays.push(RouteOverlay {
-                geometry_kind,
-                points,
-                policy: kind.into(),
-                projection_distance_m,
-                cost_multiplier: item.cost_multiplier,
-                speed_kph: item.speed_kph,
-                profiles: item.profiles.clone(),
-                valid_from_ms: item.valid_from_ms,
-                valid_to_ms: item.valid_to_ms,
-                edges,
-                source: Some(RouteOverlaySource {
-                    set_id: self.set_id.clone(),
-                    set_version: self.version,
-                    item_id: item.item_id.clone(),
-                    item_version: item.version,
-                    author: item.author.clone().or_else(|| self.author.clone()),
-                }),
-            });
+            let mut source =
+                RouteOverlaySource::new(&self.set_id, self.version, &item.item_id, item.version);
+            source.author = item.author.clone().or_else(|| self.author.clone());
+            let mut overlay =
+                RouteOverlay::new(geometry_kind, points, kind.into(), projection_distance_m)
+                    .with_profiles(item.profiles.iter().copied())
+                    .with_edges(edges)
+                    .with_source(source);
+            overlay.cost_multiplier = item.cost_multiplier;
+            overlay.speed_kph = item.speed_kph;
+            overlay.valid_from_ms = item.valid_from_ms;
+            overlay.valid_to_ms = item.valid_to_ms;
+            overlays.push(overlay);
         }
         (overlays, binding)
     }

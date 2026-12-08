@@ -11,12 +11,13 @@ use wayfarer::raster::{
     GeoTiffCompression, GeoTiffWriter, RASTER_MAX_FACILITY_ID, RasterBand, RasterFacility,
     RasterGrid, RasterOffRoadOptions, RasterTimeUnit, TravelTimeRasterRequest,
 };
+use wayfarer::wire::{self, Warning};
 use wayfarer::{GeoPoint, MobilityProfile, RouteIsochroneDirection, RoutingEngine};
 
 use crate::gis::ColumnArgs;
 use crate::gis::closures::ClosureArgs;
 use crate::gis::points::{InputPoint, from_flags, read_points};
-use crate::query::{parse_point, parse_profile, read_text};
+use crate::query::{parse_point, parse_profile};
 use crate::{Failure, print_json};
 
 /// Minutes to the nearest facility for every cell of a grid, written as a
@@ -94,6 +95,9 @@ pub(crate) struct RasterArgs {
     /// The GeoTIFF to write.
     #[arg(short, long, value_name = "FILE")]
     output: PathBuf,
+    /// The warnings the request drew, for the result JSON.
+    #[arg(skip)]
+    warnings: std::cell::RefCell<Vec<Warning>>,
 }
 
 /// `minLng,minLat,maxLng,maxLat`.
@@ -114,8 +118,10 @@ fn parse_band(text: &str) -> Result<RasterBand, String> {
 }
 
 /// A raster request from its JSON: the one place the CLI parses it.
-pub(crate) fn parse_request(text: &str) -> Result<TravelTimeRasterRequest, String> {
-    serde_json::from_str(text).map_err(|error| error.to_string())
+pub(crate) fn parse_request(
+    text: &str,
+) -> Result<wire::Parsed<TravelTimeRasterRequest>, wire::WireError> {
+    wire::from_str(text)
 }
 
 /// The facilities' band ids: the layer's when every id is an integer the
@@ -143,9 +149,8 @@ fn facility_ids(points: &[InputPoint]) -> (Vec<Option<u32>>, Option<Vec<Value>>)
 impl RasterArgs {
     fn request(&self) -> Result<(TravelTimeRasterRequest, Option<Vec<Value>>), Failure> {
         if let Some(path) = &self.request {
-            let text = read_text(path)?;
-            let mut request = parse_request(&text)
-                .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+            let (mut request, warnings) = crate::query::read_request(path, parse_request)?;
+            self.warnings.borrow_mut().extend(warnings);
             self.closures.extend(&mut request.overlays)?;
             return Ok((request, None));
         }
@@ -299,6 +304,7 @@ pub(crate) fn run(args: RasterArgs) -> Result<(), Failure> {
             object.insert("facilityIds".into(), Value::Array(names));
         }
     }
+    wire::stamp_value(&mut value, &args.warnings.borrow());
     print_json(&value)
 }
 
@@ -397,13 +403,15 @@ mod tests {
 
     #[test]
     fn the_request_json_parses_in_one_place() {
-        let request = parse_request(
+        let parsed = parse_request(
             r#"{"facilities":[{"point":{"lat":50.06,"lng":19.94},"id":3}],
                 "profile":"wheeled","maxTimeS":1800,
                 "grid":{"bbox":[19.8,50.0,20.1,50.1],"cellArcSeconds":3},
                 "bands":["time","facility"],"offRoad":{"timeFactor":1.5}}"#,
         )
         .unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let request = parsed.request;
         assert_eq!(request.facilities[0].id, Some(3));
         assert_eq!(request.off_road.time_factor, Some(1.5));
         assert!(parse_request(r#"{"facilities":[]}"#).is_err());

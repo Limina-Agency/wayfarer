@@ -4,6 +4,11 @@
   "description": "Searched tracks and host-measured effort against a probability map. See\n`docs/design/sar-planning.md` 2.6.",
   "type": "object",
   "properties": {
+    "apiVersion": {
+      "description": "The wire version the request is written for; any other value fails with `unsupported_api_version`.",
+      "type": "integer",
+      "const": 1
+    },
     "defaultPod": {
       "description": "Per-pass detection probability of tracks that set none (default 0.8,\na hasty search along a path: a starting value, not calibrated).",
       "type": "number",
@@ -297,7 +302,8 @@
         {
           "description": "Routed and costed exactly as `Wheeled`.",
           "type": "string",
-          "const": "default"
+          "const": "default",
+          "deprecated": true
         },
         {
           "description": "A road vehicle (car, van, truck), costed close to driving time.\nPrivate and destination-only roads only at a route's ends.",

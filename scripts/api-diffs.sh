@@ -7,7 +7,8 @@
 #   scripts/api-diffs.sh surface [base_rev]   JSON Schemas, C header and the
 #                                             pinned C ABI response keys
 #
-# base_rev defaults to the last `wayfarer-v*` tag; `surface` also shows the
+# base_rev defaults to the last release tag (`v*`, or `wayfarer-v*` before
+# the single release line); `surface` also shows the
 # changes since that tag when base_rev is something else. Both are
 # informational: they exit 0 whatever they find (a breaking change is allowed
 # in 0.x, it just has to be seen), and under GitHub Actions they add a warning
@@ -18,9 +19,10 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export RUSTC_WRAPPER=
 command="${1:?semver or surface}"
-last_release="$(git tag --list 'wayfarer-v*' --sort=-v:refname | head -n1)"
+last_release="$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n1)"
+[ -n "$last_release" ] || last_release="$(git tag --list 'wayfarer-v*' --sort=-v:refname | head -n1)"
 base="${2:-$last_release}"
-: "${base:?no base revision and no wayfarer-v* tag (fetch tags)}"
+: "${base:?no base revision and no release tag (fetch tags)}"
 base_label="$base"
 [[ "$base" =~ ^[0-9a-f]{40}$ ]] && base_label="$(git rev-parse --short "$base")"
 

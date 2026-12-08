@@ -12,6 +12,7 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use wayfarer::wire::{self, WireError};
 use wayfarer::{
     MapMatchRequest, NearestRequest, OptimizeTripRequest, PackageQualityStatus, RouteCancellation,
     RouteError, RouteIsochroneRequest, RouteMatrixRequest, RoutingEngine, RoutingPackage,
@@ -142,17 +143,9 @@ pub fn route_error_status(error: &RouteError) -> u16 {
     }
 }
 
-/// A warning about a request that was still answered: the shape of the
-/// shared wire layer's warning (`{"code", "path", "message"}`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Warning {
-    pub code: String,
-    /// Where in the request (`locations[1].options`); empty for the request
-    /// itself.
-    pub path: String,
-    pub message: String,
-}
+/// A warning about a request that was still answered (`{"code", "path",
+/// "message"}`), from the shared wire layer.
+pub use wayfarer::wire::Warning;
 
 /// A parsed request and the warnings parsing raised.
 #[derive(Debug)]
@@ -161,36 +154,42 @@ pub struct Parsed<T> {
     pub warnings: Vec<Warning>,
 }
 
-/// Parses a request body: JSON as the C ABI takes it. The one place request
-/// JSON is read; the shared wire layer (`wayfarer::wire::from_str`, which
-/// warns about unknown keys and accepts `apiVersion`) replaces its body.
+/// Parses a request body: JSON as the C ABI takes it, through the shared
+/// wire layer (`wayfarer::wire::from_str`: an optional `apiVersion`, warnings
+/// for unknown keys, aliases and deprecated values). The one place request
+/// JSON is read.
 pub fn parse_request<T: DeserializeOwned>(body: &[u8]) -> Result<Parsed<T>, ApiError> {
-    let request = serde_json::from_slice(body)
+    parse_request_with(body, wire::from_str)
+}
+
+/// [`parse_request`] with another `wire` reader (a route request's
+/// overlay-set fields sit beside the route's own).
+fn parse_request_with<T>(
+    body: &[u8],
+    parse: impl FnOnce(&str) -> Result<wire::Parsed<T>, WireError>,
+) -> Result<Parsed<T>, ApiError> {
+    let text = std::str::from_utf8(body)
         .map_err(|error| ApiError::invalid(format!("request: {error}")))?;
+    let parsed = parse(text).map_err(|error| {
+        let mut failure = ApiError::new(400, error.code(), format!("request: {error}"));
+        if let WireError::UnsupportedApiVersion { .. } = error {
+            failure.body[wire::API_VERSION_KEY] = json!(wire::API_VERSION);
+        }
+        failure
+    })?;
     Ok(Parsed {
-        request,
-        warnings: Vec::new(),
+        request: parsed.request,
+        warnings: parsed.warnings,
     })
 }
 
-/// Writes a result as the response body: the result's own JSON, as the CLI
-/// prints it (compact), with the parse warnings as `warnings` when there are
-/// any. The one place results are written; the shared wire layer
-/// (`wayfarer::wire::stamped`, which adds `apiVersion` and always
-/// `warnings`) replaces its body.
+/// Writes a result as the response body: the result's own JSON (compact),
+/// with `apiVersion` and the parse warnings in front, as the C library
+/// returns it (`wayfarer::wire::stamped`). The one place results are
+/// written.
 pub fn stamp_result<T: Serialize>(result: &T, warnings: &[Warning]) -> Result<Vec<u8>, ApiError> {
-    let internal = |error: serde_json::Error| ApiError::new(500, "internal", error.to_string());
-    if warnings.is_empty() {
-        return serde_json::to_vec(result).map_err(internal);
-    }
-    let mut value = serde_json::to_value(result).map_err(internal)?;
-    if let Value::Object(object) = &mut value {
-        object.insert(
-            "warnings".into(),
-            serde_json::to_value(warnings).map_err(internal)?,
-        );
-    }
-    serde_json::to_vec(&value).map_err(internal)
+    serde_json::to_vec(&wire::stamped(result, warnings))
+        .map_err(|error| ApiError::new(500, "internal", error.to_string()))
 }
 
 /// Answers operation `operation` (one of [`OPERATIONS`]) with request
@@ -207,7 +206,7 @@ pub fn handle(
             let Parsed {
                 mut request,
                 warnings,
-            } = parse_request::<RouteWorkflowRequest>(body)?;
+            } = parse_request_with(body, RouteWorkflowRequest::from_wire)?;
             request.route.options.cancellation = cancellation;
             let package = engine.package();
             let source = RouteWorkflowSourceContext {
@@ -361,16 +360,28 @@ mod tests {
         assert!(parsed.warnings.is_empty());
         let error = parse_request::<SnapRequest>(br#"{"point": 1}"#).unwrap_err();
         assert_eq!((error.status, error.code()), (400, "invalid_argument"));
-        assert_eq!(stamp_result(&json!({"a": 1}), &[]).unwrap(), br#"{"a":1}"#);
-        let warning = Warning {
-            code: "unknown_key".into(),
-            path: "extra".into(),
-            message: "ignored".into(),
-        };
+        assert_eq!(
+            stamp_result(&json!({"a": 1}), &[]).unwrap(),
+            br#"{"apiVersion":1,"warnings":[],"a":1}"#
+        );
+        let warning = Warning::new(wire::WarningCode::UnknownKey, "extra", "ignored");
         assert_eq!(
             serde_json::from_slice::<Value>(&stamp_result(&json!({"a": 1}), &[warning]).unwrap())
                 .unwrap(),
-            json!({"a": 1, "warnings": [{"code": "unknown_key", "path": "extra", "message": "ignored"}]})
+            json!({"apiVersion": 1, "a": 1, "warnings": [{"code": "unknown_key", "path": "extra", "message": "ignored"}]})
+        );
+        let parsed: Parsed<RouteMatrixRequest> = parse_request(
+            br#"{"apiVersion": 1, "sources": [], "targets": [], "profile": "on_foot", "colour": 1}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.warnings[0].path, "colour");
+        let error = parse_request::<RouteMatrixRequest>(
+            br#"{"apiVersion": 2, "sources": [], "targets": [], "profile": "on_foot"}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (error.status, error.code()),
+            (400, "unsupported_api_version")
         );
     }
 }

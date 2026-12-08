@@ -21,6 +21,7 @@ use pyo3::types::{PyDict, PyString};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use wayfarer::wire::{self, Warning, WireError};
 use wayfarer::{
     GeoPoint, MapMatchRequest, MobilityProfile, NearestRequest, OptimizeTripRequest,
     PackageQualityStatus, PackageValidation, ProjectRequest, RouteAreaIsochroneRequest,
@@ -250,21 +251,28 @@ impl CallError {
 // Requests and results
 
 /// A parsed request and the warnings it drew (`{"code", "path",
-/// "message"}` objects): unknown keys, snake_case aliases, deprecated values.
+/// "message"}`): unknown keys, snake_case aliases, deprecated values.
 struct Parsed<T> {
     request: T,
-    warnings: Vec<Value>,
+    warnings: Vec<Warning>,
 }
 
 /// Reads a request: a dict (any JSON-like Python value) or JSON text, as the
-/// engine's serde type. The one place requests are parsed: once
-/// `wayfarer::wire` lands (an optional top-level `apiVersion`, warnings
-/// instead of silently dropped keys), this calls `wire::from_value` and
-/// returns its warnings, and no method changes. Until then a request draws
-/// no warnings.
+/// engine's serde type, through `wayfarer::wire` (an optional top-level
+/// `apiVersion`; unknown keys, aliases and deprecated values draw warnings).
 fn parse_request<T: DeserializeOwned>(
     request: &Bound<'_, PyAny>,
     what: &str,
+) -> Result<Parsed<T>, Failure> {
+    parse_request_with(request, what, wire::from_value)
+}
+
+/// [`parse_request`] with another `wire` reader (a route request's
+/// overlay-set fields sit beside the route's own).
+fn parse_request_with<T>(
+    request: &Bound<'_, PyAny>,
+    what: &str,
+    parse: impl FnOnce(Value) -> Result<wire::Parsed<T>, WireError>,
 ) -> Result<Parsed<T>, Failure> {
     let value: Value = if let Ok(text) = request.cast::<PyString>() {
         let text = text
@@ -275,22 +283,31 @@ fn parse_request<T: DeserializeOwned>(
         pythonize::depythonize(request)
             .map_err(|error| Failure::invalid(format!("{what}: {error}")))?
     };
-    let request = serde_json::from_value(value)
-        .map_err(|error| Failure::invalid(format!("{what}: {error}")))?;
+    let parsed = parse(value).map_err(|error| {
+        let mut failure = Failure::new(
+            Kind::InvalidRequest,
+            error.code(),
+            format!("{what}: {error}"),
+        );
+        if let WireError::UnsupportedApiVersion { .. } = error {
+            failure.error[wire::API_VERSION_KEY] = json!(wire::API_VERSION);
+        }
+        failure
+    })?;
     Ok(Parsed {
-        request,
-        warnings: Vec::new(),
+        request: parsed.request,
+        warnings: parsed.warnings,
     })
 }
 
 /// A result as Python objects (dicts, lists, floats, ...), straight from the
 /// engine's serde type (camelCase keys, snake_case enum values), with the
 /// request's `warnings` raised as `wayfarer.errors.WayfarerWarning`s. The
-/// one place results are written: once `wayfarer::wire` lands, this
-/// serializes `wire::stamped(value, &warnings)` (`apiVersion` and `warnings`
-/// ahead of the result's keys), as the C library does.
-fn respond<T: Serialize>(py: Python<'_>, value: &T, warnings: &[Value]) -> PyResult<Py<PyAny>> {
-    let result = pythonize::pythonize(py, value)?.unbind();
+/// one place results are written: `wire::stamped(value, &warnings)`
+/// (`apiVersion` and `warnings` ahead of the result's keys), as the C
+/// library does.
+fn respond<T: Serialize>(py: Python<'_>, value: &T, warnings: &[Warning]) -> PyResult<Py<PyAny>> {
+    let result = pythonize::pythonize(py, &wire::stamped(value, warnings))?.unbind();
     if !warnings.is_empty() {
         let warnings = pythonize::pythonize(py, warnings)?;
         py.import("wayfarer.errors")?
@@ -303,7 +320,7 @@ fn respond<T: Serialize>(py: Python<'_>, value: &T, warnings: &[Value]) -> PyRes
 /// A value of this module's own (package info, verification, versions) as
 /// Python objects.
 fn to_python<T: Serialize>(py: Python<'_>, value: &T) -> PyResult<Py<PyAny>> {
-    respond(py, value, &[])
+    Ok(pythonize::pythonize(py, value)?.unbind())
 }
 
 fn parse_profile(profile: &str) -> Result<MobilityProfile, Failure> {
@@ -478,7 +495,7 @@ impl NativeEngine {
     fn call<T: Serialize + Send>(
         &self,
         py: Python<'_>,
-        warnings: &[Value],
+        warnings: &[Warning],
         cancel: Option<&CancelToken>,
         timeout: Option<f64>,
         body: impl FnOnce(&RoutingEngine, RouteCancellation) -> Result<T, Failure> + Send,
@@ -626,7 +643,7 @@ impl NativeEngine {
         cancel: Option<PyRef<'_, CancelToken>>,
     ) -> PyResult<Py<PyAny>> {
         let Parsed { request, warnings } =
-            parse_request::<RouteWorkflowRequest>(request, "request")
+            parse_request_with(request, "request", RouteWorkflowRequest::from_wire_value)
                 .map_err(|failure| failure.into_py_err(py))?;
         self.call(
             py,
@@ -1093,7 +1110,7 @@ fn compile_inner(
     progress: Option<Bound<'_, PyAny>>,
     timeout: Option<f64>,
     cancel: Option<&CancelToken>,
-) -> Result<(wayfarer_compiler::CompileResult, Vec<Value>), CallError> {
+) -> Result<(wayfarer_compiler::CompileResult, Vec<Warning>), CallError> {
     let Parsed { request, warnings } = parse_request::<CompileRequest>(request, "request")?;
     let deadline = deadline(timeout)?;
     let token = wayfarer::CancelToken::new();
@@ -1128,7 +1145,9 @@ fn compile_inner(
         if interrupted.is_none()
             && let Some(callback) = &progress
         {
-            let current = serde_json::to_value(job.progress()).unwrap_or(Value::Null);
+            // Progress is stamped as the C library's is (no warnings of its own).
+            let current =
+                serde_json::to_value(wire::stamped(&job.progress(), &[])).unwrap_or(Value::Null);
             if last.as_ref() != Some(&current) {
                 let argument = pythonize::pythonize(py, &current).map_err(PyErr::from)?;
                 if let Err(error) = callback.call1((argument,)) {

@@ -339,6 +339,7 @@ impl NodeBarrier {
     /// ([`wayfarer_package::format::format_2_profile_bit`]): Default,
     /// Wheeled and Tracked follow motor vehicles, Emergency emergency
     /// vehicles, OnFoot and Legged walkers, Bicycle bicycles and Truck HGVs.
+    #[allow(deprecated)]
     pub fn profile_access(&self) -> wayfarer_package::barrier::BarrierAccess {
         use wayfarer_package::MobilityProfile as P;
         use wayfarer_package::format::format_2_profile_bit as profile_bit;

@@ -14,6 +14,11 @@ pub struct RouteDynamicOverlay {
     pub diagnostics: RouteDynamicOverlayDiagnostics,
 }
 
+wayfarer_package::with_setters!(RouteDynamicOverlay {
+    with_split_edge_ranges(split_edge_ranges: impl IntoIterator<Item = RouteDynamicSplitEdgeRange>),
+    with_virtual_edges(virtual_edges: impl IntoIterator<Item = RouteDynamicVirtualEdge>),
+});
+
 impl RouteDynamicOverlay {
     pub fn from_blocked_ranges(blocked_ranges: &[RouteEdgeRange]) -> Self {
         let mut by_edge = BTreeMap::<u64, Vec<RouteEdgeRange>>::new();
@@ -142,6 +147,23 @@ pub struct RouteDynamicSplitEdgeRange {
 }
 
 impl RouteDynamicSplitEdgeRange {
+    /// `edge_id` with no ranges yet.
+    pub fn new(edge_id: u64) -> Self {
+        Self {
+            edge_id,
+            blocked_ranges: Vec::new(),
+            usable_ranges: Vec::new(),
+        }
+    }
+}
+
+wayfarer_package::with_setters!(RouteDynamicSplitEdgeRange {
+    with_edge_id(edge_id: u64),
+    with_blocked_ranges(blocked_ranges: impl IntoIterator<Item = RouteEdgeRange>),
+    with_usable_ranges(usable_ranges: impl IntoIterator<Item = RouteEdgeRange>),
+});
+
+impl RouteDynamicSplitEdgeRange {
     pub fn blocked_coverage(&self) -> f64 {
         self.blocked_ranges
             .iter()
@@ -211,6 +233,54 @@ pub struct RouteDynamicVirtualEdge {
     #[serde(default)]
     pub provenance: String,
 }
+
+impl RouteDynamicVirtualEdge {
+    /// Connector `connector_id` of a `connector_type` as virtual edge
+    /// `edge_id`, with no ends, geometry or cost yet.
+    pub fn new(
+        edge_id: u64,
+        connector_id: impl Into<String>,
+        connector_type: RouteDynamicVirtualEdgeKind,
+    ) -> Self {
+        Self {
+            edge_id,
+            connector_id: connector_id.into(),
+            connector_type,
+            source_endpoint: None,
+            source_point: None,
+            source_edge_id: None,
+            source_fraction: None,
+            target_endpoint: None,
+            target_point: None,
+            target_edge_id: None,
+            target_fraction: None,
+            source_chunk_ids: Vec::new(),
+            geometry: Vec::new(),
+            distance_m: 0.0,
+            cost: 0.0,
+            provenance: String::new(),
+        }
+    }
+}
+
+wayfarer_package::with_setters!(RouteDynamicVirtualEdge {
+    with_edge_id(edge_id: u64),
+    with_connector_id(connector_id: impl Into<String>),
+    with_connector_type(connector_type: RouteDynamicVirtualEdgeKind),
+    with_source_endpoint(source_endpoint: Some(RouteDynamicEndpointKind)),
+    with_source_point(source_point: Some(GeoPoint)),
+    with_source_edge_id(source_edge_id: Some(u64)),
+    with_source_fraction(source_fraction: Some(f64)),
+    with_target_endpoint(target_endpoint: Some(RouteDynamicEndpointKind)),
+    with_target_point(target_point: Some(GeoPoint)),
+    with_target_edge_id(target_edge_id: Some(u64)),
+    with_target_fraction(target_fraction: Some(f64)),
+    with_source_chunk_ids(source_chunk_ids: impl IntoIterator<Item = String>),
+    with_geometry(geometry: impl IntoIterator<Item = GeoPoint>),
+    with_distance_m(distance_m: f64),
+    with_cost(cost: f64),
+    with_provenance(provenance: impl Into<String>),
+});
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

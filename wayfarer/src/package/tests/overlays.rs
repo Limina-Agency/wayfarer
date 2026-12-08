@@ -138,6 +138,7 @@ fn irrelevant_overlay_patch_leaves_routes_unchanged() {
     }
 }
 
+#[allow(deprecated)]
 /// A partly blocked origin edge: the route leaves on the usable fragment,
 /// which pays the partial-block multiplier and still counts as traversing
 /// the edge for a complex restriction (which the former tile-backed overlay
@@ -267,6 +268,7 @@ fn fully_blocked_overlay_splits_match_blocked_edges() {
     }
 }
 
+#[allow(deprecated)]
 /// Partial blocks with bypass connectors around them and a long road-to-road
 /// connector: every package overlay route is the reference overlay route
 /// (same cost and duration; the same path except on exact ties), and its
@@ -366,6 +368,7 @@ fn package_overlay_routes_match_reference_overlay_routes() {
     eprintln!("overlay parity: {compared} compared, {same_path} on the same path");
 }
 
+#[allow(deprecated)]
 /// Off-road endpoints joined to one road by endpoint connectors: the route
 /// is the two connectors plus the road between their attachment points.
 #[test]

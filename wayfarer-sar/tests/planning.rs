@@ -187,17 +187,15 @@ fn team_pace_model_and_explicit_factors() {
     let base = predict_reach(&engine, &reach_request(15.0)).unwrap();
 
     // A team calibration that walks 25 % faster on the flat.
-    let fast = wayfarer::pace::PaceModel {
-        flat_speed_mm_s: 1_301,
-        source: wayfarer::pace::PaceSource::Team {
+    let fast = wayfarer::pace::PaceModel::default()
+        .with_flat_speed_mm_s(1_301)
+        .with_source(wayfarer::pace::PaceSource::Team {
             label: "GOPR Podhale".into(),
             tracks: 12,
             distance_m: 84_000,
             moving_s: 70_000,
             curve_refitted: false,
-        },
-        ..Default::default()
-    };
+        });
     let json = serde_json::to_value(&fast).unwrap();
     let mut request: ReachRequest = serde_json::from_value(serde_json::json!({
         "lastKnown": { "lat": centre().lat, "lng": centre().lng },
@@ -523,10 +521,8 @@ fn off_trail_positions_pay_the_walk_to_the_paths() {
     // An explicit offNetwork wins: a radius short of the paths finds none.
     let mut short = ReachRequest::new(off);
     short.elapsed_s = Some(20.0 * 60.0);
-    short.options.off_network = Some(wayfarer::access::RouteOffNetworkOptions {
-        max_radius_m: Some(100.0),
-        ..Default::default()
-    });
+    short.options.off_network =
+        Some(wayfarer::access::RouteOffNetworkOptions::default().with_max_radius_m(100.0));
     assert!(matches!(
         predict_reach(&engine, &short),
         Err(SarError::Route(_))
@@ -698,14 +694,13 @@ fn track_along_row(row: f64, cols: (f64, f64)) -> Vec<NavigationPositionSample> 
     let mut col = cols.0;
     let mut time = 1_700_000_000_000_i64;
     while col <= cols.1 + 1e-9 {
-        samples.push(NavigationPositionSample {
-            position: point(row, col),
-            heading_degrees: Some(90.0),
-            speed_meters_per_second: Some(1.3),
-            sampled_at_ms: Some(time),
-            accuracy_meters: Some(5.0),
-            provider: None,
-        });
+        samples.push(
+            NavigationPositionSample::new(point(row, col))
+                .with_heading_degrees(90.0)
+                .with_speed_meters_per_second(1.3)
+                .with_sampled_at_ms(time)
+                .with_accuracy_meters(5.0),
+        );
         col += 0.25;
         time += 45_000;
     }

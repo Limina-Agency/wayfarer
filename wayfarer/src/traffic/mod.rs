@@ -455,6 +455,7 @@ impl TrafficSpeedRule {
 }
 
 /// The motor vehicle profiles a rule without `profiles` applies to.
+#[allow(deprecated)]
 const DEFAULT_PROFILES: [MobilityProfile; 5] = [
     MobilityProfile::Default,
     MobilityProfile::Wheeled,

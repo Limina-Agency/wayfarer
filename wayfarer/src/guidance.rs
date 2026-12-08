@@ -488,6 +488,7 @@ fn append_dynamic_overlay_maneuvers(
     }
 }
 
+#[allow(deprecated)]
 fn dynamic_overlay_maneuver(
     phrasebook: &Phrasebook,
     dynamic_overlay: &RouteShapeDynamicOverlay,
@@ -603,6 +604,7 @@ fn dynamic_overlay_instruction(
     phrasebook.say(phrase, &[])
 }
 
+#[allow(deprecated)]
 fn maneuver_sort_key(maneuver: &RouteManeuver) -> (usize, u8) {
     let priority = match maneuver.kind {
         RouteManeuverKind::Start => 0,
@@ -2431,6 +2433,7 @@ mod tests {
         );
     }
 
+    #[allow(deprecated)]
     #[test]
     fn endpoint_connector_generates_guidance_maneuver() {
         let leg = RouteLeg {
@@ -2526,6 +2529,7 @@ mod tests {
         );
     }
 
+    #[allow(deprecated)]
     #[test]
     fn road_to_road_bypass_connector_gets_specific_instruction() {
         let leg = RouteLeg {

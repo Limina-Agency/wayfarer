@@ -10,6 +10,7 @@ use thiserror::Error;
 use wayfarer::limits::{
     MAX_ROUTE_PROVENANCE_VALUES, MAX_ROUTE_STRING_BYTES, MAX_ROUTE_TOTAL_STRING_BYTES,
 };
+use wayfarer::wire;
 use wayfarer::{
     RouteDynamicOverlay, RouteEdgeCostMultiplierRange, RouteEdgeRange, RouteExplanation,
     RouteExplanationKind, RouteExplanationSeverity, RouteFailure, RouteOptions, RouteRequest,
@@ -68,6 +69,18 @@ pub struct RouteWorkflowMobilityInput {
     pub provenance: RouteWorkflowMobilityProvenance,
 }
 
+wayfarer::with_setters!(RouteWorkflowMobilityInput {
+    with_blocked_edge_ids(blocked_edge_ids: impl IntoIterator<Item = u64>),
+    with_blocked_edge_ranges(blocked_edge_ranges: impl IntoIterator<Item = RouteEdgeRange>),
+    with_warning_edge_ids(warning_edge_ids: impl IntoIterator<Item = u64>),
+    with_warning_edge_ranges(warning_edge_ranges: impl IntoIterator<Item = RouteEdgeRange>),
+    with_edge_cost_multipliers(edge_cost_multipliers: impl IntoIterator<Item = (u64, f64)>),
+    with_edge_cost_multiplier_ranges(edge_cost_multiplier_ranges: impl IntoIterator<Item = RouteEdgeCostMultiplierRange>),
+    with_dynamic_overlay(dynamic_overlay: Some(RouteDynamicOverlay)),
+    with_leg_dynamic_overlays(leg_dynamic_overlays: impl IntoIterator<Item = (usize, RouteDynamicOverlay)>),
+    with_provenance(provenance: RouteWorkflowMobilityProvenance),
+});
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +118,24 @@ pub struct RouteWorkflowMobilityProvenance {
     pub slope_applied: bool,
 }
 
+wayfarer::with_setters!(RouteWorkflowMobilityProvenance {
+    with_policy_version(policy_version: Some(impl Into<String>)),
+    with_patch_ids(patch_ids: impl IntoIterator<Item = String>),
+    with_source_ids(source_ids: impl IntoIterator<Item = String>),
+    with_model_versions(model_versions: impl IntoIterator<Item = String>),
+    with_elevation_model_version(elevation_model_version: Some(impl Into<String>)),
+    with_impact_tier_counts(impact_tier_counts: impl IntoIterator<Item = (String, usize)>),
+    with_connector_ids(connector_ids: impl IntoIterator<Item = String>),
+    with_connector_source_chunk_ids(connector_source_chunk_ids: impl IntoIterator<Item = String>),
+    with_partial_edge_split_count(partial_edge_split_count: usize),
+    with_connector_count(connector_count: usize),
+    with_endpoint_connector_count(endpoint_connector_count: usize),
+    with_road_bypass_connector_count(road_bypass_connector_count: usize),
+    with_cross_country_connector_count(cross_country_connector_count: usize),
+    with_cross_country_no_coverage(cross_country_no_coverage: bool),
+    with_slope_applied(slope_applied: bool),
+});
+
 /// A route request to a routing source: the engine's request (its fields at
 /// the top level of the JSON) plus overlay sets and mobility input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,6 +160,14 @@ pub struct RouteWorkflowRequest {
     pub include: Option<BTreeSet<RouteResultPart>>,
 }
 
+wayfarer::with_setters!(RouteWorkflowRequest {
+    with_route(route: RouteRequest),
+    with_overlay_provenance(overlay_provenance: RouteWorkflowOverlayProvenance),
+    with_mobility(mobility: Some(RouteWorkflowMobilityInput)),
+    with_overlay_sets(overlay_sets: impl IntoIterator<Item = RouteOverlaySet>),
+    with_include(include: Some(BTreeSet<RouteResultPart>)),
+});
+
 impl From<RouteRequest> for RouteWorkflowRequest {
     fn from(route: RouteRequest) -> Self {
         Self {
@@ -141,6 +180,71 @@ impl From<RouteRequest> for RouteWorkflowRequest {
     }
 }
 
+/// The fields a [`RouteWorkflowRequest`] adds beside the route's own, read
+/// apart from them so that the wire layer checks both
+/// ([`RouteWorkflowRequest::from_wire`]).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowFields {
+    #[serde(default)]
+    overlay_provenance: RouteWorkflowOverlayProvenance,
+    #[serde(default)]
+    mobility: Option<RouteWorkflowMobilityInput>,
+    #[serde(default)]
+    overlay_sets: Vec<RouteOverlaySet>,
+    #[serde(default)]
+    include: Option<BTreeSet<RouteResultPart>>,
+}
+
+/// The JSON keys of [`WorkflowFields`].
+const WORKFLOW_KEYS: [&str; 4] = ["overlayProvenance", "mobility", "overlaySets", "include"];
+
+impl RouteWorkflowRequest {
+    /// Reads a route request from the wire ([`wayfarer::wire`]): checks its
+    /// `apiVersion` and reports unknown keys, alias spellings and deprecated
+    /// values at every level, the route's fields included (serde's
+    /// `flatten`, which plain deserializing uses, hides them).
+    pub fn from_wire(text: &str) -> Result<wire::Parsed<Self>, wire::WireError> {
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|error| wire::WireError::Invalid(error.to_string()))?;
+        Self::from_wire_value(value)
+    }
+
+    /// [`Self::from_wire`] on JSON already parsed.
+    pub fn from_wire_value(
+        mut value: serde_json::Value,
+    ) -> Result<wire::Parsed<Self>, wire::WireError> {
+        wire::take_api_version(&mut value)?;
+        let reader = wire::Reader::new();
+        let serde_json::Value::Object(mut route) = value else {
+            // Not an object: the plain error says what was expected.
+            let request = reader.read::<Self>(&value, "")?;
+            return Ok(wire::Parsed {
+                request,
+                warnings: reader.into_warnings(),
+            });
+        };
+        let mut fields = serde_json::Map::new();
+        for key in WORKFLOW_KEYS {
+            if let Some(field) = route.remove(key) {
+                fields.insert(key.to_string(), field);
+            }
+        }
+        let fields: WorkflowFields = reader.read(&serde_json::Value::Object(fields), "")?;
+        let route: RouteRequest = reader.read(&serde_json::Value::Object(route), "")?;
+        Ok(wire::Parsed {
+            request: Self {
+                route,
+                overlay_provenance: fields.overlay_provenance,
+                mobility: fields.mobility,
+                overlay_sets: fields.overlay_sets,
+                include: fields.include,
+            },
+            warnings: reader.into_warnings(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -150,6 +254,11 @@ pub struct RouteWorkflowOverlayProvenance {
     #[serde(default)]
     pub source_ids: Vec<String>,
 }
+
+wayfarer::with_setters!(RouteWorkflowOverlayProvenance {
+    with_policy_version(policy_version: Some(impl Into<String>)),
+    with_source_ids(source_ids: impl IntoIterator<Item = String>),
+});
 
 /// The engine's route (its fields at the top level of the JSON) with the
 /// source it ran on and what the service added to the request.
@@ -401,12 +510,9 @@ fn apply_mobility(
             // discounts on the edge instead of losing to a slow-go factor.
             options
                 .edge_cost_multiplier_ranges
-                .push(RouteEdgeCostMultiplierRange {
-                    edge_id,
-                    start_fraction: 0.0,
-                    end_fraction: 1.0,
-                    multiplier,
-                });
+                .push(RouteEdgeCostMultiplierRange::new(
+                    edge_id, 0.0, 1.0, multiplier,
+                ));
             continue;
         }
         options
@@ -460,11 +566,11 @@ fn valid_range(range: RouteEdgeRange) -> bool {
 }
 
 fn valid_multiplier_range(range: RouteEdgeCostMultiplierRange) -> bool {
-    valid_range(RouteEdgeRange {
-        edge_id: range.edge_id,
-        start_fraction: range.start_fraction,
-        end_fraction: range.end_fraction,
-    }) && range.multiplier.is_finite()
+    valid_range(RouteEdgeRange::new(
+        range.edge_id,
+        range.start_fraction,
+        range.end_fraction,
+    )) && range.multiplier.is_finite()
         && range.multiplier > 0.0
 }
 
@@ -577,19 +683,11 @@ mod tests {
     fn mobility_leg_overlay_is_not_applied_to_global_options() {
         let mobility = RouteWorkflowMobilityInput {
             dynamic_overlay: Some(RouteDynamicOverlay::from_blocked_ranges(&[
-                RouteEdgeRange {
-                    edge_id: 7,
-                    start_fraction: 0.1,
-                    end_fraction: 0.2,
-                },
+                RouteEdgeRange::new(7, 0.1, 0.2),
             ])),
             leg_dynamic_overlays: BTreeMap::from([(
                 1,
-                RouteDynamicOverlay::from_blocked_ranges(&[RouteEdgeRange {
-                    edge_id: 42,
-                    start_fraction: 0.25,
-                    end_fraction: 0.75,
-                }]),
+                RouteDynamicOverlay::from_blocked_ranges(&[RouteEdgeRange::new(42, 0.25, 0.75)]),
             )]),
             ..RouteWorkflowMobilityInput::default()
         };

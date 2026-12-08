@@ -12,9 +12,10 @@ use wayfarer::RoutingEngine;
 use wayfarer::network::{
     NetworkExportError, NetworkExportFormat, NetworkExportRequest, NetworkLayer,
 };
+use wayfarer::wire::{self, Warning};
 
-use crate::query::{parse_profile, read_text};
-use crate::{Failure, print_json};
+use crate::Failure;
+use crate::query::parse_profile;
 
 /// Export the package's road network as GIS layers: every edge (or those
 /// in `--bbox`) with its road class, length, names, flags and each
@@ -55,6 +56,9 @@ pub(crate) struct ExportArgs {
     /// the flags above override its fields.
     #[arg(long, value_name = "FILE")]
     request: Option<PathBuf>,
+    /// The warnings the request drew, for the result JSON.
+    #[arg(skip)]
+    warnings: std::cell::RefCell<Vec<Warning>>,
 }
 
 /// `minLng,minLat,maxLng,maxLat` in degrees.
@@ -99,9 +103,11 @@ impl ExportArgs {
     fn export_request(&self) -> Result<NetworkExportRequest, Failure> {
         let mut request = match &self.request {
             Some(path) => {
-                let text = read_text(path)?;
-                serde_json::from_str::<NetworkExportRequest>(&text)
-                    .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?
+                let (request, warnings) = crate::query::read_request(path, |text| {
+                    wire::from_str::<NetworkExportRequest>(text)
+                })?;
+                self.warnings.borrow_mut().extend(warnings);
+                request
             }
             None => NetworkExportRequest::new(),
         };
@@ -146,7 +152,7 @@ pub(crate) fn run(mut args: ExportArgs) -> Result<(), Failure> {
             let summary = engine
                 .export_network_to_path(&request, path)
                 .map_err(failure)?;
-            print_json(&summary)
+            crate::query::print_result(&summary, &args.warnings.borrow())
         }
         None => {
             let stdout = std::io::stdout();

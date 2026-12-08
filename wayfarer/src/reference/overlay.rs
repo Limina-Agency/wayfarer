@@ -779,6 +779,7 @@ impl OverlaySearch<'_, '_, '_> {
     }
 }
 
+#[allow(deprecated)]
 fn graph_step(edge_id: u64, start: f64, end: f64, split: bool) -> RouteSearchStep {
     RouteSearchStep::GraphEdge {
         edge_id,

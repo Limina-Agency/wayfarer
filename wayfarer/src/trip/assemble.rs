@@ -478,6 +478,7 @@ pub(super) fn merge_recost(
     Ok(())
 }
 
+#[allow(deprecated)]
 pub(super) fn accumulate_product_diagnostics(
     summary: &mut RouteSummaryDiagnostics,
     diagnostics: &RouteDiagnostics,

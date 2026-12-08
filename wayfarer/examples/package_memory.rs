@@ -178,10 +178,10 @@ fn main() {
         let mut request = RouteIsochroneRequest::new(
             point(19.9448, 50.0647),
             MobilityProfile::Wheeled,
-            vec![RouteIsochroneContour {
-                contour: minutes * 60.0,
-                metric: RouteIsochroneMetric::TimeSeconds,
-            }],
+            vec![RouteIsochroneContour::new(
+                minutes * 60.0,
+                RouteIsochroneMetric::TimeSeconds,
+            )],
         );
         request.options.max_correlation_distance_m = 150;
         engine.isochrone(request).expect("isochrone")

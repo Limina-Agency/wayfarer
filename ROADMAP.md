@@ -889,7 +889,7 @@ decision.
 | Id | Item | Pri | Depends on |
 |---|---|---|---|
 | API-0 | Decisions recorded: public crate set, release lines, compatibility window, audience (open questions 1, 4, 5, 6); deprecation warnings added. **Done** (#89, `docs/design/api-0-decisions.md`) | P0 | — |
-| API-0b | Additive prep by 0.9: request builders, `#[deprecated]` legacy names, `apiVersion` and `warnings` on results, `RouteError::code()`, the release workflow on one `v<version>` tag | P0 | API-0 |
+| API-0b | Additive prep by 0.9: request builders, `#[deprecated]` legacy names, `apiVersion` and `warnings` on results, `RouteError::code()`, the release workflow on one `v<version>` tag. **Done** (`wayfarer::wire`, `RouteError::code()`, `v<version>` tags) | P0 | API-0 |
 | API-1 | Modules, `Route*` prefixes dropped, prelude, `#[non_exhaustive]`, legacy names removed (5.1) | P0 | API-0b |
 | API-2 | Internal crates hidden or merged; `internals` behind a feature; `wayfarer-service` folded or trimmed | P0 | API-0 |
 | API-3 | One error vocabulary, consistent `Result` (5.5, 5.3) | P0 | API-1 |

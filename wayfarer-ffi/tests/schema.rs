@@ -1,13 +1,18 @@
 //! The JSON Schemas of the C ABI's requests and results, in `schema/` at the
 //! repository root, generated from the engine's types. After an intended
 //! change to a type, rerun with `UPDATE_SCHEMA=1`.
+//!
+//! Requests the C ABI reads whole may send `apiVersion`; every result carries
+//! `apiVersion` and `warnings` (`wayfarer::wire`), so their schemas say so.
 
 use std::path::Path;
 
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
+use serde_json::{Map, Value, json};
 use wayfarer::network::{NetworkExportFileRequest, NetworkExportSummary};
 use wayfarer::raster::{TravelTimeRasterRequest, TravelTimeRasterSummary};
+use wayfarer::wire;
 use wayfarer::{
     MapMatchRequest, MapMatchResult, NavigationPositionSample, NearestRequest, NearestResult,
     OptimizeTripRequest, OptimizeTripResult, ProjectRequest, RouteAreaIsochroneRequest,
@@ -26,18 +31,88 @@ use wayfarer_service::{
     RouteWorkflowResult, ScenarioWorkflowRequest, ScenarioWorkflowResult,
 };
 
-fn request<T: JsonSchema>() -> Schema {
+/// The schema of a part of a request, without the envelope.
+fn part<T: JsonSchema>() -> Schema {
     SchemaSettings::draft2020_12()
         .for_deserialize()
         .into_generator()
         .into_root_schema_for::<T>()
 }
 
+/// The schema of a whole request: `T`'s, which may also send `apiVersion`.
+fn request<T: JsonSchema>() -> Schema {
+    let mut schema = part::<T>();
+    properties(&mut schema).insert(
+        wire::API_VERSION_KEY.to_owned(),
+        api_version("The wire version the request is written for; any other value fails with `unsupported_api_version`."),
+    );
+    schema
+}
+
+/// The schema of a result: `T`'s, with `apiVersion` and `warnings` in front.
 fn result<T: JsonSchema>() -> Schema {
-    SchemaSettings::draft2020_12()
+    let mut schema = SchemaSettings::draft2020_12()
         .for_serialize()
         .into_generator()
-        .into_root_schema_for::<T>()
+        .into_root_schema_for::<T>();
+    let object = schema.ensure_object();
+    let mut properties = Map::new();
+    properties.insert(
+        wire::API_VERSION_KEY.to_owned(),
+        api_version("The wire version of the result."),
+    );
+    properties.insert(
+        "warnings".to_owned(),
+        json!({
+            "description": "What the request sent that was ignored, misspelled or deprecated.",
+            "type": "array",
+            "items": {"$ref": "#/$defs/Warning"},
+        }),
+    );
+    let Some(Value::Object(own)) = object.remove("properties") else {
+        panic!("a result schema has properties");
+    };
+    properties.extend(own);
+    object.insert("properties".to_owned(), Value::Object(properties));
+    let mut required = vec![json!(wire::API_VERSION_KEY), json!("warnings")];
+    if let Some(Value::Array(own)) = object.remove("required") {
+        required.extend(own);
+    }
+    object.insert("required".to_owned(), Value::Array(required));
+
+    let mut generator = SchemaSettings::draft2020_12()
+        .for_serialize()
+        .into_generator();
+    generator.subschema_for::<wire::Warning>();
+    let defs = object
+        .entry("$defs")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .unwrap();
+    for (name, definition) in generator.take_definitions(true) {
+        assert!(
+            defs.insert(name.clone(), definition).is_none(),
+            "a result type has its own `{name}`"
+        );
+    }
+    defs.sort_keys();
+    schema
+}
+
+fn properties(schema: &mut Schema) -> &mut Map<String, Value> {
+    schema
+        .ensure_object()
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .expect("a request schema has properties")
+}
+
+fn api_version(description: &str) -> Value {
+    json!({
+        "description": description,
+        "type": "integer",
+        "const": wire::API_VERSION,
+    })
 }
 
 #[test]
@@ -75,14 +150,14 @@ fn schemas_match_the_types() {
         ("snap-result", result::<SnapResult>()),
         ("project-request", request::<ProjectRequest>()),
         ("project-result", result::<RouteOverlayGeometryProjection>()),
-        ("navigation-input", request::<RouteNavigationInput>()),
-        ("navigation-sample", request::<NavigationPositionSample>()),
+        ("navigation-input", part::<RouteNavigationInput>()),
+        ("navigation-sample", part::<NavigationPositionSample>()),
         (
             "navigation-progress-options",
-            request::<RouteNavigationProgressOptions>(),
+            part::<RouteNavigationProgressOptions>(),
         ),
         ("navigation-progress", result::<RouteNavigationProgress>()),
-        ("overlay-set", request::<RouteOverlaySet>()),
+        ("overlay-set", part::<RouteOverlaySet>()),
         ("scenario-request", request::<ScenarioWorkflowRequest>()),
         ("scenario-result", result::<ScenarioWorkflowResult>()),
         (
@@ -90,7 +165,7 @@ fn schemas_match_the_types() {
             request::<CriticalityWorkflowRequest>(),
         ),
         ("criticality-result", result::<CriticalityWorkflowResult>()),
-        ("traffic-speeds", request::<TrafficSpeeds>()),
+        ("traffic-speeds", part::<TrafficSpeeds>()),
         (
             "network-export-request",
             request::<NetworkExportFileRequest>(),

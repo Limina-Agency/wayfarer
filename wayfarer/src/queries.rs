@@ -31,6 +31,13 @@ pub struct MapMatchRequest {
     pub cancellation: RouteCancellation,
 }
 
+wayfarer_package::with_setters!(MapMatchRequest {
+    with_samples(samples: impl IntoIterator<Item = NavigationPositionSample>),
+    with_profile(profile: MobilityProfile),
+    with_options(options: MapMatchOptions),
+    with_cancellation(cancellation: RouteCancellation),
+});
+
 impl MapMatchRequest {
     pub fn new(samples: Vec<NavigationPositionSample>, profile: MobilityProfile) -> Self {
         Self {
@@ -61,6 +68,14 @@ pub struct SnapRequest {
     #[serde(default)]
     pub options: RouteEndpointOptions,
 }
+
+wayfarer_package::with_setters!(SnapRequest {
+    with_point(point: GeoPoint),
+    with_profile(profile: MobilityProfile),
+    with_max_distance_m(max_distance_m: Some(u32)),
+    with_candidate_limit(candidate_limit: Some(usize)),
+    with_options(options: RouteEndpointOptions),
+});
 
 impl SnapRequest {
     pub fn new(point: GeoPoint, profile: MobilityProfile) -> Self {
@@ -97,6 +112,28 @@ pub struct ProjectRequest {
     /// polygon, every edge is).
     pub projection_distance_m: u32,
 }
+
+impl ProjectRequest {
+    /// `points` of a `geometry_kind`, onto the roads within
+    /// `projection_distance_m` of it.
+    pub fn new(
+        geometry_kind: RouteOverlayGeometryKind,
+        points: Vec<GeoPoint>,
+        projection_distance_m: u32,
+    ) -> Self {
+        Self {
+            geometry_kind,
+            points,
+            projection_distance_m,
+        }
+    }
+}
+
+wayfarer_package::with_setters!(ProjectRequest {
+    with_geometry_kind(geometry_kind: RouteOverlayGeometryKind),
+    with_points(points: impl IntoIterator<Item = GeoPoint>),
+    with_projection_distance_m(projection_distance_m: u32),
+});
 
 impl MapMatchRequest {
     /// Checks the request against [`crate::limits`]: at least one sample, a

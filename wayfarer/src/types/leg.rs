@@ -17,6 +17,15 @@ pub struct LegRequest {
     pub destination_options: RouteEndpointOptions,
 }
 
+wayfarer_package::with_setters!(LegRequest {
+    with_origin(origin: GeoPoint),
+    with_destination(destination: GeoPoint),
+    with_profile(profile: MobilityProfile),
+    with_options(options: RouteOptions),
+    with_origin_options(origin_options: RouteEndpointOptions),
+    with_destination_options(destination_options: RouteEndpointOptions),
+});
+
 impl LegRequest {
     pub fn new(origin: GeoPoint, destination: GeoPoint, profile: MobilityProfile) -> Self {
         Self {
@@ -204,6 +213,7 @@ pub struct RoutePolicySummary {
 }
 
 impl Default for RoutePolicySummary {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             profile: MobilityProfile::Default,
@@ -375,7 +385,9 @@ pub enum RouteShapeQualityFlag {
     DuplicatedEdgeSuppressed,
     ShapeFallbackUsed,
     SameEdgeDirect,
+    #[deprecated(since = "0.8.0", note = "renamed `Connector*` before 1.0")]
     SsvgPartialEdgeSplit,
+    #[deprecated(since = "0.8.0", note = "renamed `Connector*` before 1.0")]
     SsvgConnector,
     /// The leg starts away from where the previous leg ended (the waypoint
     /// snapped to different places for its two legs).
@@ -606,6 +618,7 @@ pub enum RouteGuidanceQualityFlag {
     WeakManeuverClassification,
     CombinedShortConnector,
     OverlayWarningOnClippedShape,
+    #[deprecated(since = "0.8.0", note = "renamed `Connector*` before 1.0")]
     SsvgConnector,
 }
 
@@ -780,20 +793,52 @@ pub struct RouteDiagnostics {
     #[serde(default)]
     pub overlay_multiplier_count: usize,
     #[serde(default)]
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_partial_edge_fragment_used_count: usize,
     #[serde(default)]
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_connector_used_count: usize,
     #[serde(default)]
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_endpoint_connector_used_count: usize,
     #[serde(default)]
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_road_entry_connector_used_count: usize,
     #[serde(default)]
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_road_bypass_connector_used_count: usize,
     #[serde(default)]
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_cross_country_connector_used_count: usize,
     #[serde(default)]
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_connector_distance_meters: u64,
     #[serde(default)]
+    #[deprecated(
+        since = "0.8.0",
+        note = "renamed `connector_*` before 1.0; diagnostics carry no compatibility promise"
+    )]
     pub ssvg_connector_cost: u64,
     pub restricted_transition_count: usize,
     #[serde(default)]
@@ -929,6 +974,52 @@ pub enum RouteError {
 }
 
 impl RouteError {
+    /// The error's stable code, the one table every surface uses: the C
+    /// library's and the command line's `code`, and the start of a matrix
+    /// cell's `failureReason`.
+    ///
+    /// | Code | Error |
+    /// |---|---|
+    /// | `graph_not_ready` | [`Self::GraphNotReady`] |
+    /// | `no_candidate` | [`Self::NoCandidate`] |
+    /// | `impossible_mobility_profile` | [`Self::ImpossibleMobilityProfile`] |
+    /// | `disconnected` | [`Self::Disconnected`] |
+    /// | `blocked_corridor` | [`Self::BlockedCorridor`] |
+    /// | `no_path` | [`Self::NoPath`] |
+    /// | `search_budget_exceeded` | [`Self::SearchBudgetExceeded`] |
+    /// | `missing_edge_metadata` | [`Self::MissingEdgeMetadata`] |
+    /// | `cancelled` | [`Self::Cancelled`] by a token |
+    /// | `deadline_exceeded` | [`Self::Cancelled`] by its deadline |
+    /// | `sar_unavailable` | [`Self::SarUnavailable`] |
+    /// | `invalid_request` | [`Self::InvalidRequest`] |
+    /// | `request_too_large` | [`Self::RequestTooLarge`] |
+    /// | `no_match` | [`Self::NoMatch`] |
+    ///
+    /// Codes are never renamed or reused within 1.x; new errors bring new
+    /// codes, so hosts treat a code they do not know as a failure.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::GraphNotReady => "graph_not_ready",
+            Self::NoCandidate { .. } => "no_candidate",
+            Self::ImpossibleMobilityProfile { .. } => "impossible_mobility_profile",
+            Self::Disconnected => "disconnected",
+            Self::BlockedCorridor { .. } => "blocked_corridor",
+            Self::NoPath { .. } => "no_path",
+            Self::SearchBudgetExceeded { .. } => "search_budget_exceeded",
+            Self::MissingEdgeMetadata { .. } => "missing_edge_metadata",
+            Self::Cancelled {
+                deadline_exceeded: false,
+            } => "cancelled",
+            Self::Cancelled {
+                deadline_exceeded: true,
+            } => "deadline_exceeded",
+            Self::SarUnavailable { .. } => "sar_unavailable",
+            Self::InvalidRequest { .. } => "invalid_request",
+            Self::RequestTooLarge { .. } => "request_too_large",
+            Self::NoMatch => "no_match",
+        }
+    }
+
     pub fn is_no_candidate(&self) -> bool {
         matches!(self, Self::NoCandidate { .. })
     }

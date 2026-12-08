@@ -114,6 +114,18 @@ pub struct OptimizeTripRequest {
     pub include_edge_ids: bool,
 }
 
+wayfarer_package::with_setters!(OptimizeTripRequest {
+    with_stops(stops: impl IntoIterator<Item = GeoPoint>),
+    with_profile(profile: MobilityProfile),
+    with_start(start: TripStart),
+    with_end(end: TripEnd),
+    with_metric(metric: TripMetric),
+    with_options(options: RouteOptions),
+    with_overlays(overlays: impl IntoIterator<Item = RouteOverlay>),
+    with_departure_at_ms(departure_at_ms: Some(i64)),
+    with_include_edge_ids(include_edge_ids: bool),
+});
+
 fn include_edge_ids() -> bool {
     true
 }

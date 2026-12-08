@@ -742,11 +742,9 @@ fn package_correlation_finds_a_curved_edge_far_from_its_nodes() {
     let search = Correlator::new(engine.route_graph_view()).search(
         GeoPoint::new(52.031, 21.031),
         MobilityProfile::Wheeled,
-        &CorrelationPolicy {
-            max_distance_m: 25,
-            candidate_limit: 8,
-            ..CorrelationPolicy::default()
-        },
+        &CorrelationPolicy::default()
+            .with_max_distance_m(25)
+            .with_candidate_limit(8),
         &Default::default(),
     );
 
@@ -774,11 +772,9 @@ fn package_correlation_uses_the_nearest_segment_of_a_curved_edge() {
     let search = Correlator::new(engine.route_graph_view()).search(
         GeoPoint::new(52.0, 21.0),
         MobilityProfile::Wheeled,
-        &CorrelationPolicy {
-            max_distance_m: 25,
-            candidate_limit: 8,
-            ..CorrelationPolicy::default()
-        },
+        &CorrelationPolicy::default()
+            .with_max_distance_m(25)
+            .with_candidate_limit(8),
         &Default::default(),
     );
 
@@ -1181,10 +1177,7 @@ fn correlation_heading_hint_prefers_aligned_edge_and_records_rejections() {
     );
     let in_memory = engine(&graph);
     let access = in_memory.route_graph_view();
-    let policy = CorrelationPolicy {
-        max_distance_m: 20,
-        ..CorrelationPolicy::default()
-    };
+    let policy = CorrelationPolicy::default().with_max_distance_m(20);
     let endpoint_options = RouteEndpointOptions::default()
         .with_heading(0)
         .with_heading_tolerance(30);
@@ -1242,11 +1235,9 @@ fn correlation_layer_and_level_hints_prefer_matching_edges() {
     );
     let in_memory = engine(&graph);
     let access = in_memory.route_graph_view();
-    let policy = CorrelationPolicy {
-        max_distance_m: 20,
-        candidate_limit: 8,
-        ..CorrelationPolicy::default()
-    };
+    let policy = CorrelationPolicy::default()
+        .with_max_distance_m(20)
+        .with_candidate_limit(8);
     let layer_options = RouteEndpointOptions::default()
         .with_preferred_layer(1)
         .with_preferred_level("L1");
@@ -1303,11 +1294,9 @@ fn correlation_groups_opposing_edges_and_same_named_road_candidates() {
     );
     let in_memory = engine(&graph);
     let access = in_memory.route_graph_view();
-    let policy = CorrelationPolicy {
-        max_distance_m: 40,
-        candidate_limit: 8,
-        ..CorrelationPolicy::default()
-    };
+    let policy = CorrelationPolicy::default()
+        .with_max_distance_m(40)
+        .with_candidate_limit(8);
     let candidates = Correlator::new(access)
         .candidates(
             (52.00005, 21.0005).into(),
@@ -1386,10 +1375,7 @@ fn correlation_component_threshold_filters_tiny_components() {
     );
     let in_memory = engine(&graph);
     let access = in_memory.route_graph_view();
-    let policy = CorrelationPolicy {
-        max_distance_m: 30,
-        ..CorrelationPolicy::default()
-    };
+    let policy = CorrelationPolicy::default().with_max_distance_m(30);
     let endpoint_options = RouteEndpointOptions::default().with_min_component_size(3);
 
     let search = Correlator::new(access).search(
@@ -1425,10 +1411,7 @@ fn correlation_reach_threshold_filters_short_dead_end_candidates() {
     );
     let in_memory = engine(&graph);
     let access = in_memory.route_graph_view();
-    let policy = CorrelationPolicy {
-        max_distance_m: 30,
-        ..CorrelationPolicy::default()
-    };
+    let policy = CorrelationPolicy::default().with_max_distance_m(30);
     let endpoint_options = RouteEndpointOptions::default().with_min_outbound_reach_edge_count(3);
 
     let search = Correlator::new(access).search(
@@ -1920,14 +1903,8 @@ fn isochrone_returns_reachable_edge_buckets_by_cost_contour() {
         // (160/260): the first contour reaches edges 1/2/3 fully plus a partial
         // fragment on edge 5; the second reaches edge 5 fully.
         vec![
-            RouteIsochroneContour {
-                contour: 7.2,
-                metric: RouteIsochroneMetric::Cost,
-            },
-            RouteIsochroneContour {
-                contour: 10.0,
-                metric: RouteIsochroneMetric::Cost,
-            },
+            RouteIsochroneContour::new(7.2, RouteIsochroneMetric::Cost),
+            RouteIsochroneContour::new(10.0, RouteIsochroneMetric::Cost),
         ],
     );
     request.options.max_correlation_distance_m = 15;
@@ -1962,14 +1939,8 @@ fn package_isochrone_matches_in_memory_engine() {
         (52.0, 21.01902).into(),
         MobilityProfile::Wheeled,
         vec![
-            RouteIsochroneContour {
-                contour: 160.0,
-                metric: RouteIsochroneMetric::Cost,
-            },
-            RouteIsochroneContour {
-                contour: 260.0,
-                metric: RouteIsochroneMetric::Cost,
-            },
+            RouteIsochroneContour::new(160.0, RouteIsochroneMetric::Cost),
+            RouteIsochroneContour::new(260.0, RouteIsochroneMetric::Cost),
         ],
     );
     request.options.max_correlation_distance_m = 15;
@@ -1998,10 +1969,7 @@ fn package_isochrone_returns_a_boundary_fragment() {
         MobilityProfile::Wheeled,
         // Phase 0 time metric: cost is travel time (seconds); a contour of ~4.5 s
         // crosses inside an edge on this ~3 s/edge chain (old distance contour 160).
-        vec![RouteIsochroneContour {
-            contour: 4.5,
-            metric: RouteIsochroneMetric::Cost,
-        }],
+        vec![RouteIsochroneContour::new(4.5, RouteIsochroneMetric::Cost)],
     );
     request.options.max_correlation_distance_m = 15;
     let expected = engine(&graph).isochrone(request.clone()).unwrap();
@@ -2037,10 +2005,7 @@ fn package_isochrone_preserves_curved_boundary_fragment_geometry() {
         // this contour reaches ~62% along the curved edge (past its apex),
         // matching the boundary the old distance contour 160 produced on this
         // ~260 m edge.
-        vec![RouteIsochroneContour {
-            contour: 20.0,
-            metric: RouteIsochroneMetric::Cost,
-        }],
+        vec![RouteIsochroneContour::new(20.0, RouteIsochroneMetric::Cost)],
     );
     request.options.max_correlation_distance_m = 15;
     let expected = engine(&graph).isochrone(request.clone()).unwrap();
@@ -2086,10 +2051,10 @@ fn isochrone_keeps_distinct_incoming_edge_states_at_same_node() {
     let mut request = RouteIsochroneRequest::new(
         (52.0, 21.00002).into(),
         MobilityProfile::Wheeled,
-        vec![RouteIsochroneContour {
-            contour: 400.0,
-            metric: RouteIsochroneMetric::Cost,
-        }],
+        vec![RouteIsochroneContour::new(
+            400.0,
+            RouteIsochroneMetric::Cost,
+        )],
     );
     request.options.max_correlation_distance_m = 20;
 
@@ -2125,10 +2090,7 @@ fn isochrone_uses_link_transition_relief_for_boundary_fragments() {
     let mut request = RouteIsochroneRequest::new(
         origin,
         MobilityProfile::Wheeled,
-        vec![RouteIsochroneContour {
-            contour: 25.0,
-            metric: RouteIsochroneMetric::Cost,
-        }],
+        vec![RouteIsochroneContour::new(25.0, RouteIsochroneMetric::Cost)],
     );
     request.options.max_correlation_distance_m = 20;
 
@@ -2168,10 +2130,10 @@ fn isochrone_honors_active_conditional_access_closure() {
     let mut active_request = RouteIsochroneRequest::new(
         (52.0, 21.00002).into(),
         MobilityProfile::Wheeled,
-        vec![RouteIsochroneContour {
-            contour: 1_000.0,
-            metric: RouteIsochroneMetric::Cost,
-        }],
+        vec![RouteIsochroneContour::new(
+            1_000.0,
+            RouteIsochroneMetric::Cost,
+        )],
     );
     active_request.options.max_correlation_distance_m = 20;
     // 2026-05-15T08:00:00Z is inside the conditional closure window.
@@ -2195,10 +2157,10 @@ fn isochrone_honors_active_conditional_access_closure() {
     let mut inactive_request = RouteIsochroneRequest::new(
         (52.0, 21.00002).into(),
         MobilityProfile::Wheeled,
-        vec![RouteIsochroneContour {
-            contour: 1_000.0,
-            metric: RouteIsochroneMetric::Cost,
-        }],
+        vec![RouteIsochroneContour::new(
+            1_000.0,
+            RouteIsochroneMetric::Cost,
+        )],
     );
     inactive_request.options.max_correlation_distance_m = 20;
     // 2026-07-01T08:00:00Z is outside the conditional closure window.
@@ -2698,12 +2660,7 @@ fn partial_slow_go_range_weights_overlay_multiplier_by_covered_fraction() {
     partial_request
         .options
         .edge_cost_multiplier_ranges
-        .push(RouteEdgeCostMultiplierRange {
-            edge_id: 1,
-            start_fraction: 0.25,
-            end_fraction: 0.75,
-            multiplier: 5.0,
-        });
+        .push(RouteEdgeCostMultiplierRange::new(1, 0.25, 0.75, 5.0));
     let partial = engine(&graph).route_leg(partial_request).unwrap();
 
     assert_eq!(partial.edge_ids, vec![1]);
@@ -2734,11 +2691,7 @@ fn partial_avoid_range_weights_avoid_penalty_by_covered_fraction() {
     partial_request
         .options
         .avoided_edge_ranges
-        .push(RouteEdgeAvoidanceRange {
-            edge_id: 1,
-            start_fraction: 0.25,
-            end_fraction: 0.75,
-        });
+        .push(RouteEdgeAvoidanceRange::new(1, 0.25, 0.75));
     let partial = engine(&graph).route_leg(partial_request).unwrap();
 
     assert_eq!(partial.edge_ids, vec![1]);
@@ -2780,6 +2733,7 @@ fn costing_options_can_avoid_tolls_ferries_gates_and_restricted_access() {
     }));
 }
 
+#[allow(deprecated)]
 #[test]
 fn default_and_emergency_profiles_are_first_class_route_profiles() {
     assert_eq!(
@@ -3450,11 +3404,7 @@ fn blocked_edge_range_is_avoided_when_an_alternative_exists() {
         ],
     );
     let mut request = tight_request((52.0, 21.00002).into(), (52.0, 21.00198).into());
-    request.options.blocked_edge_ranges = vec![RouteEdgeRange {
-        edge_id: 1,
-        start_fraction: 0.25,
-        end_fraction: 0.75,
-    }];
+    request.options.blocked_edge_ranges = vec![RouteEdgeRange::new(1, 0.25, 0.75)];
 
     let result = engine(&graph).route_leg(request).unwrap();
 
@@ -3489,11 +3439,7 @@ fn blocked_edge_range_without_alternative_reports_typed_failure() {
         vec![one_way(1, vec![(52.0, 21.0), (52.0, 21.001)])],
     );
     let mut request = tight_request((52.0, 21.00002).into(), (52.0, 21.00098).into());
-    request.options.blocked_edge_ranges = vec![RouteEdgeRange {
-        edge_id: 1,
-        start_fraction: 0.25,
-        end_fraction: 0.75,
-    }];
+    request.options.blocked_edge_ranges = vec![RouteEdgeRange::new(1, 0.25, 0.75)];
 
     let error = engine(&graph).route_leg(request).unwrap_err().error;
 
@@ -3592,11 +3538,7 @@ fn warning_edge_ranges_reach_the_route_leg_and_guidance() {
         )],
     );
     let mut request = tight_request((52.0, 21.00002).into(), (52.0, 21.00098).into());
-    request.options.warning_edge_ranges = vec![RouteEdgeRange {
-        edge_id: 1,
-        start_fraction: 0.2,
-        end_fraction: 0.8,
-    }];
+    request.options.warning_edge_ranges = vec![RouteEdgeRange::new(1, 0.2, 0.8)];
 
     let result = engine(&graph).route_leg(request).unwrap();
 
@@ -5216,6 +5158,7 @@ fn foot_refuses_locked_private_gate_and_detours() {
     assert!(open_foot.distance_m < foot.distance_m);
 }
 
+#[allow(deprecated)]
 /// A gate costs a delay where it applies: where a way ends at
 /// it, or where every way passes through it, never along a way that passes
 /// through it while another ends there. The reference oracle agrees.
@@ -5305,10 +5248,10 @@ fn isochrone_expansion_budget_stops_the_search_and_reports_truncation() {
     let mut request = RouteIsochroneRequest::new(
         (52.0, 21.00002).into(),
         MobilityProfile::Wheeled,
-        vec![RouteIsochroneContour {
-            contour: 1_000.0,
-            metric: RouteIsochroneMetric::Cost,
-        }],
+        vec![RouteIsochroneContour::new(
+            1_000.0,
+            RouteIsochroneMetric::Cost,
+        )],
     );
     request.options.max_correlation_distance_m = 15;
     let engine = engine(&graph);
@@ -5341,10 +5284,10 @@ fn isochrone_result_without_truncated_field_deserializes_as_complete() {
     let mut request = RouteIsochroneRequest::new(
         (52.0, 21.00002).into(),
         MobilityProfile::Wheeled,
-        vec![RouteIsochroneContour {
-            contour: 100.0,
-            metric: RouteIsochroneMetric::Cost,
-        }],
+        vec![RouteIsochroneContour::new(
+            100.0,
+            RouteIsochroneMetric::Cost,
+        )],
     );
     request.options.max_correlation_distance_m = 15;
     let result = engine(&graph).isochrone(request).unwrap();
@@ -5555,6 +5498,7 @@ fn guidance_counts_roundabout_exits_the_profile_can_take() {
     assert!((roundabout.distance_m - covered).abs() < 1e-6);
 }
 
+#[allow(deprecated)]
 #[test]
 fn overlay_routes_keep_turn_penalties_junction_counts_and_recosts() {
     let graph = graph_from_ways(
@@ -5576,11 +5520,7 @@ fn overlay_routes_keep_turn_penalties_junction_counts_and_recosts() {
     // from overlay steps.
     let mut closed = request;
     closed.options.dynamic_overlay = Some(wayfarer::RouteDynamicOverlay::from_blocked_ranges(&[
-        RouteEdgeRange {
-            edge_id: plain.edge_ids[0],
-            start_fraction: 0.0,
-            end_fraction: 0.1,
-        },
+        RouteEdgeRange::new(plain.edge_ids[0], 0.0, 0.1),
     ]));
     let overlay = engine.route_leg(closed).unwrap();
 

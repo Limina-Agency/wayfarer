@@ -1,5 +1,6 @@
 {
   "area isochrone": [
+    "apiVersion",
     "areaEdgeCount",
     "buckets",
     "buckets[].boundaryFragments",
@@ -8,9 +9,11 @@
     "buckets[].metric",
     "settledNodeCount",
     "truncated",
-    "visitedEdgeCount"
+    "visitedEdgeCount",
+    "warnings"
   ],
   "criticality": [
+    "apiVersion",
     "candidateCount",
     "candidates",
     "candidates[].affectedPairCount",
@@ -36,9 +39,11 @@
     "pairCount",
     "reachablePairCount",
     "recomputedCellCount",
-    "skippedPairCount"
+    "skippedPairCount",
+    "warnings"
   ],
   "export network": [
+    "apiVersion",
     "connectivity",
     "connectivity[].componentCount",
     "connectivity[].mainComponentEdgeCount",
@@ -52,9 +57,11 @@
     "layers[].featureCount",
     "layers[].layer",
     "layers[].path",
-    "profiles"
+    "profiles",
+    "warnings"
   ],
   "isochrone": [
+    "apiVersion",
     "buckets",
     "buckets[].boundaryFragments",
     "buckets[].contour",
@@ -97,10 +104,12 @@
     "origin.targetNodeId",
     "settledNodeCount",
     "truncated",
-    "visitedEdgeCount"
+    "visitedEdgeCount",
+    "warnings"
   ],
   "map match": [
     "alternatives",
+    "apiVersion",
     "matchedEdgeIds",
     "matchedSampleCount",
     "rejectedSampleCount",
@@ -141,9 +150,11 @@
     "subPaths[].geometry[].lng",
     "subPaths[].lastSampleIndex",
     "subPaths[].matchedSampleCount",
-    "totalCost"
+    "totalCost",
+    "warnings"
   ],
   "matrix": [
+    "apiVersion",
     "cells",
     "cells[].cost",
     "cells[].distanceM",
@@ -157,12 +168,14 @@
     "sourceCount",
     "sourceExpansionCount",
     "targetCount",
-    "visitedEdgeCount"
+    "visitedEdgeCount",
+    "warnings"
   ],
   "navigation progress": [
     "activeEdgeId",
     "activeSegmentIndex",
     "activeShapeIndex",
+    "apiVersion",
     "arrived",
     "crossTrackErrorMeters",
     "currentManeuverIndex",
@@ -218,13 +231,17 @@
     "snappedPosition.lat",
     "snappedPosition.lng",
     "status",
-    "upcomingManeuverIndices"
+    "upcomingManeuverIndices",
+    "warnings"
   ],
   "navigation route": [
+    "apiVersion",
     "geometryPointCount",
-    "maneuverCount"
+    "maneuverCount",
+    "warnings"
   ],
   "nearest": [
+    "apiVersion",
     "hits",
     "hits[].cost",
     "hits[].distanceM",
@@ -234,9 +251,11 @@
     "noCandidateTargetIndexes",
     "rowCount",
     "targetCount",
-    "visitedEdgeCount"
+    "visitedEdgeCount",
+    "warnings"
   ],
   "open": [
+    "apiVersion",
     "byteLen",
     "contentHash",
     "costingModelVersion",
@@ -266,9 +285,11 @@
     "sarCapability.unavailable",
     "sarCapability.vehicleOnPathsMinFactor",
     "sarCapability.wrongWayMinFactor",
-    "validation"
+    "validation",
+    "warnings"
   ],
   "optimize trip": [
+    "apiVersion",
     "cost",
     "distanceM",
     "durationS",
@@ -282,10 +303,12 @@
     "order",
     "rowCount",
     "stopCount",
-    "visitedEdgeCount"
+    "visitedEdgeCount",
+    "warnings"
   ],
   "route": [
     "alternatives",
+    "apiVersion",
     "cacheHit",
     "cost",
     "costSummary",
@@ -914,7 +937,8 @@
     "shapeSegments[].segment.endShapeIndex",
     "shapeSegments[].segment.qualityFlags",
     "shapeSegments[].segment.startFraction",
-    "sourceId"
+    "sourceId",
+    "warnings"
   ],
   "route error": [
     "code",
@@ -976,6 +1000,7 @@
     "segmentIndex"
   ],
   "scenario": [
+    "apiVersion",
     "kind",
     "matrix",
     "matrix.cells",
@@ -1008,9 +1033,11 @@
     "minChangeS",
     "overlayCount",
     "overlayEdgeCount",
-    "overlaySets"
+    "overlaySets",
+    "warnings"
   ],
   "verify": [
+    "apiVersion",
     "byteLen",
     "contentHash",
     "datasetHash",
@@ -1018,10 +1045,12 @@
     "sections[].blake3",
     "sections[].byteLen",
     "sections[].name",
-    "trustToken"
+    "trustToken",
+    "warnings"
   ],
   "versions": [
     "abi",
+    "apiVersion",
     "compiler",
     "costingModel",
     "guidanceLanguages",
@@ -1034,6 +1063,7 @@
   ],
   "workflow": [
     "alternatives",
+    "apiVersion",
     "cacheHit",
     "cost",
     "costSummary",
@@ -1672,7 +1702,8 @@
     "shapeSegments[].segment.endShapeIndex",
     "shapeSegments[].segment.qualityFlags",
     "shapeSegments[].segment.startFraction",
-    "sourceId"
+    "sourceId",
+    "warnings"
   ],
   "workflow error": [
     "code",
