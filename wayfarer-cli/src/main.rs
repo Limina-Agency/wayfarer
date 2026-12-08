@@ -14,6 +14,7 @@ mod protocol;
 mod query;
 mod sar;
 mod terrain;
+mod traffic;
 
 // mimalloc returns freed pages to the system between phases; the default
 // allocator keeps much of a phase's peak resident. The profiling build

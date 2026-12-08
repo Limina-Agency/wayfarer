@@ -19,6 +19,7 @@ result types from them (Swift, Kotlin, TypeScript, …).
 | `navigation-input.json` | `wayfarer_navigation_route_new` (`"input"`) |
 | `navigation-sample.json`, `navigation-progress-options.json`, `navigation-progress.json` | `wayfarer_navigation_progress` |
 | `overlay-set.json` | overlay sets (`"overlaySets"` in a route request) |
+| `traffic-speeds.json` | traffic speeds (`"trafficSpeeds"` in route, matrix, nearest, trip and isochrone requests; `wayfarer … --speeds`) |
 | `compile-request.json`, `compile-progress.json`, `compile-result.json` | `wayfarer_compile_*` (compiler build) and `wayfarer compile --request` |
 | `scenario-request.json`, `scenario-result.json` | `wayfarer_scenario` and `wayfarer scenario --request` |
 | `criticality-request.json`, `criticality-result.json` | `wayfarer_criticality` and `wayfarer criticality --request` |

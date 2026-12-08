@@ -22,6 +22,12 @@ pub struct RouteMatrixRequest {
     /// refused: the engine doesn't read the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
+    /// Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+    /// road class, area, edge or OSM way, in weekly time bands of the
+    /// package's local time, evaluated once at the request's evaluation time
+    /// (`departure_at_ms`). Absent: the profile's own speeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_speeds: Option<crate::TrafficSpeedsRef>,
     /// `false` leaves out the cells' `edge_ids` (the search is the same; the
     /// output is smaller).
     #[serde(default = "include_edge_ids", skip_serializing_if = "is_true")]
@@ -37,6 +43,7 @@ impl RouteMatrixRequest {
             options: RouteOptions::default(),
             overlays: Vec::new(),
             departure_at_ms: None,
+            traffic_speeds: None,
             include_edge_ids: true,
         }
     }
@@ -211,6 +218,12 @@ pub struct RouteIsochroneRequest {
     /// refused: the engine doesn't read the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
+    /// Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+    /// road class, area, edge or OSM way, in weekly time bands of the
+    /// package's local time, evaluated once at the request's evaluation time
+    /// (`departure_at_ms`). Absent: the profile's own speeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_speeds: Option<crate::TrafficSpeedsRef>,
     /// `false` leaves out the buckets' `edge_ids`; boundary fragments keep
     /// theirs (the search is the same; the output is smaller).
     #[serde(default = "include_edge_ids", skip_serializing_if = "is_true")]
@@ -312,6 +325,7 @@ impl RouteIsochroneRequest {
             max_expansion_edge_count: None,
             overlays: Vec::new(),
             departure_at_ms: None,
+            traffic_speeds: None,
             include_edge_ids: true,
             order: RouteIsochroneOrder::Cost,
             include_origins: false,
@@ -415,6 +429,12 @@ pub struct RouteAreaIsochroneRequest {
     pub overlays: Vec<crate::RouteOverlay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
+    /// Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+    /// road class, area, edge or OSM way, in weekly time bands of the
+    /// package's local time, evaluated once at the request's evaluation time
+    /// (`departure_at_ms`). Absent: the profile's own speeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_speeds: Option<crate::TrafficSpeedsRef>,
     #[serde(default = "include_edge_ids", skip_serializing_if = "is_true")]
     pub include_edge_ids: bool,
     #[serde(default, skip_serializing_if = "RouteIsochroneOrder::is_cost")]
@@ -439,6 +459,7 @@ impl RouteAreaIsochroneRequest {
             max_expansion_edge_count: None,
             overlays: Vec::new(),
             departure_at_ms: None,
+            traffic_speeds: None,
             include_edge_ids: true,
             order: RouteIsochroneOrder::Cost,
             polygons: None,
@@ -503,6 +524,12 @@ pub struct NearestRequest {
     /// refused: the engine doesn't read the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
+    /// Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
+    /// road class, area, edge or OSM way, in weekly time bands of the
+    /// package's local time, evaluated once at the request's evaluation time
+    /// (`departure_at_ms`). Absent: the profile's own speeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_speeds: Option<crate::TrafficSpeedsRef>,
     /// `false` leaves out the hits' `edge_ids` (the search is the same; the
     /// output is smaller).
     #[serde(default = "include_edge_ids", skip_serializing_if = "is_true")]
@@ -525,6 +552,7 @@ impl NearestRequest {
             options: RouteOptions::default(),
             overlays: Vec::new(),
             departure_at_ms: None,
+            traffic_speeds: None,
             include_edge_ids: true,
         }
     }

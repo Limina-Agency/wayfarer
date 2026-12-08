@@ -63,6 +63,7 @@ fn compiled_monaco_routes_and_reopens() {
                         },
                         overlays: vec![],
                         departure_at_ms: None,
+                        traffic_speeds: None,
                         leg_dynamic_overlays: Default::default(),
                         geometry_format: Default::default(),
                     },

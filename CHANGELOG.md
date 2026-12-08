@@ -44,6 +44,27 @@ costing model and the C ABI version a release reads or writes.
   `scenario-result.json`, `criticality-request.json`,
   `criticality-result.json`. Guide: `docs/hazard-scenarios.md`.
 
+- **Added: time-of-day traffic speeds.** A traffic speeds document
+  (`wayfarer::traffic`, JSON or CSV, `schema/traffic-speeds.json`) is a list
+  of rules that select edges by road class, OSM `highway` value, an area or
+  line (projected as overlays are), package edge ids or OSM way ids (with a
+  direction), and give them a speed in km/h or a factor of the profile's own
+  speed, optionally in weekly time bands (`Mo-Fr 07:00-09:30`, past midnight
+  allowed) in the package's local time. Route, matrix, nearest, trip and
+  isochrone requests (area isochrones too) take it as `trafficSpeeds` (Rust:
+  `traffic_speeds` and `with_traffic_speeds`), evaluated once at the
+  request's `departureAtMs`; a banded document without a time is refused.
+  `RoutingEngine::bind_traffic_speeds` resolves a document on a package once
+  for reuse across a study and reports unresolved selectors. The speeds
+  become the request's speed overrides, so faster-than-stored speeds are
+  costed exactly with discount gates, as discount overlays are.
+  `RoutingEngine::utc_ms_from_local_ms` (and
+  `PosixTimeZone::utc_ms_from_local_ms`) converts a local wall-clock time to
+  UTC. The CLI's route, matrix, nearest, trip and isochrone commands take
+  `--speeds FILE` and `--depart-at TIME` (ISO 8601, local in the package's
+  zone or with an offset). See `docs/time-of-day.md`. Requests without the
+  field route as before; results are unchanged.
+
 - **Added: GIS files in and out of the query commands.** `route`, `matrix`,
   `nearest`, `trip`, `isochrone`, `snap` and `match` read point layers
   (`--sources`, `--targets`, `--stops`, `--origins`, `--areas`, `--points`)

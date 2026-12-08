@@ -12,6 +12,7 @@ use wayfarer::{
     RouteAreaIsochroneResult, RouteIsochroneRequest, RouteIsochroneResult, RouteMatrixRequest,
     RouteMatrixResult, RouteNavigationInput, RouteNavigationProgress,
     RouteNavigationProgressOptions, RouteOverlayGeometryProjection, SnapRequest, SnapResult,
+    TrafficSpeeds,
 };
 use wayfarer_compiler::{CompileProgress, CompileRequest, CompileResult};
 use wayfarer_sar::{
@@ -79,6 +80,7 @@ fn schemas_match_the_types() {
             request::<CriticalityWorkflowRequest>(),
         ),
         ("criticality-result", result::<CriticalityWorkflowResult>()),
+        ("traffic-speeds", request::<TrafficSpeeds>()),
         ("compile-request", request::<CompileRequest>()),
         ("compile-progress", result::<CompileProgress>()),
         ("compile-result", result::<CompileResult>()),

@@ -35,6 +35,7 @@ use crate::gis::results::{
 };
 use crate::gis::track::{TrackArgs, read_tracks};
 use crate::gis::{ColumnArgs, InputGeometry, read_features};
+use crate::traffic::TrafficArgs;
 
 /// `lat,lng` in degrees.
 pub(crate) fn parse_point(text: &str) -> Result<GeoPoint, String> {
@@ -169,6 +170,8 @@ pub(crate) struct RouteArgs {
     stops: Option<PathBuf>,
     #[command(flatten)]
     closures: ClosureArgs,
+    #[command(flatten)]
+    traffic: TrafficArgs,
     /// How the route JSON carries its geometry: points, polyline6 or geojson
     /// (overrides the request's `geometryFormat`).
     #[arg(long, value_name = "FORMAT", value_parser = parse_geometry_format)]
@@ -224,6 +227,12 @@ pub(crate) fn route(args: RouteArgs) -> Result<(), Failure> {
         },
     };
     args.closures.extend(&mut request.route.overlays)?;
+    let route = &mut request.route;
+    args.traffic.resolve(&engine)?.apply(
+        route.profile,
+        &mut route.departure_at_ms,
+        &mut route.traffic_speeds,
+    );
     if let Some(format) = args.geometry_format {
         request.route.geometry_format = format;
     }
@@ -314,6 +323,8 @@ pub(crate) struct MatrixArgs {
     #[command(flatten)]
     closures: ClosureArgs,
     #[command(flatten)]
+    traffic: TrafficArgs,
+    #[command(flatten)]
     lines: LineArgs,
 }
 
@@ -343,6 +354,11 @@ pub(crate) fn matrix(args: MatrixArgs) -> Result<(), Failure> {
     };
     let mut request = request;
     args.closures.extend(&mut request.overlays)?;
+    args.traffic.resolve(&engine)?.apply(
+        request.profile,
+        &mut request.departure_at_ms,
+        &mut request.traffic_speeds,
+    );
     let output = &args.common.output;
     if output.wants_layer() && args.lines.lines != LineStyle::Paths {
         request.include_edge_ids = false;
@@ -402,6 +418,8 @@ pub(crate) struct NearestArgs {
     #[command(flatten)]
     closures: ClosureArgs,
     #[command(flatten)]
+    traffic: TrafficArgs,
+    #[command(flatten)]
     lines: LineArgs,
 }
 
@@ -416,8 +434,14 @@ pub(crate) fn nearest(args: NearestArgs) -> Result<(), Failure> {
     let columns = &args.common.columns;
     let output = &args.common.output;
     let paths = !output.wants_layer() || args.lines.lines == LineStyle::Paths;
+    let traffic = args.traffic.resolve(&engine)?;
     if let Some(mut request) = args.common.request::<NearestRequest>()? {
         args.closures.extend(&mut request.overlays)?;
+        traffic.apply(
+            request.profile,
+            &mut request.departure_at_ms,
+            &mut request.traffic_speeds,
+        );
         let source = from_flags(&[request.source]).remove(0);
         let targets = from_flags(&request.targets);
         let result = engine
@@ -439,16 +463,24 @@ pub(crate) fn nearest(args: NearestArgs) -> Result<(), Failure> {
     let targets = points_or_flags(args.targets_file.as_deref(), &args.targets, columns)?;
     let mut overlays = Vec::new();
     args.closures.extend(&mut overlays)?;
-    let request_for = |source: GeoPoint| NearestRequest {
-        direction: args.direction,
-        overlays: overlays.clone(),
-        include_edge_ids: paths,
-        ..NearestRequest::new(
-            source,
-            positions(&targets),
-            args.k as usize,
-            args.common.profile,
-        )
+    let request_for = |source: GeoPoint| {
+        let mut request = NearestRequest {
+            direction: args.direction,
+            overlays: overlays.clone(),
+            include_edge_ids: paths,
+            ..NearestRequest::new(
+                source,
+                positions(&targets),
+                args.k as usize,
+                args.common.profile,
+            )
+        };
+        traffic.apply(
+            request.profile,
+            &mut request.departure_at_ms,
+            &mut request.traffic_speeds,
+        );
+        request
     };
     let Some(path) = &args.sources else {
         let source = from_flags(&[args
@@ -524,6 +556,8 @@ pub(crate) struct TripArgs {
     #[command(flatten)]
     closures: ClosureArgs,
     #[command(flatten)]
+    traffic: TrafficArgs,
+    #[command(flatten)]
     lines: LineArgs,
 }
 
@@ -568,6 +602,11 @@ pub(crate) fn trip(args: TripArgs) -> Result<(), Failure> {
         }
     };
     args.closures.extend(&mut request.overlays)?;
+    args.traffic.resolve(&engine)?.apply(
+        request.profile,
+        &mut request.departure_at_ms,
+        &mut request.traffic_speeds,
+    );
     let result = engine
         .optimize_trip(request)
         .map_err(|error| Failure::new(error.to_string()))?;
@@ -630,6 +669,8 @@ pub(crate) struct IsochroneArgs {
     resolution_m: Option<f64>,
     #[command(flatten)]
     closures: ClosureArgs,
+    #[command(flatten)]
+    traffic: TrafficArgs,
 }
 
 impl IsochroneArgs {
@@ -694,12 +735,18 @@ impl IsochroneArgs {
 
 pub(crate) fn isochrone(args: IsochroneArgs) -> Result<(), Failure> {
     let engine = args.common.engine()?;
+    let traffic = args.traffic.resolve(&engine)?;
     let output = &args.common.output;
     let mut overlays = Vec::new();
     args.closures.extend(&mut overlays)?;
     if !args.area.is_empty() {
         let mut request = args.area_request(args.area.clone());
         request.overlays = overlays;
+        traffic.apply(
+            request.profile,
+            &mut request.departure_at_ms,
+            &mut request.traffic_speeds,
+        );
         let result = engine
             .area_isochrone(request)
             .map_err(|error| Failure::new(error.to_string()))?;
@@ -716,6 +763,11 @@ pub(crate) fn isochrone(args: IsochroneArgs) -> Result<(), Failure> {
             .map(|(id, ring)| {
                 let mut request = args.area_request(ring);
                 request.overlays = overlays.clone();
+                traffic.apply(
+                    request.profile,
+                    &mut request.departure_at_ms,
+                    &mut request.traffic_speeds,
+                );
                 (
                     id,
                     engine
@@ -738,6 +790,11 @@ pub(crate) fn isochrone(args: IsochroneArgs) -> Result<(), Failure> {
                     let mut request = args.point_request(origin.point);
                     request.polygons = args.polygons(None);
                     request.overlays = overlays.clone();
+                    traffic.apply(
+                        request.profile,
+                        &mut request.departure_at_ms,
+                        &mut request.traffic_speeds,
+                    );
                     (
                         origin.id.clone(),
                         engine.isochrone(request).map_err(|error| error.to_string()),
@@ -761,6 +818,11 @@ pub(crate) fn isochrone(args: IsochroneArgs) -> Result<(), Failure> {
             .collect();
         request.polygons = args.polygons(None);
         request.overlays = overlays;
+        traffic.apply(
+            request.profile,
+            &mut request.departure_at_ms,
+            &mut request.traffic_speeds,
+        );
         let result = engine
             .isochrone(request)
             .map_err(|error| Failure::new(error.to_string()))?;
@@ -775,6 +837,11 @@ pub(crate) fn isochrone(args: IsochroneArgs) -> Result<(), Failure> {
         None => args.point_request(args.from.expect("required without --request")),
     };
     request.overlays.extend(overlays);
+    traffic.apply(
+        request.profile,
+        &mut request.departure_at_ms,
+        &mut request.traffic_speeds,
+    );
     request.polygons = args.polygons(request.polygons.take());
     let result = engine
         .isochrone(request)

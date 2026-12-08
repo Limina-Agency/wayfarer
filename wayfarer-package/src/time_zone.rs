@@ -114,6 +114,30 @@ impl PosixTimeZone {
             self.std_offset_s
         }
     }
+
+    /// The UTC time (milliseconds since the Unix epoch) of `local_ms`, a
+    /// wall-clock time in this zone written as milliseconds since the epoch
+    /// (`2026-12-08T08:00` local as if it were UTC). A local time that
+    /// happens twice, when daylight saving time ends, is the earlier one; a
+    /// local time the switch to daylight saving time skips is read with
+    /// standard time's offset (so it lands just after the switch).
+    pub fn utc_ms_from_local_ms(&self, local_ms: i64) -> i64 {
+        let candidate = |offset_s: i32| local_ms.saturating_sub(i64::from(offset_s) * 1000);
+        let standard = candidate(self.std_offset_s);
+        let Some(dst) = self.dst else {
+            return standard;
+        };
+        let daylight = candidate(dst.offset_s);
+        let holds = |utc_ms: i64, offset_s: i32| self.utc_offset_s(utc_ms) == offset_s;
+        match (
+            holds(standard, self.std_offset_s),
+            holds(daylight, dst.offset_s),
+        ) {
+            (true, true) => standard.min(daylight),
+            (false, true) => daylight,
+            _ => standard,
+        }
+    }
 }
 
 impl Transition {
@@ -319,6 +343,35 @@ mod tests {
             let (year, month, day) = civil_from_days(days);
             assert_eq!(days_from_civil(year, month, day), days);
         }
+    }
+
+    #[test]
+    fn local_times_convert_to_utc_across_the_switches() {
+        let warsaw = PosixTimeZone::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        // Winter and summer: one hour and two ahead of UTC.
+        assert_eq!(
+            warsaw.utc_ms_from_local_ms(utc_ms(2026, 12, 8, 8, 0)),
+            utc_ms(2026, 12, 8, 7, 0)
+        );
+        assert_eq!(
+            warsaw.utc_ms_from_local_ms(utc_ms(2026, 7, 1, 8, 0)),
+            utc_ms(2026, 7, 1, 6, 0)
+        );
+        // 02:30 on 29 March 2026 is skipped: read in standard time, it is
+        // 01:30 UTC (03:30 summer time).
+        assert_eq!(
+            warsaw.utc_ms_from_local_ms(utc_ms(2026, 3, 29, 2, 30)),
+            utc_ms(2026, 3, 29, 1, 30)
+        );
+        // 02:30 on 25 October 2026 happens twice: the first, in summer time.
+        assert_eq!(
+            warsaw.utc_ms_from_local_ms(utc_ms(2026, 10, 25, 2, 30)),
+            utc_ms(2026, 10, 25, 0, 30)
+        );
+        assert_eq!(
+            PosixTimeZone::UTC.utc_ms_from_local_ms(utc_ms(2026, 1, 1, 0, 0)),
+            utc_ms(2026, 1, 1, 0, 0)
+        );
     }
 
     #[test]
