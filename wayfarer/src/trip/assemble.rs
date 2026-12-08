@@ -245,6 +245,11 @@ pub(super) fn assemble_result(
         .iter()
         .filter(|edge| edge.has_warning_overlay)
         .count();
+    let elevation =
+        crate::types::RouteElevation::sum(segments.iter().map(|segment| match segment {
+            RouteSegment::Routed(route) => route.elevation,
+            _ => None,
+        }));
     Ok(RouteResult {
         diagnostics: product_diagnostics,
         segments,
@@ -269,6 +274,7 @@ pub(super) fn assemble_result(
         overlay_windows: None,
         qualified_access,
         sar,
+        elevation,
     })
 }
 

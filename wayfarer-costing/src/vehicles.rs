@@ -97,10 +97,32 @@ pub struct BicycleOptions {
     /// main roads as readily as anything else. Default 0.5.
     #[serde(default = "default_use_roads")]
     pub use_roads: f64,
+    /// Willingness to climb, 0 to 1 (as Valhalla's `use_hills`): below 1 a
+    /// climb costs more than its time (`crate::bicycle_hill_factor`), so 0
+    /// takes long flat detours and 1 minds hills only for the time they
+    /// take. Default 0.5. Read only on packages with elevation; any other
+    /// value needs one.
+    #[serde(default = "default_use_hills")]
+    pub use_hills: f64,
+    /// The steepest climb allowed over any 100 m, in per cent: steeper edges
+    /// are closed. Needs a package with elevation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_grade_pct: Option<f64>,
 }
 
 fn default_use_roads() -> f64 {
     0.5
+}
+
+fn default_use_hills() -> f64 {
+    0.5
+}
+
+/// A grade limit as given, `None` when it is not a number; at least 0.
+fn normalized_grade_pct(value: Option<f64>) -> Option<f64> {
+    value
+        .filter(|value| value.is_finite())
+        .map(|value| value.max(0.0))
 }
 
 impl Default for BicycleOptions {
@@ -109,6 +131,8 @@ impl Default for BicycleOptions {
             bicycle_type: BicycleType::default(),
             cycling_speed_kph: None,
             use_roads: default_use_roads(),
+            use_hills: default_use_hills(),
+            max_grade_pct: None,
         }
     }
 }
@@ -126,7 +150,19 @@ impl BicycleOptions {
             } else {
                 default_use_roads()
             },
+            use_hills: if self.use_hills.is_finite() {
+                bounded(self.use_hills)
+            } else {
+                default_use_hills()
+            },
+            max_grade_pct: normalized_grade_pct(self.max_grade_pct),
         }
+    }
+
+    /// Whether the options read grades beyond time (a hill preference other
+    /// than the default, or a grade limit), which needs elevation.
+    pub fn needs_elevation(&self) -> bool {
+        self.use_hills != default_use_hills() || self.max_grade_pct.is_some()
     }
 
     /// The cruising speed on smooth asphalt, km/h.
@@ -206,6 +242,14 @@ pub struct TruckOptions {
     /// The load's ADR tunnel restriction code, if it has one.
     #[serde(default)]
     pub adr_tunnel_code: Option<AdrTunnelCode>,
+    /// Engine power in kW (default 280), which with the weight sets the
+    /// speed it holds on climbs (on packages with elevation).
+    #[serde(default = "default_power_kw")]
+    pub power_kw: f64,
+    /// The steepest grade allowed over any 100 m, up or down, in per cent:
+    /// steeper edges are closed. Needs a package with elevation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_grade_pct: Option<f64>,
 }
 
 fn default_height_m() -> f64 {
@@ -223,6 +267,9 @@ fn default_weight_t() -> f64 {
 fn default_axle_load_t() -> f64 {
     11.5
 }
+fn default_power_kw() -> f64 {
+    280.0
+}
 
 impl Default for TruckOptions {
     fn default() -> Self {
@@ -234,6 +281,8 @@ impl Default for TruckOptions {
             axle_load_t: default_axle_load_t(),
             hazmat: 0,
             adr_tunnel_code: None,
+            power_kw: default_power_kw(),
+            max_grade_pct: None,
         }
     }
 }
@@ -255,7 +304,14 @@ impl TruckOptions {
             axle_load_t: measure(self.axle_load_t, default_axle_load_t(), 100.0),
             hazmat: self.hazmat,
             adr_tunnel_code: self.adr_tunnel_code,
+            power_kw: measure(self.power_kw, default_power_kw(), 2000.0).max(20.0),
+            max_grade_pct: normalized_grade_pct(self.max_grade_pct),
         }
+    }
+
+    /// Whether the options set a grade limit, which needs elevation.
+    pub fn needs_elevation(&self) -> bool {
+        self.max_grade_pct.is_some()
     }
 
     /// The [`Hazmat`] bits of the ways the load may not use.
@@ -590,14 +646,40 @@ pub fn truck_exceeds_limits(attrs: &ProfileEdgeAttrs, options: &TruckOptions) ->
         || attrs.hazmat_denied & options.denied_by() != 0
 }
 
-/// The bicycle's travel time on an edge.
-pub(crate) fn bicycle_duration_s(edge: &EdgeCostInputs<'_>, options: &RouteCostingOptions) -> f64 {
-    profile_duration_s(edge, bicycle_speed_kph(edge, options))
+/// The bicycle's travel time on an edge: at its flat speed, or by
+/// [`crate::GradeSpeeds`] where the edge has elevation and is ridden (not a ferry,
+/// steps or a dismount stretch).
+pub(crate) fn bicycle_duration_s(
+    edge: &EdgeCostInputs<'_>,
+    options: &RouteCostingOptions,
+    grades: &crate::GradeSpeeds,
+) -> f64 {
+    let speed = bicycle_speed_kph(edge, options);
+    let ridden = !edge.flags.has(EdgeCostFlags::FERRY)
+        && edge.classes.walkway != WalkwayCostClass::Steps
+        && !edge.profile_attrs.bicycle_dismount;
+    match edge.elevation {
+        Some(elevation) if ridden => {
+            grades.duration_s(f64::from(edge.distance_m), speed, &elevation)
+        }
+        _ => profile_duration_s(edge, speed),
+    }
 }
 
-/// The truck's travel time on an edge.
-pub(crate) fn truck_duration_s(edge: &EdgeCostInputs<'_>, options: &RouteCostingOptions) -> f64 {
-    profile_duration_s(edge, truck_speed_kph(edge, options))
+/// The truck's travel time on an edge: at its flat speed, or by
+/// [`crate::GradeSpeeds`] where the edge has elevation (not on a ferry).
+pub(crate) fn truck_duration_s(
+    edge: &EdgeCostInputs<'_>,
+    options: &RouteCostingOptions,
+    grades: &crate::GradeSpeeds,
+) -> f64 {
+    let speed = truck_speed_kph(edge, options);
+    match edge.elevation {
+        Some(elevation) if !edge.flags.has(EdgeCostFlags::FERRY) => {
+            grades.duration_s(f64::from(edge.distance_m), speed, &elevation)
+        }
+        _ => profile_duration_s(edge, speed),
+    }
 }
 
 #[cfg(test)]

@@ -1010,6 +1010,10 @@ pub struct GraphViewEdge {
     pub target_index: u32,
     pub raw_edge_index: usize,
     pub shared_info: SharedEdgeInfo,
+    /// The edge's elevation in its direction of travel (the `elevation`
+    /// group), `None` when the package has none or the edge is off the
+    /// terrain.
+    pub elevation: Option<crate::elevation::SegmentElevation>,
 }
 
 /// Great-circle distance in meters. Query time only (snapping, correlation):

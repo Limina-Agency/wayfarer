@@ -25,9 +25,24 @@ costing model and the C ABI version a release reads or writes.
   `maxaxleload` or hazmat restrictions it exceeds. Bicycle costs weigh road
   class, cycle lanes and tracks, cycle routes and surface; truck costs
   weigh road class, the HGV network and HGV speed limits.
+- **Added: grades for bicycles and trucks.** On a package with the
+  `elevation` group, bicycle and truck times follow each edge's climb and
+  descent (section 512): a physics model of rider power (by bicycle type)
+  or of truck weight and the new `costing.truck.powerKw`, evaluated per
+  request for the 16 grade codes with arithmetic and square roots only.
+  `costing.bicycle.useHills` (0 to 1, default 0.5, as Valhalla's) prices
+  climbs beyond their time, and `costing.bicycle.maxGradePct` and
+  `costing.truck.maxGradePct` close steeper edges (uphill for a bicycle,
+  either way for a truck). The hill options are refused with
+  `InvalidRequest` on a package without elevation. Routes and routed legs
+  gain `elevation` (`ascentM`, `descentM`) on packages with elevation. A
+  package with elevation can't store a bicycle or truck column.
 - **Rust API (breaking):** `MobilityProfile`, `ProfilePolicy` and
   `MobilityMode` gain variants and bits; `RouteCostingOptions` gains
-  `bicycle` and `truck`; `EdgeCostInputs` gains `profile_attrs`.
+  `bicycle` and `truck`; `EdgeCostInputs` gains `profile_attrs` and
+  `elevation`; `GraphViewEdge` gains `elevation`; `LegResult` and
+  `RouteResult` gain `elevation`; `ProfilePolicy::edge_duration_s` takes
+  the request's `GradeSpeeds`.
 
 ## 0.7.0 (2026-12-01)
 

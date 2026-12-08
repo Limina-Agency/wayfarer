@@ -6,8 +6,8 @@ use crate::guidance::build_maneuvers_with;
 use crate::search::{RouteSearchStep, SearchRoute};
 use crate::types::{
     GeoPoint, LegResult, MobilityProfile, RouteCostBreakdown, RouteCostDriverKind,
-    RouteCostDriverSummary, RouteCostSummary, RouteEdgeAttribution, RouteError, RouteLeg,
-    RouteOptions, RoutePolicySummary, RouteRecostSummary, RouteShapeDynamicOverlay,
+    RouteCostDriverSummary, RouteCostSummary, RouteEdgeAttribution, RouteElevation, RouteError,
+    RouteLeg, RouteOptions, RoutePolicySummary, RouteRecostSummary, RouteShapeDynamicOverlay,
     RouteShapeDynamicOverlayKind, RouteShapeQualityFlag, RouteShapeSegment, RouteStatus,
 };
 use rayon::prelude::*;
@@ -161,6 +161,7 @@ pub(crate) fn build_route_result(
         qualified_access,
         sar,
         off_network: None,
+        elevation: leg_elevation(&records, &recost_steps),
     };
     crate::access::add_access_stretches(&mut result);
     Ok(result)
@@ -426,6 +427,7 @@ fn build_route_result_from_steps(
         qualified_access,
         sar,
         off_network: None,
+        elevation: leg_elevation(&records, &recost_steps),
     };
     crate::access::add_access_stretches(&mut result);
     Ok(result)
@@ -935,6 +937,31 @@ fn route_policy_summary(profile: MobilityProfile, options: &RouteOptions) -> Rou
             .unwrap_or_default(),
         sar: options.sar.as_ref().map(crate::sar::RouteSarPolicy::of),
     }
+}
+
+/// The leg's climb and descent: each record's, prorated over the fraction
+/// travelled; `None` on a package without elevation.
+fn leg_elevation(records: &[GraphViewEdge], steps: &[RecostStep]) -> Option<RouteElevation> {
+    RouteElevation::sum(steps.iter().map(|step| {
+        let RecostStep::Edge {
+            record,
+            start_fraction,
+            end_fraction,
+        } = *step
+        else {
+            return None;
+        };
+        let elevation = records[record].elevation?;
+        let share = (end_fraction - start_fraction).clamp(0.0, 1.0);
+        Some(if elevation.is_known() {
+            RouteElevation {
+                ascent_m: f64::from(elevation.climb_dm) / 10.0 * share,
+                descent_m: f64::from(elevation.descent_dm) / 10.0 * share,
+            }
+        } else {
+            RouteElevation::default()
+        })
+    }))
 }
 
 /// One step of a leg as the recosts read it.

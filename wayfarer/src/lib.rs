@@ -180,7 +180,7 @@ pub use types::{
     RouteDynamicOverlay, RouteDynamicOverlayDiagnostics, RouteDynamicSplitEdgeRange,
     RouteDynamicVirtualEdge, RouteDynamicVirtualEdgeKind, RouteEdgeAttribution,
     RouteEdgeAvoidanceRange, RouteEdgeCostMultiplierRange, RouteEdgeRange,
-    RouteEdgeSpeedOverrideRange, RouteEndpointOptions, RouteError, RouteFailure,
+    RouteEdgeSpeedOverrideRange, RouteElevation, RouteEndpointOptions, RouteError, RouteFailure,
     RouteGuidanceQualityFlag, RouteIsochroneBoundaryFragment, RouteIsochroneBucket,
     RouteIsochroneContour, RouteIsochroneDirection, RouteIsochroneMetric, RouteIsochroneOrder,
     RouteIsochroneOrigin, RouteIsochronePolygonOptions, RouteIsochroneRequest,

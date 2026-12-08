@@ -126,6 +126,7 @@
           "bicycle": {
             "bicycleType": "hybrid",
             "cyclingSpeedKph": null,
+            "useHills": 0.5,
             "useRoads": 0.5
           },
           "conditionalRestrictionEvalAtMs": null,
@@ -141,6 +142,7 @@
             "hazmat": [],
             "heightM": 4.0,
             "lengthM": 16.5,
+            "powerKw": 280.0,
             "weightT": 40.0,
             "widthM": 2.55
           }
@@ -275,6 +277,20 @@
           ],
           "format": "double",
           "default": null
+        },
+        "maxGradePct": {
+          "description": "The steepest climb allowed over any 100 m, in per cent: steeper edges\nare closed. Needs a package with elevation.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "useHills": {
+          "description": "Willingness to climb, 0 to 1 (as Valhalla's `use_hills`): below 1 a\nclimb costs more than its time (`crate::bicycle_hill_factor`), so 0\ntakes long flat detours and 1 minds hills only for the time they\ntake. Default 0.5. Read only on packages with elevation; any other\nvalue needs one.",
+          "type": "number",
+          "format": "double",
+          "default": 0.5
         },
         "useRoads": {
           "description": "Willingness to ride with cars, 0 to 1 (as Valhalla's `use_roads`):\n0 keeps to cycleways and quiet streets at almost any detour, 1 takes\nmain roads as readily as anything else. Default 0.5.",
@@ -724,6 +740,7 @@
           "default": {
             "bicycleType": "hybrid",
             "cyclingSpeedKph": null,
+            "useHills": 0.5,
             "useRoads": 0.5
           }
         },
@@ -780,6 +797,7 @@
             "hazmat": [],
             "heightM": 4.0,
             "lengthM": 16.5,
+            "powerKw": 280.0,
             "weightT": 40.0,
             "widthM": 2.55
           }
@@ -1276,6 +1294,7 @@
             "bicycle": {
               "bicycleType": "hybrid",
               "cyclingSpeedKph": null,
+              "useHills": 0.5,
               "useRoads": 0.5
             },
             "conditionalRestrictionEvalAtMs": null,
@@ -1291,6 +1310,7 @@
               "hazmat": [],
               "heightM": 4.0,
               "lengthM": 16.5,
+              "powerKw": 280.0,
               "weightT": 40.0,
               "widthM": 2.55
             }
@@ -1925,6 +1945,20 @@
           "type": "number",
           "format": "double",
           "default": 16.5
+        },
+        "maxGradePct": {
+          "description": "The steepest grade allowed over any 100 m, up or down, in per cent:\nsteeper edges are closed. Needs a package with elevation.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "powerKw": {
+          "description": "Engine power in kW (default 280), which with the weight sets the\nspeed it holds on climbs (on packages with elevation).",
+          "type": "number",
+          "format": "double",
+          "default": 280.0
         },
         "weightT": {
           "description": "Gross weight in tonnes (default 40).",

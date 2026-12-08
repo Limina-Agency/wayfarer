@@ -802,6 +802,23 @@ fn build_package_from(
             )));
         }
     }
+    // The engine derives bicycle and truck costs with grades on a package
+    // with elevation; a stored column, costed before the heights are
+    // sampled, would not match them.
+    if options
+        .attribute_groups
+        .contains(AttributeGroups::ELEVATION)
+        && let Some(profile) = options
+            .profiles
+            .iter()
+            .find(|profile| matches!(profile, MobilityProfile::Bicycle | MobilityProfile::Truck))
+    {
+        return Err(RoutingPackageError::Unsupported(format!(
+            "the {} profile can't store a column in a package with elevation (its costs \
+             read grades): leave it out of the stored profiles",
+            profile_name(*profile)
+        )));
+    }
     writer.set_slot_profiles(slot_profiles);
     let mut metadata = metadata.clone();
     mask_metadata_modes(&mut metadata, profile_mode_mask(profile_bits_written));

@@ -45,6 +45,7 @@ use wayfarer_package::{GraphViewEdge, MobilityProfile, RoadEdge, RoadType, Share
 
 mod classes;
 mod conditional;
+mod grade;
 pub mod junction;
 mod options;
 pub mod pace;
@@ -54,6 +55,7 @@ mod vehicles;
 
 pub use classes::*;
 pub use conditional::*;
+pub use grade::*;
 pub use junction::{JunctionDelay, JunctionTransition, edge_speed_mps};
 pub use options::*;
 pub use policy::*;
@@ -261,6 +263,8 @@ pub struct CostModel<'a> {
     profile_policy: ProfilePolicy,
     allow_destination_only: bool,
     junction: Option<JunctionDelay>,
+    /// The bicycle's or truck's speeds by grade under these options.
+    grades: GradeSpeeds,
 }
 
 impl<'a> CostModel<'a> {
@@ -278,6 +282,7 @@ impl<'a> CostModel<'a> {
             profile_policy: ProfilePolicy::from_profile(profile),
             allow_destination_only,
             junction: JunctionDelay::for_profile(profile),
+            grades: GradeSpeeds::for_profile(profile, costing),
         }
     }
 
@@ -341,6 +346,27 @@ impl<'a> CostModel<'a> {
         {
             return EdgeCostDecision::NotAccessible;
         }
+        // A grade limit: a bicycle's on climbs, a truck's either way.
+        if let (false, Some(elevation)) = (opened, record.elevation.as_ref()) {
+            let limit = match self.profile_policy {
+                ProfilePolicy::Bicycle(_) => self
+                    .costing_options()
+                    .bicycle
+                    .max_grade_pct
+                    .map(|pct| (pct, false)),
+                ProfilePolicy::Truck(_) => self
+                    .costing_options()
+                    .truck
+                    .max_grade_pct
+                    .map(|pct| (pct, true)),
+                _ => None,
+            };
+            if let Some((pct, both_ways)) = limit
+                && exceeds_max_grade(elevation, pct, both_ways)
+            {
+                return EdgeCostDecision::NotAccessible;
+            }
+        }
         if !opened && flags.has(EdgeCostFlags::DESTINATION_ONLY) && !self.allow_destination_only {
             return EdgeCostDecision::NotAccessible;
         }
@@ -351,7 +377,7 @@ impl<'a> CostModel<'a> {
             record.edge_id,
             base_distance_cost,
             self.profile_policy
-                .edge_duration_s(record, self.costing_options()),
+                .edge_duration_s(record, self.costing_options(), &self.grades),
         );
         let road_type_factor = self
             .profile_policy
@@ -530,8 +556,11 @@ impl<'a> CostModel<'a> {
     }
 
     pub fn edge_duration_s(&self, record: &GraphViewEdge) -> f64 {
-        self.profile_policy
-            .edge_duration_s(&EdgeCostInputs::from_record(record), self.costing_options())
+        self.profile_policy.edge_duration_s(
+            &EdgeCostInputs::from_record(record),
+            self.costing_options(),
+            &self.grades,
+        )
     }
 
     /// [`Self::edge_duration_s`] with the record's cost classes already
@@ -542,8 +571,10 @@ impl<'a> CostModel<'a> {
         classes: EdgeCostClasses,
     ) -> f64 {
         self.profile_policy.edge_duration_s(
-            &EdgeCostInputs::from_parts(&record.edge, &record.shared_info, classes),
+            &EdgeCostInputs::from_parts(&record.edge, &record.shared_info, classes)
+                .with_elevation(record.elevation),
             self.costing_options(),
+            &self.grades,
         )
     }
 
