@@ -2,14 +2,14 @@
 //! hands them to `threads` workers through a bounded queue; each worker reads
 //! one request, answers it and closes the connection.
 
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -189,15 +189,50 @@ fn serve(stream: TcpStream, app: &App, limits: &Limits) {
             (response, head)
         }
         Err(error) => match error.status() {
-            Some(status) => (
-                error_response(status, "bad_request", error.message()),
-                false,
-            ),
+            Some(status) => {
+                let response = error_response(status, "bad_request", error.message());
+                let _ = http::write_response(&mut writer, &response, false);
+                drop(writer);
+                drop(reader);
+                close_unread(&stream);
+                return;
+            }
             None => return,
         },
     };
     let _ = http::write_response(&mut writer, &response, head);
     drop(writer);
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+/// Closes a connection whose request was refused before it was read in
+/// full (a body over the limit, a malformed head). Closing a socket with
+/// unread input resets the connection, and on Windows the client then loses
+/// the answer it was sent: so this ends the sending side, then reads and
+/// drops what the client still sends, for at most a second and 1 MiB.
+fn close_unread(stream: &TcpStream) {
+    const LINGER: Duration = Duration::from_secs(1);
+    const MAX_DRAIN: usize = 1 << 20;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let started = Instant::now();
+    let mut buffer = [0u8; 8192];
+    let mut drained = 0;
+    let mut stream = stream;
+    while started.elapsed() < LINGER && drained < MAX_DRAIN {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => drained += read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+    }
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
