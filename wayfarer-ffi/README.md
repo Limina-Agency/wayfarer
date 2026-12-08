@@ -109,8 +109,10 @@ should do the same, or write each version to a new path and open that.
 
 Every string the library returns is freed with `wayfarer_string_free`,
 and a handle is closed only after every call on it has returned.
-`wayfarer_versions` returns the library, ABI, readable package formats
-and costing model as JSON.
+`wayfarer_versions` returns the library, ABI, readable package formats,
+costing model and guidance languages (`guidanceLanguages`) as JSON. A
+route request's `options.language` (`"pl"`, `"de-AT"`) sets the language
+of its maneuvers' text; see `docs/guidance-languages.md`.
 
 ## On iOS and Android
 

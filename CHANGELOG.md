@@ -201,6 +201,17 @@ costing model and the C ABI version a release reads or writes.
   WebAssembly), a first catchment study, and the limits to know before a
   study (transit, time of day, large matrices, formats, extent).
 
+- **Added: guidance in eleven languages.** `RouteOptions::language`
+  (`options.language` in JSON; `wayfarer route --language`) takes a
+  language tag (`"pl"`, `"pl-PL"`) and writes the maneuvers' text in that
+  language: English, Czech, Dutch, French, German, Italian, Polish,
+  Portuguese, Russian, Spanish or Ukrainian. Absent or a language the
+  engine lacks, guidance is English, the same text as before. Instruction
+  keys, parameters and every other field are the same in every language.
+  Each language is one JSON file in `wayfarer/locales/` (templates with
+  placeholders), so a language is added or corrected without code
+  (`docs/guidance-languages.md`). `wayfarer::guidance_languages()` and the
+  C ABI's `wayfarer_versions` (`guidanceLanguages`) list them.
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or
@@ -276,6 +287,7 @@ costing model and the C ABI version a release reads or writes.
 - **Rust API (breaking):** `RouteMatrixRequest` gains `max_duration_s` and
   `max_distance_m` (struct literals need them; `::new` sets both to
   `None`).
+- **Rust API (breaking):** `RouteOptions` gains `language`.
 - **Rust API (breaking):** `MobilityProfile`, `ProfilePolicy` and
   `MobilityMode` gain variants and bits; `RouteCostingOptions` gains
   `bicycle` and `truck`; `EdgeCostInputs` gains `profile_attrs` and

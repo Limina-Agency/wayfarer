@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::direct_leg::{DIRECT_LEG_VERTEX_SPACING_M, densify_geodesic};
 use crate::guidance::{bearing_deg, cardinal_direction};
+use crate::phrasebook::{Phrase, Phrasebook};
 use crate::types::{
     CorrelatedLocation, GeoPoint, LegResult, MobilityProfile, RouteError, RouteManeuver,
     RouteManeuverKind, RouteShapeDynamicOverlay, RouteShapeDynamicOverlayKind,
@@ -485,7 +486,8 @@ fn stretch(candidate: &CorrelatedLocation, access: &CandidateAccess) -> RouteAcc
 /// costed candidate are left as they are. Engine and oracle routes and their
 /// alternatives all build their legs through here, so the totals are the
 /// search's cost plus each chosen candidate's [`AccessTotals`].
-pub(crate) fn add_access_stretches(result: &mut LegResult) {
+/// Their maneuvers' text is in `phrasebook`'s language.
+pub(crate) fn add_access_stretches(result: &mut LegResult, phrasebook: &Phrasebook) {
     let origin = result
         .origin
         .access
@@ -512,7 +514,7 @@ pub(crate) fn add_access_stretches(result: &mut LegResult) {
             leg.duration_s += stretch.duration_s;
         }
         if stretch.distance_m >= ACCESS_MIN_DRAWN_M {
-            draw_origin_stretch(result, stretch, origin_path);
+            draw_origin_stretch(result, stretch, origin_path, phrasebook);
         }
     }
     if let Some(stretch) = &destination {
@@ -521,7 +523,7 @@ pub(crate) fn add_access_stretches(result: &mut LegResult) {
             leg.duration_s += stretch.duration_s;
         }
         if stretch.distance_m >= ACCESS_MIN_DRAWN_M {
-            draw_destination_stretch(result, stretch, destination_path);
+            draw_destination_stretch(result, stretch, destination_path, phrasebook);
         }
     }
     result.off_network = Some(RouteOffNetworkSummary {
@@ -589,6 +591,7 @@ fn draw_origin_stretch(
     result: &mut LegResult,
     stretch: &RouteAccessStretch,
     path: Option<Vec<GeoPoint>>,
+    phrasebook: &Phrasebook,
 ) {
     let Some(&join) = result.geometry.first() else {
         return;
@@ -618,6 +621,7 @@ fn draw_origin_stretch(
         })
     });
     let maneuver = access_maneuver(
+        phrasebook,
         AccessSide::Origin,
         &line,
         stretch,
@@ -631,6 +635,7 @@ fn draw_destination_stretch(
     result: &mut LegResult,
     stretch: &RouteAccessStretch,
     path: Option<Vec<GeoPoint>>,
+    phrasebook: &Phrasebook,
 ) {
     let Some(&join) = result.geometry.last() else {
         return;
@@ -659,6 +664,7 @@ fn draw_destination_stretch(
         .and_then(|index| result.maneuvers.get(index))
         .and_then(|maneuver| maneuver.road_name.clone());
     let maneuver = access_maneuver(
+        phrasebook,
         AccessSide::Destination,
         &line,
         stretch,
@@ -686,6 +692,7 @@ enum AccessSide {
 /// things a straight line across open ground knows, and the road it meets
 /// or leaves when that road has a name.
 fn access_maneuver(
+    phrasebook: &Phrasebook,
     side: AccessSide,
     line: &[GeoPoint],
     stretch: &RouteAccessStretch,
@@ -700,23 +707,32 @@ fn access_maneuver(
     let cardinal = bearing.map(cardinal_direction);
     let heading = cardinal
         .as_deref()
-        .map(|cardinal| format!(" {cardinal}"))
-        .unwrap_or_default();
+        .map(|cardinal| phrasebook.heading(cardinal));
     let distance_m = stretch.distance_m;
-    let road = road_name.unwrap_or("the road");
-    let (kind, key, instruction) = match side {
-        AccessSide::Origin => (
-            RouteManeuverKind::Start,
-            "route.access_depart",
-            format!("Head{heading} across open ground for {distance_m:.0} m to {road}"),
-        ),
-        AccessSide::Destination => (
-            RouteManeuverKind::Continue,
-            "route.access_arrive",
-            format!("Leave {road} and head{heading} across open ground for {distance_m:.0} m"),
-        ),
+    let distance = format!("{distance_m:.0}");
+    let (kind, key) = match side {
+        AccessSide::Origin => (RouteManeuverKind::Start, "route.access_depart"),
+        AccessSide::Destination => (RouteManeuverKind::Continue, "route.access_arrive"),
     };
-    let concise_instruction = format!("Head{heading} across open ground");
+    let mut values = vec![("distance", distance.as_str())];
+    values.extend(heading.as_deref().map(|heading| ("heading", heading)));
+    values.extend(road_name.map(|road| ("road", road)));
+    use Phrase::*;
+    let phrase = match (side, road_name.is_some(), heading.is_some()) {
+        (AccessSide::Origin, false, false) => AccessDepart,
+        (AccessSide::Origin, false, true) => AccessDepartHeading,
+        (AccessSide::Origin, true, false) => AccessDepartRoad,
+        (AccessSide::Origin, true, true) => AccessDepartRoadHeading,
+        (AccessSide::Destination, false, false) => AccessArrive,
+        (AccessSide::Destination, false, true) => AccessArriveHeading,
+        (AccessSide::Destination, true, false) => AccessArriveRoad,
+        (AccessSide::Destination, true, true) => AccessArriveRoadHeading,
+    };
+    let instruction = phrasebook.say(phrase, &values);
+    let concise_instruction = match &heading {
+        Some(heading) => phrasebook.say(AccessConciseHeading, &[("heading", heading)]),
+        None => phrasebook.say(AccessConcise, &[]),
+    };
     let mut instruction_parameters = [
         (
             "guidance_reason".to_string(),

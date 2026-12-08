@@ -14,9 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::direct_leg::{DirectRouteLeg, direct_route_leg};
+use crate::direct_leg::{DirectRouteLeg, direct_route_leg_in};
 use crate::geometry::{GeoJsonLineString, GeometryFormat, PolylineError, decode_polyline6};
 use crate::overlay::project_route_overlay_geometry;
+use crate::phrasebook::Phrasebook;
 use crate::sar::{RouteQualifiedAccess, RouteSarReport};
 use crate::{
     CorrelatedLocation, GeoPoint, LegRequest, LegResult, MobilityProfile, RouteAlternative,
@@ -663,14 +664,20 @@ pub(crate) fn route(
             .and_then(Option::as_ref)
             .and_then(|segment| segment.geometry().first().copied())
             .unwrap_or(locations[index + 1].point);
-        segments[index] = Some(RouteSegment::Direct(Box::new(direct_route_leg(
+        segments[index] = Some(RouteSegment::Direct(Box::new(direct_route_leg_in(
             origin,
             destination,
             profile,
+            Phrasebook::for_language(options.language.as_deref()),
         ))));
     }
     let segments = segments.into_iter().flatten().collect::<Vec<_>>();
-    let mut result = assemble_result(segments, overlay_diagnostics, alternatives_requested)?;
+    let mut result = assemble_result(
+        segments,
+        overlay_diagnostics,
+        alternatives_requested,
+        Phrasebook::for_language(options.language.as_deref()),
+    )?;
     result.overlay_uses = overlay_uses(&applied, &overlays, &result.edge_attributions);
     result.overlay_windows = evaluated_at_ms.map(|evaluated_at_ms| {
         let arrival_ms = evaluated_at_ms.saturating_add((result.duration_s * 1000.0).ceil() as i64);
@@ -1040,6 +1047,7 @@ mod tests {
     use super::validate::validate_dynamic_overlay_totals;
     use super::*;
     use crate::RouteManeuverKind;
+    use crate::direct_leg::direct_route_leg;
 
     #[test]
     fn legs_when_given_are_one_per_pair_of_locations() {
@@ -1090,6 +1098,7 @@ mod tests {
             ],
             RouteOverlayDiagnostics::default(),
             true,
+            Phrasebook::english(),
         )
         .unwrap();
         assert_eq!(
@@ -1200,6 +1209,7 @@ mod tests {
             ],
             RouteOverlayDiagnostics::default(),
             false,
+            Phrasebook::english(),
         )
         .unwrap();
         assert_eq!(result.diagnostics.waypoint_gap_count, 1);

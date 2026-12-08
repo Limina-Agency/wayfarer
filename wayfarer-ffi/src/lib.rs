@@ -418,7 +418,9 @@ pub extern "C" fn wayfarer_abi_version() -> u32 {
 }
 
 /// The library's versions as JSON: crate version, ABI version, the package
-/// formats it reads, and its costing model. The caller frees the string.
+/// formats it reads, its costing model, and the languages of guidance text
+/// (`guidanceLanguages`: `tag`, `name`, `englishName`; a route request's
+/// `options.language` takes the tag). The caller frees the string.
 #[unsafe(no_mangle)]
 pub extern "C" fn wayfarer_versions() -> *mut c_char {
     let value = json!({
@@ -433,6 +435,7 @@ pub extern "C" fn wayfarer_versions() -> *mut c_char {
         "compiler": cfg!(feature = "compiler"),
         // Whether this build has the wayfarer_sar_* calls.
         "sar": cfg!(feature = "sar"),
+        "guidanceLanguages": wayfarer::guidance_languages(),
     });
     CString::new(value.to_string())
         .expect("JSON has no NUL")

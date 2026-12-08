@@ -1137,6 +1137,68 @@ mod tests {
     }
 
     #[test]
+    fn routes_speak_the_requested_language() {
+        let dir = tempdir().unwrap();
+        let archive_path = dir.path().join("route.mrt");
+        write_archive(&archive_path, "route", 21.0);
+        let source = source("route", "v1", &archive_path);
+        let service = RoutingService::new(1, RoutePackageMemoryProfile::Mobile);
+        let route = |language: Option<&str>| {
+            let mut request = wayfarer::RouteRequest::through(
+                [
+                    GeoPoint::new(52.0, 21.0002),
+                    GeoPoint::new(52.00004, 21.0006),
+                    GeoPoint::new(52.0, 21.0018),
+                ],
+                MobilityProfile::Wheeled,
+            );
+            request.options.max_correlation_distance_m = 25;
+            request.options.language = language.map(str::to_string);
+            service
+                .route(
+                    &source,
+                    RouteWorkflowRequest {
+                        route: request,
+                        overlay_provenance: RouteWorkflowOverlayProvenance::default(),
+                        mobility: None,
+                        overlay_sets: Vec::new(),
+                        include: None,
+                    },
+                )
+                .unwrap()
+                .route
+        };
+        let english = route(None);
+        let polish = route(Some("pl-PL"));
+        let unknown = route(Some("tlh"));
+        let instructions = |route: &wayfarer::RouteResult| {
+            route
+                .maneuvers
+                .iter()
+                .map(|maneuver| maneuver.instruction.clone())
+                .collect::<Vec<_>>()
+        };
+        let polish_text = instructions(&polish);
+        assert!(polish_text.contains(&"Punkt pośredni 1 osiągnięty".to_string()));
+        assert_eq!(
+            polish_text.last().map(String::as_str),
+            Some("Cel osiągnięty")
+        );
+        // A language the engine lacks is English.
+        assert_eq!(instructions(&unknown), instructions(&english));
+        // The rest of the route is the same in every language.
+        assert_eq!(polish.geometry, english.geometry);
+        assert_eq!(polish.maneuvers.len(), english.maneuvers.len());
+        for (polish, english) in polish.maneuvers.iter().zip(&english.maneuvers) {
+            assert_eq!(polish.instruction_key, english.instruction_key);
+            assert_eq!(
+                polish.instruction_parameters,
+                english.instruction_parameters
+            );
+        }
+    }
+
+    #[test]
     fn invalidation_drains_the_mmap_before_same_path_replacement() {
         let dir = tempdir().unwrap();
         let archive_path = dir.path().join("route.mrt");

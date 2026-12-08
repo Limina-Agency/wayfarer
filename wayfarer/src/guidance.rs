@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::phrasebook::{Phrase, Phrasebook};
 use crate::types::{
     GeoPoint, RouteDynamicEndpointKind, RouteDynamicVirtualEdgeKind, RouteEdgeRange,
     RouteGuidanceQualityFlag, RouteLane, RouteLaneIndication, RouteLeg, RouteManeuver,
@@ -19,7 +20,7 @@ const MERGE_MAX_ANGLE_DEG: i16 = 45;
 
 #[cfg(test)]
 pub(crate) fn build_maneuvers(leg: &RouteLeg) -> Vec<RouteManeuver> {
-    build_maneuvers_with(leg, None)
+    build_maneuvers_with(leg, None, Phrasebook::english())
 }
 
 /// A leg's geometry with, when the leg builder kept them, the haversine
@@ -59,9 +60,11 @@ impl std::ops::Deref for Shape<'_> {
     }
 }
 
+/// The maneuvers of `leg`, their text in `phrasebook`'s language.
 pub(crate) fn build_maneuvers_with(
     leg: &RouteLeg,
     segment_m: Option<&[f64]>,
+    phrasebook: &Phrasebook,
 ) -> Vec<RouteManeuver> {
     if leg.geometry.len() < 2 {
         return Vec::new();
@@ -80,8 +83,9 @@ pub(crate) fn build_maneuvers_with(
     spans.push((maneuvers.len(), 0));
     maneuvers.push(maneuver(
         RouteManeuverKind::Start,
-        Phrase::plain(instruction(
-            "Start on",
+        Text::plain(instruction(
+            phrasebook,
+            (Phrase::Start, Phrase::StartOnto),
             first_edge.and_then(|edge| edge.name.as_deref()),
         )),
         "route.start",
@@ -103,12 +107,14 @@ pub(crate) fn build_maneuvers_with(
         let (begin_shape_index, end_shape_index) = shapes.range(index);
         if edge.has_warning_overlay {
             let shape_segment = shapes.segment(index);
+            let warning = instruction(
+                phrasebook,
+                (Phrase::Hazard, Phrase::HazardOn),
+                edge.name.as_deref().or(edge.ref_name.as_deref()),
+            );
             let mut hazard = maneuver(
                 RouteManeuverKind::Hazard,
-                Phrase::plain(instruction(
-                    "Hazard warning on",
-                    edge.name.as_deref().or(edge.ref_name.as_deref()),
-                )),
+                Text::plain(warning.clone()),
                 "route.hazard",
                 Some(edge),
                 None,
@@ -116,10 +122,7 @@ pub(crate) fn build_maneuvers_with(
                 begin_shape_index,
                 end_shape_index,
                 None,
-                Some(instruction(
-                    "Hazard warning on",
-                    edge.name.as_deref().or(edge.ref_name.as_deref()),
-                )),
+                Some(warning),
                 None,
             );
             if let Some(segment) = shape_segment {
@@ -204,26 +207,34 @@ pub(crate) fn build_maneuvers_with(
         let is_ramp_maneuver = is_ramp_maneuver(edge, kind);
         let modifier = maneuver_modifier(kind, turn_angle, fork_side);
         let instruction_text = if boarding_ferry {
-            ferry_instruction(edge)
+            ferry_instruction(phrasebook, edge)
         } else if is_ramp_maneuver {
-            ramp_instruction(edge)
+            ramp_instruction(phrasebook, edge)
         } else {
             match kind {
                 RouteManeuverKind::Turn | RouteManeuverKind::UTurn => {
-                    onto_with_sign(turn_phrase(modifier), edge)
+                    onto_with_sign(phrasebook, turn_phrase(modifier), &[], edge)
                 }
                 RouteManeuverKind::Keep => {
-                    onto_with_sign(keep_phrase(turn_angle.unwrap_or(0)), edge)
+                    onto_with_sign(phrasebook, keep_phrase(turn_angle.unwrap_or(0)), &[], edge)
                 }
                 RouteManeuverKind::Fork => {
-                    onto_with_sign(fork_phrase(fork_side.unwrap_or(0)), edge)
+                    onto_with_sign(phrasebook, fork_phrase(fork_side.unwrap_or(0)), &[], edge)
                 }
-                RouteManeuverKind::Merge => onto_with_sign("Merge", edge),
+                RouteManeuverKind::Merge => {
+                    onto_with_sign(phrasebook, (Phrase::Merge, Phrase::MergeOnto), &[], edge)
+                }
                 RouteManeuverKind::Roundabout => roundabout_instruction(
+                    phrasebook,
                     edge,
                     roundabout_exit.map(|(number, exit_index)| (number, &leg.edges[exit_index])),
                 ),
-                _ => onto_with_sign("Continue", edge),
+                _ => onto_with_sign(
+                    phrasebook,
+                    (Phrase::Continue, Phrase::ContinueOnto),
+                    &[],
+                    edge,
+                ),
             }
         };
         let mut route_maneuver = maneuver(
@@ -336,11 +347,11 @@ pub(crate) fn build_maneuvers_with(
         maneuver.end_shape_index = end_shape_index.max(maneuver.begin_shape_index);
     }
 
-    append_dynamic_overlay_maneuvers(leg, &mut maneuvers);
+    append_dynamic_overlay_maneuvers(leg, phrasebook, &mut maneuvers);
 
     let mut destination = maneuver(
         RouteManeuverKind::Destination,
-        Phrase::plain("Arrive at destination".to_string()),
+        Text::plain(phrasebook.say(Phrase::Destination, &[])),
         "route.destination",
         leg.edges.last(),
         None,
@@ -449,7 +460,11 @@ fn is_merge(edge: &crate::types::RouteEdgeAttribution, turn_angle: Option<i16>) 
             .any(|joining| joining.abs() <= MERGE_MAX_ANGLE_DEG)
 }
 
-fn append_dynamic_overlay_maneuvers(leg: &RouteLeg, maneuvers: &mut Vec<RouteManeuver>) {
+fn append_dynamic_overlay_maneuvers(
+    leg: &RouteLeg,
+    phrasebook: &Phrasebook,
+    maneuvers: &mut Vec<RouteManeuver>,
+) {
     for segment in &leg.shape_segments {
         let Some(dynamic_overlay) = &segment.dynamic_overlay else {
             continue;
@@ -464,6 +479,7 @@ fn append_dynamic_overlay_maneuvers(leg: &RouteLeg, maneuvers: &mut Vec<RouteMan
             continue;
         }
         maneuvers.push(dynamic_overlay_maneuver(
+            phrasebook,
             dynamic_overlay,
             Shape::plain(&leg.geometry),
             segment.begin_shape_index,
@@ -473,12 +489,13 @@ fn append_dynamic_overlay_maneuvers(leg: &RouteLeg, maneuvers: &mut Vec<RouteMan
 }
 
 fn dynamic_overlay_maneuver(
+    phrasebook: &Phrasebook,
     dynamic_overlay: &RouteShapeDynamicOverlay,
     geometry: Shape<'_>,
     begin_shape_index: usize,
     end_shape_index: usize,
 ) -> RouteManeuver {
-    let instruction = dynamic_overlay_instruction(dynamic_overlay);
+    let instruction = dynamic_overlay_instruction(phrasebook, dynamic_overlay);
     let mut instruction_parameters = BTreeMap::new();
     instruction_parameters.insert(
         "dynamic_overlay_kind".to_string(),
@@ -556,40 +573,34 @@ fn dynamic_overlay_maneuver(
     }
 }
 
-fn dynamic_overlay_instruction(dynamic_overlay: &RouteShapeDynamicOverlay) -> String {
-    match dynamic_overlay.kind {
+fn dynamic_overlay_instruction(
+    phrasebook: &Phrasebook,
+    dynamic_overlay: &RouteShapeDynamicOverlay,
+) -> String {
+    let phrase = match dynamic_overlay.kind {
         RouteShapeDynamicOverlayKind::EndpointConnector => match (
             dynamic_overlay.source_endpoint,
             dynamic_overlay.target_endpoint,
         ) {
-            (Some(RouteDynamicEndpointKind::Origin), _) => {
-                "Follow SSVG connector from origin to the road network".to_string()
-            }
-            (_, Some(RouteDynamicEndpointKind::Destination)) => {
-                "Follow SSVG connector from the road network to destination".to_string()
-            }
-            _ => "Follow SSVG endpoint connector".to_string(),
+            (Some(RouteDynamicEndpointKind::Origin), _) => Phrase::ConnectorFromOrigin,
+            (_, Some(RouteDynamicEndpointKind::Destination)) => Phrase::ConnectorToDestination,
+            _ => Phrase::ConnectorEndpoint,
         },
-        RouteShapeDynamicOverlayKind::RoadEntryConnector => {
-            "Follow SSVG road-entry connector".to_string()
+        RouteShapeDynamicOverlayKind::RoadEntryConnector => Phrase::ConnectorRoadEntry,
+        RouteShapeDynamicOverlayKind::RoadToRoadBypassConnector => Phrase::ConnectorBypass,
+        RouteShapeDynamicOverlayKind::PartialEdgeFragment => Phrase::RoadFragment,
+        RouteShapeDynamicOverlayKind::CrossCountryConnector
+        | RouteShapeDynamicOverlayKind::AccessLeg => {
+            return match dynamic_overlay.distance_meters {
+                Some(distance_meters) => phrasebook.say(
+                    Phrase::OpenGroundDistance,
+                    &[("distance", &format!("{distance_meters:.0}"))],
+                ),
+                None => phrasebook.say(Phrase::OpenGround, &[]),
+            };
         }
-        RouteShapeDynamicOverlayKind::RoadToRoadBypassConnector => {
-            "Follow SSVG bypass around blocked road".to_string()
-        }
-        RouteShapeDynamicOverlayKind::CrossCountryConnector => {
-            match dynamic_overlay.distance_meters {
-                Some(distance_meters) => format!("Cross open ground ~{distance_meters:.0} m"),
-                None => "Cross open ground".to_string(),
-            }
-        }
-        RouteShapeDynamicOverlayKind::PartialEdgeFragment => {
-            "Continue on the usable road fragment".to_string()
-        }
-        RouteShapeDynamicOverlayKind::AccessLeg => match dynamic_overlay.distance_meters {
-            Some(distance_meters) => format!("Cross open ground ~{distance_meters:.0} m"),
-            None => "Cross open ground".to_string(),
-        },
-    }
+    };
+    phrasebook.say(phrase, &[])
 }
 
 fn maneuver_sort_key(maneuver: &RouteManeuver) -> (usize, u8) {
@@ -691,7 +702,7 @@ fn connector_name(edge: &crate::types::RouteEdgeAttribution) -> Option<String> {
 /// that is not at a junction.
 fn maneuver(
     kind: RouteManeuverKind,
-    phrase: Phrase,
+    phrase: Text,
     instruction_key: &str,
     edge: Option<&crate::types::RouteEdgeAttribution>,
     approach_edge: Option<&crate::types::RouteEdgeAttribution>,
@@ -702,7 +713,7 @@ fn maneuver(
     alert_instruction: Option<String>,
     roundabout_exit_number: Option<u16>,
 ) -> RouteManeuver {
-    let Phrase {
+    let Text {
         text: instruction,
         concise: concise_instruction,
     } = phrase;
@@ -1224,21 +1235,34 @@ fn lane_indications(lane: &str) -> Vec<RouteLaneIndication> {
 /// The instruction entering a roundabout on `edge`: the exit to take and the
 /// road it leads onto (whose signs it reads), when the route leaves the ring.
 fn roundabout_instruction(
+    phrasebook: &Phrasebook,
     edge: &crate::types::RouteEdgeAttribution,
     exit: Option<(u16, &crate::types::RouteEdgeAttribution)>,
-) -> Phrase {
+) -> Text {
     match exit {
         Some((exit_number, exit_edge)) => {
-            let suffix = exit_edge.name.as_deref().unwrap_or("unnamed road");
-            append_sign_guidance(
-                Phrase {
-                    text: format!("Enter roundabout and take exit {exit_number} onto {suffix}"),
-                    concise: suffix.to_string(),
+            let exit_number = exit_number.to_string();
+            let text = match exit_edge.name.as_deref() {
+                Some(name) => Text {
+                    text: phrasebook.say(
+                        Phrase::RoundaboutExitOnto,
+                        &[("exit", &exit_number), ("road", name)],
+                    ),
+                    concise: name.to_string(),
                 },
-                exit_edge,
-            )
+                None => Text {
+                    text: phrasebook.say(Phrase::RoundaboutExit, &[("exit", &exit_number)]),
+                    concise: phrasebook.say(Phrase::UnnamedRoad, &[]),
+                },
+            };
+            append_sign_guidance(phrasebook, text, exit_edge)
         }
-        None => onto_with_sign("Enter roundabout", edge),
+        None => onto_with_sign(
+            phrasebook,
+            (Phrase::Roundabout, Phrase::RoundaboutOnto),
+            &[],
+            edge,
+        ),
     }
 }
 
@@ -1253,26 +1277,32 @@ fn is_ramp_maneuver(edge: &crate::types::RouteEdgeAttribution, kind: RouteManeuv
         )
 }
 
-fn ramp_instruction(edge: &crate::types::RouteEdgeAttribution) -> Phrase {
+fn ramp_instruction(phrasebook: &Phrasebook, edge: &crate::types::RouteEdgeAttribution) -> Text {
     match exit_text_for_edge(edge) {
-        Some(exit_text) => onto_with_sign(&format!("Take exit {exit_text}"), edge),
-        None => onto_with_sign("Take ramp", edge),
+        Some(exit_text) => onto_with_sign(
+            phrasebook,
+            (Phrase::Exit, Phrase::ExitOnto),
+            &[("exit", &exit_text)],
+            edge,
+        ),
+        None => onto_with_sign(phrasebook, (Phrase::Ramp, Phrase::RampOnto), &[], edge),
     }
 }
 
 /// Boarding a ferry: "Take the ferry", with its name when it has one.
-fn ferry_instruction(edge: &crate::types::RouteEdgeAttribution) -> Phrase {
+fn ferry_instruction(phrasebook: &Phrasebook, edge: &crate::types::RouteEdgeAttribution) -> Text {
     let name = edge
         .name
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty());
     let text = match name {
-        Some(name) => format!("Take the ferry {name}"),
-        None => "Take the ferry".to_string(),
+        Some(name) => phrasebook.say(Phrase::FerryNamed, &[("road", name)]),
+        None => phrasebook.say(Phrase::Ferry, &[]),
     };
     append_sign_guidance(
-        Phrase {
+        phrasebook,
+        Text {
             concise: name.map_or_else(|| text.clone(), ToString::to_string),
             text,
         },
@@ -1320,12 +1350,16 @@ fn instruction_key(kind: RouteManeuverKind) -> &'static str {
 /// left onto Main Street toward Centrum"); or the whole text when it leads
 /// onto nothing named.
 #[derive(Debug, Clone, PartialEq)]
-struct Phrase {
+struct Text {
     text: String,
     concise: String,
 }
 
-impl Phrase {
+/// A maneuver's phrase on its own and with the road it leads onto
+/// (`"Turn left"`, `"Turn left onto {road}"`).
+type Verb = (Phrase, Phrase);
+
+impl Text {
     /// A text that is its own concise form.
     fn plain(text: String) -> Self {
         Self {
@@ -1334,14 +1368,25 @@ impl Phrase {
         }
     }
 
-    /// `"{verb} onto {target}"`, concise `target`; just `verb` without one.
-    fn onto(verb: &str, target: Option<&str>) -> Self {
+    /// `verb` onto `target` ("Turn left onto {road}"), concise `target`;
+    /// `verb` alone without one. `values` fill the verb's other
+    /// placeholders.
+    fn onto(
+        phrasebook: &Phrasebook,
+        (alone, onto): Verb,
+        values: &[(&str, &str)],
+        target: Option<&str>,
+    ) -> Self {
         match target.map(str::trim).filter(|target| !target.is_empty()) {
-            Some(target) => Self {
-                text: format!("{verb} onto {target}"),
-                concise: target.to_string(),
-            },
-            None => Self::plain(verb.to_string()),
+            Some(target) => {
+                let mut values = values.to_vec();
+                values.push(("road", target));
+                Self {
+                    text: phrasebook.say(onto, &values),
+                    concise: target.to_string(),
+                }
+            }
+            None => Self::plain(phrasebook.say(alone, values)),
         }
     }
 }
@@ -1392,67 +1437,103 @@ pub(crate) fn cardinal_direction(bearing: u16) -> String {
     .to_string()
 }
 
-fn instruction(prefix: &str, road_name: Option<&str>) -> String {
+/// `alone` ("Start on"), or `named` with the road ("Start on {road}") when
+/// it has a name.
+fn instruction(phrasebook: &Phrasebook, (alone, named): Verb, road_name: Option<&str>) -> String {
     match road_name {
-        Some(name) if !name.trim().is_empty() => format!("{prefix} {name}"),
-        _ => prefix.to_string(),
+        Some(name) if !name.trim().is_empty() => phrasebook.say(named, &[("road", name)]),
+        _ => phrasebook.say(alone, &[]),
     }
 }
 
-/// `"{verb} onto {road}"` with the signs' guidance, the road being `edge`'s
-/// name, else its ref (an unnamed DK94 is "onto DK94", not "toward DK94").
-fn onto_with_sign(verb: &str, edge: &crate::types::RouteEdgeAttribution) -> Phrase {
+/// `verb` onto the road with the signs' guidance ("Turn left onto {road}
+/// toward {toward}"), the road being `edge`'s name, else its ref (an unnamed
+/// DK94 is "onto DK94", not "toward DK94").
+fn onto_with_sign(
+    phrasebook: &Phrasebook,
+    verb: Verb,
+    values: &[(&str, &str)],
+    edge: &crate::types::RouteEdgeAttribution,
+) -> Text {
     let target = connector_name(edge);
-    append_sign_guidance(Phrase::onto(verb, target.as_deref()), edge)
+    append_sign_guidance(
+        phrasebook,
+        Text::onto(phrasebook, verb, values, target.as_deref()),
+        edge,
+    )
 }
 
-/// Appends " toward {signs}" and " via {road number}" to the text and the
-/// concise form, each when the text does not say it already.
-fn append_sign_guidance(phrase: Phrase, edge: &crate::types::RouteEdgeAttribution) -> Phrase {
+/// Adds "toward {signs}" and "via {road number}" to the text and the concise
+/// form, each when the text does not say it already.
+fn append_sign_guidance(
+    phrasebook: &Phrasebook,
+    text: Text,
+    edge: &crate::types::RouteEdgeAttribution,
+) -> Text {
     let Some(sign_text) = sign_text_for_edge(edge) else {
-        return phrase;
+        return text;
     };
-    if phrase
-        .text
-        .to_lowercase()
-        .contains(&sign_text.to_lowercase())
+    if text.text.to_lowercase().contains(&sign_text.to_lowercase()) {
+        return text;
+    }
+    let toward = |instruction: &str| {
+        phrasebook.say(
+            Phrase::Toward,
+            &[("instruction", instruction), ("toward", &sign_text)],
+        )
+    };
+    let mut said = Text {
+        text: toward(&text.text),
+        concise: toward(&text.concise),
+    };
+    if let Some(branch_text) = branch_text_for_edge(edge)
+        && !said
+            .text
+            .to_lowercase()
+            .contains(&branch_text.to_lowercase())
+        && !sign_text.eq_ignore_ascii_case(&branch_text)
     {
-        return phrase;
+        let via = |instruction: &str| {
+            phrasebook.say(
+                Phrase::Via,
+                &[("instruction", instruction), ("via", &branch_text)],
+            )
+        };
+        said = Text {
+            text: via(&said.text),
+            concise: via(&said.concise),
+        };
     }
-    let mut guidance = format!(" toward {sign_text}");
-    if let Some(branch_text) = branch_text_for_edge(edge) {
-        let said = format!("{}{guidance}", phrase.text).to_lowercase();
-        if !said.contains(&branch_text.to_lowercase())
-            && !sign_text.eq_ignore_ascii_case(&branch_text)
-        {
-            guidance = format!("{guidance} via {branch_text}");
-        }
-    }
-    Phrase {
-        text: format!("{}{guidance}", phrase.text),
-        concise: format!("{}{guidance}", phrase.concise),
-    }
+    said
 }
 
 /// The verb of a turn with `modifier` ([`maneuver_modifier`]).
-fn turn_phrase(modifier: Option<&str>) -> &'static str {
+fn turn_phrase(modifier: Option<&str>) -> Verb {
     match modifier {
-        Some("uturn") => "Make a U-turn",
-        Some("slight_left") => "Bear left",
-        Some("slight_right") => "Bear right",
-        Some("sharp_left") => "Turn sharp left",
-        Some("sharp_right") => "Turn sharp right",
-        Some("left") => "Turn left",
-        _ => "Turn right",
+        Some("uturn") => (Phrase::UTurn, Phrase::UTurnOnto),
+        Some("slight_left") => (Phrase::TurnSlightLeft, Phrase::TurnSlightLeftOnto),
+        Some("slight_right") => (Phrase::TurnSlightRight, Phrase::TurnSlightRightOnto),
+        Some("sharp_left") => (Phrase::TurnSharpLeft, Phrase::TurnSharpLeftOnto),
+        Some("sharp_right") => (Phrase::TurnSharpRight, Phrase::TurnSharpRightOnto),
+        Some("left") => (Phrase::TurnLeft, Phrase::TurnLeftOnto),
+        _ => (Phrase::TurnRight, Phrase::TurnRightOnto),
     }
 }
 
-fn keep_phrase(angle: i16) -> &'static str {
-    if angle < 0 { "Keep left" } else { "Keep right" }
+fn keep_phrase(angle: i16) -> Verb {
+    if angle < 0 {
+        (Phrase::KeepLeft, Phrase::KeepLeftOnto)
+    } else {
+        (Phrase::KeepRight, Phrase::KeepRightOnto)
+    }
 }
 
-fn fork_phrase(angle: i16) -> &'static str {
-    if angle < 0 { "Fork left" } else { "Fork right" }
+fn fork_phrase(angle: i16) -> Verb {
+    if angle < 0 {
+        (Phrase::ForkLeft, Phrase::ForkLeftOnto)
+    } else {
+        (Phrase::ForkRight, Phrase::ForkRightOnto)
+    }
 }
 
 /// The bearing (degrees) of the route arriving at `shape_index`, from the
@@ -2067,9 +2148,18 @@ mod tests {
                 "{kind:?} at {angle:?}"
             );
         }
-        assert_eq!(turn_phrase(Some("slight_left")), "Bear left");
-        assert_eq!(turn_phrase(Some("sharp_right")), "Turn sharp right");
-        assert_eq!(turn_phrase(Some("uturn")), "Make a U-turn");
+        assert_eq!(
+            Phrasebook::english().say(turn_phrase(Some("slight_left")).0, &[]),
+            "Bear left"
+        );
+        assert_eq!(
+            Phrasebook::english().say(turn_phrase(Some("sharp_right")).0, &[]),
+            "Turn sharp right"
+        );
+        assert_eq!(
+            Phrasebook::english().say(turn_phrase(Some("uturn")).0, &[]),
+            "Make a U-turn"
+        );
     }
 
     #[test]
@@ -2126,6 +2216,127 @@ mod tests {
         assert_eq!(parameter(turn, "modifier"), Some("right"));
         assert_eq!(parameter(turn, "toward"), Some("Kraków;Tarnów;Wieliczka"));
         assert_eq!(parameter(turn, "via"), Some("A4"));
+    }
+
+    #[test]
+    fn maneuvers_speak_the_requested_language_with_the_same_keys() {
+        let mut signed = edge(2, "Zakopianka");
+        signed.destination = Some("Kraków".to_string());
+        signed.destination_ref = Some("A4".to_string());
+        let leg = leg_through(
+            vec![edge(1, "Opolska"), signed],
+            &[(50.0, 20.0), (50.0, 20.001), (49.999, 20.001)],
+        );
+        let english = build_maneuvers(&leg);
+        let polish = build_maneuvers_with(&leg, None, Phrasebook::for_language(Some("pl-PL")));
+        fn texts(maneuvers: &[RouteManeuver]) -> Vec<(&str, &str)> {
+            maneuvers
+                .iter()
+                .map(|maneuver| {
+                    (
+                        maneuver.instruction.as_str(),
+                        maneuver.concise_instruction.as_str(),
+                    )
+                })
+                .collect()
+        }
+        assert_eq!(
+            texts(&polish),
+            [
+                ("Rozpocznij trasę: Opolska", "Rozpocznij trasę: Opolska"),
+                (
+                    "Skręć w prawo w: Zakopianka, w kierunku: Kraków, przez A4",
+                    "Zakopianka, w kierunku: Kraków, przez A4"
+                ),
+                ("Cel osiągnięty", "Cel osiągnięty"),
+            ]
+        );
+        assert_eq!(
+            texts(&english),
+            [
+                ("Start on Opolska", "Start on Opolska"),
+                (
+                    "Turn right onto Zakopianka toward Kraków via A4",
+                    "Zakopianka toward Kraków via A4"
+                ),
+                ("Arrive at destination", "Arrive at destination"),
+            ]
+        );
+        // Only the text is the language's: everything else is the same.
+        for (english, polish) in english.iter().zip(&polish) {
+            assert_eq!(english.instruction_key, polish.instruction_key);
+            assert_eq!(
+                english.instruction_parameters,
+                polish.instruction_parameters
+            );
+            assert_eq!(english.cardinal_direction, polish.cardinal_direction);
+            assert_eq!(
+                english.pre_transition_instruction.is_some(),
+                polish.pre_transition_instruction.is_some()
+            );
+        }
+        assert_eq!(
+            polish[1].pre_transition_instruction.as_deref(),
+            Some(polish[1].instruction.as_str())
+        );
+    }
+
+    #[test]
+    fn every_language_says_every_maneuver() {
+        // A leg with a turn, a roundabout, a ramp and a ferry, in every
+        // language: each text is filled (no placeholder left) and differs
+        // from the English where the language is not English.
+        let mut ring = edge(3, "");
+        ring.name = None;
+        ring.is_roundabout = true;
+        let mut ramp = edge(5, "");
+        ramp.name = None;
+        ramp.is_link = true;
+        ramp.junction_ref = Some("12A".to_string());
+        ramp.destination = Some("Kraków".to_string());
+        let mut ferry = edge(6, "Bac");
+        ferry.is_ferry = true;
+        let leg = leg_through(
+            vec![
+                edge(1, "Opolska"),
+                edge(2, "Długa"),
+                ring,
+                edge(4, "Krótka"),
+                ramp,
+                ferry,
+            ],
+            &[
+                (50.0, 20.0),
+                (50.0, 20.001),
+                (50.001, 20.001),
+                (50.0015, 20.0015),
+                (50.002, 20.001),
+                (50.002, 20.0),
+                (50.003, 20.0),
+            ],
+        );
+        let english = build_maneuvers(&leg);
+        for language in crate::guidance_languages() {
+            let maneuvers =
+                build_maneuvers_with(&leg, None, Phrasebook::for_language(Some(language.tag)));
+            assert_eq!(maneuvers.len(), english.len(), "{}", language.tag);
+            for (maneuver, english) in maneuvers.iter().zip(&english) {
+                for text in [&maneuver.instruction, &maneuver.concise_instruction] {
+                    assert!(
+                        !text.is_empty() && !text.contains('{') && !text.contains('}'),
+                        "{}: {text:?}",
+                        language.tag
+                    );
+                }
+                if language.tag != "en" && english.instruction != english.concise_instruction {
+                    assert_ne!(
+                        maneuver.instruction, english.instruction,
+                        "{}",
+                        language.tag
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2206,8 +2417,13 @@ mod tests {
         signed_edge.destination = Some("Krakow".to_string());
 
         assert_eq!(
-            onto_with_sign("Continue", &signed_edge),
-            Phrase {
+            onto_with_sign(
+                Phrasebook::english(),
+                (Phrase::Continue, Phrase::ContinueOnto),
+                &[],
+                &signed_edge
+            ),
+            Text {
                 text: "Continue onto Krakow".to_string(),
                 concise: "Krakow".to_string(),
             }

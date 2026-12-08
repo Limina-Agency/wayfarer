@@ -8,6 +8,7 @@ use super::{
     RouteSummaryDiagnostics, too_large,
 };
 use crate::geometry::{GeometryFormat, encode_into};
+use crate::phrasebook::{Phrase, Phrasebook};
 use crate::sar::RouteSarReport;
 use crate::{
     GeoPoint, RouteAlternative, RouteCostDriverKind, RouteCostDriverSummary, RouteCostSummary,
@@ -19,6 +20,7 @@ pub(super) fn assemble_result(
     segments: Vec<RouteSegment>,
     overlay_diagnostics: RouteOverlayDiagnostics,
     alternatives_requested: bool,
+    phrasebook: &Phrasebook,
 ) -> Result<RouteResult, RouteFailure> {
     let mut location_matches = vec![RouteLocationMatch::default(); segments.len() + 1];
     for (index, route) in segments
@@ -85,7 +87,7 @@ pub(super) fn assemble_result(
             let mut maneuver = maneuver.clone();
             if segment_index + 1 < segments.len() && maneuver.kind == RouteManeuverKind::Destination
             {
-                arrive_at_waypoint(&mut maneuver, segment_index + 1);
+                arrive_at_waypoint(phrasebook, &mut maneuver, segment_index + 1);
             }
             maneuver.begin_shape_index += shape_offset;
             maneuver.end_shape_index += shape_offset;
@@ -346,9 +348,13 @@ pub(super) fn encode_geometry(result: &mut RouteResult, format: GeometryFormat) 
 }
 
 /// Turns a non-final leg's destination maneuver into the arrival at waypoint
-/// `endpoint_index`.
-fn arrive_at_waypoint(maneuver: &mut RouteManeuver, endpoint_index: usize) {
-    let instruction = format!("Arrive at waypoint {endpoint_index}");
+/// `endpoint_index`, its text in `phrasebook`'s language.
+fn arrive_at_waypoint(
+    phrasebook: &Phrasebook,
+    maneuver: &mut RouteManeuver,
+    endpoint_index: usize,
+) {
+    let instruction = phrasebook.say(Phrase::Waypoint, &[("number", &endpoint_index.to_string())]);
     maneuver.kind = RouteManeuverKind::Waypoint;
     maneuver.instruction_key = "route.waypoint".to_string();
     maneuver.concise_instruction = instruction.clone();

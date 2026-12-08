@@ -1195,6 +1195,13 @@
             }
           }
         },
+        "language": {
+          "description": "The language of the maneuvers' text, as a language tag (`\"pl\"`,\n`\"pl-PL\"`, `\"de\"`): the language of its primary subtag, when the\nengine has it ([`crate::guidance_languages`]); English otherwise and\nwhen absent. Only the text changes: instruction keys and parameters\nare the same in every language.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "maxCorrelationDistanceM": {
           "type": "integer",
           "format": "uint32",

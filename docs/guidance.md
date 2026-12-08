@@ -1,8 +1,10 @@
 # Guidance: instruction keys and their parameters
 
-Every maneuver carries English text (`instruction`, `conciseInstruction`) and,
-for hosts that render their own text, an `instructionKey` and string
-`instructionParameters`. This table is the renderer contract: for each key,
+Every maneuver carries text (`instruction`, `conciseInstruction`), English
+unless the request's `options.language` names another language
+([guidance-languages.md](guidance-languages.md)), and, for hosts that render
+their own text, an `instructionKey` and string `instructionParameters`, the
+same in every language. This table is the renderer contract: for each key,
 the parameters a renderer may use. A parameter is present only when it has a
 value. Other parameters in the map (`guidance_reason`, `significant_turn`,
 `junction_*_count`, `connector_cost` and the like) are diagnostics, not part

@@ -140,7 +140,7 @@ overlap 0.97.
 |---|---|
 | `wayfarer-package` | The package format: open and verify `routing.mrt` files, read their sections, write them |
 | `wayfarer-costing` | The edge-cost model packages are built and queried with |
-| `wayfarer` | The engine: routes with alternatives, matrices, trip optimisation, isochrones (forward or reverse, from points or an area), map matching, turn-by-turn guidance, dynamic overlays |
+| `wayfarer` | The engine: routes with alternatives, matrices, trip optimisation, isochrones (forward or reverse, from points or an area), map matching, turn-by-turn guidance in eleven languages ([docs/guidance-languages.md](docs/guidance-languages.md)), dynamic overlays |
 | `wayfarer-service` | Routing sources, readiness checks and route workflows (waypoints, direct legs) over the engine |
 | `wayfarer-sar` | Search and rescue planning over the engine: reach prediction (probability of area), likely routes, team assignment and track coverage |
 | `wayfarer-ffi` | The C ABI (`include/wayfarer.h`): JSON requests and results |
