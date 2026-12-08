@@ -58,6 +58,7 @@
 
 pub mod access;
 mod cancellation;
+pub mod clock;
 mod correlator;
 mod costing;
 mod debug;

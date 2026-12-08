@@ -696,7 +696,7 @@ impl RoutingEngine {
             offsets_s: &offsets_s,
             reverse: request.direction == RouteIsochroneDirection::Reverse,
         };
-        let started = std::time::Instant::now();
+        let started = crate::clock::Stopwatch::start();
         let mut state = graph.take_state();
         let outcome = match &patch {
             Some(patch) => {
@@ -761,10 +761,7 @@ impl RoutingEngine {
         // A cancelled search stops as if out of budget.
         request.options.cancellation.check()?;
         if crate::debug::trace() {
-            eprintln!(
-                "package isochrone: search {:.1} ms",
-                started.elapsed().as_secs_f64() * 1e3
-            );
+            eprintln!("package isochrone: search {:.1} ms", started.elapsed_ms());
         }
         Ok(outcome)
     }
@@ -776,7 +773,7 @@ impl RoutingEngine {
         origin_candidates: &OriginCandidates,
         outcome: IsochroneOutcome,
     ) -> RouteIsochroneResult {
-        let started = std::time::Instant::now();
+        let started = crate::clock::Stopwatch::start();
         let view = self.route_graph_view().routing_package().view();
 
         // Boundary points interpolate along the edge shapes stored in the
@@ -810,7 +807,7 @@ impl RoutingEngine {
         if crate::debug::trace() {
             eprintln!(
                 "package isochrone: geometry {:.1} ms ({} crossings)",
-                started.elapsed().as_secs_f64() * 1e3,
+                started.elapsed_ms(),
                 outcome.crossings.len(),
             );
         }

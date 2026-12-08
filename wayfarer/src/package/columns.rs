@@ -40,7 +40,6 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -1022,7 +1021,7 @@ pub(super) fn derive_column_from(
     masked: Option<usize>,
     own: Option<OwnColumn>,
 ) -> DerivedColumn {
-    let started = Instant::now();
+    let started = crate::clock::Stopwatch::start();
     let quick = match (masked, own) {
         (Some(column), Some(own)) if own.column == column => Some((1.0, own)),
         (None, Some(own)) if key.sar.is_none() => least_cost_ratio(&key.costing)
@@ -1050,7 +1049,7 @@ pub(super) fn derive_column_from(
             values,
             heuristic_cost_per_m,
             junction: JunctionDelay::for_profile(key.profile),
-            build_ms: started.elapsed().as_secs_f64() * 1e3,
+            build_ms: started.elapsed_ms(),
             marks: view
                 .piece_kinds
                 .column(own.column)
@@ -1199,7 +1198,7 @@ pub(super) fn derive_column_from(
     derived.potential = potential;
     derived.heuristic_cost_per_m = heuristic_cost_per_m;
     derived.marks = marks;
-    derived.build_ms = started.elapsed().as_secs_f64() * 1e3;
+    derived.build_ms = started.elapsed_ms();
     derived
 }
 

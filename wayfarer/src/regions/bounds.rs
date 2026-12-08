@@ -98,7 +98,7 @@ impl RegionBounds {
         seam: &VirtualSeam,
         costs: &[f32],
     ) -> Self {
-        let started = std::time::Instant::now();
+        let started = crate::clock::Stopwatch::start();
         let metric = |region: u8| {
             let restricted = (0..g.edge_count)
                 .map(|edge| {
@@ -171,7 +171,7 @@ impl RegionBounds {
             vertex_count: nodes.len(),
             portal_arc_count: portal_arcs.len(),
             clique_arc_count,
-            build_ms: started.elapsed().as_secs_f64() * 1e3,
+            build_ms: started.elapsed_ms(),
             ..Default::default()
         };
         Self {
@@ -192,7 +192,7 @@ impl RegionBounds {
         factor: f64,
         scratch: &'a [RefCell<PotentialScratch>; 2],
     ) -> (SeamPotential<'a>, OverlayStats) {
-        let started = std::time::Instant::now();
+        let started = crate::clock::Stopwatch::start();
         let mut by_region = [Vec::new(), Vec::new()];
         for target in targets {
             by_region[usize::from(seam.owner(*target))].push(*target);
