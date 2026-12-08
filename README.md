@@ -206,6 +206,24 @@ target/release/wayfarer isochrone routing.mrt --origins stations.geojson --each 
 See [`wayfarer-cli`](wayfarer-cli/README.md#gis-files-in-and-out) for every
 format, flag and output property.
 
+## Hazard scenarios and critical roads
+
+`wayfarer scenario` compares a matrix, nearest facilities or an isochrone
+with and without a hazard (a flood extent, a fire perimeter, closed bridges)
+and says, per trip, place or contour, what was cut off or slowed and by how
+much; `wayfarer criticality` closes candidate roads one at a time (every
+bridge in a box, say) and ranks them by what each closure costs a set of
+trips. Both take the same JSON as the C ABI (`wayfarer_scenario`,
+`wayfarer_criticality`) and closure layers:
+
+```sh
+target/release/wayfarer scenario routing.mrt --request hospitals.json \
+    --closures flood.geojson -o after-the-flood.geojson
+```
+
+See [docs/hazard-scenarios.md](docs/hazard-scenarios.md) for a worked flood
+example and how to share a scenario as an overlay set file.
+
 ## Route from Rust
 
 (`wayfarer/examples/route.rs`)
@@ -237,7 +255,8 @@ Open a package, then send requests as JSON and get JSON back: routes through
 two or more locations with closures and other overlays (as geometry or package
 edges), matrices, trip optimisation, isochrones (forward or reverse, from a
 point or from an area: `wayfarer_area_isochrone`), map matching, snapping a
-point to the road and projecting geometry onto package edges. The open
+point to the road, projecting geometry onto package edges, and hazard
+scenarios and criticality scans (`wayfarer_scenario`, `wayfarer_criticality`). The open
 options take a trust token from `wayfarer_verify` (`"validation"`) and a
 memory budget (`"memoryBudgetBytes"`), and `wayfarer_info` reports which
 checks the open ran and the memory the package holds. Errors are `{"code", "message"}` with a
