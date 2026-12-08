@@ -138,9 +138,10 @@ stores a CCH node order instead of landmark distances: Monaco's package is
 `2c86fe9f…`, 665,408 B and Małopolskie's 176 MiB. Format 3 (0.5) numbers
 nodes by that order and implies the ids: Monaco's package was 680,704 B
 and Małopolskie's 170 MiB. Format-3 packages now also store the CCH topology
-and the drive metric by default (`--stored-potentials`): Monaco's package is
-872,704 B (`fixtures/monaco-info.json`) and Małopolskie's 220 MiB, or the
-previous sizes with `--stored-potentials none`.
+and the drive metric by default (`--stored-potentials`), and now also a
+cell directory and the time zone: Monaco's package is 873,088 B
+(`fixtures/monaco-info.json`) and Małopolskie's 220 MiB, or about 50 MiB
+less on Małopolskie with `--stored-potentials none`.
 
 At Monaco's size both profiles keep the node store in RAM and the peak is
 mostly the binary, its threads and buffers; the profiles differ in batch and

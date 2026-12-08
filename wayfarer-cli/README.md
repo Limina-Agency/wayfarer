@@ -20,8 +20,10 @@ wayfarer route routing.mrt --from 43.7397,7.4275 --to 43.7290,7.4160 --geojson >
 ## `wayfarer compile`
 
 ```sh
-wayfarer compile <input.osm.pbf> -o <routing.mrt> [--country CC] [--graph-id ID]
-                 [--scratch-dir DIR] [--low-memory] [--threads N] [--profiles P,...]
+wayfarer compile <input.osm.pbf> -o <routing.mrt> [--country CC] [--time-zone ZONE]
+                 [--graph-id ID] [--scratch-dir DIR] [--low-memory] [--threads N]
+                 [--profiles P,...] [--stored-potentials WHICH,...]
+                 [--attributes GROUP,...] [--terrain FILE] [--container FILE]
 wayfarer compile --request <request.json | ->
 ```
 
@@ -31,6 +33,10 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
 `edgeCount` and the build `report`).
 
 - `--country CC`: the ISO country code recorded in the package.
+- `--time-zone ZONE`: the package's time zone, the local time its
+  conditional restrictions are evaluated in: an IANA zone (`Europe/Warsaw`)
+  or a POSIX TZ rule (default: the country's zone when it has one rule,
+  else UTC).
 - `--graph-id ID`: the package's graph id (default: the input's file name
   without `.osm.pbf`).
 - `--scratch-dir DIR`: where scratch files go. The compile works in a fresh
@@ -47,6 +53,19 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
   first used, so every profile routes on every package; storing one costs
   about 8 bytes an edge and its customization when the package opens, and
   saves computing and holding it on first use. The order doesn't matter.
+- `--stored-potentials WHICH,...`: the CCH potentials the package stores,
+  which the engine reads in place instead of building them on a profile's
+  first route: `none`, or any of `topology`, `all` (every stored profile's
+  metric) and profile names (the metric of the column that profile routes
+  on), comma-separated; each comes with the topology (default `wheeled`).
+  On Poland the topology adds about 263 MiB and each metric about 365 MiB.
+- `--attributes GROUP,...`: optional attribute groups for future bicycle,
+  truck and lane-level features: `all`, `none`, or any of `bicycle`,
+  `truck`, `road-flags` and `lane-connectivity` (all four add about 0.3 %
+  to a package). `elevation`, not part of `all`, stores climb, descent and
+  grades per road segment sampled from `--terrain FILE`, a terrain file
+  from `wayfarer terrain compile` (about 3.3 %). Default `none`; `info`
+  lists the groups a package stores.
 - `--container FILE`: compile one container of a bundle, as the
   `ContainerSpec` JSON in `FILE` says (the request's `container`). A
   container of a map from `wayfarer partition`:
@@ -102,8 +121,12 @@ with status 1 and a message on stderr.
 `wayfarer info <routing.mrt>` prints the package's format (and the formats
 this build reads), costing model, graph id, country, dataset hash, byte
 length, counts and quality as JSON. `wayfarer verify <routing.mrt>` checks
-every section against its checksum and prints the sections (name, byte length,
-BLAKE3) as JSON.
+every section against its checksum, rebuilds the stored potentials and the
+cell directory to compare them, and prints the sections (name, byte length,
+BLAKE3) as JSON with a `trustToken`. An app that keeps the token can open
+the unchanged file without checking it again (the C ABI's
+`"validation": {"trusted": "<token>"}`, `PackageFile::open_with` in Rust):
+2 ms instead of 40 ms on Małopolskie, 24 ms instead of 380 ms on Poland.
 
 `wayfarer virtual-seam <routing.mrt> -o <region.mrt> [--side 0|1]` writes the
 package as one region of a virtual seam along the top cut of its own
