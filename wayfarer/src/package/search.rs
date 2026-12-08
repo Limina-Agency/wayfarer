@@ -30,8 +30,8 @@ use super::{
     unit_xyz,
 };
 use crate::costing::{
-    JunctionTransition, TURN_COST_SECONDS_PER_LEGACY_UNIT, U_TURN_LEGACY_COST, edge_speed_mps,
-    heading_delta, sorted_token_sets_intersect,
+    JunctionTransition, TURN_COST_SECONDS_PER_METRE_EQUIVALENT, U_TURN_COST_METRE_EQUIVALENTS,
+    edge_speed_mps, heading_delta, sorted_token_sets_intersect,
 };
 use crate::types::CorrelatedLocation;
 
@@ -885,7 +885,7 @@ struct Walk<'g> {
 
 /// What a turn back onto the same segment costs: no walk passes a turn
 /// dearer than this (see [`Run::walk_forward`]).
-const U_TURN_COST: f64 = U_TURN_LEGACY_COST * TURN_COST_SECONDS_PER_LEGACY_UNIT;
+const U_TURN_COST: f64 = U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
 
 /// Tests: turn the walks off (the per-edge search, to compare with), and
 /// count the edges walked.
@@ -2654,7 +2654,7 @@ impl SearchGraph<'_> {
             if reversed == 0 {
                 return 0.0;
             }
-            return U_TURN_LEGACY_COST * TURN_COST_SECONDS_PER_LEGACY_UNIT;
+            return U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
         }
         let (heading_out, heading_in) = (self.heading_end(previous), self.heading_start[next]);
         if heading_out == NO_HEADING || heading_in == NO_HEADING {
@@ -2684,7 +2684,7 @@ impl SearchGraph<'_> {
                 cost *= 1.0 + f64::from(rank_previous - rank_next) * 0.2;
             }
         }
-        cost * TURN_COST_SECONDS_PER_LEGACY_UNIT
+        cost * TURN_COST_SECONDS_PER_METRE_EQUIVALENT
     }
 
     /// Seconds lost at the junction moving from `previous` onto `next` under

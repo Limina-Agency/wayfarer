@@ -6,6 +6,7 @@
 //! seen order) and, for point features, `lat` and `lng` columns; line and
 //! polygon geometry stays out of a CSV.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use serde::Serialize;
 use serde::ser::SerializeMap;
 use serde_json::{Value, json};
 use wayfarer::GeoPoint;
+use wayfarer::wire::{self, Warning};
 
 use crate::Failure;
 
@@ -258,6 +260,9 @@ pub(crate) struct OutputArgs {
     /// Write the result to this file instead of stdout.
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
+    /// The warnings the request drew, for the result JSON.
+    #[arg(skip)]
+    warnings: RefCell<Vec<Warning>>,
 }
 
 impl OutputArgs {
@@ -315,6 +320,17 @@ impl OutputArgs {
         })
     }
 
+    /// Adds warnings a request drew, for [`OutputArgs::write_result`].
+    pub(crate) fn add_warnings(&self, warnings: Vec<Warning>) {
+        self.warnings.borrow_mut().extend(warnings);
+    }
+
+    /// Writes a result as pretty JSON, with `apiVersion` and the request's
+    /// warnings in front, as the C library returns it ([`wire::stamped`]).
+    pub(crate) fn write_result(&self, result: &impl Serialize) -> Result<(), Failure> {
+        self.write_json(&wire::stamped(result, &self.warnings.borrow()))
+    }
+
     /// Writes `value` as pretty JSON.
     pub(crate) fn write_json(&self, value: &impl Serialize) -> Result<(), Failure> {
         let mut out = self.open()?;
@@ -337,7 +353,7 @@ impl OutputArgs {
         self.finish(result)
     }
 
-    /// Writes the result JSON, or the layer `to_layer` builds from it.
+    /// Writes the result JSON (stamped), or the layer `to_layer` builds from it.
     pub(crate) fn write<T: Serialize>(
         &self,
         result: &T,
@@ -346,7 +362,7 @@ impl OutputArgs {
         if self.wants_layer() {
             self.write_layer(&to_layer(result)?)
         } else {
-            self.write_json(result)
+            self.write_result(result)
         }
     }
 }
@@ -433,6 +449,7 @@ mod tests {
             format,
             geojson,
             output: output.map(PathBuf::from),
+            warnings: Default::default(),
         };
         assert_eq!(args(None, false, None).format(), OutputFormat::Json);
         assert_eq!(args(None, true, None).format(), OutputFormat::Geojson);

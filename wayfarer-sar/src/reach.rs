@@ -726,10 +726,7 @@ pub fn predict_reach(
                 layout
                     .contours
                     .iter()
-                    .map(|contour| RouteIsochroneContour {
-                        contour: *contour,
-                        metric: RouteIsochroneMetric::TimeSeconds,
-                    })
+                    .map(|contour| RouteIsochroneContour::time_s(*contour))
                     .collect(),
             );
             isochrone.origins = origins.clone();

@@ -1610,6 +1610,7 @@ const MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_VEHICLE: usize = 300;
 /// The pairwise cut-off for `profile` (`potentials`: CCH potentials bound
 /// the cells); [`crate::debug::matrix_pairwise_max_targets`] overrides it
 /// for every profile.
+#[allow(deprecated)]
 fn matrix_pairwise_max_targets(profile: MobilityProfile, potentials: bool, limited: bool) -> usize {
     crate::debug::matrix_pairwise_max_targets().unwrap_or(match profile {
         MobilityProfile::OnFoot | MobilityProfile::Legged | MobilityProfile::Bicycle => {
@@ -1951,26 +1952,17 @@ fn matrix_status_for_error(error: &RouteError) -> RouteMatrixCellStatus {
     }
 }
 
+/// A cell's `failureReason`: [`RouteError::code`], with the endpoint, the
+/// relaxation, the reason or the bound after a colon where the error names
+/// one.
 fn route_error_code(error: &RouteError) -> String {
+    let code = error.code();
     match error {
-        RouteError::GraphNotReady => "graph_not_ready".to_string(),
-        RouteError::NoCandidate { endpoint } => format!("no_candidate:{endpoint}"),
-        RouteError::ImpossibleMobilityProfile { .. } => "impossible_mobility_profile".to_string(),
-        RouteError::Disconnected => "disconnected".to_string(),
-        RouteError::BlockedCorridor { .. } => "blocked_corridor".to_string(),
-        RouteError::NoPath { .. } => "no_path".to_string(),
-        RouteError::SearchBudgetExceeded { .. } => "search_budget_exceeded".to_string(),
-        RouteError::MissingEdgeMetadata { .. } => "missing_edge_metadata".to_string(),
-        RouteError::Cancelled {
-            deadline_exceeded: false,
-        } => "cancelled".to_string(),
-        RouteError::Cancelled {
-            deadline_exceeded: true,
-        } => "deadline_exceeded".to_string(),
-        RouteError::SarUnavailable { relaxation } => format!("sar_unavailable:{relaxation}"),
-        RouteError::InvalidRequest { reason } => format!("invalid_request:{reason}"),
-        RouteError::RequestTooLarge { what } => format!("request_too_large:{what}"),
-        RouteError::NoMatch => "no_match".to_string(),
+        RouteError::NoCandidate { endpoint } => format!("{code}:{endpoint}"),
+        RouteError::SarUnavailable { relaxation } => format!("{code}:{relaxation}"),
+        RouteError::InvalidRequest { reason } => format!("{code}:{reason}"),
+        RouteError::RequestTooLarge { what } => format!("{code}:{what}"),
+        _ => code.to_string(),
     }
 }
 
@@ -1978,6 +1970,7 @@ fn route_error_code(error: &RouteError) -> String {
 mod tests {
     use super::*;
 
+    #[allow(deprecated)]
     #[test]
     fn matrix_modes_follow_the_measured_cut_offs() {
         test_mode::set(None);

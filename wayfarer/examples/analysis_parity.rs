@@ -133,10 +133,7 @@ fn sampled_points(
     profile: MobilityProfile,
 ) -> Vec<GeoPoint> {
     let correlator = Correlator::new(engine.route_graph_view());
-    let options = RouteOptions {
-        max_correlation_distance_m: 150,
-        ..RouteOptions::default()
-    };
+    let options = RouteOptions::default().with_max_correlation_distance_m(150);
     let policy = CorrelationPolicy::from(&options);
     let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ count as u64;
     let mut unit = move || {
@@ -359,38 +356,26 @@ fn overlay_for(engine: &RoutingEngine) -> RouteDynamicOverlay {
         let route = engine.route_leg(request).expect("overlay base route");
         let edges = &route.edge_ids;
         let (full, partial) = (edges[edges.len() / 3], edges[2 * edges.len() / 3]);
-        ranges.push(RouteEdgeRange {
-            edge_id: full,
-            start_fraction: 0.0,
-            end_fraction: 1.0,
-        });
-        ranges.push(RouteEdgeRange {
-            edge_id: partial,
-            start_fraction: 0.3,
-            end_fraction: 0.6,
-        });
+        ranges.push(RouteEdgeRange::new(full, 0.0, 1.0));
+        ranges.push(RouteEdgeRange::new(partial, 0.3, 0.6));
         bypasses.push(partial);
     }
     let mut overlay = RouteDynamicOverlay::from_blocked_ranges(&ranges);
     for (index, partial) in bypasses.into_iter().enumerate() {
-        overlay.virtual_edges.push(RouteDynamicVirtualEdge {
-            edge_id: (1 << 63) | index as u64,
-            connector_id: format!("bypass-{index}"),
-            connector_type: RouteDynamicVirtualEdgeKind::RoadToRoadBypass,
-            source_endpoint: None,
-            source_point: None,
-            source_edge_id: Some(partial),
-            source_fraction: Some(0.3),
-            target_endpoint: None,
-            target_point: None,
-            target_edge_id: Some(partial),
-            target_fraction: Some(0.6),
-            source_chunk_ids: Vec::new(),
-            geometry: Vec::new(),
-            distance_m: 30.0,
-            cost: 5.0,
-            provenance: "analysis_parity".into(),
-        });
+        overlay.virtual_edges.push(
+            RouteDynamicVirtualEdge::new(
+                (1 << 63) | index as u64,
+                format!("bypass-{index}"),
+                RouteDynamicVirtualEdgeKind::RoadToRoadBypass,
+            )
+            .with_source_edge_id(partial)
+            .with_source_fraction(0.3)
+            .with_target_edge_id(partial)
+            .with_target_fraction(0.6)
+            .with_distance_m(30.0)
+            .with_cost(5.0)
+            .with_provenance("analysis_parity"),
+        );
     }
     overlay.refresh_diagnostics();
     overlay
@@ -551,9 +536,8 @@ fn run(engine: &dyn Engine, case: &Case) -> Outcome {
                 *profile,
                 contours_s
                     .iter()
-                    .map(|contour| RouteIsochroneContour {
-                        contour: *contour,
-                        metric: RouteIsochroneMetric::TimeSeconds,
+                    .map(|contour| {
+                        RouteIsochroneContour::new(*contour, RouteIsochroneMetric::TimeSeconds)
                     })
                     .collect(),
             );

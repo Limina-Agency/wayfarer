@@ -4,6 +4,11 @@
   "description": "A network export to a file (the C ABI's `wayfarer_export_network`):\nthe export request's fields and the path to write to. Several layers go\nto `path` with `-<layer>` added to its name each.",
   "type": "object",
   "properties": {
+    "apiVersion": {
+      "description": "The wire version the request is written for; any other value fails with `unsupported_api_version`.",
+      "type": "integer",
+      "const": 1
+    },
     "bbox": {
       "description": "Only what lies in this box: `[minLng, minLat, maxLng, maxLat]` in\ndegrees (GeoJSON's order). An edge is inside when a segment of its\nline meets the box. Connectivity is still worked out on the whole\nnetwork.",
       "type": [
@@ -191,7 +196,8 @@
         {
           "description": "Routed and costed exactly as `Wheeled`.",
           "type": "string",
-          "const": "default"
+          "const": "default",
+          "deprecated": true
         },
         {
           "description": "A road vehicle (car, van, truck), costed close to driving time.\nPrivate and destination-only roads only at a route's ends.",

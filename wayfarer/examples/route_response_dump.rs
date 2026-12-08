@@ -53,21 +53,18 @@ fn request(case: &Case) -> LegRequest {
 }
 
 fn hinted_endpoint(heading: u16) -> RouteEndpointOptions {
-    RouteEndpointOptions {
-        heading_deg: Some(heading),
-        heading_tolerance_deg: Some(120),
-        preferred_side: PreferredRoadSide::Right,
-        preferred_layer: Some(0),
-        avoid_private_access: true,
-        preferred_road_classes: vec![
-            CorrelationRoadClassPreference::Primary,
-            CorrelationRoadClassPreference::Secondary,
-        ],
-        avoid_service_roads: true,
-        prefer_any_route_ref: true,
-        min_outbound_reach_edge_count: Some(8),
-        ..RouteEndpointOptions::default()
-    }
+    // `heading` is below 360, so `with_heading` keeps it as given.
+    RouteEndpointOptions::default()
+        .with_heading(heading)
+        .with_heading_tolerance(120)
+        .with_preferred_side(PreferredRoadSide::Right)
+        .with_preferred_layer(0)
+        .with_avoid_private_access()
+        .with_preferred_road_class(CorrelationRoadClassPreference::Primary)
+        .with_preferred_road_class(CorrelationRoadClassPreference::Secondary)
+        .with_avoid_service_roads()
+        .with_prefer_any_route_ref()
+        .with_min_outbound_reach_edge_count(8)
 }
 
 /// Diagnostics that describe the answer rather than how it was computed.
@@ -252,10 +249,7 @@ fn main() {
         .and_then(|value| value.parse::<usize>().ok())
     {
         let correlator = Correlator::new(engine.route_graph_view());
-        let policy = CorrelationPolicy {
-            max_distance_m: 150,
-            ..CorrelationPolicy::default()
-        };
+        let policy = CorrelationPolicy::default().with_max_distance_m(150);
         for case in cases.iter().filter(|case| !case.hints).take(corpus.len()) {
             let (mut correlation, mut total) = (Vec::new(), Vec::new());
             for _ in 0..runs {
@@ -357,10 +351,7 @@ fn main() {
         } else {
             MobilityProfile::Wheeled
         };
-        let policy = CorrelationPolicy {
-            max_distance_m: [150, 40, 500][index % 3],
-            ..CorrelationPolicy::default()
-        };
+        let policy = CorrelationPolicy::default().with_max_distance_m([150, 40, 500][index % 3]);
         let options = if index % 5 == 4 {
             hinted_endpoint((index * 37 % 360) as u16)
         } else {

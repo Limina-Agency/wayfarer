@@ -3,8 +3,7 @@
 //! typed failures.
 
 use wayfarer::{
-    GeoPoint, MobilityProfile, RouteEdgeRange, RouteOptions, RouteSarOptions, RoutingEngine,
-    SarRelaxationKind,
+    GeoPoint, MobilityProfile, RouteEdgeRange, RouteSarOptions, RoutingEngine, SarRelaxationKind,
 };
 use wayfarer::{RouteLegMode, RouteOverlay, RouteOverlayGeometryKind, RouteOverlayPolicy};
 use wayfarer_road_graph::{
@@ -12,8 +11,8 @@ use wayfarer_road_graph::{
 };
 use wayfarer_service::overlay_set::{OverlaySetError, RouteOverlaySet};
 use wayfarer_service::{
-    RouteWorkflowError, RouteWorkflowOverlayProvenance, RouteWorkflowRequest, RouteWorkflowResult,
-    RouteWorkflowSourceContext, RoutingSourceId, compile_route_workflow,
+    RouteWorkflowError, RouteWorkflowRequest, RouteWorkflowResult, RouteWorkflowSourceContext,
+    RoutingSourceId, compile_route_workflow,
 };
 
 const STEP: f64 = 0.002;
@@ -88,18 +87,11 @@ fn source() -> RouteWorkflowSourceContext {
 }
 
 fn request(from: GeoPoint, to: GeoPoint, overlays: Vec<RouteOverlay>) -> RouteWorkflowRequest {
-    RouteWorkflowRequest {
-        route: wayfarer::RouteRequest {
-            overlays,
-            legs: vec![RouteLegMode::Routed],
-            options: RouteOptions::default(),
-            ..wayfarer::RouteRequest::new(from, to, MobilityProfile::Wheeled)
-        },
-        overlay_provenance: RouteWorkflowOverlayProvenance::default(),
-        mobility: None,
-        overlay_sets: Vec::new(),
-        include: None,
-    }
+    RouteWorkflowRequest::from(
+        wayfarer::RouteRequest::new(from, to, MobilityProfile::Wheeled)
+            .with_legs([RouteLegMode::Routed])
+            .with_overlays(overlays),
+    )
 }
 
 /// The bottom row, end to end, as a line overlay.
@@ -532,10 +524,7 @@ fn workflow_sar_requests_fail_typed_or_report_their_relaxations() {
     );
     assert!(matches!(
         with_sar(|sar| {
-            sar.relaxations.vehicle_on_paths = Some(wayfarer::sar::SarVehicleOnPaths {
-                factor: 1.5,
-                ..Default::default()
-            })
+            sar.relaxations.vehicle_on_paths = Some(wayfarer::sar::SarVehicleOnPaths::default().with_factor(1.5))
         }),
         Err(RouteWorkflowError::Route(failure)) if failure.error == wayfarer::RouteError::InvalidRequest { reason: "sar surcharge below package minimum" }
     ));
@@ -546,17 +535,18 @@ fn workflow_sar_requests_fail_typed_or_report_their_relaxations() {
     );
     assert!(matches!(
         with_sar(|sar| {
-            sar.relaxations.wrong_way = Some(wayfarer::sar::SarWrongWay {
-                factor: 1.0,
-                entry_s: 0.0,
-            })
+            sar.relaxations.wrong_way = Some(
+                wayfarer::sar::SarWrongWay::default()
+                    .with_factor(1.0)
+                    .with_entry_s(0.0),
+            )
         }),
         Err(RouteWorkflowError::Route(failure)) if failure.error == wayfarer::RouteError::InvalidRequest { reason: "sar surcharge below package minimum" }
     ));
     assert!(matches!(
         with_sar(|sar| {
             sar.relaxations.turn_restrictions =
-                Some(wayfarer::sar::SarTurnRestrictions { penalty_s: -5.0 })
+                Some(wayfarer::sar::SarTurnRestrictions::default().with_penalty_s(-5.0))
         }),
         Err(RouteWorkflowError::Route(failure)) if failure.error == wayfarer::RouteError::InvalidRequest { reason: "sar surcharge below package minimum" }
     ));
@@ -575,10 +565,6 @@ fn workflow_sar_requests_fail_typed_or_report_their_relaxations() {
     // Explicit-edge overlays validate their ranges.
     let mut bad = bottom_row(RouteOverlayPolicy::Warning);
     bad.points.clear();
-    bad.edges = vec![RouteEdgeRange {
-        edge_id: 1,
-        start_fraction: 0.7,
-        end_fraction: 0.2,
-    }];
+    bad.edges = vec![RouteEdgeRange::new(1, 0.7, 0.2)];
     assert!(compile_route_workflow(&engine, source(), self::request(from, to, vec![bad])).is_err());
 }

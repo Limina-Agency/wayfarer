@@ -118,11 +118,12 @@ fn request(
         return request;
     }
     let off = mode == "off";
-    request.options.off_network = Some(RouteOffNetworkOptions {
-        pricer: (!off).then(|| pricer.clone()),
-        max_candidates,
-        ..Default::default()
-    });
+    let mut off_network = match (!off).then(|| pricer.clone()) {
+        Some(pricer) => RouteOffNetworkOptions::default().with_pricer(pricer),
+        None => RouteOffNetworkOptions::default(),
+    };
+    off_network.max_candidates = max_candidates;
+    request.options.off_network = Some(off_network);
     request
 }
 
@@ -289,10 +290,8 @@ fn main() {
         }
         let mut matrix =
             RouteMatrixRequest::new(points[..8].to_vec(), points[8..16].to_vec(), profile);
-        matrix.options.off_network = Some(RouteOffNetworkOptions {
-            pricer: Some(handle.clone()),
-            ..Default::default()
-        });
+        matrix.options.off_network =
+            Some(RouteOffNetworkOptions::default().with_pricer(handle.clone()));
         let (expected, actual) = (oracle.matrix(matrix.clone()), engine.matrix(matrix));
         let mut cells = 0;
         let mut cell_mismatch = 0;

@@ -4,6 +4,11 @@
   "description": "What to compile, where to, and how. The JSON form (camelCase, unknown\nfields rejected) is what the `wayfarer compile --request` command and the\nC ABI take:\n\n```json\n{\"input\": \"monaco.osm.pbf\", \"output\": \"routing.mrt\", \"country\": \"MC\",\n \"timeZone\": \"Europe/Monaco\", \"memory\": \"low\", \"threads\": 2,\n \"profiles\": [\"wheeled\", \"on_foot\", \"legged\"]}\n```\n\nOnly `input` and `output` are required. In Rust, start from\n[`CompileRequest::new`] and set the options with its builder methods (or\nthe public fields): the struct is `#[non_exhaustive]`, so options added\nlater don't break callers.",
   "type": "object",
   "properties": {
+    "apiVersion": {
+      "description": "The wire version the request is written for; any other value fails with `unsupported_api_version`.",
+      "type": "integer",
+      "const": 1
+    },
     "attributeGroups": {
       "description": "The optional attribute groups the package stores for bicycle, truck\nand lane-level features: a set of `\"bicycle\"` (cycle networks and\nlanes, shoulders, sidepath and dismount), `\"truck\"` (`maxlength`,\n`hgv`, hazmat), `\"road_flags\"` (HOV, indoor, cash-only tolls),\n`\"lane_connectivity\"` (`type=connectivity` relations), or `\"all\"`.\nNo profile reads them yet. All four add about 0.27 % to a package\n(0.6 MB on Małopolskie, nearly all of it the bicycle group); the\npackage lists the groups it stores. Default: none, which stores no\nattribute record field beyond revision 1.\n\n`\"elevation\"` (not part of `\"all\"`) stores climb, descent and grades\nper road segment, sampled from the [`terrain`](#structfield.terrain)\nfile, which it needs: about 6 bytes a segment (7.7 MB, 3.3 % on\nMałopolskie).",
       "$ref": "#/$defs/AttributeGroups"
@@ -213,7 +218,8 @@
         {
           "description": "Routed and costed exactly as `Wheeled`.",
           "type": "string",
-          "const": "default"
+          "const": "default",
+          "deprecated": true
         },
         {
           "description": "A road vehicle (car, van, truck), costed close to driving time.\nPrivate and destination-only roads only at a route's ends.",

@@ -1647,6 +1647,7 @@ impl std::fmt::Debug for PackageFile {
 /// is also its slot in format 2 (below [`FORMAT_2_PROFILE_SLOTS`]). A
 /// format-3 package numbers its slots in [`Section::ProfileSlots`]: ask the
 /// package ([`PackageFile::profile_bit`]).
+#[allow(deprecated)]
 pub fn profile_slot(profile: MobilityProfile) -> usize {
     match profile {
         MobilityProfile::Default => 0,
@@ -1661,6 +1662,7 @@ pub fn profile_slot(profile: MobilityProfile) -> usize {
 }
 
 /// Every profile this build knows, by [`profile_slot`].
+#[allow(deprecated)]
 pub const KNOWN_PROFILES: [MobilityProfile; PROFILE_SLOTS] = [
     MobilityProfile::Default,
     MobilityProfile::Wheeled,
@@ -1704,6 +1706,7 @@ pub mod profile_code {
 
 /// The profile code of `profile`; `Default` is the API's alias of
 /// `Wheeled` and shares its slot.
+#[allow(deprecated)]
 pub fn profile_code(profile: MobilityProfile) -> u16 {
     match profile {
         MobilityProfile::Default | MobilityProfile::Wheeled => profile_code::WHEELED,

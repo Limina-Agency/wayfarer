@@ -122,6 +122,10 @@ pub struct RouteSarOptions {
     pub relaxations: RouteSarRelaxations,
 }
 
+wayfarer_package::with_setters!(RouteSarOptions {
+    with_relaxations(relaxations: RouteSarRelaxations),
+});
+
 impl RouteSarOptions {
     /// The relaxations the request names, in [`SarRelaxationKind::ALL`]
     /// order. A `conditional` relaxation with `ignore: false` relaxes
@@ -197,6 +201,16 @@ pub struct RouteSarRelaxations {
     pub off_network: Option<SarOffNetwork>,
 }
 
+wayfarer_package::with_setters!(RouteSarRelaxations {
+    with_legal_access(legal_access: Some(SarLegalAccess)),
+    with_wrong_way(wrong_way: Some(SarWrongWay)),
+    with_turn_restrictions(turn_restrictions: Some(SarTurnRestrictions)),
+    with_barriers(barriers: Some(SarBarriers)),
+    with_vehicle_on_paths(vehicle_on_paths: Some(SarVehicleOnPaths)),
+    with_conditional(conditional: Some(SarConditional)),
+    with_off_network(off_network: Some(SarOffNetwork)),
+});
+
 /// R1. `military` is relaxed only when listed; `private` or `customers`
 /// lift the destination-only confinement of the whole request (see
 /// `lifts_destination_only`).
@@ -207,6 +221,11 @@ pub struct SarLegalAccess {
     pub values: Vec<String>,
     pub factor: f64,
 }
+
+wayfarer_package::with_setters!(SarLegalAccess {
+    with_values(values: impl IntoIterator<Item = String>),
+    with_factor(factor: f64),
+});
 
 impl Default for SarLegalAccess {
     fn default() -> Self {
@@ -229,6 +248,11 @@ pub struct SarWrongWay {
     pub entry_s: f64,
 }
 
+wayfarer_package::with_setters!(SarWrongWay {
+    with_factor(factor: f64),
+    with_entry_s(entry_s: f64),
+});
+
 impl Default for SarWrongWay {
     fn default() -> Self {
         Self {
@@ -246,6 +270,10 @@ pub struct SarTurnRestrictions {
     #[serde(alias = "penalty_s")]
     pub penalty_s: f64,
 }
+
+wayfarer_package::with_setters!(SarTurnRestrictions {
+    with_penalty_s(penalty_s: f64),
+});
 
 impl Default for SarTurnRestrictions {
     fn default() -> Self {
@@ -280,6 +308,12 @@ pub struct SarBarriers {
     pub motor_blocking: SarMotorBlocking,
 }
 
+wayfarer_package::with_setters!(SarBarriers {
+    with_gate_s(gate_s: f64),
+    with_locked_gate_s(locked_gate_s: f64),
+    with_motor_blocking(motor_blocking: SarMotorBlocking),
+});
+
 impl Default for SarBarriers {
     fn default() -> Self {
         Self {
@@ -313,6 +347,13 @@ pub struct SarVehicleOnPaths {
     pub unknown_width: SarUnknownWidth,
 }
 
+wayfarer_package::with_setters!(SarVehicleOnPaths {
+    with_classes(classes: impl IntoIterator<Item = String>),
+    with_factor(factor: f64),
+    with_min_width_m(min_width_m: f64),
+    with_unknown_width(unknown_width: SarUnknownWidth),
+});
+
 impl Default for SarVehicleOnPaths {
     fn default() -> Self {
         Self {
@@ -333,6 +374,10 @@ impl Default for SarVehicleOnPaths {
 pub struct SarConditional {
     pub ignore: bool,
 }
+
+wayfarer_package::with_setters!(SarConditional {
+    with_ignore(ignore: bool),
+});
 
 impl Default for SarConditional {
     fn default() -> Self {
@@ -356,6 +401,11 @@ pub struct SarOffNetwork {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub costed: bool,
 }
+
+wayfarer_package::with_setters!(SarOffNetwork {
+    with_max_leg_m(max_leg_m: f64),
+    with_costed(costed: bool),
+});
 
 impl Default for SarOffNetwork {
     fn default() -> Self {
@@ -416,6 +466,7 @@ impl RouteSarCapability {
 
 /// Whether SAR relaxations apply to `profile`: the vehicle profiles, whose
 /// costs they surcharge (`Default` is Wheeled).
+#[allow(deprecated)]
 pub(crate) fn sar_profile(profile: MobilityProfile) -> bool {
     matches!(
         profile,
@@ -431,6 +482,7 @@ pub(crate) fn sar_profile(profile: MobilityProfile) -> bool {
 /// data fails with `SarUnavailable` (as `vehicle_on_paths` does on Emergency
 /// and Tracked), and a surcharge below the package minimum is an invalid
 /// request (never silently clamped).
+#[allow(deprecated)]
 pub fn validate_request(
     sar: Option<&RouteSarOptions>,
     profile: MobilityProfile,

@@ -4,6 +4,11 @@
   "description": "One progress report, for every stage alike. Reports arrive in stage order;\nwithin a stage `stage_fraction` never decreases, and `overall` never\ndecreases over a compile. The last report of a successful compile is\n[`CompileStage::WritePackage`] at fraction 1 (`overall` 1).",
   "type": "object",
   "properties": {
+    "apiVersion": {
+      "description": "The wire version of the result.",
+      "type": "integer",
+      "const": 1
+    },
     "message": {
       "description": "Diagnostic text in English, such as the objects read so far in the\ningest (\"Located 1200 of 1250 nodes in 4000 scanned\"). An app shows its\nown text per stage.",
       "type": [
@@ -26,9 +31,18 @@
         "null"
       ],
       "format": "double"
+    },
+    "warnings": {
+      "description": "What the request sent that was ignored, misspelled or deprecated.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Warning"
+      }
     }
   },
   "required": [
+    "apiVersion",
+    "warnings",
     "stage",
     "stageFraction",
     "overall",
@@ -67,6 +81,48 @@
           "description": "Checksums, the file written and synced, then reopened.",
           "type": "string",
           "const": "write_package"
+        }
+      ]
+    },
+    "Warning": {
+      "description": "Something in a request that was accepted but should change.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/WarningCode"
+        },
+        "message": {
+          "description": "What to do about it, in English.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Where in the request: keys joined by `.`, array indexes in brackets\n(`locations[1].options.heading_deg`); empty for the request itself.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "path",
+        "message"
+      ]
+    },
+    "WarningCode": {
+      "description": "What a [`Warning`] is about.",
+      "oneOf": [
+        {
+          "description": "A key the request type does not know. It is ignored; a later release\nrejects it.",
+          "type": "string",
+          "const": "unknown_key"
+        },
+        {
+          "description": "The snake_case spelling of a camelCase key. It is read as the\ncamelCase key; a later release rejects it.",
+          "type": "string",
+          "const": "alias"
+        },
+        {
+          "description": "A key or value that still works but is deprecated: the message names\nwhat replaces it.",
+          "type": "string",
+          "const": "deprecated"
         }
       ]
     }

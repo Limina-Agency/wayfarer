@@ -509,20 +509,19 @@ pub fn calibrate_pace(
     let flat = (f64::from(base.flat_speed_mm_s) * m0 / team)
         .round()
         .clamp(1.0, 20_000.0) as u32;
-    let mut model = PaceModel {
-        version: PACE_MODEL_VERSION,
-        source: PaceSource::Team {
+    let mut model = PaceModel::default()
+        .with_version(PACE_MODEL_VERSION)
+        .with_source(PaceSource::Team {
             label: options.label.clone(),
             tracks: report.pieces_used,
             distance_m: report.distance_m,
             moving_s: report.moving_s,
             curve_refitted: options.refit_curve,
-        },
-        flat_speed_mm_s: flat,
-        slope_permille: slope,
-        trail_permille: base.trail_permille,
-        time_percentiles_permille: base.time_percentiles_permille,
-    };
+        })
+        .with_flat_speed_mm_s(flat)
+        .with_slope_permille(slope)
+        .with_trail_permille(base.trail_permille)
+        .with_time_percentiles_permille(base.time_percentiles_permille);
 
     // The team's own spread, over the calibrated model.
     let mut piece_act = vec![0.0; piece_id];
@@ -550,11 +549,11 @@ pub fn calibrate_pace(
             permille(rank(0.9)),
         );
         let clamp = |v: u32| v.clamp(1, 5_000) as u16;
-        model.time_percentiles_permille = PaceTimePercentiles {
-            p10: clamp(p10),
-            p50: clamp(p50.max(p10)),
-            p90: clamp(p90.max(p50).max(p10)),
-        };
+        model.time_percentiles_permille = PaceTimePercentiles::new(
+            clamp(p10),
+            clamp(p50.max(p10)),
+            clamp(p90.max(p50).max(p10)),
+        );
         report.spread_from_team = true;
     }
     model

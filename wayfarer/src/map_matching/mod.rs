@@ -153,6 +153,26 @@ pub struct MapMatchOptions {
     pub attributes: bool,
 }
 
+wayfarer_package::with_setters!(MapMatchOptions {
+    with_max_correlation_distance_m(max_correlation_distance_m: u32),
+    with_candidate_limit(candidate_limit: usize),
+    with_heading_weight(heading_weight: f64),
+    with_transition_weight(transition_weight: f64),
+    with_backtrack_penalty(backtrack_penalty: f64),
+    with_alternative_count(alternative_count: usize),
+    with_gps_sigma_m(gps_sigma_m: f64),
+    with_use_reported_accuracy(use_reported_accuracy: bool),
+    with_beta_m(beta_m: f64),
+    with_route_distance_factor(route_distance_factor: f64),
+    with_route_distance_slack_m(route_distance_slack_m: f64),
+    with_max_time_gap_s(max_time_gap_s: f64),
+    with_breakage_distance_m(breakage_distance_m: f64),
+    with_max_consecutive_outliers(max_consecutive_outliers: usize),
+    with_outlier_cost(outlier_cost: f64),
+    with_max_speed_mps(max_speed_mps: f64),
+    with_attributes(attributes: bool),
+});
+
 impl Default for MapMatchOptions {
     fn default() -> Self {
         Self {

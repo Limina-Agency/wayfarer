@@ -1081,6 +1081,7 @@ pub fn exact_mode_mask(mask: u32) -> bool {
     })
 }
 
+#[allow(deprecated)]
 pub const PROFILES: [MobilityProfile; 6] = [
     MobilityProfile::Default,
     MobilityProfile::Wheeled,

@@ -4,6 +4,11 @@
   "description": "Geometry to project onto package edges ([`RoutingEngine::project`]), as a\nroute's overlays are.",
   "type": "object",
   "properties": {
+    "apiVersion": {
+      "description": "The wire version the request is written for; any other value fails with `unsupported_api_version`.",
+      "type": "integer",
+      "const": 1
+    },
     "geometryKind": {
       "$ref": "#/$defs/RouteOverlayGeometryKind"
     },

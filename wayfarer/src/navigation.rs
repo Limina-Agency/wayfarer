@@ -38,6 +38,29 @@ pub struct NavigationPositionSample {
     pub provider: Option<String>,
 }
 
+impl NavigationPositionSample {
+    /// A sample at `position`, with nothing else known.
+    pub fn new(position: GeoPoint) -> Self {
+        Self {
+            position,
+            heading_degrees: None,
+            speed_meters_per_second: None,
+            sampled_at_ms: None,
+            accuracy_meters: None,
+            provider: None,
+        }
+    }
+}
+
+wayfarer_package::with_setters!(NavigationPositionSample {
+    with_position(position: GeoPoint),
+    with_heading_degrees(heading_degrees: Some(f64)),
+    with_speed_meters_per_second(speed_meters_per_second: Some(f64)),
+    with_sampled_at_ms(sampled_at_ms: Some(i64)),
+    with_accuracy_meters(accuracy_meters: Some(f64)),
+    with_provider(provider: Some(impl Into<String>)),
+});
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +79,14 @@ pub struct RouteNavigationProgressOptions {
     pub approaching_maneuver_distance_meters: f64,
 }
 
+wayfarer_package::with_setters!(RouteNavigationProgressOptions {
+    with_off_route_threshold_meters(off_route_threshold_meters: f64),
+    with_off_route_sustain_ms(off_route_sustain_ms: i64),
+    with_off_route_sustain_samples(off_route_sustain_samples: u32),
+    with_arrival_threshold_meters(arrival_threshold_meters: f64),
+    with_approaching_maneuver_distance_meters(approaching_maneuver_distance_meters: f64),
+});
+
 impl Default for RouteNavigationProgressOptions {
     fn default() -> Self {
         Self {
@@ -68,7 +99,10 @@ impl Default for RouteNavigationProgressOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What navigation follows: a route's geometry, maneuvers and shape
+/// segments (`from_route`), or a route from elsewhere (`new` and the
+/// `with_*` setters).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RouteNavigationInput {
@@ -114,7 +148,26 @@ fn segment_duration_s(
     }
 }
 
+wayfarer_package::with_setters!(RouteNavigationInput {
+    with_polyline6(polyline6: Some(impl Into<String>)),
+    with_maneuvers(maneuvers: impl IntoIterator<Item = RouteManeuver>),
+    with_shape_segments(shape_segments: impl IntoIterator<Item = RouteShapeSegment>),
+    with_shape_segment_durations_seconds(shape_segment_durations_seconds: impl IntoIterator<Item = f64>),
+    with_shape_segment_speed_limits_kph(shape_segment_speed_limits_kph: impl IntoIterator<Item = Option<f32>>),
+    with_distance_meters(distance_meters: Some(f64)),
+    with_duration_seconds(duration_seconds: Some(f64)),
+});
+
 impl RouteNavigationInput {
+    /// A route to follow along `geometry`, with no maneuvers or shape
+    /// segments yet.
+    pub fn new(geometry: Vec<GeoPoint>) -> Self {
+        Self {
+            geometry,
+            ..Self::default()
+        }
+    }
+
     /// The navigation input of a route: its geometry, maneuvers and shape
     /// segments, each graph segment with its edge's duration (connectors
     /// have none of their own).

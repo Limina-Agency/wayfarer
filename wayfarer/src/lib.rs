@@ -216,3 +216,8 @@ pub use wayfarer_costing::COSTING_MODEL_VERSION;
 /// The walking pace model (slope curve, trail factors, time percentiles);
 /// [`pace_calibration`] fits one to a team's GPS tracks.
 pub use wayfarer_costing::pace;
+/// The JSON wire format: its version ([`wire::API_VERSION`]), the warnings a
+/// request draws, and the `apiVersion` and `warnings` every result carries.
+pub use wayfarer_package::wire;
+#[doc(hidden)]
+pub use wayfarer_package::with_setters;

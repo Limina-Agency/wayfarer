@@ -1,6 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "RouteNavigationInput",
+  "description": "What navigation follows: a route's geometry, maneuvers and shape\nsegments (`from_route`), or a route from elsewhere (`new` and the\n`with_*` setters).",
   "type": "object",
   "properties": {
     "distanceMeters": {
@@ -101,15 +102,23 @@
       ]
     },
     "RouteGuidanceQualityFlag": {
-      "type": "string",
-      "enum": [
-        "missing_road_name",
-        "inferred_heading",
-        "complex_junction",
-        "weak_maneuver_classification",
-        "combined_short_connector",
-        "overlay_warning_on_clipped_shape",
-        "ssvg_connector"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "missing_road_name",
+            "inferred_heading",
+            "complex_junction",
+            "weak_maneuver_classification",
+            "combined_short_connector",
+            "overlay_warning_on_clipped_shape"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "ssvg_connector",
+          "deprecated": true
+        }
       ]
     },
     "RouteLane": {
@@ -506,10 +515,18 @@
             "waypoint_split",
             "duplicated_edge_suppressed",
             "shape_fallback_used",
-            "same_edge_direct",
-            "ssvg_partial_edge_split",
-            "ssvg_connector"
+            "same_edge_direct"
           ]
+        },
+        {
+          "type": "string",
+          "const": "ssvg_partial_edge_split",
+          "deprecated": true
+        },
+        {
+          "type": "string",
+          "const": "ssvg_connector",
+          "deprecated": true
         },
         {
           "description": "The leg starts away from where the previous leg ended (the waypoint\nsnapped to different places for its two legs).",

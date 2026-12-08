@@ -1,9 +1,11 @@
 # Changelog
 
-Two release lines share this repository: `wayfarer-v*` (the package, costing,
-engine, service and C ABI crates) and `wayfarer-compiler-v*` (the compiler, the
-`wayfarer` binary and their crates). Each entry names the package format, the
-costing model and the C ABI version a release reads or writes.
+One release line: every release gives every crate the same version and is
+tagged `v<version>`. Releases up to 0.7 were tagged on two lines,
+`wayfarer-v*` (the package, costing, engine, service and C ABI crates) and
+`wayfarer-compiler-v*` (the compiler, the `wayfarer` binary and their
+crates). Each entry names the package format, the costing model, the C ABI
+version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
@@ -294,6 +296,48 @@ costing model and the C ABI version a release reads or writes.
   `elevation`; `GraphViewEdge` gains `elevation`; `LegResult` and
   `RouteResult` gain `elevation`; `ProfilePolicy::edge_duration_s` takes
   the request's `GradeSpeeds`.
+
+- **Added: `apiVersion` and `warnings` on every JSON result** (API-0b,
+  `docs/design/api-0-decisions.md` section 4). Every result of the C ABI,
+  the `wayfarer` commands' JSON results (route, matrix, nearest, trip,
+  isochrone, match, snap, scenario, criticality, export and raster, read
+  from `--request` or flags) and `RouteWorkflowRequest::from_wire` starts
+  with `"apiVersion": 1` and `"warnings": [{code, path, message}]`.
+  A request may send `apiVersion`; any value other than `1` fails with the
+  new error code `unsupported_api_version` (status
+  `WAYFARER_INVALID_ARGUMENT`), whose error object names the version the
+  engine speaks. Requests are read as before, but now say what they
+  sent that a later release refuses: `unknown_key` for a key the type
+  doesn't know (a typo was silently ignored), `alias` for a snake_case
+  spelling of a camelCase key, `deprecated` for a deprecated value
+  (profile `default`). The `wayfarer` commands print the warnings to stderr
+  too. The JSON schemas carry the envelope and mark deprecated values
+  `"deprecated": true`; `wayfarer_versions` reports `apiVersion`.
+- **Added: `wayfarer::wire`** (re-exported from `wayfarer_package::wire`):
+  `API_VERSION`, `from_str` and `from_value` (a request and its warnings),
+  `Reader` for requests read in parts, `stamped` for results, `Warning`,
+  `WarningCode` and `WireError`.
+- **Added: constructors and `with_*` setters for every request and options
+  type** (`RouteRequest::new(locations, profile)`, `.with_options(..)`,
+  `RouteOptions::default().with_blocked_edge_ids([42])`, `SnapRequest::new`,
+  `RouteIsochroneContour::time_s(600.0)`, …), so that code builds requests
+  without struct literals before `#[non_exhaustive]` lands (API-1a). The
+  compiler's `CompileRequest` keeps its bare setters (`graph_id(..)`).
+- **Added: `RouteError::code()`**, the one table of stable snake_case error
+  codes the C ABI, matrix cells and the CLI report.
+- **Deprecated:** `MobilityProfile::Default` (use `Wheeled`, which routes
+  the same; `"default"` on the wire warns), the `ssvg_*` fields and `Ssvg*`
+  variants of route diagnostics and guidance quality flags, and the costing
+  constants `TURN_COST_SECONDS_PER_LEGACY_UNIT` and `U_TURN_LEGACY_COST`
+  (now `TURN_COST_SECONDS_PER_METRE_EQUIVALENT` and
+  `U_TURN_COST_METRE_EQUIVALENTS`). All of them still
+  work; they are removed in API-1b, at least two releases and four weeks
+  from now.
+- **Changed: one release tag.** A release is tagged `v<version>` and the
+  release workflow builds the `wayfarer` binaries and the C libraries for
+  it in one GitHub release; the `wayfarer-v*` and `wayfarer-compiler-v*`
+  tags stop at 0.7 (`RELEASING.md`). SwiftPM binary targets download from
+  `releases/download/v<version>/`.
 
 ## 0.7.0 (2026-12-01)
 

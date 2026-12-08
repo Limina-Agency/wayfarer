@@ -345,28 +345,18 @@ fn percentile(values: &mut [f64], percentile: f64) -> Option<f64> {
 }
 
 fn navigation_progress_bench(case: &Case, route: &Response) -> Value {
-    let input = RouteNavigationInput {
-        polyline6: None,
-        geometry: route.geometry.clone(),
-        maneuvers: route.maneuvers.clone(),
-        shape_segments: Vec::new(),
-        shape_segment_durations_seconds: Vec::new(),
-        shape_segment_speed_limits_kph: Vec::new(),
-        distance_meters: route.distance_m,
-        duration_seconds: route.duration_s,
-    };
+    let mut input =
+        RouteNavigationInput::new(route.geometry.clone()).with_maneuvers(route.maneuvers.clone());
+    input.distance_meters = route.distance_m;
+    input.duration_seconds = route.duration_s;
     let mut times = Vec::new();
     let mut records = Vec::new();
     let mut candidate_since = None;
     for (step, case) in advancing_cases(case, route, 100).into_iter().enumerate() {
-        let position = NavigationPositionSample {
-            position: GeoPoint::new(case.origin[1], case.origin[0]),
-            heading_degrees: None,
-            speed_meters_per_second: None,
-            sampled_at_ms: Some(step as i64 * 1000),
-            accuracy_meters: Some(10.0),
-            provider: Some("synthetic_on_route_replay".into()),
-        };
+        let position = NavigationPositionSample::new(GeoPoint::new(case.origin[1], case.origin[0]))
+            .with_sampled_at_ms(step as i64 * 1000)
+            .with_accuracy_meters(10.0)
+            .with_provider("synthetic_on_route_replay");
         let start = Instant::now();
         let result = evaluate_route_navigation_progress(
             &input,

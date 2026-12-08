@@ -584,7 +584,7 @@ mod tests {
                 &next_info,
                 &|| { same_signed_corridor(&previous_info, &next_info) }
             ),
-            45.0 * TURN_COST_SECONDS_PER_LEGACY_UNIT
+            45.0 * TURN_COST_SECONDS_PER_METRE_EQUIVALENT
         );
     }
 
@@ -608,7 +608,7 @@ mod tests {
         assert_eq!(cost(&forward, &forward), 0.0);
         assert_eq!(
             cost(&forward, &backward),
-            U_TURN_LEGACY_COST * TURN_COST_SECONDS_PER_LEGACY_UNIT
+            U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT
         );
         assert_eq!(cost(&backward, &forward), cost(&forward, &backward));
     }
@@ -635,7 +635,7 @@ mod tests {
                 &|| { same_signed_corridor(&previous_info, &next_info) }
             ),
             // Phase 0: legacy 180.0 converted to seconds.
-            180.0 * TURN_COST_SECONDS_PER_LEGACY_UNIT
+            180.0 * TURN_COST_SECONDS_PER_METRE_EQUIVALENT
         );
     }
 
@@ -661,7 +661,7 @@ mod tests {
                 &|| { same_signed_corridor(&previous_info, &next_info) }
             ),
             // Phase 0: legacy 144.0 converted to seconds.
-            144.0 * TURN_COST_SECONDS_PER_LEGACY_UNIT
+            144.0 * TURN_COST_SECONDS_PER_METRE_EQUIVALENT
         );
     }
 
@@ -689,7 +689,7 @@ mod tests {
                 &|| { same_signed_corridor(&previous_info, &next_info) }
             ),
             // Phase 0: legacy 24.5 converted to seconds.
-            24.5 * TURN_COST_SECONDS_PER_LEGACY_UNIT
+            24.5 * TURN_COST_SECONDS_PER_METRE_EQUIVALENT
         );
     }
 

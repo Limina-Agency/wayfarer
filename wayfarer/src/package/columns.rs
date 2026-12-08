@@ -648,6 +648,7 @@ impl ColumnKey {
     }
 }
 
+#[allow(deprecated)]
 pub(super) fn canonical(profile: MobilityProfile) -> MobilityProfile {
     match profile {
         MobilityProfile::Default => MobilityProfile::Wheeled,

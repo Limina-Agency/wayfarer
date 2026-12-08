@@ -79,8 +79,8 @@ fn u_turns_onto_the_opposing_edge_pay_the_u_turn_cost() {
     assert_eq!(&turned.edge_ids[..2], &[into_spur, out_of_spur]);
     let direct = assert_route_parity(&oracle, &compact, origin, destination, |_| {});
     assert_eq!(direct.edge_ids[0], out_of_spur);
-    let u_turn =
-        crate::costing::U_TURN_LEGACY_COST * crate::costing::TURN_COST_SECONDS_PER_LEGACY_UNIT;
+    let u_turn = crate::costing::U_TURN_COST_METRE_EQUIVALENTS
+        * crate::costing::TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
     // Turning back adds the spur's far half twice and the U-turn.
     assert!(
         turned.cost > direct.cost + u_turn,

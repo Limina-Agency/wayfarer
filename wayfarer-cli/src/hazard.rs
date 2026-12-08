@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use clap::Args;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use wayfarer::wire;
 use wayfarer::{
     CancelToken, GeoJsonMultiPolygon, GeoPoint, RouteCancellation, RoutingEngine, ScenarioBase,
     ScenarioStatus,
@@ -22,7 +23,6 @@ use wayfarer_service::{
 use crate::Failure;
 use crate::gis::closures::ClosureArgs;
 use crate::gis::layer::{Feature, Geometry, Layer, OutputArgs};
-use crate::query::read_text;
 
 /// Compare a matrix, nearest facilities or an isochrone with and without a
 /// hazard scenario (a flood extent, a fire perimeter, closed bridges): per
@@ -66,7 +66,7 @@ pub(crate) struct CriticalityArgs {
 
 pub(crate) fn scenario(args: ScenarioArgs) -> Result<(), Failure> {
     let engine = open(&args.package)?;
-    let mut request: ScenarioWorkflowRequest = read_request(&args.request)?;
+    let mut request: ScenarioWorkflowRequest = read_request(&args.request, &args.output)?;
     args.closures.extend(&mut request.scenario.overlays)?;
     let base = request.scenario.base.clone();
     let points = request.scenario.points_of_interest.clone();
@@ -78,7 +78,7 @@ pub(crate) fn scenario(args: ScenarioArgs) -> Result<(), Failure> {
 
 pub(crate) fn criticality(args: CriticalityArgs) -> Result<(), Failure> {
     let engine = open(&args.package)?;
-    let mut request: CriticalityWorkflowRequest = read_request(&args.request)?;
+    let mut request: CriticalityWorkflowRequest = read_request(&args.request, &args.output)?;
     args.closures.extend(&mut request.criticality.overlays)?;
     // Ctrl-C ends the scan with the candidates evaluated so far; a second
     // one exits.
@@ -110,10 +110,12 @@ fn open(package: &Path) -> Result<RoutingEngine, Failure> {
         .map_err(|error| Failure::new(format!("{}: {error}", package.display())))
 }
 
-/// Parses a request file: the one place the CLI reads hazard request JSON.
-fn read_request<T: DeserializeOwned>(path: &Path) -> Result<T, Failure> {
-    serde_json::from_str(&read_text(path)?)
-        .map_err(|error| Failure::new(format!("{}: {error}", path.display())))
+/// Parses a request file through the wire layer: the one place the CLI
+/// reads hazard request JSON. Its warnings go to stderr and into the result.
+fn read_request<T: DeserializeOwned>(path: &Path, output: &OutputArgs) -> Result<T, Failure> {
+    let (request, warnings) = crate::query::read_request(path, |text| wire::from_str(text))?;
+    output.add_warnings(warnings);
+    Ok(request)
 }
 
 fn status(status: ScenarioStatus) -> Value {

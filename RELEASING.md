@@ -1,9 +1,10 @@
 # Releasing
 
-Two release lines: `wayfarer-v<version>` (package, costing, engine, service, C
-ABI) and `wayfarer-compiler-v<version>` (the `wayfarer` binary and the compiler
-crates). A change to
-the costing model releases both.
+One release line: every release gives every crate the same version and has
+one tag, `v<version>` (decided in API-0, `docs/design/api-0-decisions.md`
+section 3). A compiler-only fix is a patch release of the whole workspace;
+the changelog says which crates changed. Releases up to 0.7 were tagged
+`wayfarer-v<version>` and `wayfarer-compiler-v<version>`; those tags stay.
 
 1. **Decide what changed.**
    - Package layout: bump `ROUTING_PACKAGE_FORMAT_VERSION`, keep reading the
@@ -12,9 +13,14 @@ the costing model releases both.
      it. Raising `MIN_READ_FORMAT_VERSION` drops a format: delete its fixture
      and say so in the changelog. Today format 3 is written and formats 2 and 3
      are read (`fixtures/routing/format-2/`, `fixtures/routing/format-3/`).
-   - Stored costs: bump `COSTING_MODEL_VERSION` and release both lines.
+   - Stored costs: bump `COSTING_MODEL_VERSION`.
    - C ABI: an incompatible change to `wayfarer.h` bumps
      `WAYFARER_ABI_VERSION`.
+   - JSON wire: an incompatible change to a request or result bumps
+     `wire::API_VERSION` (`wayfarer-package/src/wire.rs`); within 1.x it
+     stays `1` and the wire changes only additively. Deprecated keys and
+     values warn (`warnings` in the result) for at least two releases and
+     four weeks before they are refused.
 2. **Run the gates** on a quiet machine (no other builds or simulators):
    `scripts/check.sh`, then `benchmarks/gates/gates.sh` on the
    Małopolskie extract against the previous release. Packages must be
@@ -23,15 +29,15 @@ the costing model releases both.
    within 3%.
 3. **Bump versions** in the workspace `Cargo.toml` and the path dependencies'
    `version`, then update `CHANGELOG.md`: what changed, formats read and
-   written, costing model, ABI version.
-4. **Tag** `wayfarer-v<version>` and/or `wayfarer-compiler-v<version>` and push the
-   tag. The release workflow builds the `wayfarer` binaries (archives
+   written, costing model, ABI version, wire `apiVersion`.
+4. **Tag** `v<version>` and push the tag. The release workflow builds the
+   `wayfarer` binaries (archives
    `wayfarer-<version>-<target>`) and the C libraries with the header and
    attaches them to the GitHub release, with the package hash of the Monaco
    fixture each `wayfarer` binary writes, for Linux (x86_64,
    aarch64), Windows and macOS (Apple silicon). There are no Intel macOS
-   `wayfarer` binaries: build from source or `cargo install`. A
-   `wayfarer-v` tag also attaches, for both builds of the C library, a
+   `wayfarer` binaries: build from source or `cargo install`. It also
+   attaches, for both builds of the C library, a
    universal macOS archive (arm64 and x86_64), an XCFramework for iOS, the
    iOS simulator and macOS (`WayfarerFFI-<version>.xcframework.zip`,
    `scripts/apple-xcframework.sh`) and an AAR for Android

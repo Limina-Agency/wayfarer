@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Deserialize;
 use serde_json::json;
+use wayfarer::wire;
 #[cfg(test)]
 use wayfarer_compiler::MobilityProfile;
 use wayfarer_compiler::host_protocol::{self, Detail};
@@ -68,14 +69,36 @@ pub(crate) const DEPRECATED_REQUEST: &str = "the host protocol's own request \
      (inputPbfPath, tempDir, routeArchivePath, buildProfile) is deprecated and will be removed \
      before 1.0: send a CompileRequest ({\"input\", \"output\", ...}), the JSON the C ABI takes";
 
-/// A request as JSON: a `CompileRequest`, or the protocol's own (it has
-/// `inputPbfPath`), and whether it was the protocol's own.
-pub(crate) fn parse_request(bytes: &[u8]) -> Result<(CompileRequest, bool), serde_json::Error> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+/// A compile request read from JSON, with what reading it found.
+#[derive(Debug)]
+pub(crate) struct ParsedRequest {
+    pub(crate) request: CompileRequest,
+    /// The protocol's own request (it has `inputPbfPath`), deprecated.
+    pub(crate) deprecated: bool,
+    /// The wire layer's warnings on a `CompileRequest` (`wayfarer::wire`).
+    pub(crate) warnings: Vec<wire::Warning>,
+}
+
+/// A request as JSON: a `CompileRequest` (read through the wire layer, so it
+/// may carry `apiVersion`), or the protocol's own.
+pub(crate) fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     if value.get("inputPbfPath").is_some() {
-        Ok((ProtocolRequest::deserialize(value)?.into(), true))
+        let request = ProtocolRequest::deserialize(value).map_err(|error| error.to_string())?;
+        Ok(ParsedRequest {
+            request: request.into(),
+            deprecated: true,
+            warnings: Vec::new(),
+        })
     } else {
-        Ok((CompileRequest::deserialize(value)?, false))
+        let parsed =
+            wire::from_value::<CompileRequest>(value).map_err(|error| error.to_string())?;
+        Ok(ParsedRequest {
+            request: parsed.request,
+            deprecated: false,
+            warnings: parsed.warnings,
+        })
     }
 }
 
@@ -153,7 +176,7 @@ pub(crate) fn run(source: &Path, parent_stdin: bool, cancel: &CancelToken) -> Re
         });
     }
     let request = match read_request(source) {
-        Ok(request) => request,
+        Ok((request, _)) => request,
         Err(failure) => {
             emit_error(&failure.message);
             return Err(silent(1));
@@ -200,7 +223,11 @@ mod tests {
 
     #[test]
     fn protocol_3_requests_still_parse() {
-        let (request, deprecated) = parse_request(
+        let ParsedRequest {
+            request,
+            deprecated,
+            ..
+        } = parse_request(
             br#"{"inputPbfPath": "/data/monaco.osm.pbf", "tempDir": "/tmp/work",
                  "graphId": "monaco", "countryCode": "MC",
                  "buildProfile": "mobile_operational", "routeArchivePath": "/data/routing.mrt"}"#,
@@ -215,7 +242,7 @@ mod tests {
                 .country("MC")
                 .memory(MemoryProfile::Low)
         );
-        let (request, _) = parse_request(
+        let ParsedRequest { request, .. } = parse_request(
             br#"{"inputPbfPath": "a.osm.pbf", "tempDir": "t", "graphId": "a",
                  "countryCode": null, "buildProfile": "desktop_full",
                  "routeArchivePath": "a.mrt", "threads": 4}"#,
@@ -243,12 +270,16 @@ mod tests {
 
     #[test]
     fn compile_requests_parse_too() {
-        let (request, deprecated) = parse_request(
-            br#"{"input": "a.osm.pbf", "output": "a.mrt", "memory": "low",
+        let ParsedRequest {
+            request,
+            deprecated,
+            warnings,
+        } = parse_request(
+            br#"{"apiVersion": 1, "input": "a.osm.pbf", "output": "a.mrt", "memory": "low",
                  "profiles": ["legged", "wheeled"]}"#,
         )
         .unwrap();
-        assert!(!deprecated);
+        assert!(!deprecated && warnings.is_empty());
         assert_eq!(
             request,
             CompileRequest::new("a.osm.pbf", "a.mrt")
@@ -256,5 +287,10 @@ mod tests {
                 .profiles([MobilityProfile::Legged, MobilityProfile::Wheeled])
         );
         assert!(parse_request(br#"{"input": "a.osm.pbf"}"#).is_err());
+        assert!(
+            parse_request(br#"{"apiVersion": 2, "input": "a.osm.pbf", "output": "a.mrt"}"#)
+                .unwrap_err()
+                .contains("speaks apiVersion 1")
+        );
     }
 }

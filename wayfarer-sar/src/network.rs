@@ -50,11 +50,11 @@ impl<'a> Network<'a> {
 
     /// The undirected keys of the edges inside a polygon.
     pub(crate) fn keys_in_polygon(&self, polygon: &[GeoPoint]) -> BTreeSet<u64> {
-        let projection = self.engine.project(&ProjectRequest {
-            geometry_kind: RouteOverlayGeometryKind::Polygon,
-            points: closed(polygon),
-            projection_distance_m: 0,
-        });
+        let projection = self.engine.project(&ProjectRequest::new(
+            RouteOverlayGeometryKind::Polygon,
+            closed(polygon),
+            0,
+        ));
         projection
             .edge_ids
             .iter()
@@ -91,9 +91,11 @@ pub(crate) fn search_options(
     let mut options = options.clone();
     if off_trail && options.off_network.is_none() {
         let walking = matches!(profile, MobilityProfile::OnFoot | MobilityProfile::Legged);
-        options.off_network = Some(RouteOffNetworkOptions {
-            max_radius_m: walking.then_some(SAR_ACCESS_RADIUS_WALKING_M),
-            ..RouteOffNetworkOptions::default()
+        let access = RouteOffNetworkOptions::default();
+        options.off_network = Some(if walking {
+            access.with_max_radius_m(SAR_ACCESS_RADIUS_WALKING_M)
+        } else {
+            access
         });
     }
     options

@@ -3,6 +3,11 @@
   "title": "OptimizeTripResult",
   "type": "object",
   "properties": {
+    "apiVersion": {
+      "description": "The wire version of the result.",
+      "type": "integer",
+      "const": 1
+    },
     "cost": {
       "description": "The legs' route cost, summed.",
       "type": "number",
@@ -50,9 +55,18 @@
       "type": "integer",
       "format": "uint",
       "minimum": 0
+    },
+    "warnings": {
+      "description": "What the request sent that was ignored, misspelled or deprecated.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Warning"
+      }
     }
   },
   "required": [
+    "apiVersion",
+    "warnings",
     "stopCount",
     "order",
     "legs",
@@ -105,6 +119,48 @@
         "distanceM",
         "durationS",
         "edgeIds"
+      ]
+    },
+    "Warning": {
+      "description": "Something in a request that was accepted but should change.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/WarningCode"
+        },
+        "message": {
+          "description": "What to do about it, in English.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Where in the request: keys joined by `.`, array indexes in brackets\n(`locations[1].options.heading_deg`); empty for the request itself.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "path",
+        "message"
+      ]
+    },
+    "WarningCode": {
+      "description": "What a [`Warning`] is about.",
+      "oneOf": [
+        {
+          "description": "A key the request type does not know. It is ignored; a later release\nrejects it.",
+          "type": "string",
+          "const": "unknown_key"
+        },
+        {
+          "description": "The snake_case spelling of a camelCase key. It is read as the\ncamelCase key; a later release rejects it.",
+          "type": "string",
+          "const": "alias"
+        },
+        {
+          "description": "A key or value that still works but is deprecated: the message names\nwhat replaces it.",
+          "type": "string",
+          "const": "deprecated"
+        }
       ]
     }
   }

@@ -16,7 +16,8 @@ use wayfarer_compiler::{
 };
 
 use crate::query::parse_profile;
-use crate::{Failure, print_json, protocol};
+use crate::{Failure, protocol};
+use wayfarer::wire::Warning;
 use wayfarer_package::format::PackageFormat;
 
 /// The exit status of a cancelled compile (as for SIGINT).
@@ -240,8 +241,8 @@ pub(crate) fn run(args: CompileArgs) -> Result<(), Failure> {
         let source = args.request.as_deref().unwrap_or(Path::new("-"));
         return protocol::run(source, args.parent_stdin, &cancel);
     }
-    let request = match (args.request_from_flags(), &args.request) {
-        (Some(request), _) => request?,
+    let (request, warnings) = match (args.request_from_flags(), &args.request) {
+        (Some(request), _) => (request?, Vec::new()),
         (None, Some(source)) => read_request(source)?,
         (None, None) => return Err(Failure::new("compile needs an input and -o, or --request")),
     };
@@ -255,7 +256,7 @@ pub(crate) fn run(args: CompileArgs) -> Result<(), Failure> {
             for reason in result.graph_manifest.quality.input_report.reasons() {
                 eprintln!("warning: {reason}");
             }
-            print_json(&result)
+            crate::query::print_result(&result, &warnings)
         }
         Err(error) => Err(failure_of(error)),
     }
@@ -275,7 +276,7 @@ pub(crate) fn failure_of(error: CompileError) -> Failure {
 
 /// Reads a request from `source` (`-`: stdin): a `CompileRequest`, or the host
 /// protocol's own request (deprecated: a warning goes to stderr).
-pub(crate) fn read_request(source: &Path) -> Result<CompileRequest, Failure> {
+pub(crate) fn read_request(source: &Path) -> Result<(CompileRequest, Vec<Warning>), Failure> {
     let bytes = if source == Path::new("-") {
         let mut bytes = Vec::new();
         std::io::stdin()
@@ -290,16 +291,24 @@ pub(crate) fn read_request(source: &Path) -> Result<CompileRequest, Failure> {
             )
         })?
     };
-    let (request, deprecated) = protocol::parse_request(&bytes).map_err(|error| {
+    let parsed = protocol::parse_request(&bytes).map_err(|error| {
         Failure::new(format!(
             "Invalid compile request {}: {error}",
             source.display()
         ))
     })?;
-    if deprecated {
+    if parsed.deprecated {
         eprintln!("warning: {}", protocol::DEPRECATED_REQUEST);
     }
-    Ok(request)
+    for warning in &parsed.warnings {
+        eprintln!(
+            "warning: {} at `{}`: {}",
+            source.display(),
+            warning.path,
+            warning.message
+        );
+    }
+    Ok((parsed.request, parsed.warnings))
 }
 
 /// SIGINT and SIGTERM cancel the compile (it then removes its scratch and

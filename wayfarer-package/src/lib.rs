@@ -86,9 +86,11 @@ pub mod region;
 #[doc(hidden)]
 pub mod request;
 pub mod sar;
+mod setters;
 #[doc(hidden)]
 pub mod temp_file;
 pub mod time_zone;
+pub mod wire;
 
 pub use cancel::CancelToken;
 
@@ -947,6 +949,10 @@ impl From<(f64, f64)> for GeoPoint {
 #[serde(rename_all = "snake_case")]
 pub enum MobilityProfile {
     /// Routed and costed exactly as `Wheeled`.
+    #[deprecated(
+        since = "0.8.0",
+        note = "use `MobilityProfile::Wheeled`, which routes the same; `default` is removed before 1.0"
+    )]
     Default,
     /// A road vehicle (car, van, truck), costed close to driving time.
     /// Private and destination-only roads only at a route's ends.
@@ -984,6 +990,7 @@ pub enum MobilityProfile {
 }
 
 impl MobilityProfile {
+    #[allow(deprecated)]
     pub fn mobility_mode_mask(self) -> ModeMask {
         match self {
             Self::Default | Self::Wheeled => MobilityMode::WHEELED,

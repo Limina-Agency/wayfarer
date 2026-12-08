@@ -58,6 +58,28 @@ pub struct RouteCostingOptions {
     pub truck: crate::TruckOptions,
 }
 
+wayfarer_package::with_setters!(RouteCostingOptions {
+    with_avoid_tracks(avoid_tracks: f64),
+    with_avoid_paths(avoid_paths: f64),
+    with_avoid_motorways(avoid_motorways: f64),
+    with_avoid_destination_only(avoid_destination_only: f64),
+    with_allow_ford(allow_ford: bool),
+    with_avoid_tolls(avoid_tolls: f64),
+    with_avoid_ferries(avoid_ferries: f64),
+    with_avoid_gates(avoid_gates: f64),
+    with_avoid_access_restricted(avoid_access_restricted: f64),
+    with_prefer_paved(prefer_paved: f64),
+    with_prefer_known_route_refs(prefer_known_route_refs: f64),
+    with_emergency_override_strength(emergency_override_strength: f64),
+    with_speed_preference(speed_preference: RouteSpeedPreference),
+    with_fixed_speed_kph(fixed_speed_kph: Some(f64)),
+    with_top_speed_kph(top_speed_kph: Some(f64)),
+    with_conditional_restriction_eval_at_ms(conditional_restriction_eval_at_ms: Some(i64)),
+    with_conditional_restriction_utc_offset_s(conditional_restriction_utc_offset_s: i32),
+    with_bicycle(bicycle: crate::BicycleOptions),
+    with_truck(truck: crate::TruckOptions),
+});
+
 impl Default for RouteCostingOptions {
     fn default() -> Self {
         Self {
