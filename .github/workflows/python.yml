@@ -57,9 +57,9 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: wayfarer-python/Cargo.toml
+          # cargo-deny finds the repository's deny.toml from the
+          # workspace root, where the action runs.
           command: check
-          # deny.toml sets all-features.
-          command-arguments: --config deny.toml
 
   test:
     strategy:
