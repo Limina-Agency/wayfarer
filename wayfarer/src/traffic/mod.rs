@@ -1087,6 +1087,7 @@ macro_rules! with_traffic_speeds {
             /// [`TrafficSpeeds`] document, or one bound to the package
             /// ([`BoundTrafficSpeeds`]), evaluated at the request's
             /// `departure_at_ms`.
+            #[must_use]
             pub fn with_traffic_speeds(mut self, speeds: impl Into<TrafficSpeedsRef>) -> Self {
                 self.traffic_speeds = Some(speeds.into());
                 self
