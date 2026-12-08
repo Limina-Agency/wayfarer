@@ -9,6 +9,24 @@ costing model and the C ABI version a release reads or writes.
 
 ### Changes
 
+- **Added: GIS files in and out of the query commands.** `route`, `matrix`,
+  `nearest`, `trip`, `isochrone`, `snap` and `match` read point layers
+  (`--sources`, `--targets`, `--stops`, `--origins`, `--areas`, `--points`)
+  and GPS tracks (`match --track`) from GeoJSON, CSV (latitude and longitude
+  columns or WKT) and GPX, naming results by the layer's ids (`--id-field`).
+  `--format geojson|csv` (or `--geojson`) and `-o FILE` write the result as a
+  GIS layer: matrices as a long table (`sourceId`, `targetId`, `status`,
+  `distanceM`, `durationS`, `cost`), nearest hits, trip stops and legs,
+  isochrone polygons, snapped points and matched tracks, with straight,
+  path or no lines between points (`--lines`). `--closures FILE` turns a
+  layer's points, lines and polygons into `no_go` overlays (or another
+  `--closure-policy`, with per-feature overrides) on every query but `snap`
+  and `match`. `nearest --sources` answers for every source, `isochrone
+  --origins` draws one isochrone for all the origins or, with `--each`, one
+  for each, and `isochrone --areas` one per polygon. No GDAL: `ogr2ogr`
+  converts other formats. Without the new flags every command prints what it
+  printed before.
+
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or
