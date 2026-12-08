@@ -1,0 +1,179 @@
+name: Python
+
+# The Python package (wayfarer-python/, `pip install wayfarer-routing`): its
+# own Cargo workspace, formatted, linted and tested here rather than in ci.yml
+# (see wayfarer-python/Cargo.toml for why it is not a workspace member).
+#
+# On every push to main and pull request: rustfmt and clippy on the crate, a
+# release wheel built and installed on Linux, and pytest against it with the
+# geo and duckdb extras, on the oldest and the newest Python it supports.
+#
+# On a `wayfarer-python-v*` tag (or by hand, workflow_dispatch): abi3 wheels
+# for Linux (x86-64, arm64; manylinux_2_28), macOS (arm64, x86-64) and
+# Windows (x86-64), and an sdist, each wheel smoke-tested, attached to the
+# run as artifacts. Publishing to PyPI runs only on a tag, through PyPI
+# trusted publishing (no secret): see wayfarer-python/README.md, "Releasing".
+
+on:
+  push:
+    branches: [main]
+    tags: ["wayfarer-python-v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: wayfarer-python
+    steps:
+      - uses: actions/checkout@v4
+      # The toolchain rust-toolchain.toml (at the repository root) pins.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wayfarer-python
+          key: python-lint
+      - run: cargo fmt --check
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      # Clippy builds PyO3, which reads the interpreter's config.
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: The TypedDicts match schema/
+        run: python scripts/generate_types.py --check
+
+  deny:
+    # Advisories and licenses of the crate's own lockfile, against the
+    # repository's deny.toml.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: wayfarer-python/Cargo.toml
+          command: check
+          # deny.toml sets all-features.
+          command-arguments: --config deny.toml
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The abi3 floor and the newest release.
+        python: ["3.10", "3.13"]
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: wayfarer-python
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wayfarer-python
+          key: python-test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build the wheel
+        run: |
+          python -m pip install --upgrade pip "maturin>=1.9.4,<2"
+          maturin build --release --out dist
+      - name: Install it with the extras
+        run: |
+          wheel="$(ls dist/*.whl)"
+          # geopandas and duckdb's current releases need Python 3.11; on
+          # 3.10 pip picks their last releases for it.
+          python -m pip install "${wheel}[geo,duckdb,test]" mypy
+      - name: pytest
+        # From the tests directory's parent, against the installed wheel.
+        run: python -m pytest -v
+      - name: mypy
+        run: python -m mypy -p wayfarer --ignore-missing-imports
+        working-directory: wayfarer-python/python
+
+  wheels:
+    if: startsWith(github.ref, 'refs/tags/wayfarer-python-v') || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, manylinux: "2_28" }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, manylinux: "2_28" }
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15, target: x86_64-apple-darwin }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: wayfarer-python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --out dist
+      - name: Smoke test
+        # Compiles and routes the Monaco fixture with the wheel just built
+        # (not for the x86-64 macOS wheel, which this Apple silicon runner
+        # can't load without Rosetta).
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          python -m pip install wayfarer-python/dist/*.whl
+          python - <<'EOF'
+          import json, tempfile, pathlib, wayfarer
+          out = pathlib.Path(tempfile.mkdtemp()) / "monaco.mrt"
+          result = wayfarer.compile("fixtures/monaco.osm.pbf", out, country="MC", graph_id="monaco")
+          expected = json.loads(pathlib.Path("fixtures/monaco-info.json").read_text())
+          assert result["datasetHash"] == expected["datasetHash"], "the Monaco package differs"
+          route = wayfarer.Engine(out).route_points([(43.7397, 7.4275), (43.7290, 7.4160)])
+          print(round(route["distanceM"]), "m")
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: wayfarer-python/dist/*.whl
+
+  sdist:
+    if: startsWith(github.ref, 'refs/tags/wayfarer-python-v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: wayfarer-python
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: wayfarer-python/dist/*.tar.gz
+
+  publish:
+    # PyPI trusted publishing: no token. A maintainer registers this
+    # repository, workflow (python.yml) and environment (pypi) as a trusted
+    # publisher of the wayfarer-routing project on PyPI, and may add
+    # required reviewers to the environment.
+    if: startsWith(github.ref, 'refs/tags/wayfarer-python-v')
+    needs: [test, wheels, sdist]
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/wayfarer-routing/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
