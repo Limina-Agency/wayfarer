@@ -139,6 +139,10 @@ overlap 0.97.
 | `wayfarer-ffi` | The C ABI (`include/wayfarer.h`): JSON requests and results |
 | `wayfarer-compiler` | The compiler library: `compile` a `CompileRequest`, with progress and cancellation, or poll a `CompileJob`; partition, split and compile a continent's bundle |
 | `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap`, `export`, `pace`, `sar`, `terrain`, and `partition`, `split`, `compile-bundle` and `bundle` for bundles |
+
+| `wayfarer-cli` | The `wayfarer` command line: `compile`, `info`, `verify`, `route`, `matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap`, `pace`, `sar`, `terrain`, and `partition`, `split`, `compile-bundle` and `bundle` for bundles |
+| `wayfarer-server` | Experimental, optional HTTP server: the JSON API the C ABI takes and a subset of OSRM's v1 API, for the QGIS OSRM plugin, Leaflet Routing Machine and other OSRM clients ([`docs/server.md`](docs/server.md)) |
+
 | `wayfarer-road-graph`, `wayfarer-line-network` | The compiler's road graph and line network |
 | `wayfarer-terrain`, `wayfarer-layer`, `wayfarer-terrain-compiler` | Experimental off-road terrain: terrain files and layers on a global lattice, fused into an incident surface for least-cost search, and the compiler of terrain files from elevation and land-cover tiles (`wayfarer terrain compile`) |
 
@@ -325,6 +329,22 @@ From Rust the same layers are `RoutingEngine::network_edges` (an iterator),
 (`wayfarer::network`), and from C `wayfarer_export_network` writes them to a
 file. `docs/network-export.md` describes every field, how to load and style
 the layers in QGIS, and how mappers can use the diagnostics.
+
+## Serve over HTTP (experimental)
+
+```sh
+cargo build --release -p wayfarer-server
+target/release/wayfarer-server --package routing.mrt
+curl 'http://127.0.0.1:5000/route/v1/driving/7.4275,43.7397;7.4160,43.7290?steps=true'
+```
+
+An optional binary for tools that speak HTTP: `POST /v1/route` (and
+`matrix`, `nearest`, `trip`, `isochrone`, `match`, `snap`) with the C ABI's
+request JSON, and a subset of OSRM's v1 API (`route`, `table`, `nearest`,
+`trip`, `match`), so the QGIS OSRM plugin and Leaflet Routing Machine can use
+an offline package. It listens on localhost by default and is outside the
+1.0 contract; [`docs/server.md`](docs/server.md) has the endpoints and the
+OSRM compatibility table.
 
 ## Compatibility
 

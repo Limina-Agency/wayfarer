@@ -209,7 +209,7 @@ RoutingKit/CCH (customizable contraction hierarchies).
 | Streamed, cached hierarchical tiles | – | ✓ `tile_url`, tile cache | – | – | after 1.0 (`REG`) |
 | Off-network start or end blended with the network | – | – (nearest road) | – | approach penalty; SAR straight legs not costed | costed access legs, terrain-aware on foot (`FEAT-X`, P1) |
 | Incremental / diff updates | – | partial | – | – | post-1.0 |
-| HTTP server | ✓ | ✓ | ✓ | – (by design) | optional, see open questions |
+| HTTP server | ✓ | ✓ | ✓ | – (by design) | optional, see open questions; experimental `wayfarer-server` (EXP-4) |
 | In-process, offline, on-device compile | – | – | partial | ✓ | ✓ (keep) |
 | Deterministic packages | – | – | – | ✓ | ✓ (keep) |
 | SAR relaxations, qualified access | – | – | – | ✓ | ✓ (keep) |
@@ -1042,7 +1042,7 @@ and a user who needs it.
 | EXP-1 | Speed-up prototypes from PERF-2 that lose the comparison, kept for reference or removed | — |
 | EXP-2 | Cross-country movement: terrain cost surface joined to the graph, for SAR on foot | FEAT-X (X9 to X12) |
 | EXP-3 | WASM build for browser offline routing | FFI |
-| EXP-4 | Optional HTTP server binary (own API, maybe a Valhalla/OSRM-compatible subset) | REG-8 |
+| EXP-4 | Optional HTTP server binary (own API, maybe a Valhalla/OSRM-compatible subset). Prototyped: `wayfarer-server` (own JSON API and an OSRM v1 subset: route, table, nearest, trip, match; `docs/server.md`), experimental and outside the 1.0 contract; open question 7 stays open | REG-8 |
 | EXP-5 | Multiple packages per engine, routing across adjacent packages | REG-5a |
 | EXP-5b | Two steps before format 3 is frozen: (1) the potential-guided search across a virtual seam inside one package (cut at the top separator), checked against the single-package search and the oracle; (2) two halves compiled separately with a halo and a banded cut, portals matched by reference. Step 1 prototyped in 0.3 (#29, `experimental-regions`) | REG-3, REG-5a |
 | EXP-6 | Incremental updates from OSM change files or per-partition rebuilds | FEAT-D |
@@ -1169,7 +1169,9 @@ entries are collected in the release PR.
 6. ~~Package compatibility across 1.x.~~ Answered in API-0 and the format-3
    decisions: every 1.x engine reads every 1.x package.
 7. **HTTP server.** Wanted at all? If so, our own API only, or a
-   Valhalla/OSRM-compatible subset for drop-in use?
+   Valhalla/OSRM-compatible subset for drop-in use? (EXP-4's experimental
+   `wayfarer-server` serves both, to learn whether anyone uses it; it does
+   not commit 1.0 to either.)
 8. **Bindings.** Which languages and platforms do current users actually
    embed from?
 9. **`wayfarer-line-network` render fields** (`min_zoom`, `max_zoom`,
