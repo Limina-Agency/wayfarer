@@ -3620,6 +3620,97 @@ fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
     );
 }
 
+/// Rebuilding a bundle in place: a cancel after some containers compiled,
+/// or a container that fails, leaves the bundle already there whole (its
+/// manifest opens, its packages unchanged, no staging left); a rebuild that
+/// completes replaces it.
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn a_cancelled_or_failed_bundle_rebuild_leaves_the_old_bundle_whole() {
+    use wayfarer::regions::Bundle;
+    use wayfarer_compiler::CompileError;
+    use wayfarer_compiler::bundle_compile::{BundleCompile, compile_bundle};
+    use wayfarer_package::container_map::partition;
+
+    let plain_file = open(&monaco().1).unwrap();
+    let edges = plain_file.view().edge_count as u64;
+    let (map, _) = partition(&plain_file, edges / 4).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let map_path = dir.path().join("monaco.map.json");
+    std::fs::write(&map_path, map.to_json()).unwrap();
+    let out_dir = dir.path().join("bundle");
+    let mut job = BundleCompile {
+        input: Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf"),
+        map: map_path,
+        out_dir: out_dir.clone(),
+        halo_m: 500,
+        threads: 2,
+        memory_budget: 1 << 30,
+        country: Some("MC".into()),
+        keep_inputs: true,
+        split_inputs: None,
+    };
+    let first = compile_bundle(&job, &CancelToken::new(), &|_| {}).unwrap();
+    let packages = |report: &wayfarer_compiler::bundle_compile::BundleCompileReport| {
+        report
+            .containers
+            .iter()
+            .map(|container| std::fs::read(&container.package).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = packages(&first);
+    let names = || {
+        let mut names: Vec<String> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let listed = names();
+    let unchanged = || {
+        Bundle::open(&first.manifest).unwrap();
+        assert_eq!(packages(&first), before);
+        assert_eq!(names(), listed);
+    };
+
+    // A smaller halo changes every package. Cancelled once one compiled.
+    job.halo_m = 200;
+    let cancel = CancelToken::new();
+    let on_event = |event: &str| {
+        if event.starts_with("container ") && event.contains(" compiled in ") {
+            cancel.cancel();
+        }
+    };
+    assert!(matches!(
+        compile_bundle(&job, &cancel, &on_event),
+        Err(CompileError::Cancelled)
+    ));
+    unchanged();
+
+    // A container whose input is not an extract fails the compile, the
+    // others compiled.
+    let inputs = dir.path().join("inputs");
+    std::fs::create_dir(&inputs).unwrap();
+    for at in 0..map.containers.len() {
+        let name = format!("c{at}.osm.pbf");
+        std::fs::copy(out_dir.join("inputs").join(&name), inputs.join(&name)).unwrap();
+    }
+    std::fs::write(inputs.join("c0.osm.pbf"), b"not an extract").unwrap();
+    job.split_inputs = Some(inputs);
+    assert!(matches!(
+        compile_bundle(&job, &CancelToken::new(), &|_| {}),
+        Err(CompileError::Failed(_))
+    ));
+    unchanged();
+
+    job.split_inputs = None;
+    let rebuilt = compile_bundle(&job, &CancelToken::new(), &|_| {}).unwrap();
+    assert_ne!(packages(&rebuilt), before);
+    Bundle::open(&rebuilt.manifest).unwrap();
+    assert_eq!(names(), listed);
+}
+
 /// Monaco's extract cut into containers without compiling it, through the
 /// parts path a continent takes (a coarse first cut, min-cut refined), then
 /// compiled as a bundle: every container owns exactly its nodes and the

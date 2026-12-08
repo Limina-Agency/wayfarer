@@ -402,7 +402,20 @@ impl RoutingService {
     /// retaining its invalidation lease for the entire callback.
     ///
     /// The engine and package are borrowed, so neither can escape and keep a
-    /// package mmap alive after this call returns.
+    /// package mmap alive after this call returns: [`Self::invalidate`]
+    /// relies on it. The engine lends its package only by reference
+    /// ([`RoutingEngine::package`]), so a callback can't take a share of it:
+    ///
+    /// ```compile_fail,E0308
+    /// # use std::sync::Arc;
+    /// # use wayfarer::RoutingPackage;
+    /// # use wayfarer_service::{RoutingService, RoutingSource};
+    /// # fn keep(service: &RoutingService, source: &RoutingSource) {
+    /// let kept: Arc<RoutingPackage> = service
+    ///     .execute(source, |engine, _, _| Arc::clone(engine.package()))
+    ///     .unwrap();
+    /// # }
+    /// ```
     pub fn execute<T>(
         &self,
         source: &RoutingSource,

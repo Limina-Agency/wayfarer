@@ -153,13 +153,8 @@ pub(crate) fn bundle(args: BundleArgs) -> Result<(), Failure> {
         .map_err(|error| Failure::new(error.to_string()))?;
     let text = serde_json::to_string_pretty(&manifest)
         .map_err(|error| Failure::new(format!("Failed to encode the manifest: {error}")))?;
-    let partial = args.output.with_extension("json.partial");
-    std::fs::write(&partial, text + "\n")
-        .and_then(|()| std::fs::rename(&partial, &args.output))
-        .map_err(|error| {
-            let _ = std::fs::remove_file(&partial);
-            Failure::new(format!("{}: {error}", args.output.display()))
-        })?;
+    wayfarer_package::temp_file::write(&args.output, (text + "\n").as_bytes(), "partial")
+        .map_err(|error| Failure::new(format!("{}: {error}", args.output.display())))?;
     print_json(&manifest)
 }
 
@@ -173,13 +168,8 @@ pub(crate) fn partition(args: PartitionArgs) -> Result<(), Failure> {
     let (map, report) = wayfarer_package::container_map::partition(&package, args.container_edges)
         .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
     let output = &args.output;
-    let partial = output.with_extension("json.partial");
-    std::fs::write(&partial, map.to_json())
-        .and_then(|()| std::fs::rename(&partial, output))
-        .map_err(|error| {
-            let _ = std::fs::remove_file(&partial);
-            Failure::new(format!("{}: {error}", output.display()))
-        })?;
+    wayfarer_package::temp_file::write(output, map.to_json().as_bytes(), "partial")
+        .map_err(|error| Failure::new(format!("{}: {error}", output.display())))?;
     print_json(&json!({
         "bundleId": map.bundle_id,
         "containerCount": map.containers.len(),
@@ -228,13 +218,8 @@ fn partition_extract(args: &PartitionArgs) -> Result<(), Failure> {
     )
     .map_err(|error| Failure::new(format!("{}: {error}", args.package.display())))?;
     let output = &args.output;
-    let partial = output.with_extension("json.partial");
-    std::fs::write(&partial, map.to_json())
-        .and_then(|()| std::fs::rename(&partial, output))
-        .map_err(|error| {
-            let _ = std::fs::remove_file(&partial);
-            Failure::new(format!("{}: {error}", output.display()))
-        })?;
+    wayfarer_package::temp_file::write(output, map.to_json().as_bytes(), "partial")
+        .map_err(|error| Failure::new(format!("{}: {error}", output.display())))?;
     print_json(&json!({
         "bundleId": map.bundle_id,
         "containerCount": map.containers.len(),
@@ -280,13 +265,8 @@ pub(crate) fn virtual_seam(args: VirtualSeamArgs) -> Result<(), Failure> {
         .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
     drop(package);
     let output = &args.output;
-    let partial = output.with_extension("mrt.partial");
-    std::fs::write(&partial, &bytes)
-        .and_then(|()| std::fs::rename(&partial, output))
-        .map_err(|error| {
-            let _ = std::fs::remove_file(&partial);
-            Failure::new(format!("{}: {error}", output.display()))
-        })?;
+    wayfarer_package::temp_file::write(output, &bytes, "partial")
+        .map_err(|error| Failure::new(format!("{}: {error}", output.display())))?;
     let region = PackageFile::open(output)
         .map_err(|error| Failure::new(format!("{}: {error}", output.display())))?;
     let view = region.view();

@@ -33,7 +33,10 @@ pub struct BundleCompile {
     pub input: PathBuf,
     /// The container map (`wayfarer partition`).
     pub map: PathBuf,
-    /// Where the packages (`c{index}.mrt`) and `manifest.json` go.
+    /// Where the packages (`c{index}.mrt`) and `manifest.json` go. The
+    /// packages are compiled into a staging directory inside it and moved
+    /// into place only once every one compiled, then the manifest: a bundle
+    /// already there stays whole if the compile fails or is cancelled.
     pub out_dir: PathBuf,
     /// The halo each container's input gets around its cells, in
     /// metres.
@@ -119,6 +122,14 @@ pub fn predicted_peak_bytes(input_bytes: u64) -> u64 {
 
 /// Splits, compiles every container and writes the manifest (see the module
 /// docs). `on_event` hears a line per step.
+///
+/// The packages are compiled into a staging directory of this compile's own
+/// in `out_dir` and moved into place, then the manifest, only once every
+/// container compiled and the manifest was made: until then the bundle
+/// already in `out_dir`, if any, is untouched, so a failure or a cancel
+/// leaves it whole. A crash while the files are being moved (a few renames)
+/// can still leave a manifest whose packages changed, which
+/// opening the bundle reports.
 pub fn compile_bundle(
     job: &BundleCompile,
     cancel: &CancelToken,
@@ -201,6 +212,7 @@ pub fn compile_bundle(
     let results: Mutex<Vec<Option<BundleContainerReport>>> = Mutex::new(vec![None; count]);
     let map_path = std::fs::canonicalize(&job.map)
         .map_err(|error| failed(format!("{}: {error}", job.map.display())))?;
+    let staging = Staging::create(&job.out_dir).map_err(failed)?;
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
@@ -228,7 +240,7 @@ pub fn compile_bundle(
                     let outcome = compile_container(
                         job,
                         &map_path,
-                        &inputs,
+                        (&staging.dir, &inputs),
                         at,
                         threads_per_compile,
                         (input_bytes[at], predicted[at]),
@@ -271,23 +283,41 @@ pub fn compile_bundle(
 
     let manifested_at = Instant::now();
     on_event("writing the manifest");
-    let files = containers
+    let names: Vec<String> = (0..count).map(|at| format!("c{at}.mrt")).collect();
+    let files = names
         .iter()
-        .map(|container| {
-            PackageFile::open(&container.package)
-                .map_err(|error| failed(format!("{}: {error}", container.package.display())))
+        .map(|name| {
+            let staged = staging.dir.join(name);
+            PackageFile::open(&staged)
+                .map_err(|error| failed(format!("{}: {error}", staged.display())))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let names: Vec<String> = (0..count).map(|at| format!("c{at}.mrt")).collect();
     let regions: Vec<(String, &PackageFile)> = names.iter().cloned().zip(files.iter()).collect();
     let manifest = wayfarer_package::bundle::Manifest::new(&regions)
         .map_err(|error| failed(error.to_string()))?;
     let unmatched_portals = unmatched_portals(&files);
+    drop(regions);
+    drop(files);
     let manifest_path = job.out_dir.join("manifest.json");
     let text = serde_json::to_string_pretty(&manifest)
         .map_err(|error| failed(format!("Failed to encode the manifest: {error}")))?;
-    write_replacing(&manifest_path, (text + "\n").as_bytes())
+    let staged_manifest = staging.dir.join("manifest.json");
+    std::fs::write(&staged_manifest, text + "\n")
+        .and_then(|()| std::fs::File::open(&staged_manifest)?.sync_all())
+        .map_err(|error| failed(format!("{}: {error}", staged_manifest.display())))?;
+    // The last moment a cancel leaves the bundle in `out_dir` as it was.
+    if cancel.is_cancelled() {
+        return Err(CompileError::Cancelled);
+    }
+    on_event("moving the bundle into place");
+    for name in &names {
+        let path = job.out_dir.join(name);
+        PackageFile::move_into_place(&staging.dir.join(name), &path)
+            .map_err(|error| failed(format!("{}: {error}", path.display())))?;
+    }
+    std::fs::rename(&staged_manifest, &manifest_path)
         .map_err(|error| failed(format!("{}: {error}", manifest_path.display())))?;
+    drop(staging);
     if remove_inputs {
         let _ = std::fs::remove_dir_all(&inputs);
     }
@@ -360,10 +390,45 @@ fn unmatched_portals(files: &[PackageFile]) -> Vec<UnmatchedPortal> {
     found
 }
 
+/// The directory a bundle compile's packages and manifest are compiled into
+/// before they are moved into `out_dir`: `.staging-<process>-<n>`, one of
+/// this compile's own. Removed with whatever is left in it when dropped.
+struct Staging {
+    dir: PathBuf,
+}
+
+impl Staging {
+    fn create(out_dir: &Path) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let dir = out_dir.join(format!(
+                ".staging-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self { dir }),
+                // Left by a crashed process with the same id.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(format!("{}: {error}", dir.display())),
+            }
+        }
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Compiles container `at` into `staging`; the report names the package's
+/// place in `out_dir`.
 fn compile_container(
     job: &BundleCompile,
     map_path: &Path,
-    inputs: &Path,
+    (staging, inputs): (&Path, &Path),
     at: usize,
     threads: usize,
     (input_bytes, predicted_peak_bytes): (u64, u64),
@@ -373,7 +438,8 @@ fn compile_container(
     let package = job.out_dir.join(format!("c{at}.mrt"));
     let mut spec = ContainerSpec::from_map(map_path, at as u32);
     spec.halo_m = job.halo_m;
-    let mut request = CompileRequest::new(inputs.join(format!("c{at}.osm.pbf")), &package)
+    let staged = staging.join(format!("c{at}.mrt"));
+    let mut request = CompileRequest::new(inputs.join(format!("c{at}.osm.pbf")), &staged)
         .graph_id(format!("c{at}"))
         .threads(threads)
         .container(spec);
@@ -395,10 +461,4 @@ fn compile_container(
         byte_len: result.byte_len,
         ms: started.elapsed().as_millis(),
     })
-}
-
-fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let partial = path.with_extension("json.partial");
-    std::fs::write(&partial, bytes)?;
-    std::fs::rename(&partial, path)
 }

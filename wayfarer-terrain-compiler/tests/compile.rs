@@ -433,6 +433,40 @@ fn compiles_tiles_on_disk_into_a_file() {
     );
     assert!(t.sources().starts_with("Heights: GEM-15 DTM, CC BY 4.0."));
 
+    // Each compile writes a partial file of its own: one at the name a fixed
+    // partial path would have (another compile's) is left alone, and two
+    // compiles to one path at once both leave a whole file there.
+    let shared = d.join("shared.wtr");
+    let other = d.join("shared.wtr.partial");
+    std::fs::write(&other, b"another compile's file").unwrap();
+    let both = std::thread::scope(|scope| {
+        let compiles: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    compile_to_file(
+                        from_disk(),
+                        &REGION,
+                        &Options::default(),
+                        &shared,
+                        &CancelToken::new(),
+                        |_| {},
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        compiles
+            .into_iter()
+            .map(|compile| compile.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(both.iter().all(|r| r.terrain_hash == t.hash()));
+    let t2 = Terrain::read(&std::fs::read(&shared).unwrap()).unwrap();
+    assert_eq!(t2.hash(), t.hash());
+    assert_eq!(std::fs::read(&other).unwrap(), b"another compile's file");
+    std::fs::remove_file(&other).unwrap();
+    std::fs::remove_file(&shared).unwrap();
+
     // A cancelled compile leaves neither the file nor its partial.
     let cancelled = d.join("c.wtr");
     let cancel = CancelToken::new();

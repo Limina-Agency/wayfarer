@@ -42,8 +42,9 @@ use crate::{
 pub struct CompileRequest {
     /// The OpenStreetMap extract (`.osm.pbf`).
     pub input: PathBuf,
-    /// Where the package (`routing.mrt`) is written. It is written to
-    /// `<output>.tmp` and renamed into place at the very end, so a package
+    /// Where the package (`routing.mrt`) is written. It is written to a temp
+    /// file of the compile's own beside it (`<output>.<process>-<n>.tmp`)
+    /// and renamed into place at the very end, so a package
     /// already there is replaced only by a complete one, and kept if the
     /// compile fails or is cancelled. Missing parent directories are created
     /// (and removed again if the compile fails). On Windows a package that
@@ -317,8 +318,13 @@ impl CompileRequest {
         if self.output.file_name().is_none() {
             return invalid("the output path names no file");
         }
-        if self.input == self.output {
+        if same_file(&self.input, &self.output) {
             return invalid("the output path is the input path");
+        }
+        if let Some(snapshot) = &self.road_graph_snapshot
+            && (same_file(snapshot, &self.input) || same_file(snapshot, &self.output))
+        {
+            return invalid("the road graph snapshot path is the input or the output path");
         }
         if cfg!(not(feature = "road-graph-snapshot")) && self.road_graph_snapshot.is_some() {
             return invalid("a road graph snapshot needs the road-graph-snapshot feature");
@@ -913,5 +919,32 @@ pub mod host_protocol {
             };
             on_progress(&CompileProgress::of(report), &detail)
         })
+    }
+}
+/// Whether `a` and `b` name one file: the same path, or paths that lead to
+/// one file through `..`, links or case (compared as files where they
+/// exist, not as strings).
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Ok(first), Ok(second)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        // A path that doesn't exist names no file the other could be.
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        first.dev() == second.dev() && first.ino() == second.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // Std has no stable file id elsewhere: compare the resolved paths,
+        // which catches `..`, symbolic links and case, though not hard links.
+        let _ = (first, second);
+        matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
     }
 }

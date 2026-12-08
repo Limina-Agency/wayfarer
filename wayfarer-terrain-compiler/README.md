@@ -82,9 +82,10 @@ println!("{} blocks, {} bytes", report.blocks, report.file_bytes);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-- `compile_to_file` writes `<path>.partial` and moves it into place when it
-  is complete; an error or a cancel removes it, so the path never holds part
-  of a file.
+- `compile_to_file` writes a partial file of its own beside the path
+  (`<path>.<process>-<n>.partial`) and moves it into place when it is
+  complete; an error or a cancel removes it, so the path never holds part of
+  a file, and two compiles to one path never write through one file.
 - `compile` writes to any seekable sink, and `SourceFile::new` takes tiles
   from any reader (an app's own tile store, say), not only from paths.
 - Progress comes after each block row; a cancel stops the compile within a

@@ -134,7 +134,12 @@ impl RoutingEngine {
     }
 
     /// The routing package every search of this engine runs on.
-    pub fn package(&self) -> &Arc<RoutingPackage> {
+    ///
+    /// Borrowed, not shared: the engine's `Arc` stays private, so a caller
+    /// lent an engine (as by `RoutingService::execute`) can't keep its
+    /// package, and the file mapped, after the loan ends. Keep the `Arc` you
+    /// built the engine from ([`Self::from_package`]) to share it.
+    pub fn package(&self) -> &RoutingPackage {
         self.view.package()
     }
 

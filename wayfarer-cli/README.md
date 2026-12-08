@@ -144,7 +144,10 @@ container by the map (biggest input first, as many at once as their peak
 memory predicted from their inputs fits `G`, default three quarters of the
 machine's), and writes
 `DIR/c{index}.mrt` and `DIR/manifest.json`; it prints a report of the split
-and each compile as JSON.
+and each compile as JSON. The packages are compiled into a staging directory
+in `DIR` and moved into place, then the manifest, only once every container
+compiled: a bundle already in `DIR` stays whole when the compile fails or is
+interrupted.
 
 `wayfarer bundle <region.mrt>... -o manifest.json` writes a bundle's manifest:
 each region's path (relative to the manifest), region id, dataset and content

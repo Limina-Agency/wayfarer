@@ -257,6 +257,14 @@ fn an_invalid_request_starts_nothing() {
         request.clone().country(""),
         CompileRequest::new(&request.input, &request.input),
         CompileRequest::new(&request.input, dir.path().join("..")),
+        // The input by another path.
+        CompileRequest::new(
+            &request.input,
+            dir.path()
+                .join("..")
+                .join(dir.path().file_name().unwrap())
+                .join("fixture.osm.pbf"),
+        ),
     ] {
         let error = compile(&invalid, &CancelToken::new(), |_| {}).unwrap_err();
         assert!(
@@ -265,6 +273,25 @@ fn an_invalid_request_starts_nothing() {
         );
         assert_eq!(error.code(), "invalid_request");
         assert_eq!(tree(dir.path()), ["fixture.osm.pbf"]);
+    }
+    // A hard link to the input is the input too.
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link.osm.pbf");
+        std::fs::hard_link(&request.input, &link).unwrap();
+        let before = std::fs::read(&request.input).unwrap();
+        let error = compile(
+            &CompileRequest::new(&request.input, &link),
+            &CancelToken::new(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, CompileError::InvalidRequest(_)),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read(&request.input).unwrap(), before);
+        std::fs::remove_file(&link).unwrap();
     }
     let json = serde_json::to_value(CompileError::InvalidRequest("no thread".into())).unwrap();
     assert_eq!(
@@ -636,4 +663,53 @@ fn the_package_stores_its_time_zone() {
         compile(&unknown, &CancelToken::new(), |_| {}),
         Err(CompileError::InvalidRequest(_))
     ));
+}
+
+/// A compile writes through a temp file of its own: a file at the name a
+/// fixed temp path would have (another compile's, writing to the same
+/// output) is neither written through nor moved into place.
+#[test]
+fn a_compile_writes_through_a_temp_file_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = fixture(dir.path(), Some(1));
+    std::fs::create_dir_all(request.output.parent().unwrap()).unwrap();
+    let other = request.output.with_extension("mrt.tmp");
+    std::fs::write(&other, b"another compile's package").unwrap();
+    let result = compile(&request, &CancelToken::new(), |_| {}).unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"another compile's package");
+    let package = wayfarer_package::format::PackageFile::open(&request.output).unwrap();
+    assert_eq!(result.content_hash, package.content_hash());
+}
+
+/// Two compiles of different extracts to one output at once: each reports
+/// the package it wrote (read from its own file before it was moved into
+/// place, not from whatever holds the output then), and the output is one
+/// of the two, whole.
+#[test]
+fn concurrent_compiles_to_one_output_report_their_own_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = fixture(dir.path(), Some(1));
+    let second = fixture(dir.path(), Some(1)).country("PL");
+    let alone = |request: &CompileRequest| {
+        let mut request = request.clone();
+        request.output = dir.path().join("alone.mrt");
+        compile(&request, &CancelToken::new(), |_| {})
+            .unwrap()
+            .content_hash
+    };
+    let (first_hash, second_hash) = (alone(&first), alone(&second));
+    assert_ne!(first_hash, second_hash);
+    for _ in 0..8 {
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| compile(&first, &CancelToken::new(), |_| {}).unwrap());
+            let b = scope.spawn(|| compile(&second, &CancelToken::new(), |_| {}).unwrap());
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(a.content_hash, first_hash);
+        assert_eq!(b.content_hash, second_hash);
+        let package = wayfarer_package::format::PackageFile::open(&first.output).unwrap();
+        assert!([&first_hash, &second_hash].contains(&&package.content_hash().to_string()));
+    }
+    let left = tree(&dir.path().join("out"));
+    assert_eq!(left, ["routing.mrt"], "{left:?}");
 }

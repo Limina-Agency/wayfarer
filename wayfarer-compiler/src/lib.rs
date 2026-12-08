@@ -213,8 +213,9 @@ impl CompileStage {
 pub(crate) struct RouteArchiveCompileRequest {
     pub graph: RoadGraphCompileRequest,
     /// Where the routing package (`routing.mrt`) is written. It is written
-    /// to `<path>.tmp` and renamed into place at the very end, so an existing
-    /// package there is replaced only by a complete one.
+    /// to a temp file of the compile's own beside it and renamed into place
+    /// at the very end, so an existing package there is replaced only by a
+    /// complete one.
     pub route_archive_path: PathBuf,
     /// As [`CompileRequest::road_graph_snapshot`].
     #[cfg_attr(not(feature = "road-graph-snapshot"), allow(dead_code))]
@@ -335,12 +336,16 @@ fn compile_with_job(
     #[cfg(feature = "benchmark-profiling")]
     let _ = package_build::PACKAGE_BUILD_CHECKPOINT.set(profiling::checkpoint);
     let phase = Phase::start("routing_package");
-    let report = package_build::write_package_for_job(
+    // What the package holds is read from this compile's own file before it
+    // is moved into place: another compile to the same path may replace it
+    // right after.
+    let (report, package) = package_build::write_package_for_job(
         road_graph,
         Some(&graph_manifest),
         &request.route_archive_path,
         &request.package_options,
         Some(&request.graph.temp_dir),
+        true,
         job,
     )
     .map_err(|error| {
@@ -352,26 +357,18 @@ fn compile_with_job(
     })?;
     drop(phase);
     // The package is complete and in place: from here a cancel is too late.
-    let phase = Phase::start("package_open");
-    let package = wayfarer_package::format::PackageFile::open(&request.route_archive_path)
-        .map_err(|error| {
-            let _ = std::fs::remove_file(&request.route_archive_path);
-            format!("Written routing package cannot be opened: {error}")
-        })?;
-    let counts = package.counts();
+    let package = package.expect("the write opened the package");
     let written = RouteArchiveCompileResult {
-        byte_len: package.byte_len() as u64,
-        dataset_hash: package.dataset_hash().to_string(),
-        content_hash: package.content_hash().to_string(),
-        format_version: package.format_version(),
-        costing_model_version: package.metadata().costing_model_version,
-        node_count: counts.node_count as u64,
-        edge_count: counts.edge_count as u64,
+        byte_len: package.byte_len,
+        dataset_hash: package.dataset_hash,
+        content_hash: package.content_hash,
+        format_version: package.format_version,
+        costing_model_version: package.costing_model_version,
+        node_count: package.node_count,
+        edge_count: package.edge_count,
         report,
         graph_manifest,
     };
-    drop(package);
-    drop(phase);
     let phase = Phase::start("scratch_cleanup");
     if request.graph.temp_dir.exists() {
         std::fs::remove_dir_all(&request.graph.temp_dir).map_err(|error| {

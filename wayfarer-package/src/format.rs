@@ -2604,7 +2604,8 @@ impl PackageFile {
         Self::write_atomically(path, |file| file.write_all(bytes))
     }
 
-    /// Streams `writer`'s encoding to `path` atomically (temp file + rename).
+    /// Streams `writer`'s encoding to `path` atomically (a temp file of its
+    /// own, [`crate::temp_file::create_beside`], then a rename).
     pub fn write_encoded(path: &Path, writer: &PackageWriter) -> Result<(), RoutingPackageError> {
         Self::write_atomically(path, |file| {
             let mut buffered = std::io::BufWriter::with_capacity(1 << 20, file);
@@ -2623,13 +2624,12 @@ impl PackageFile {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut temp = path.as_os_str().to_owned();
-        temp.push(".tmp");
-        let temp = PathBuf::from(temp);
+        let (temp, file) = crate::temp_file::create_beside(path, "tmp")?;
         let result = (|| {
-            let mut file = File::create(&temp)?;
+            let mut file = file;
             write(&mut file)?;
             file.sync_all()?;
+            drop(file);
             Self::move_into_place(&temp, path)
         })();
         if result.is_err() {
