@@ -6,6 +6,10 @@ that turns an `.osm.pbf` extract into one memory-mappable routing package
 requests on it, in Rust or through a C ABI. A continent compiles as a bundle
 of such packages.
 
+GIS analysts: see [Wayfarer for GIS work](docs/gis.md) for what fits a GIS
+workflow, which tool to use (CLI, Python, QGIS, HTTP, WebAssembly) and the
+limits to know before a study.
+
 ## Built for search and rescue
 
 Wayfarer was designed around search-and-rescue (SAR) and disaster-response

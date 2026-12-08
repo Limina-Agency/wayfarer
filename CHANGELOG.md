@@ -9,6 +9,10 @@ costing model and the C ABI version a release reads or writes.
 
 ### Changes
 
+- **Docs: Wayfarer for GIS work** (`docs/gis.md`): what Wayfarer does in a
+  GIS workflow, which way in to use (CLI layers, Python, QGIS, HTTP,
+  WebAssembly), a first catchment study, and the limits to know before a
+  study (transit, time of day, large matrices, formats, extent).
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or
