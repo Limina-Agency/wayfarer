@@ -328,6 +328,24 @@ GPX `<time>`, a GeoJSON line's `coordTimes`, or a point's `time`,
 another), as ISO 8601 or epoch seconds or milliseconds; `heading` or
 `course`, `speed` (m/s) and `accuracy` (m) properties are read too.
 
+## Travel-time rasters: `wayfarer raster`
+
+```sh
+wayfarer raster <routing.mrt> (--from lat,lng ... | --points FILE) --max-minutes N
+                --bbox minLng,minLat,maxLng,maxLat [--cell-arcsec S] [--profile P]
+                [--band time|road-distance|facility ...] [--reverse] [--seconds]
+                [--terrain FILE] [--closures FILE] -o out.tif
+wayfarer raster <routing.mrt> --request request.json -o out.tif
+```
+
+Writes a GeoTIFF (EPSG:4326, on the global arc-second lattice) with the
+minutes to or from the nearest facility in every cell. The time covers the
+roads and a walked leg across open ground, as a straight line or, with
+`--terrain`, over a terrain file's surface. The command prints a JSON
+summary. `--points` takes a point layer as the other commands do, and its
+integer ids go into the facility band. See
+[`docs/travel-time-rasters.md`](../docs/travel-time-rasters.md).
+
 ## Walking pace: `wayfarer pace`
 
 ```sh

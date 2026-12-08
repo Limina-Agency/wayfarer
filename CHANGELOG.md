@@ -9,6 +9,25 @@ costing model and the C ABI version a release reads or writes.
 
 ### Changes
 
+- **Added: travel-time rasters (GeoTIFF).** `wayfarer raster` and
+  `RoutingEngine::travel_time_raster` write the time to or from the
+  nearest facility (`--from`, `--points`, `--reverse`) for every cell of a
+  grid on the global arc-second lattice (EPSG:4326). A cell's time is the
+  network time from one multi-origin fastest-time expansion, plus a walked
+  off-road leg to the road point that minimises the total. That leg is a
+  straight line at the pace model's flat speed times the access leg's
+  walking factor (2) by default, or is priced over a terrain file's
+  surface with `--terrain` (feature `terrain`). The summary names the model
+  used. Optional bands: distance to the nearest road (m) and the nearest
+  facility's id (UInt32 alone). Rows are computed in parallel and streamed
+  to a pure-Rust GeoTIFF writer (strips, Deflate, GDAL_NODATA,
+  GDAL_METADATA, EPSG:4326 GeoKeys), and output is byte-identical across
+  runs and thread counts. There is a cancel token, a 100-million-cell
+  limit, `--closures`, and `--request FILE` with schemas
+  `travel-time-raster-request` and `travel-time-raster-summary`. See
+  `docs/travel-time-rasters.md`. `rstar` is no longer optional in the
+  engine, and `flate2` is a new dependency.
+
 - **Added: GIS files in and out of the query commands.** `route`, `matrix`,
   `nearest`, `trip`, `isochrone`, `snap` and `match` read point layers
   (`--sources`, `--targets`, `--stops`, `--origins`, `--areas`, `--points`)

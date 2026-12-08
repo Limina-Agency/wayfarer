@@ -206,6 +206,19 @@ target/release/wayfarer isochrone routing.mrt --origins stations.geojson --each 
 See [`wayfarer-cli`](wayfarer-cli/README.md#gis-files-in-and-out) for every
 format, flag and output property.
 
+`wayfarer raster` writes a travel-time GeoTIFF: minutes to the nearest
+facility for every cell of a grid, over the roads and the ground between
+them, with an optional band for which facility is nearest:
+
+```sh
+target/release/wayfarer raster routing.mrt --points hospitals.geojson \
+    --max-minutes 60 --bbox 19.6,49.9,20.4,50.3 --cell-arcsec 3 \
+    --band time --band facility -o er-access.tif
+```
+
+See [`docs/travel-time-rasters.md`](docs/travel-time-rasters.md) for the
+off-road model, loading the file in QGIS and the limits.
+
 ## Route from Rust
 
 (`wayfarer/examples/route.rs`)
