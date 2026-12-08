@@ -960,7 +960,7 @@ pub unsafe extern "C" fn wayfarer_export_network(
     }
 }
 
-/// A new cancel token./// A new cancel token. With a non-zero `timeout_ms` it also stops requests
+/// A new cancel token. With a non-zero `timeout_ms` it also stops requests
 /// once that many milliseconds have passed from now (`deadline_exceeded`;
 /// a timeout beyond the clock's range never passes). Free it with
 /// [`wayfarer_cancel_token_free`].
