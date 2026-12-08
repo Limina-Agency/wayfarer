@@ -37,7 +37,14 @@ except ImportError as error:  # pragma: no cover - exercised without the extra
         "wayfarer.geo needs geopandas, shapely and pandas: pip install 'wayfarer-routing[geo]'"
     ) from error
 
-from . import CancelToken, Engine, InvalidRequestError, WayfarerError
+from . import (
+    MAX_MATRIX_CELLS,
+    MAX_NEAREST_TARGETS,
+    CancelToken,
+    Engine,
+    InvalidRequestError,
+    WayfarerError,
+)
 
 if TYPE_CHECKING:
     from geopandas import GeoDataFrame, GeoSeries
@@ -45,9 +52,6 @@ if TYPE_CHECKING:
 
 __all__ = ["isochrones", "match", "matrix", "nearest", "routes", "to_wgs84"]
 
-#: The engine's limits, as in `wayfarer::limits`.
-MAX_MATRIX_CELLS = 250_000
-MAX_NEAREST_TARGETS = 10_000
 MAX_ISOCHRONE_CONTOURS = 16
 
 WGS84 = "EPSG:4326"
@@ -314,7 +318,7 @@ def matrix(
 
     The ids are the ``origin_id`` / ``destination_id`` columns' values, or
     the frames' index. Point geometries only; inputs in another CRS are
-    reprojected to EPSG:4326. Matrices beyond the engine's 250,000 cells are
+    reprojected to EPSG:4326. Matrices beyond the engine's ``MAX_MATRIX_CELLS`` are
     split into several requests (``timeout`` applies to each).
     """
     origins = to_wgs84(origins)

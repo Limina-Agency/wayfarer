@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import _thread
 import json
+import math
 import pickle
 import random
 import threading
@@ -320,7 +321,7 @@ def test_invalid_requests(engine: wayfarer.Engine) -> None:
         engine.route("{not json")
     with pytest.raises(errors.InvalidRequestError):
         engine.route_points([CASINO, PORT], "hovercraft")
-    too_many = [{"lat": CASINO[0], "lng": CASINO[1]}] * 501
+    too_many = [{"lat": CASINO[0], "lng": CASINO[1]}] * (math.isqrt(wayfarer.MAX_MATRIX_CELLS) + 1)
     with pytest.raises(errors.InvalidRequestError) as raised:
         engine.matrix({"sources": too_many, "targets": too_many, "profile": "wheeled"})
     assert raised.value.code == "request_too_large"

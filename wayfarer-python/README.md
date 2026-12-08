@@ -155,7 +155,7 @@ issued as a `wayfarer.WayfarerWarning` through Python's `warnings`, with its
 | Function | Returns |
 |---|---|
 | `isochrones(engine, points, minutes=[...], profile=..., distances_m=None)` | GeoDataFrame: the input's columns, `minutes` / `distanceM`, a (Multi)Polygon per row and contour. Polygon rows get an area isochrone. |
-| `matrix(engine, origins, destinations=None, profile=...)` | DataFrame, long format: `originId`, `destinationId`, `durationS`, `distanceM` (NaN where unreachable). Split into several requests past 250,000 cells. |
+| `matrix(engine, origins, destinations=None, profile=...)` | DataFrame, long format: `originId`, `destinationId`, `durationS`, `distanceM` (NaN where unreachable). Split into several requests past `wayfarer.MAX_MATRIX_CELLS` cells. |
 | `nearest(engine, sources, facilities, k=1, profile=...)` | DataFrame: `sourceId`, `facilityId`, `rank`, `durationS`, `distanceM`, `cost`. |
 | `routes(engine, origins, destinations, profile=...)` | GeoDataFrame of LineStrings: `originId`, `destinationId`, `distanceM`, `durationS`, `cost`. Row pairs, not a matrix. |
 | `match(engine, track, profile=..., track_id=None, time_column=None)` | GeoDataFrame of matched LineStrings, one per matched stretch. Points (in order, grouped by `track_id`) or one LineString per track. |

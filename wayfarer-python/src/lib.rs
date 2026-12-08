@@ -1231,6 +1231,8 @@ fn _wayfarer(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify, m)?)?;
     m.add_function(wrap_pyfunction!(versions, m)?)?;
     m.add("REQUEST_SCHEMAS", request_schemas(m.py())?)?;
+    m.add("MAX_MATRIX_CELLS", limits::MAX_MATRIX_CELLS)?;
+    m.add("MAX_NEAREST_TARGETS", limits::MAX_NEAREST_TARGETS)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
