@@ -451,6 +451,14 @@ export interface RouteOptions {
      */
     [k: string]: number;
   };
+  /**
+   * The language of the maneuvers' text, as a language tag (`"pl"`,
+   * `"pl-PL"`, `"de"`): the language of its primary subtag, when the
+   * engine has it ([`crate::guidance_languages`]); English otherwise and
+   * when absent. Only the text changes: instruction keys and parameters
+   * are the same in every language.
+   */
+  language?: string | null;
   maxCorrelationDistanceM?: number;
   /**
    * Budget for one search: the most out-edges it may examine before it
