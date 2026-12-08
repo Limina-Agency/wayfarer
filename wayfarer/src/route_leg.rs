@@ -513,6 +513,7 @@ fn edge_attribution(
     RouteEdgeAttribution {
         edge_id: record.edge.edge_id,
         shared_edge_info_id: record.edge.shared_edge_info_id,
+        osm_way_id: (record.shared_info.osm_way_id != 0).then_some(record.shared_info.osm_way_id),
         road_type: record.shared_info.road_type,
         name: record
             .shared_info

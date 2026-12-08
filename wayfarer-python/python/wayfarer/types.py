@@ -1324,6 +1324,7 @@ class RouteEdgeAttribution(TypedDict, total=False):
     maxspeedKph: Required[Union[float, None]]
     name: Required[Union[str, None]]
     opposingEdgeId: Required[Union[int, None]]
+    osmWayId: NotRequired[Union[int, None]]
     refName: Required[Union[str, None]]
     roadType: Required["RoadType"]
     roundaboutExitCount: Required[int]
