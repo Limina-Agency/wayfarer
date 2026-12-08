@@ -18,6 +18,7 @@
 
 use crate::costing::profile_off_road_speed_mps;
 use crate::guidance::{bearing_deg, cardinal_direction};
+use crate::phrasebook::{Phrase, Phrasebook};
 use crate::types::{GeoPoint, MobilityProfile, RouteManeuver, RouteManeuverKind, haversine_m};
 use serde::Serialize;
 
@@ -65,16 +66,27 @@ pub struct DirectRouteLeg {
     pub maneuver: RouteManeuver,
 }
 
-/// Synthesizes the leg from `origin` to `destination` for `profile`.
+/// Synthesizes the leg from `origin` to `destination` for `profile`, its
+/// maneuver in English.
 pub fn direct_route_leg(
     origin: GeoPoint,
     destination: GeoPoint,
     profile: MobilityProfile,
 ) -> DirectRouteLeg {
+    direct_route_leg_in(origin, destination, profile, Phrasebook::english())
+}
+
+/// [`direct_route_leg`], its maneuver in `phrasebook`'s language.
+pub(crate) fn direct_route_leg_in(
+    origin: GeoPoint,
+    destination: GeoPoint,
+    profile: MobilityProfile,
+    phrasebook: &Phrasebook,
+) -> DirectRouteLeg {
     let geometry = densify_geodesic(origin, destination, DIRECT_LEG_VERTEX_SPACING_M);
     let distance_m = polyline_length_m(&geometry);
     let duration_s = distance_m / profile_off_road_speed_mps(profile);
-    let maneuver = direct_leg_maneuver(&geometry, distance_m, duration_s);
+    let maneuver = direct_leg_maneuver(phrasebook, &geometry, distance_m, duration_s);
     DirectRouteLeg {
         geometry,
         polyline6: None,
@@ -169,19 +181,32 @@ pub fn polyline_length_m(points: &[GeoPoint]) -> f64 {
 /// connector maneuver makes — so that the waypoint-boundary rewriting a caller
 /// applies to `Start`/`Destination` maneuvers leaves it alone and the merged
 /// list stays uniform.
-fn direct_leg_maneuver(geometry: &[GeoPoint], distance_m: f64, duration_s: f64) -> RouteManeuver {
+fn direct_leg_maneuver(
+    phrasebook: &Phrasebook,
+    geometry: &[GeoPoint],
+    distance_m: f64,
+    duration_s: f64,
+) -> RouteManeuver {
     let bearing = geometry
         .first()
         .zip(geometry.last())
         .filter(|(from, to)| haversine_m(**from, **to) > 0.01)
         .map(|(from, to)| bearing_deg(*from, *to).round() as u16 % 360);
-    let heading = bearing
-        .map(cardinal_direction)
-        .map(|cardinal| format!(" {cardinal}"))
-        .unwrap_or_default();
-    let instruction =
-        format!("Cross open ground{heading} ~{distance_m:.0} m in a straight line (no road)");
-    let concise_instruction = format!("Cross open ground{heading}");
+    let distance = format!("{distance_m:.0}");
+    let (instruction, concise_instruction) =
+        match bearing.map(|bearing| phrasebook.heading(&cardinal_direction(bearing))) {
+            Some(heading) => (
+                phrasebook.say(
+                    Phrase::DirectHeading,
+                    &[("heading", &heading), ("distance", &distance)],
+                ),
+                phrasebook.say(Phrase::OpenGroundHeading, &[("heading", &heading)]),
+            ),
+            None => (
+                phrasebook.say(Phrase::Direct, &[("distance", &distance)]),
+                phrasebook.say(Phrase::OpenGround, &[]),
+            ),
+        };
     let instruction_parameters = [
         ("guidance_reason".to_string(), "direct_leg".to_string()),
         ("leg_mode".to_string(), "direct".to_string()),
@@ -322,6 +347,38 @@ mod tests {
         assert_eq!(
             leg.maneuver.instruction_parameters.get("leg_mode"),
             Some(&"direct".to_string())
+        );
+    }
+
+    #[test]
+    fn direct_leg_maneuver_speaks_the_requested_language() {
+        let (origin, destination) = kilometers_apart(3_000.0);
+
+        let english = direct_route_leg(origin, destination, MobilityProfile::Wheeled);
+        let polish = direct_route_leg_in(
+            origin,
+            destination,
+            MobilityProfile::Wheeled,
+            Phrasebook::for_language(Some("pl")),
+        );
+
+        assert_eq!(
+            english.maneuver.instruction,
+            "Cross open ground E ~2997 m in a straight line (no road)"
+        );
+        assert_eq!(english.maneuver.concise_instruction, "Cross open ground E");
+        assert_eq!(
+            polish.maneuver.instruction,
+            "Kieruj się na wschód przez otwarty teren, ok. 2997 m w linii prostej (bez drogi)"
+        );
+        assert_eq!(
+            polish.maneuver.concise_instruction,
+            "Kieruj się na wschód przez otwarty teren"
+        );
+        assert_eq!(polish.maneuver.cardinal_direction.as_deref(), Some("E"));
+        assert_eq!(
+            polish.maneuver.instruction_parameters,
+            english.maneuver.instruction_parameters
         );
     }
 

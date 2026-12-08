@@ -3,6 +3,7 @@ use crate::costing::{
 };
 use crate::graph_view::{GraphViewEdge, PackageGraphView};
 use crate::guidance::build_maneuvers_with;
+use crate::phrasebook::Phrasebook;
 use crate::search::{RouteSearchStep, SearchRoute};
 use crate::types::{
     GeoPoint, LegResult, MobilityProfile, RouteCostBreakdown, RouteCostDriverKind,
@@ -134,7 +135,11 @@ pub(crate) fn build_route_result(
         shape_segments,
     };
     let recosts = build_recost_summaries(&records, &classes, &recost_steps, options);
-    let maneuvers = build_maneuvers_with(&leg, Some(&scratch.geometry_segment_m));
+    let maneuvers = build_maneuvers_with(
+        &leg,
+        Some(&scratch.geometry_segment_m),
+        Phrasebook::for_language(options.language.as_deref()),
+    );
     let cost_summary = route_cost_summary(&leg);
     let pieces = route_pieces(&records, &recost_steps);
     let qualified_access = crate::sar::qualified_access(&pieces, profile, options);
@@ -163,7 +168,10 @@ pub(crate) fn build_route_result(
         off_network: None,
         elevation: leg_elevation(&records, &recost_steps),
     };
-    crate::access::add_access_stretches(&mut result);
+    crate::access::add_access_stretches(
+        &mut result,
+        Phrasebook::for_language(options.language.as_deref()),
+    );
     Ok(result)
 }
 
@@ -401,7 +409,11 @@ fn build_route_result_from_steps(
     };
     let recosts = build_recost_summaries(&records, &classes, &recost_steps, options);
     // Connector points are pushed without their lengths: guidance computes them.
-    let maneuvers = build_maneuvers_with(&leg, None);
+    let maneuvers = build_maneuvers_with(
+        &leg,
+        None,
+        Phrasebook::for_language(options.language.as_deref()),
+    );
     let cost_summary = route_cost_summary(&leg);
     let pieces = route_pieces(&records, &recost_steps);
     let qualified_access = crate::sar::qualified_access(&pieces, profile, options);
@@ -429,7 +441,10 @@ fn build_route_result_from_steps(
         off_network: None,
         elevation: leg_elevation(&records, &recost_steps),
     };
-    crate::access::add_access_stretches(&mut result);
+    crate::access::add_access_stretches(
+        &mut result,
+        Phrasebook::for_language(options.language.as_deref()),
+    );
     Ok(result)
 }
 

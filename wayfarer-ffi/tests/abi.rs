@@ -53,6 +53,11 @@ fn versions_describe_the_library() {
     // [min, max].
     assert_eq!(versions["readableFormats"], serde_json::json!([2, 3]));
     assert_eq!(versions["costingModel"], 1);
+    let languages = versions["guidanceLanguages"].as_array().unwrap();
+    assert_eq!(languages[0]["tag"], "en");
+    assert!(languages.iter().any(|language| language["tag"] == "pl"
+        && language["name"] == "Polski"
+        && language["englishName"] == "Polish"));
 }
 
 #[test]

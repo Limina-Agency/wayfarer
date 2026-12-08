@@ -106,6 +106,13 @@ pub struct RouteOptions {
     /// the JSON form.
     #[serde(skip)]
     pub cancellation: RouteCancellation,
+    /// The language of the maneuvers' text, as a language tag (`"pl"`,
+    /// `"pl-PL"`, `"de"`): the language of its primary subtag, when the
+    /// engine has it ([`crate::guidance_languages`]); English otherwise and
+    /// when absent. Only the text changes: instruction keys and parameters
+    /// are the same in every language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 impl Default for RouteOptions {
@@ -131,6 +138,7 @@ impl Default for RouteOptions {
             alternatives: RouteAlternativePolicy::default(),
             dynamic_overlay: None,
             cancellation: RouteCancellation::default(),
+            language: None,
         }
     }
 }

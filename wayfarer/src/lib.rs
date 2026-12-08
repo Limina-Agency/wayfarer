@@ -80,6 +80,7 @@ mod optimize_trip;
 mod overlay;
 pub mod pace_calibration;
 mod package;
+mod phrasebook;
 mod queries;
 pub mod raster;
 #[cfg(feature = "reference")]
@@ -169,6 +170,7 @@ pub use optimize_trip::{
 pub use overlay::{
     RouteOverlayDiagnostics, RouteOverlayGeometryKind, RouteOverlayGeometryProjection,
 };
+pub use phrasebook::{GuidanceLanguage, guidance_language, guidance_languages};
 pub use queries::{MapMatchRequest, ProjectRequest, SnapRequest, SnapResult};
 pub use sar::{
     RouteAccessQualifier, RouteQualifiedAccess, RouteSarCapability, RouteSarOptions,

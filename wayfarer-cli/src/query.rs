@@ -182,6 +182,11 @@ pub(crate) struct RouteArgs {
     /// `include`. Without it, everything.
     #[arg(long, value_name = "PARTS", value_parser = parse_include)]
     include: Option<BTreeSet<RouteResultPart>>,
+    /// The language of the maneuvers' text, a language tag (`pl`, `de-AT`;
+    /// overrides the request's `options.language`). Guidance is English in
+    /// a language the engine lacks.
+    #[arg(long, value_name = "TAG")]
+    language: Option<String>,
 }
 
 /// A geometry format by its JSON name.
@@ -238,6 +243,9 @@ pub(crate) fn route(args: RouteArgs) -> Result<(), Failure> {
     }
     if let Some(include) = args.include {
         request.include = Some(include);
+    }
+    if let Some(language) = args.language {
+        request.route.options.language = Some(language);
     }
     let package = engine.package();
     let source = RouteWorkflowSourceContext {
