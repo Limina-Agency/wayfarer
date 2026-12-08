@@ -11,7 +11,7 @@ does not fit, so you can decide before you start a study.
 | GIS task | Wayfarer feature | Where to start |
 |---|---|---|
 | Service areas, catchments, station coverage | Isochrone polygons: multi-origin, reverse (arrive-at), time or distance contours | `wayfarer isochrone`, [Python](../wayfarer-python/README.md), [QGIS](../wayfarer-qgis/README.md) |
-| Origin-destination matrices, nearest facility | Matrix and nearest-k by route cost | `wayfarer matrix`, `wayfarer nearest` |
+| Origin-destination matrices, nearest facility | Matrix (with time or distance cut-offs) and nearest-k by route cost | `wayfarer matrix`, `wayfarer nearest` |
 | Routing a day of field visits | Trip ordering | `wayfarer trip` |
 | Snapping GPS tracks to roads | Map matching with per-sample road attributes | `wayfarer match` |
 | Hazard scenarios: what a flood or fire cuts off | Closures from polygons, before and after comparison, criticality scan | [Hazard scenarios](hazard-scenarios.md) |
@@ -76,10 +76,14 @@ can't do.
   one departure time per request ([Time of day](time-of-day.md)).
   Evaluating speeds along a long route as the clock moves, and arrive-by
   routing, are still to come.
-- **Very large OD matrices.** Matrices are exact and computed per cell
-  with a bounded search. See the README's performance numbers for current
-  measurements before you plan a matrix with millions of cells, and split
-  it by origin if memory is tight.
+- **Very large OD matrices without a cut-off.** Matrices are exact. One
+  result holds up to 1,000,000 cells, and `matrix_for_each` in Rust streams
+  up to 25,000,000 in bounded memory. With a cut-off (`maxDurationS` or
+  `maxDistanceM`) a catchment matrix is fast: 5,000 x 5,000 walks within 30
+  minutes took 56 s on Małopolskie with 4 threads. Without one, every
+  origin searches the whole region: 1,000 x 1,000 by car took about 6.5
+  minutes, and 2,000 origins to 75 targets on foot about 8 minutes. Set a
+  cut-off whenever the study has one.
 - **File formats.** Wayfarer reads and writes GeoJSON, CSV and GPX, and
   writes GeoTIFF rasters. It has no GDAL dependency by design: convert other
   formats with `ogr2ogr` or in QGIS.
