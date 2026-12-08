@@ -132,3 +132,27 @@ def test_route_dock_reports_failures(iface, package_path):
     assert wait_for(lambda: dock.task is None)
     assert "No result" in dock.summary.text()
     dock.shutdown()
+
+
+def test_route_dock_directions_follow_qgis_locale(iface, package_path, points, library):
+    if not library.versions.get("guidanceLanguages"):
+        pytest.skip("library without guidance languages")
+    from qgis.core import QgsPointXY, QgsSettings
+
+    from wayfarer_routing.gui.route_dock import RouteDock
+
+    settings = QgsSettings()
+    old = settings.value("locale/userLocale", "")
+    settings.setValue("locale/userLocale", "pl_PL")
+    try:
+        dock = RouteDock(iface)
+        dock.package.setFilePath(package_path)
+        for lat, lng in (points[0], points[2]):
+            dock.add_point(QgsPointXY(lng, lat))
+        assert wait_for(lambda: dock.task is None and dock.last_result is not None)
+        _, result = dock.last_result
+        first = result["maneuvers"][0]["instruction"]
+        assert first and not first.startswith("Start on")
+        dock.shutdown()
+    finally:
+        settings.setValue("locale/userLocale", old)
