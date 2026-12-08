@@ -43,7 +43,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 wayfarer-compiler = { workspace = true }
-wayfarer = { workspace = true }
+wayfarer = { workspace = true, features = ["terrain"] }
 wayfarer-package = { workspace = true }
 wayfarer-sar = { workspace = true }
 wayfarer-service = { workspace = true }

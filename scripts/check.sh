@@ -75,7 +75,7 @@ if ! diff -u fixtures/monaco-info.json "$work/info.json"; then
   exit 1
 fi
 
-step "route, matrix, nearest, trip and isochrone through the CLI"
+step "route, matrix, nearest, trip, isochrone and raster through the CLI"
 "$wayfarer" route "$work/monaco.mrt" --from 43.7397,7.4275 --via 43.7350,7.4210 \
   --to 43.7290,7.4160 --geojson >/dev/null
 "$wayfarer" matrix "$work/monaco.mrt" --source 43.7397,7.4275 --target 43.7290,7.4160 >/dev/null
@@ -85,6 +85,9 @@ step "route, matrix, nearest, trip and isochrone through the CLI"
   --stop 43.7350,7.4210 --end return_to_start >/dev/null
 "$wayfarer" isochrone "$work/monaco.mrt" --from 43.7397,7.4275 --minutes 5 \
   --distance-m 1000 >/dev/null
+"$wayfarer" raster "$work/monaco.mrt" --from 43.7397,7.4275 --from 43.7290,7.4160 \
+  --max-minutes 5 --bbox 7.41,43.725,7.44,43.745 --cell-arcsec 1 --band time --band facility \
+  -o "$work/monaco.tif" >/dev/null
 
 step "route and cancel through the C ABI"
 case "$(uname -s)" in
