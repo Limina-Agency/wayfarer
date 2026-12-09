@@ -46,6 +46,16 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   `scenario-result.json`, `criticality-request.json`,
   `criticality-result.json`. Guide: `docs/hazard-scenarios.md`.
 
+- **Added: hazard scenarios and criticality scans in the Python package.**
+  `Engine.scenario` and `Engine.criticality` take the scenario and
+  criticality requests (with `overlaySets`) as dicts or JSON, with keyword
+  forms (`scenario_nearest_points`, `scenario_matrix_points`,
+  `scenario_isochrone_point`, `criticality_points`). `wayfarer.geo` adds
+  `scenario_nearest`, `scenario_matrix`, `scenario_isochrones` and
+  `critical_roads` on GeoDataFrames, and `to_overlays`, which reads a layer
+  of polygons, lines or points as the CLI's `--closures` does. A scan that
+  its time budget, `timeout` or `cancel` stops returns the candidates
+  evaluated so far, as in the C ABI.
 - **Fixed: hazard requests report unknown keys.** `ScenarioWorkflowRequest`
   and `CriticalityWorkflowRequest` gain `from_wire` (as
   `RouteWorkflowRequest` has): the engine request's keys beside

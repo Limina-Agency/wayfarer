@@ -1,6 +1,7 @@
 """Offline routing in-process: compile an OpenStreetMap extract into a routing
-package, then answer route, matrix, nearest, trip, isochrone, map matching and
-snap requests on it, with no server and no network.
+package, then answer route, matrix, nearest, trip, isochrone, map matching,
+snap, hazard scenario and criticality requests on it, with no server and no
+network.
 
 >>> import wayfarer
 >>> wayfarer.compile("monaco-latest.osm.pbf", "monaco.mrt", country="MC")  # doctest: +SKIP
@@ -15,7 +16,8 @@ has them as ``TypedDict`` s. The keyword forms (``route_points``,
 ``matrix_points``, ...) build the common requests from ``(lat, lng)`` points.
 
 ``wayfarer.geo`` (``pip install wayfarer-routing[geo]``) runs isochrones,
-matrices, nearest facilities, routes and map matching on GeoDataFrames, and
+matrices, nearest facilities, routes, map matching, hazard scenarios and
+critical-road scans on GeoDataFrames, and
 ``wayfarer.duckdb`` (``[duckdb]``) registers SQL functions.
 
 Points are WGS 84 latitude and longitude (EPSG:4326). A ``(lat, lng)`` tuple
@@ -31,8 +33,11 @@ from typing import TYPE_CHECKING, Any, Union
 
 from . import errors
 from ._wayfarer import (
+    MAX_CRITICALITY_CANDIDATES,
     MAX_MATRIX_CELLS,
     MAX_NEAREST_TARGETS,
+    MAX_OVERLAY_POINTS,
+    MAX_OVERLAYS,
     REQUEST_SCHEMAS,
     CancelToken,
     __version__,
@@ -57,18 +62,23 @@ if TYPE_CHECKING:
     from .types import (
         CompileProgress,
         CompileResult,
+        CriticalityWorkflowResult,
         IsochroneResult,
         MapMatchResult,
         MatrixResult,
         NearestResult,
         OptimizeTripResult,
         RouteResult,
+        ScenarioWorkflowResult,
         SnapResult,
     )
 
 __all__ = [
+    "MAX_CRITICALITY_CANDIDATES",
     "MAX_MATRIX_CELLS",
     "MAX_NEAREST_TARGETS",
+    "MAX_OVERLAYS",
+    "MAX_OVERLAY_POINTS",
     "REQUEST_SCHEMAS",
     "CancelToken",
     "CancelledError",
@@ -391,10 +401,340 @@ class Engine(_NativeEngine):
         request.update(extra)
         return self.match(request, timeout=timeout, cancel=cancel)
 
-    # Hazard scenarios and the criticality scan are being added to the engine
-    # (branch `feat/hazard-scenarios`). Once they land they bind in the native
-    # module as `scenario(request, ...)` and `criticality(request, ...)`, with
-    # keyword forms here.
+    # Hazard scenarios: the base query without and with `overlays` (a flood
+    # extent, a fire perimeter, closed bridges). `wayfarer.geo.to_overlays`
+    # turns a GeoDataFrame of polygons, lines or points into overlays.
+
+    def _scenario(
+        self,
+        base: dict[str, Any],
+        overlays: Sequence[Mapping[str, Any]] | None,
+        overlay_sets: Sequence[Mapping[str, Any]] | None,
+        only_changed: bool,
+        min_change_s: float | None,
+        timeout: float | None,
+        cancel: CancelToken | None,
+        extra: Mapping[str, Any],
+        points_of_interest: Iterable[PointLike] | None = None,
+    ) -> ScenarioWorkflowResult:
+        request: dict[str, Any] = {"base": base}
+        request.update(
+            _without_none(
+                {
+                    "overlays": list(overlays) if overlays else None,
+                    "overlaySets": list(overlay_sets) if overlay_sets else None,
+                    "pointsOfInterest": (
+                        [point(p) for p in points_of_interest]
+                        if points_of_interest is not None
+                        else None
+                    ),
+                    "onlyChanged": True if only_changed else None,
+                    "minChangeS": min_change_s,
+                }
+            )
+        )
+        request.update(extra)
+        return self.scenario(request, timeout=timeout, cancel=cancel)
+
+    def scenario_nearest_points(
+        self,
+        places: Iterable[PointLike],
+        facilities: Iterable[PointLike],
+        overlays: Sequence[Mapping[str, Any]] | None = None,
+        k: int = 1,
+        profile: str = "wheeled",
+        *,
+        direction: str = "from_source",
+        overlay_sets: Sequence[Mapping[str, Any]] | None = None,
+        only_changed: bool = False,
+        min_change_s: float | None = None,
+        base_overlays: Sequence[Mapping[str, Any]] | None = None,
+        options: Mapping[str, Any] | None = None,
+        departure_at_ms: int | None = None,
+        timeout: float | None = None,
+        cancel: CancelToken | None = None,
+        **extra: Any,
+    ) -> ScenarioWorkflowResult:
+        """Each place's ``k`` nearest facilities (by route cost) without and
+        with ``overlays``: per place the facilities before and after, the
+        ``extraS`` to the nearest one, whether it changed, and a status
+        (``unchanged``, ``slower``, ``faster``, ``cut_off``, ``reconnected``,
+        ``unreachable``), under ``result["nearest"]``.
+
+        ``direction="to_source"`` measures travel from the facilities to each
+        place (ambulance stations to villages). ``overlay_sets`` are overlay
+        set documents (``schema/overlay-set.json``) whose items join the
+        scenario. ``base_overlays`` hold in both runs (the roads already
+        closed). A change below ``min_change_s`` (default 1 s) counts as
+        unchanged; ``only_changed`` leaves the unchanged places out (the
+        summary still counts them). At most ``MAX_MATRIX_CELLS`` places by
+        facilities.
+        """
+        base: dict[str, Any] = {
+            "places": [point(p) for p in places],
+            "facilities": [point(p) for p in facilities],
+            "k": k,
+            "profile": profile,
+            "direction": direction,
+        }
+        base.update(
+            _without_none(
+                {
+                    "overlays": list(base_overlays) if base_overlays else None,
+                    "options": dict(options) if options is not None else None,
+                    "departureAtMs": departure_at_ms,
+                }
+            )
+        )
+        return self._scenario(
+            {"nearest": base},
+            overlays,
+            overlay_sets,
+            only_changed,
+            min_change_s,
+            timeout,
+            cancel,
+            extra,
+        )
+
+    def scenario_matrix_points(
+        self,
+        sources: Iterable[PointLike],
+        targets: Iterable[PointLike] | None = None,
+        overlays: Sequence[Mapping[str, Any]] | None = None,
+        profile: str = "wheeled",
+        *,
+        overlay_sets: Sequence[Mapping[str, Any]] | None = None,
+        only_changed: bool = False,
+        min_change_s: float | None = None,
+        base_overlays: Sequence[Mapping[str, Any]] | None = None,
+        options: Mapping[str, Any] | None = None,
+        departure_at_ms: int | None = None,
+        include_edge_ids: bool | None = None,
+        timeout: float | None = None,
+        cancel: CancelToken | None = None,
+        **extra: Any,
+    ) -> ScenarioWorkflowResult:
+        """The matrix from every source to every target (``targets``
+        defaults to ``sources``) without and with ``overlays``: per cell the
+        travel before and after, the deltas and a status, and a summary,
+        under ``result["matrix"]``. ``include_edge_ids=False`` leaves the
+        cells' paths (``edgeIds``) out. The other keywords are as for
+        :meth:`scenario_nearest_points`."""
+        source_points = [point(p) for p in sources]
+        target_points = source_points if targets is None else [point(p) for p in targets]
+        base: dict[str, Any] = {
+            "sources": source_points,
+            "targets": target_points,
+            "profile": profile,
+        }
+        base.update(
+            _without_none(
+                {
+                    "overlays": list(base_overlays) if base_overlays else None,
+                    "options": dict(options) if options is not None else None,
+                    "departureAtMs": departure_at_ms,
+                    "includeEdgeIds": include_edge_ids,
+                }
+            )
+        )
+        return self._scenario(
+            {"matrix": base},
+            overlays,
+            overlay_sets,
+            only_changed,
+            min_change_s,
+            timeout,
+            cancel,
+            extra,
+        )
+
+    def scenario_isochrone_point(
+        self,
+        origin: PointLike,
+        overlays: Sequence[Mapping[str, Any]] | None = None,
+        minutes: Iterable[float] | None = None,
+        profile: str = "on_foot",
+        *,
+        distances_m: Iterable[float] | None = None,
+        direction: str = "forward",
+        polygons: bool | Mapping[str, Any] = True,
+        points_of_interest: Iterable[PointLike] | None = None,
+        overlay_sets: Sequence[Mapping[str, Any]] | None = None,
+        min_change_s: float | None = None,
+        base_overlays: Sequence[Mapping[str, Any]] | None = None,
+        options: Mapping[str, Any] | None = None,
+        include_edge_ids: bool | None = None,
+        timeout: float | None = None,
+        cancel: CancelToken | None = None,
+        **extra: Any,
+    ) -> ScenarioWorkflowResult:
+        """The isochrone around ``origin`` without and with ``overlays``:
+        per contour the roads lost and gained, the area before, after, lost
+        and gained in m² and (with ``polygons``) the lost and gained parts as
+        GeoJSON MultiPolygons, under ``result["isochrone"]``.
+        ``points_of_interest`` (care homes, schools) are each reported per
+        contour as still reached, ``cut_off``, ``reconnected`` or never
+        reached. ``minutes``, ``distances_m``, ``direction`` and
+        ``polygons`` are as for :meth:`isochrone_point`;
+        ``include_edge_ids=False`` leaves the edge lists out."""
+        contours = [
+            {"contour": float(m) * 60.0, "metric": "time_seconds"} for m in (minutes or [])
+        ] + [{"contour": float(d), "metric": "distance_m"} for d in (distances_m or [])]
+        if not contours:
+            raise InvalidRequestError("give minutes or distances_m", "invalid_argument")
+        base: dict[str, Any] = {
+            "origin": point(origin),
+            "profile": profile,
+            "contours": contours,
+            "direction": direction,
+        }
+        if isinstance(polygons, Mapping):
+            base["polygons"] = dict(polygons)
+        elif polygons:
+            base["polygons"] = {}
+        base.update(
+            _without_none(
+                {
+                    "overlays": list(base_overlays) if base_overlays else None,
+                    "options": dict(options) if options is not None else None,
+                    "includeEdgeIds": include_edge_ids,
+                }
+            )
+        )
+        return self._scenario(
+            {"isochrone": base},
+            overlays,
+            overlay_sets,
+            False,
+            min_change_s,
+            timeout,
+            cancel,
+            extra,
+            points_of_interest=points_of_interest,
+        )
+
+    def criticality_points(
+        self,
+        places: Iterable[PointLike] | None = None,
+        facilities: Iterable[PointLike] | None = None,
+        profile: str = "wheeled",
+        *,
+        origins: Iterable[PointLike] | None = None,
+        destinations: Iterable[PointLike] | None = None,
+        direction: str = "from_source",
+        kinds: Sequence[str] | None = None,
+        bbox: Sequence[float] | None = None,
+        edges: Iterable[int] | None = None,
+        osm_way_ids: Iterable[int] | None = None,
+        geometries: Sequence[Mapping[str, Any]] | None = None,
+        candidates: Mapping[str, Any] | None = None,
+        overlays: Sequence[Mapping[str, Any]] | None = None,
+        overlay_sets: Sequence[Mapping[str, Any]] | None = None,
+        rank_by: str | None = None,
+        limit: int | None = None,
+        max_candidates: int | None = None,
+        time_budget_s: float | None = None,
+        min_change_s: float | None = None,
+        options: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
+        cancel: CancelToken | None = None,
+        **extra: Any,
+    ) -> CriticalityWorkflowResult:
+        """Closes candidate roads one at a time and ranks them by what each
+        closure costs a set of trips: each of ``places`` to its nearest of
+        ``facilities``, or (``origins`` and ``destinations`` instead) every
+        origin to every destination.
+
+        Candidates: ``kinds`` (``"bridge"``, ``"tunnel"``, ``"ford"``) inside
+        ``bbox`` (``(min_lng, min_lat, max_lng, max_lat)``, the order of
+        GeoPandas' ``total_bounds``; default: the trips' points with about
+        2 km around them), ``edges`` (package edge ids), ``osm_way_ids`` and
+        ``geometries`` (``{"geometryKind", "points", "projectionDistanceM",
+        "id"}``), or a whole ``candidates`` object. With none of these, every
+        bridge around the trips.
+
+        ``overlays`` and ``overlay_sets`` are standing conditions (a flood
+        already in), applied to the baseline and every candidate's run.
+        ``rank_by`` is ``"cut_off"`` (the default), ``"total_extra_time"`` or
+        ``"worst_extra_time"``; ``limit`` keeps the top ones.
+        ``time_budget_s``, ``timeout`` and ``cancel`` stop the scan with the
+        candidates evaluated so far (``result["complete"]`` is then false).
+        """
+        trip_points: list[dict[str, float]] = []
+        request: dict[str, Any] = {"profile": profile}
+        if origins is not None or destinations is not None:
+            if places is not None or facilities is not None:
+                raise InvalidRequestError(
+                    "give places and facilities, or origins and destinations, not both",
+                    "invalid_argument",
+                )
+            request["origins"] = [point(p) for p in origins or []]
+            request["destinations"] = [point(p) for p in destinations or []]
+            trip_points = request["origins"] + request["destinations"]
+        else:
+            request["places"] = [point(p) for p in places or []]
+            request["facilities"] = [point(p) for p in facilities or []]
+            request["direction"] = direction
+            trip_points = request["places"] + request["facilities"]
+        if candidates is not None:
+            chosen: dict[str, Any] = dict(candidates)
+        else:
+            chosen = _without_none(
+                {
+                    "edges": list(edges) if edges is not None else None,
+                    "osmWayIds": list(osm_way_ids) if osm_way_ids is not None else None,
+                    "geometries": list(geometries) if geometries is not None else None,
+                }
+            )
+            if kinds is not None or bbox is not None or not chosen:
+                box = _bounds(bbox) if bbox is not None else _bounds_around(trip_points)
+                if box is not None:
+                    chosen["auto"] = {"bbox": box, "kinds": list(kinds or ["bridge"])}
+        request["candidates"] = chosen
+        request.update(
+            _without_none(
+                {
+                    "overlays": list(overlays) if overlays else None,
+                    "overlaySets": list(overlay_sets) if overlay_sets else None,
+                    "rankBy": rank_by,
+                    "limit": limit,
+                    "maxCandidates": max_candidates,
+                    "timeBudgetMs": (
+                        int(round(time_budget_s * 1000)) if time_budget_s is not None else None
+                    ),
+                    "minChangeS": min_change_s,
+                    "options": dict(options) if options is not None else None,
+                }
+            )
+        )
+        request.update(extra)
+        return self.criticality(request, timeout=timeout, cancel=cancel)
+
+
+#: Degrees added around the trips' points for the default box of automatic
+#: criticality candidates: about 2 km.
+TRIP_MARGIN_DEG = 0.02
+
+
+def _bounds(bbox: Sequence[float]) -> dict[str, float]:
+    """A ``(min_lng, min_lat, max_lng, max_lat)`` box as the engine's."""
+    min_lng, min_lat, max_lng, max_lat = (float(v) for v in bbox)
+    return {"minLat": min_lat, "minLng": min_lng, "maxLat": max_lat, "maxLng": max_lng}
+
+
+def _bounds_around(points: Sequence[Mapping[str, float]]) -> dict[str, float] | None:
+    """The box around ``points`` with ``TRIP_MARGIN_DEG`` on every side."""
+    if not points:
+        return None
+    lats = [p["lat"] for p in points]
+    lngs = [p["lng"] for p in points]
+    return {
+        "minLat": max(-90.0, min(lats) - TRIP_MARGIN_DEG),
+        "minLng": max(-180.0, min(lngs) - TRIP_MARGIN_DEG),
+        "maxLat": min(90.0, max(lats) + TRIP_MARGIN_DEG),
+        "maxLng": min(180.0, max(lngs) + TRIP_MARGIN_DEG),
+    }
 
 
 def compile_request(

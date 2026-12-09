@@ -3,8 +3,8 @@
 Offline road and walk routing for Python, in-process: compile an
 OpenStreetMap extract into a routing package on your own machine, then run
 routes, matrices, nearest-facility searches, isochrones and map matching on
-it from a notebook. No routing server, no Java, no network once you have the
-extract.
+it from a notebook, along with flood and closure scenarios and critical-road
+scans. No routing server, no Java, no network once you have the extract.
 
 ```sh
 pip install wayfarer-routing            # the engine and the compiler
@@ -104,6 +104,7 @@ engine.route({
 })
 engine.matrix(...); engine.nearest(...); engine.trip(...); engine.isochrone(...)
 engine.area_isochrone(...); engine.match(...); engine.snap(...); engine.project(...)
+engine.scenario(...); engine.criticality(...)
 engine.sar_reach(...); engine.sar_plan_teams(...); engine.sar_coverage(...)
 ```
 
@@ -152,6 +153,78 @@ warnings (an unknown key, a snake_case alias, a deprecated value): each is
 in the result's `warnings` and is also issued as a `wayfarer.WayfarerWarning`
 through Python's `warnings`, with its `code` and `path`.
 
+## Hazard scenarios and critical roads
+
+What does a flood do to the trips that matter, and which bridge, if it
+failed, would hurt most? A **scenario** runs a query twice, without and with
+a hazard's overlays (a flood extent, a fire perimeter, closed bridges), and
+reports what changed; a **criticality scan** closes candidate roads one at a
+time and ranks them by what each closure costs a set of trips. Both run on
+the compiled package with no recompile. The guide, with a worked example on
+Kraków, is [docs/hazard-scenarios.md](../docs/hazard-scenarios.md).
+
+```python
+import geopandas as gpd
+import wayfarer
+import wayfarer.geo as wg
+
+engine = wayfarer.Engine("malopolskie.mrt")
+districts = gpd.read_file("districts.gpkg")   # points
+hospitals = gpd.read_file("hospitals.gpkg")   # points
+flood = gpd.read_file("flood.geojson")        # polygons, any CRS
+
+# Who loses their nearest hospital, and how much longer is the drive?
+after = wg.scenario_nearest(engine, districts, hospitals, flood, facility_id="name")
+after[["name", "status", "beforeDurationS", "afterDurationS", "extraS"]]
+after.attrs["summary"]                        # counts per status, total and worst extra time
+after.plot(column="status", legend=True)
+
+# Which bridges matter most for those trips, with the flood already in?
+bridges = wg.critical_roads(engine, districts, hospitals, kinds=["bridge"],
+                            standing=flood, limit=10)
+bridges[["rank", "name", "cutOffPairCount", "totalExtraS"]]
+bridges.to_file("critical-bridges.gpkg")
+```
+
+| Function | Returns |
+|---|---|
+| `to_overlays(layer, policy="no_go", projection_m=None, ...)` | The layer's polygons, lines and points as overlay dicts, as the CLI's `--closures` reads them: one per part, polygons by their exterior ring; a row's `policy`, `costMultiplier`, `speedKph`, `projectionDistanceM` and `profiles` columns override the keywords. |
+| `scenario_nearest(engine, places, facilities, hazard, profile=...)` | The places (GeoDataFrame, input columns kept) with `status` (`unchanged`, `slower`, `faster`, `cut_off`, `reconnected`, `unreachable`), `beforeFacilityId`, `afterFacilityId`, `beforeDurationS`, `afterDurationS`, `extraS`, `beforeDistanceM`, `afterDistanceM`, `facilityChanged`. |
+| `scenario_matrix(engine, origins, destinations, hazard, profile=...)` | DataFrame, long format: `originId`, `destinationId`, `status`, the duration and distance before and after, and their deltas. |
+| `scenario_isochrones(engine, points, hazard, minutes=[15], profile=...)` | GeoDataFrame: per point and contour the `before`, `after`, `lost` and `gained` polygons (`part`) with `areaM2`, `lostEdgeCount` and `gainedEdgeCount`. |
+| `critical_roads(engine, places, facilities, profile=..., kinds=..., candidates=...)` | GeoDataFrame of the ranked candidates' roads: `rank`, `candidateId`, `source`, `osmWayId`, `name`, `cutOffPairCount`, `changedPairCount`, `totalExtraS`, `worstExtraS`, `facilityChangedCount`, ... Trips are each place to its nearest facility, or every pair with `trips="matrix"`; candidates are bridges, tunnels or fords in `bbox` (default: around the trips), the parts of a `candidates` layer, `edges` or `osm_way_ids`. |
+
+A hazard is a GeoDataFrame or GeoSeries (any CRS) or a list of overlay
+dicts; `policy` and `projection_m` set the defaults of a layer's features.
+`overlay_sets` takes overlay set documents (`schema/overlay-set.json`), the
+shareable form of a scenario, and `standing` takes the roads already closed
+(in both runs of a scenario, and in the baseline and every candidate of a
+scan). The summaries and how far a scan got (`complete`, `stopped`,
+`candidateCount`, ...) are in the frame's `attrs`; a hazard that reaches no
+road, and a scan stopped by its `time_budget_s`, `timeout` or `cancel`, draw
+a warning.
+
+On the engine, `engine.scenario(request)` and `engine.criticality(request)`
+take the full requests (`schema/scenario-request.json`,
+`schema/criticality-request.json`, the C library's and the CLI's JSON), and
+the keyword forms build them from points:
+
+```python
+engine.scenario_nearest_points(places, hospitals, overlays, k=1, direction="to_source")
+engine.scenario_matrix_points(sources, targets, overlays, only_changed=True)
+engine.scenario_isochrone_point(station, overlays, minutes=[15],
+                                points_of_interest=care_homes)
+engine.criticality_points(places, hospitals, kinds=["bridge", "tunnel"],
+                          bbox=(19.85, 50.0, 20.10, 50.10), limit=10)
+engine.criticality_points(origins=a, destinations=b, edges=[1234, 5678],
+                          overlays=flood, time_budget_s=60)
+```
+
+A criticality scan that its time budget, `timeout` or `cancel` stops returns
+the candidates evaluated so far (`"complete": false`, `"stopped"`,
+`"unevaluatedCandidateIndexes"`) instead of raising; only a scan stopped
+before its baseline finished raises.
+
 ## GeoPandas helpers (`wayfarer.geo`)
 
 | Function | Returns |
@@ -161,6 +234,7 @@ through Python's `warnings`, with its `code` and `path`.
 | `nearest(engine, sources, facilities, k=1, profile=...)` | DataFrame: `sourceId`, `facilityId`, `rank`, `durationS`, `distanceM`, `cost`. |
 | `routes(engine, origins, destinations, profile=...)` | GeoDataFrame of LineStrings: `originId`, `destinationId`, `distanceM`, `durationS`, `cost`. Row pairs, not a matrix. |
 | `match(engine, track, profile=..., track_id=None, time_column=None)` | GeoDataFrame of matched LineStrings, one per matched stretch. Points (in order, grouped by `track_id`) or one LineString per track. |
+| `scenario_nearest`, `scenario_matrix`, `scenario_isochrones`, `critical_roads`, `to_overlays` | See [Hazard scenarios and critical roads](#hazard-scenarios-and-critical-roads). |
 
 Points are WGS 84 (EPSG:4326): inputs with another CRS are reprojected with
 `to_crs`, inputs without a CRS are taken as EPSG:4326, and outputs are

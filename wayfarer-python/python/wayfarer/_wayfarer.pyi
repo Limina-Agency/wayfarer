@@ -12,6 +12,8 @@ from .types import (
     CompileProgress,
     CompileRequest,
     CompileResult,
+    CriticalityWorkflowRequest,
+    CriticalityWorkflowResult,
     IsochroneRequest,
     IsochroneResult,
     MapMatchRequest,
@@ -32,6 +34,8 @@ from .types import (
     SarReachResult,
     SarTeamsRequest,
     SarTeamsResult,
+    ScenarioWorkflowRequest,
+    ScenarioWorkflowResult,
     SnapRequest,
     SnapResult,
 )
@@ -43,6 +47,12 @@ REQUEST_SCHEMAS: Final[dict[str, str]]
 MAX_MATRIX_CELLS: Final[int]
 #: The most targets one nearest request may hold (`wayfarer::limits`).
 MAX_NEAREST_TARGETS: Final[int]
+#: The most candidates one criticality scan may have (`wayfarer::limits`).
+MAX_CRITICALITY_CANDIDATES: Final[int]
+#: The most overlays one request may carry (`wayfarer::limits`).
+MAX_OVERLAYS: Final[int]
+#: The most points the overlays of one request may have in all.
+MAX_OVERLAY_POINTS: Final[int]
 
 _StrPath = str | os.PathLike[str]
 
@@ -121,6 +131,20 @@ class Engine:
     ) -> MapMatchResult: ...
     def snap(self, request: SnapRequest | Mapping[str, Any] | str) -> SnapResult: ...
     def project(self, request: ProjectRequest | Mapping[str, Any] | str) -> ProjectResult: ...
+    def scenario(
+        self,
+        request: ScenarioWorkflowRequest | Mapping[str, Any] | str,
+        *,
+        timeout: float | None = None,
+        cancel: CancelToken | None = None,
+    ) -> ScenarioWorkflowResult: ...
+    def criticality(
+        self,
+        request: CriticalityWorkflowRequest | Mapping[str, Any] | str,
+        *,
+        timeout: float | None = None,
+        cancel: CancelToken | None = None,
+    ) -> CriticalityWorkflowResult: ...
     def pairwise(
         self,
         sources: Sequence[tuple[float, float]],

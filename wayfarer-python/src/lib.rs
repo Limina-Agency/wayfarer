@@ -1,5 +1,6 @@
 //! The native module of the Python package (`wayfarer._wayfarer`): the engine,
-//! the compiler and search and rescue planning, bound directly to the Rust
+//! the compiler, hazard scenarios and criticality scans, and search and
+//! rescue planning, bound directly to the Rust
 //! crates. Requests are the JSON shapes of the C ABI and the CLI's
 //! `--request` files (`schema/`), passed as Python dicts (or JSON text) and
 //! returned as dicts. The Python layer (`python/wayfarer/`) adds keyword
@@ -31,8 +32,8 @@ use wayfarer::{
 };
 use wayfarer_compiler::{CompileError, CompileJob, CompileRequest};
 use wayfarer_service::{
-    RouteWorkflowError, RouteWorkflowRequest, RouteWorkflowSourceContext, RoutingSourceId,
-    compile_route_workflow,
+    CriticalityWorkflowRequest, HazardError, RouteWorkflowError, RouteWorkflowRequest,
+    RouteWorkflowSourceContext, RoutingSourceId, ScenarioWorkflowRequest, compile_route_workflow,
 };
 
 // The extension's Rust allocations on mimalloc, as the C library's: the
@@ -143,6 +144,22 @@ impl Failure {
                     serde_json::to_value(&failure.diagnostics).unwrap_or(Value::Null);
                 error
             }
+        }
+    }
+
+    /// A scenario's or criticality scan's failure, with the codes the C
+    /// library gives it.
+    fn hazard(error: HazardError) -> Self {
+        match error {
+            HazardError::RequestTooLarge(_) => {
+                Self::new(Kind::InvalidRequest, "request_too_large", error.to_string())
+            }
+            HazardError::OverlaySet(_) => Self::new(
+                Kind::InvalidRequest,
+                "invalid_overlay_set",
+                error.to_string(),
+            ),
+            HazardError::Route(error) => Self::route(&error),
         }
     }
 
@@ -267,8 +284,9 @@ fn parse_request<T: DeserializeOwned>(
     parse_request_with(request, what, wire::from_value)
 }
 
-/// [`parse_request`] with another `wire` reader (a route request's
-/// overlay-set fields sit beside the route's own).
+/// [`parse_request`] with another `wire` reader (a route, scenario or
+/// criticality request's overlay-set fields sit beside the engine
+/// request's own).
 fn parse_request_with<T>(
     request: &Bound<'_, PyAny>,
     what: &str,
@@ -471,7 +489,8 @@ fn run<T: Send>(
 // The engine
 
 /// An open routing package and the engine over it: route, matrix, nearest,
-/// trip, isochrone, map matching, snap and SAR requests as dicts.
+/// trip, isochrone, map matching, snap, hazard scenario, criticality and SAR
+/// requests as dicts.
 ///
 /// Thread safe: one engine serves any number of Python threads at once, and
 /// each search runs with the GIL released.
@@ -968,11 +987,77 @@ impl NativeEngine {
         })
     }
 
-    // Hazard scenarios and the criticality scan (branch
-    // `feat/hazard-scenarios`) bind here once the engine has them, as
-    // `scenario(request, *, timeout, cancel)` and `criticality(...)`, in the
-    // shape of the methods above: parse the request, set its cancellation,
-    // call the engine through `self.call`.
+    /// Compares a base query with and without a hazard scenario, a
+    /// `ScenarioRequest` with optional `overlaySets`
+    /// (`schema/scenario-request.json`): `{"base": {"matrix" | "nearest" |
+    /// "isochrone": ...}, "overlays", "overlaySets", "pointsOfInterest",
+    /// "onlyChanged", "minChangeS"}`. Returns the `ScenarioResult`: per
+    /// matrix cell or place the travel before and after with a status
+    /// (`unchanged`, `slower`, `faster`, `cut_off`, `reconnected`,
+    /// `unreachable`) and a summary, or per isochrone contour the roads and
+    /// area lost and gained; `overlaySets` says how each set applied.
+    #[pyo3(signature = (request, *, timeout = None, cancel = None))]
+    fn scenario(
+        &self,
+        py: Python<'_>,
+        request: &Bound<'_, PyAny>,
+        timeout: Option<f64>,
+        cancel: Option<PyRef<'_, CancelToken>>,
+    ) -> PyResult<Py<PyAny>> {
+        let Parsed { request, warnings } =
+            parse_request_with(request, "request", ScenarioWorkflowRequest::from_wire_value)
+                .map_err(|failure| failure.into_py_err(py))?;
+        self.call(
+            py,
+            &warnings,
+            cancel.as_deref(),
+            timeout,
+            |engine, cancellation| {
+                let mut request = request;
+                request.scenario.cancellation = cancellation;
+                wayfarer_service::compare_scenario(engine, request).map_err(Failure::hazard)
+            },
+        )
+    }
+
+    /// Closes candidate roads one at a time and ranks them by what each
+    /// closure costs a set of trips, a `CriticalityRequest` with optional
+    /// `overlaySets` (`schema/criticality-request.json`): `{"origins",
+    /// "destinations"}` or `{"places", "facilities"}`, `"profile"`,
+    /// `"candidates": {"edges", "osmWayIds", "geometries", "auto"}`,
+    /// `"overlays"` (standing conditions), `"rankBy"`, `"limit"`,
+    /// `"timeBudgetMs"`, ... Returns the `CriticalityResult`.
+    ///
+    /// `timeBudgetMs`, `timeout` and `cancel` stop the scan with the
+    /// candidates evaluated so far (`"complete": false`, `"stopped"`), not
+    /// an error; only a baseline they stop raises. Ctrl-C still raises
+    /// `KeyboardInterrupt`.
+    #[pyo3(signature = (request, *, timeout = None, cancel = None))]
+    fn criticality(
+        &self,
+        py: Python<'_>,
+        request: &Bound<'_, PyAny>,
+        timeout: Option<f64>,
+        cancel: Option<PyRef<'_, CancelToken>>,
+    ) -> PyResult<Py<PyAny>> {
+        let Parsed { request, warnings } = parse_request_with(
+            request,
+            "request",
+            CriticalityWorkflowRequest::from_wire_value,
+        )
+        .map_err(|failure| failure.into_py_err(py))?;
+        self.call(
+            py,
+            &warnings,
+            cancel.as_deref(),
+            timeout,
+            |engine, cancellation| {
+                let mut request = request;
+                request.criticality.cancellation = cancellation;
+                wayfarer_service::scan_criticality(engine, request).map_err(Failure::hazard)
+            },
+        )
+    }
 
     fn __repr__(&self) -> String {
         let state = if self.closed() { ", closed" } else { "" };
@@ -1228,6 +1313,8 @@ fn request_schemas(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         ("match", "map-match-request"),
         ("snap", "snap-request"),
         ("project", "project-request"),
+        ("scenario", "scenario-request"),
+        ("criticality", "criticality-request"),
         ("compile_request", "compile-request"),
         #[cfg(feature = "sar")]
         ("sar_reach", "sar-reach-request"),
@@ -1252,6 +1339,12 @@ fn _wayfarer(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("REQUEST_SCHEMAS", request_schemas(m.py())?)?;
     m.add("MAX_MATRIX_CELLS", limits::MAX_MATRIX_CELLS)?;
     m.add("MAX_NEAREST_TARGETS", limits::MAX_NEAREST_TARGETS)?;
+    m.add(
+        "MAX_CRITICALITY_CANDIDATES",
+        limits::MAX_CRITICALITY_CANDIDATES,
+    )?;
+    m.add("MAX_OVERLAYS", limits::MAX_ROUTE_OVERLAYS)?;
+    m.add("MAX_OVERLAY_POINTS", limits::MAX_ROUTE_OVERLAY_POINTS)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

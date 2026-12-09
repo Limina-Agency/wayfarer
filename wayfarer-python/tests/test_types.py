@@ -63,6 +63,14 @@ def required(typed_dict: type) -> set[str]:
         (types.IsochroneResult, lambda e: e.isochrone_point(CASINO, [5])),
         (types.SnapResult, lambda e: e.snap_point(CASINO)),
         (types.MapMatchResult, lambda e: e.match_points([CASINO, (43.7395, 7.4273)])),
+        (
+            types.ScenarioWorkflowResult,
+            lambda e: e.scenario_nearest_points([CASINO, PORT], [FONTVIEILLE]),
+        ),
+        (
+            types.CriticalityWorkflowResult,
+            lambda e: e.criticality_points([CASINO, PORT], [FONTVIEILLE], kinds=["tunnel"]),
+        ),
     ],
 )
 def test_results_fit_their_types(engine: wayfarer.Engine, typed_dict: type, call) -> None:
