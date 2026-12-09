@@ -8,8 +8,10 @@
 //! gets the same answer. A criticality scan's overlay sets join its standing
 //! conditions (the closures already in place).
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use wayfarer::wire;
 use wayfarer::{
     CriticalityRequest, CriticalityResult, RouteError, RoutingEngine, ScenarioRequest,
     ScenarioResult,
@@ -52,6 +54,24 @@ impl From<ScenarioRequest> for ScenarioWorkflowRequest {
 }
 
 impl ScenarioWorkflowRequest {
+    /// Reads a scenario from the wire ([`wayfarer::wire`]): checks its
+    /// `apiVersion` and reports unknown keys, alias spellings and deprecated
+    /// values at every level, the scenario's own fields included (serde's
+    /// `flatten`, which plain deserializing uses, hides them).
+    pub fn from_wire(text: &str) -> Result<wire::Parsed<Self>, wire::WireError> {
+        from_wire_text(text, Self::from_wire_value)
+    }
+
+    /// [`Self::from_wire`] on JSON already parsed.
+    pub fn from_wire_value(
+        value: serde_json::Value,
+    ) -> Result<wire::Parsed<Self>, wire::WireError> {
+        from_wire_parts(value, |scenario, overlay_sets| Self {
+            scenario,
+            overlay_sets,
+        })
+    }
+
     /// Adds an overlay set to the scenario.
     pub fn with_overlay_set(mut self, set: RouteOverlaySet) -> Self {
         self.overlay_sets.push(set);
@@ -94,6 +114,22 @@ impl From<CriticalityRequest> for CriticalityWorkflowRequest {
 }
 
 impl CriticalityWorkflowRequest {
+    /// Reads a criticality scan from the wire, as
+    /// [`ScenarioWorkflowRequest::from_wire`] reads a scenario.
+    pub fn from_wire(text: &str) -> Result<wire::Parsed<Self>, wire::WireError> {
+        from_wire_text(text, Self::from_wire_value)
+    }
+
+    /// [`Self::from_wire`] on JSON already parsed.
+    pub fn from_wire_value(
+        value: serde_json::Value,
+    ) -> Result<wire::Parsed<Self>, wire::WireError> {
+        from_wire_parts(value, |criticality, overlay_sets| Self {
+            criticality,
+            overlay_sets,
+        })
+    }
+
     /// Adds an overlay set to the standing conditions.
     pub fn with_overlay_set(mut self, set: RouteOverlaySet) -> Self {
         self.overlay_sets.push(set);
@@ -110,6 +146,47 @@ pub struct CriticalityWorkflowResult {
     #[serde(flatten)]
     pub criticality: CriticalityResult,
     pub overlay_sets: Vec<RouteOverlaySetBinding>,
+}
+
+/// The JSON key of a hazard request's overlay sets, beside the engine
+/// request's own keys.
+const OVERLAY_SETS_KEY: &str = "overlaySets";
+
+fn from_wire_text<T>(
+    text: &str,
+    from_value: impl FnOnce(serde_json::Value) -> Result<wire::Parsed<T>, wire::WireError>,
+) -> Result<wire::Parsed<T>, wire::WireError> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| wire::WireError::Invalid(error.to_string()))?;
+    from_value(value)
+}
+
+/// Reads a hazard request whose `overlaySets` sit beside the engine
+/// request's fields: each part through one [`wire::Reader`], so the engine
+/// request's keys are checked as a request of its own would be.
+fn from_wire_parts<E: DeserializeOwned, T>(
+    mut value: serde_json::Value,
+    build: impl FnOnce(E, Vec<RouteOverlaySet>) -> T,
+) -> Result<wire::Parsed<T>, wire::WireError> {
+    wire::take_api_version(&mut value)?;
+    let reader = wire::Reader::new();
+    let serde_json::Value::Object(mut fields) = value else {
+        // Not an object: the plain error says what was expected.
+        let request = reader.read::<E>(&value, "")?;
+        return Ok(wire::Parsed {
+            request: build(request, Vec::new()),
+            warnings: reader.into_warnings(),
+        });
+    };
+    let overlay_sets = match fields.remove(OVERLAY_SETS_KEY) {
+        Some(sets) => reader.read(&sets, OVERLAY_SETS_KEY)?,
+        None => Vec::new(),
+    };
+    let request = reader.read(&serde_json::Value::Object(fields), "")?;
+    Ok(wire::Parsed {
+        request: build(request, overlay_sets),
+        warnings: reader.into_warnings(),
+    })
 }
 
 /// Why a scenario or criticality scan failed.
@@ -170,4 +247,61 @@ fn resolve(
     let (set_overlays, bindings) = overlays_from_sets(sets, engine.package().dataset_hash())?;
     overlays.extend(set_overlays);
     Ok(bindings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCENARIO: &str = r#"{"base": {"matrix": {"sources": [{"lat": 52.0, "lng": 21.0}], "targets": [{"lat": 52.0, "lng": 21.001}], "profile": "wheeled"}}}"#;
+
+    fn paths(warnings: &[wire::Warning]) -> Vec<(&str, &str)> {
+        warnings
+            .iter()
+            .map(|warning| (warning.code.as_str(), warning.path.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn hazard_requests_report_unknown_keys_beside_their_overlay_sets() {
+        let text = SCENARIO.replacen(
+            '{',
+            r#"{"apiVersion": 1, "colour": "red", "overlaySets": [{"format": "wayfarer-overlay-set", "formatVersion": 1, "setId": "s", "version": 1, "hue": 2}], "#,
+            1,
+        );
+        let parsed = ScenarioWorkflowRequest::from_wire(&text).unwrap();
+        assert_eq!(parsed.request.overlay_sets.len(), 1);
+        assert_eq!(
+            paths(&parsed.warnings),
+            [
+                ("unknown_key", "overlaySets[0].hue"),
+                ("unknown_key", "colour")
+            ]
+        );
+        // The same request read plainly, without the warnings.
+        let plain: ScenarioWorkflowRequest = serde_json::from_str(&text).unwrap();
+        assert_eq!(plain, parsed.request);
+
+        let scan = r#"{"origins": [{"lat": 52.0, "lng": 21.0}], "destinations": [{"lat": 52.0, "lng": 21.001}], "profile": "wheeled", "candidates": {"edges": [1], "colour": 3}}"#;
+        let parsed = CriticalityWorkflowRequest::from_wire(scan).unwrap();
+        assert!(parsed.request.overlay_sets.is_empty());
+        assert_eq!(
+            paths(&parsed.warnings),
+            [("unknown_key", "candidates.colour")]
+        );
+    }
+
+    #[test]
+    fn hazard_requests_check_the_api_version_and_their_shape() {
+        let text = SCENARIO.replacen('{', r#"{"apiVersion": 2, "#, 1);
+        assert_eq!(
+            ScenarioWorkflowRequest::from_wire(&text)
+                .unwrap_err()
+                .code(),
+            "unsupported_api_version"
+        );
+        assert!(ScenarioWorkflowRequest::from_wire("[]").is_err());
+        assert!(ScenarioWorkflowRequest::from_wire(r#"{"base": {}}"#).is_err());
+        assert!(CriticalityWorkflowRequest::from_wire("{not json").is_err());
+    }
 }

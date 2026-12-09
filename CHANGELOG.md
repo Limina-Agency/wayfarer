@@ -46,6 +46,13 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   `scenario-result.json`, `criticality-request.json`,
   `criticality-result.json`. Guide: `docs/hazard-scenarios.md`.
 
+- **Fixed: hazard requests report unknown keys.** `ScenarioWorkflowRequest`
+  and `CriticalityWorkflowRequest` gain `from_wire` (as
+  `RouteWorkflowRequest` has): the engine request's keys beside
+  `overlaySets` are checked, so a misspelt key in a scenario or criticality
+  request now draws an `unknown_key` warning in the C ABI, the CLI and the
+  Python package instead of being dropped silently.
+
 - **Added: time-of-day traffic speeds.** A traffic speeds document
   (`wayfarer::traffic`, JSON or CSV, `schema/traffic-speeds.json`) is a list
   of rules that select edges by road class, OSM `highway` value, an area or

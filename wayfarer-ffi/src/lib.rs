@@ -377,9 +377,22 @@ unsafe fn read_route_json(
     text: *const c_char,
     warnings: &mut Vec<Warning>,
 ) -> Result<RouteWorkflowRequest, Failure> {
+    unsafe { read_json_with(text, warnings, RouteWorkflowRequest::from_wire) }
+}
+
+/// [`read_json`] for a request type that reads its own parts from the wire
+/// (a route, scenario or criticality request with overlay sets beside the
+/// engine request's fields).
+///
+/// # Safety
+/// `text` is null or a NUL-terminated string.
+unsafe fn read_json_with<T>(
+    text: *const c_char,
+    warnings: &mut Vec<Warning>,
+    parse: impl FnOnce(&str) -> Result<wire::Parsed<T>, wire::WireError>,
+) -> Result<T, Failure> {
     let text = unsafe { read_str(text, "request") }?;
-    let parsed =
-        RouteWorkflowRequest::from_wire(text).map_err(|error| Failure::wire("request", error))?;
+    let parsed = parse(text).map_err(|error| Failure::wire("request", error))?;
     warnings.extend(parsed.warnings);
     Ok(parsed.request)
 }
@@ -989,8 +1002,8 @@ pub unsafe extern "C" fn wayfarer_scenario(
     unsafe {
         respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: ScenarioWorkflowRequest =
-                read_json(request_json, "request", warnings)?;
+            let mut request =
+                read_json_with(request_json, warnings, ScenarioWorkflowRequest::from_wire)?;
             request.scenario.cancellation = cancellation(cancel);
             wayfarer_service::compare_scenario(engine, request).map_err(Failure::hazard)
         })
@@ -1022,8 +1035,11 @@ pub unsafe extern "C" fn wayfarer_criticality(
     unsafe {
         respond(out_json, |warnings| {
             let engine = engine(package)?;
-            let mut request: CriticalityWorkflowRequest =
-                read_json(request_json, "request", warnings)?;
+            let mut request = read_json_with(
+                request_json,
+                warnings,
+                CriticalityWorkflowRequest::from_wire,
+            )?;
             request.criticality.cancellation = cancellation(cancel);
             wayfarer_service::scan_criticality(engine, request).map_err(Failure::hazard)
         })
