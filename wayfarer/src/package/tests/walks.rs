@@ -312,7 +312,8 @@ fn matrix_modes_agree_to_the_bit() {
             None => &[MobilityProfile::Wheeled, MobilityProfile::OnFoot],
         };
         for profile in profiles.iter().copied() {
-            let [pairwise, rows] = [MatrixMode::Pairwise, MatrixMode::Rows].map(|mode| {
+            let modes = [MatrixMode::Pairwise, MatrixMode::Rows, MatrixMode::Columns];
+            let [pairwise, rows, columns] = modes.map(|mode| {
                 let mut request =
                     crate::RouteMatrixRequest::new(points.clone(), points.clone(), profile);
                 request.options.max_correlation_distance_m = 60;
@@ -323,18 +324,27 @@ fn matrix_modes_agree_to_the_bit() {
                 result
             });
             let mut reachable = 0;
-            for (p, r) in pairwise.cells.iter().zip(&rows.cells) {
+            for ((p, r), c) in pairwise.cells.iter().zip(&rows.cells).zip(&columns.cells) {
                 let cell = format!(
                     "{name} {profile:?} {} -> {}",
                     p.source_index, p.target_index
                 );
                 assert_eq!(p.status, r.status, "{cell}");
+                assert_eq!(p.status, c.status, "{cell} backward");
                 assert_eq!(p.edge_ids, r.edge_ids, "{cell}");
+                assert_eq!(p.edge_ids, c.edge_ids, "{cell} backward");
                 let bits = |cell: &crate::RouteMatrixCell| {
                     [cell.cost, cell.duration_s, cell.distance_m]
                         .map(|value| value.map(f64::to_bits))
                 };
                 assert_eq!(bits(p), bits(r), "{cell}: {:?} vs {:?}", p.cost, r.cost);
+                assert_eq!(
+                    bits(r),
+                    bits(c),
+                    "{cell} backward: {:?} vs {:?}",
+                    r.cost,
+                    c.cost
+                );
                 reachable += usize::from(p.cost.is_some());
             }
             assert!(

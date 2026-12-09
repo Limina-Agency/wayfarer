@@ -1,5 +1,5 @@
-//! One-to-many (matrix row) and bounded one-to-all (isochrone) Dijkstra over
-//! the routing package.
+//! One-to-many (matrix row), many-to-one (backward matrix row) and bounded
+//! one-to-all (isochrone) Dijkstra over the routing package.
 //!
 //! Semantics follow the former tile-backed matrix and isochrone expansions
 //! (and `crate::reference` writes them out as the parity oracle): one label
@@ -918,6 +918,13 @@ impl Expansion<'_, '_> {
     /// Re-queues every live label at `cost + potential(end node)`, dropping
     /// superseded entries.
     fn rekey(&mut self, potential: &TargetPotential<'_>) {
+        let g = self.g;
+        self.rekey_at(potential, |edge| g.edge_target[edge as usize]);
+    }
+
+    /// [`Self::rekey`] at `node_of(label's edge)`: the end node forwards,
+    /// the start node for a backward search ([`matrix_column`]).
+    fn rekey_at(&mut self, potential: &TargetPotential<'_>, node_of: impl Fn(u32) -> u32) {
         let entries = std::mem::take(&mut self.state.heap).into_vec();
         let mut live = Vec::with_capacity(entries.len());
         for mut entry in entries {
@@ -925,7 +932,7 @@ impl Expansion<'_, '_> {
             if self.state.slot(label.edge, self.label_state(entry.label)) != entry.label {
                 continue;
             }
-            entry.priority = label.cost + potential.bound(self.g.edge_target[label.edge as usize]);
+            entry.priority = label.cost + potential.bound(node_of(label.edge));
             // The potentials prove no open target is reachable from here.
             if entry.priority.is_finite() {
                 live.push(entry);
@@ -2336,6 +2343,978 @@ fn matrix_row_with(
         );
     }
     row
+}
+
+/// An origin candidate of matrix source `source`, for a backward row
+/// ([`matrix_column`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MatrixSourceCandidate {
+    pub source: usize,
+    pub point: AnalysisPoint,
+}
+
+/// One target's backward row: a path per source index.
+#[derive(Debug)]
+pub(crate) struct MatrixColumn {
+    /// One slot per source index.
+    pub paths: Vec<Option<AnalysisPath>>,
+    pub counters: AnalysisCounters,
+    /// The search stopped on the request's cancellation.
+    pub interrupted: bool,
+    /// The sources whose path another came within the tie window of (see
+    /// [`matrix_column`]): their cells are left to a forward row, and
+    /// their `paths` are `None`.
+    pub tied: Vec<usize>,
+}
+
+/// Gaps between two labels of one edge and state (the one kept and the one
+/// dropped) up to this cost are kept, for the tie check of [`matrix_column`]:
+/// the tie window of paths costing up to 5,000,000 (the dearest walks of a
+/// region cost about 100,000).
+const COLUMN_TIE_GAP: f64 = 1.0;
+
+/// A label of a backward row that another of its edge and state came
+/// within [`COLUMN_TIE_GAP`] of, dropped for it ([`matrix_column`]).
+#[derive(Clone, Copy)]
+struct ColumnGap {
+    /// The gap, as [`within_tie`] reads it: a row keeps the strictly
+    /// cheaper of two paths that share their finish (the edge before the
+    /// destination point's, and the point), as this search does, so
+    /// between those only rounding could tell the two apart, and their gap
+    /// counts a hundred times.
+    gap: f64,
+    /// Between two that share their finish, the label the dropped one was
+    /// prepended onto (`NO_LABEL` for a dropped destination point), so that
+    /// a path through the kept one can be told from it as a row tells
+    /// them; else `NO_LABEL`.
+    dropped: u32,
+}
+
+/// No edge (see `label_end` in [`matrix_column`]).
+const NO_EDGE: u32 = u32::MAX;
+
+/// Whether two chains or paths ending at `a` and `b` (destination point,
+/// edge before it) share their finish in a row: the same point after the
+/// same edge, in the same restriction state (an edge outside every
+/// complex restriction is always in the root state).
+#[inline]
+fn shares_finish(automata: &ComplexAutomata, a: (u32, u32), b: (u32, u32)) -> bool {
+    a == b && a.1 != NO_EDGE && !automata.has_states(a.1)
+}
+
+/// Whether two paths `gap` apart, the dearer costing about `total`, may lie
+/// within the tie window of a row's finish, rounding aside.
+#[inline]
+fn within_tie(gap: f64, total: f64) -> bool {
+    gap <= tie_window(total) * 1.01
+}
+
+/// A source's best finish so far in a backward row: the label of the chain
+/// it starts and the candidate (index into the row's candidates) it starts
+/// from.
+struct ColumnFinish {
+    label: u32,
+    candidate: usize,
+    cost: f64,
+}
+
+/// The cells of one matrix target from every source (`candidates`, grouped
+/// by source in the order of each source's points), as [`matrix_row`] gives
+/// them from each source, found by one search backwards from the target's
+/// `destinations` instead of one forward per source: for many sources and
+/// few targets.
+///
+/// The search is [`reverse_isochrone`]'s: a label covers its edge and the
+/// chain after it to a destination point, and grows by prepending an
+/// in-edge of its start node with that edge's cost, the turn and the SAR
+/// restriction penalty, restrictions checked on the chain by the backward
+/// automaton. A source candidate finishes a chain whose start node its edge
+/// ends at, as a row's seed would start it (the rest of its edge, its
+/// approach cost, the turn onto the chain unless the candidate traverses
+/// nothing and the chain is a lone destination point). Sources settle as a
+/// row's targets do, in the order of their costs, ties together and broken
+/// as a row breaks them (fewer edges, then smaller edge ids; the direct
+/// path along one edge wins ties), with CCH potentials from the open
+/// sources once few are left.
+///
+/// Each path found is then added up forwards along its edges, as the row
+/// from its source adds up its labels, so that its cost, distance and
+/// duration are the row's to the bit.
+///
+/// Paths within the tie window of each other are where the two directions
+/// may keep different ones: a row keeps the strictly cheaper of two that
+/// share a label and breaks ties between finishes, so one that differs
+/// near its source by a hair is decided by cost there and by the tie-break
+/// here, and the other way round near the target. So a source is reported
+/// in [`MatrixColumn::tied`] instead, for a forward row to search, when a
+/// label of its path dropped another of the same edge and state within the
+/// tie window of the path's cost, or when another finish (or its direct
+/// path) came within it. No cut-off, stop or visited-edge budget: the
+/// matrix searches those in rows.
+pub(crate) fn matrix_column(
+    graph: SearchGraph<'_>,
+    state: &mut SearchState,
+    query: &AnalysisQuery<'_>,
+    destinations: &[AnalysisPoint],
+    candidates: &[MatrixSourceCandidate],
+    source_count: usize,
+    keep_edges: bool,
+) -> MatrixColumn {
+    let scratch = std::mem::take(&mut state.cch_scratch).map(std::cell::RefCell::new);
+    let column = matrix_column_with(
+        graph,
+        state,
+        query,
+        destinations,
+        candidates,
+        source_count,
+        keep_edges,
+        &scratch,
+    );
+    state.cch_scratch = scratch.map(std::cell::RefCell::into_inner);
+    column
+}
+
+/// [`matrix_column`] with the CCH potential scratch taken out of `state`.
+fn matrix_column_with(
+    graph: SearchGraph<'_>,
+    state: &mut SearchState,
+    query: &AnalysisQuery<'_>,
+    destinations: &[AnalysisPoint],
+    candidates: &[MatrixSourceCandidate],
+    source_count: usize,
+    keep_edges: bool,
+    scratch: &[std::cell::RefCell<PotentialScratch>; 4],
+) -> MatrixColumn {
+    let automata = graph.complex_automata(query.profile_bit);
+    let mut search = Expansion {
+        g: graph,
+        q: query,
+        automata,
+        state,
+        seq: 0,
+        limit: None,
+        within_queued: 0,
+        within_flags: Vec::new(),
+        first_label: 0,
+        pending_within: false,
+    };
+    let mut column = MatrixColumn {
+        paths: vec![None; source_count],
+        counters: AnalysisCounters::default(),
+        interrupted: false,
+        tied: Vec::new(),
+    };
+    let first_label = search.state.analysis_labels.len() as u32;
+    search.first_label = first_label;
+    // Per label: the destination point its chain ends at, and the edge
+    // before that point's (`NO_EDGE` while the chain is the point alone).
+    let mut label_end = Vec::<(u32, u32)>::new();
+    let end_of = |label_end: &[(u32, u32)], label: u32| label_end[(label - first_label) as usize];
+    // Per label kept over another of its edge and state within
+    // `COLUMN_TIE_GAP`, the closest such call (see `ColumnGap`).
+    let mut gaps = FxHashMap::<u32, ColumnGap>::default();
+    // Records the gap between a label at `cost` ending at `end`, about to
+    // be pushed on `edge` in `chain_state` onto `pred`, and the label
+    // there: on the label kept, the one there or the new one (numbered
+    // next).
+    let note_gap = |gaps: &mut FxHashMap<u32, ColumnGap>,
+                    state: &SearchState,
+                    label_end: &[(u32, u32)],
+                    edge: u32,
+                    chain_state: u32,
+                    cost: f64,
+                    end: (u32, u32),
+                    pred: u32| {
+        let slot = state.slot(edge, chain_state);
+        if slot == NO_LABEL {
+            return;
+        }
+        let existing = state.analysis_labels[slot as usize];
+        let gap = (cost - existing.cost).abs();
+        if gap > COLUMN_TIE_GAP {
+            return;
+        }
+        let (kept, dropped) = if existing.cost <= cost {
+            (slot, pred)
+        } else {
+            (state.analysis_labels.len() as u32, existing.pred)
+        };
+        let shared = shares_finish(automata, end, end_of(label_end, slot));
+        let call = ColumnGap {
+            gap: if shared { gap * 100.0 } else { gap },
+            dropped: if shared { dropped } else { NO_LABEL },
+        };
+        gaps.entry(kept)
+            .and_modify(|closest| {
+                if call.gap < closest.gap {
+                    *closest = call;
+                } else if call.gap == closest.gap {
+                    // Two as close: not one to settle by `row_choice`.
+                    closest.dropped = NO_LABEL;
+                }
+            })
+            .or_insert(call);
+    };
+
+    // Each source's candidates (a run of `candidates`), in order.
+    let mut source_start = vec![0usize; source_count + 1];
+    for candidate in candidates {
+        source_start[candidate.source + 1] += 1;
+    }
+    for source in 0..source_count {
+        source_start[source + 1] += source_start[source];
+    }
+    debug_assert!(
+        candidates
+            .windows(2)
+            .all(|pair| pair[0].source <= pair[1].source)
+    );
+    let points = candidates
+        .iter()
+        .map(|candidate| candidate.point)
+        .collect::<Vec<_>>();
+    let origins_of = |source: usize| &points[source_start[source]..source_start[source + 1]];
+
+    // A destination ahead of an origin on the same edge is reached directly,
+    // as in the row from that source.
+    let searched = (0..source_count)
+        .map(|source| source_start[source + 1] > source_start[source])
+        .collect::<Vec<_>>();
+    let direct = (0..source_count)
+        .map(|source| {
+            if !searched[source] {
+                return None;
+            }
+            direct_same_edge(
+                graph,
+                query,
+                origins_of(source),
+                destinations.iter().copied(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let direct_total = direct
+        .iter()
+        .map(|direct| direct.as_ref().map_or(f64::INFINITY, |(total, _)| *total))
+        .collect::<Vec<_>>();
+
+    // Candidates by the node their edge ends at, where they finish chains.
+    let mut candidates_by_node = FxHashMap::<u32, Vec<usize>>::default();
+    for (index, candidate) in candidates.iter().enumerate() {
+        candidates_by_node
+            .entry(graph.edge_target[candidate.point.edge as usize])
+            .or_default()
+            .push(index);
+    }
+    let mut open_sources = searched.iter().filter(|searched| **searched).count();
+    if open_sources == 0 {
+        return column;
+    }
+
+    // Goal direction as in a row, reversed: a source candidate's node
+    // counts at what its start adds there (the rest of its edge and its
+    // approach cost), and the potentials are built once few nodes are open.
+    let source_node = |candidate: &MatrixSourceCandidate| {
+        let point = candidate.point;
+        let cost = f64::from(query.edge_cost(graph, point.edge));
+        let offset = cost * (1.0 - point.fraction).clamp(0.0, 1.0) + point.approach;
+        (cost.is_finite() && !offset.is_nan())
+            .then_some((graph.edge_target[point.edge as usize], offset))
+    };
+    let candidates_of =
+        |source: usize| candidates[source_start[source]..source_start[source + 1]].iter();
+    let open_source_nodes = |open: &[bool]| {
+        let mut nodes = (0..source_count)
+            .filter(|source| open[*source])
+            .flat_map(&candidates_of)
+            .filter_map(source_node)
+            .collect::<Vec<_>>();
+        nodes.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        nodes.dedup_by_key(|(node, _)| *node);
+        nodes
+    };
+    let mut node_open = FxHashMap::<u32, u32>::default();
+    for source in (0..source_count).filter(|source| searched[*source]) {
+        let mut nodes = candidates_of(source)
+            .filter_map(source_node)
+            .map(|(node, _)| node)
+            .collect::<Vec<_>>();
+        nodes.sort_unstable();
+        nodes.dedup();
+        for node in nodes {
+            *node_open.entry(node).or_default() += 1;
+        }
+    }
+    let mut open_node_count = node_open.len();
+    let mut open = searched;
+    let plan = match &query.request_metric {
+        Some(metric) => super::request_plan(graph, metric),
+        None => super::potential_plan(
+            graph,
+            &query.column,
+            &query.cost_overrides,
+            !query.gates.is_empty(),
+        ),
+    };
+    let potential_for = |open: &[bool], open_node_count: usize| match &plan {
+        Some(plan) if open_node_count <= cch_max_target_nodes() => {
+            let nodes = open_source_nodes(open);
+            if nodes.is_empty() || nodes.len() > cch_max_target_nodes() {
+                TargetPotential::None
+            } else {
+                TargetPotential::Cch(plan.potential_with_offsets(
+                    &nodes,
+                    true,
+                    &query.gates,
+                    &scratch[1],
+                    &scratch[3],
+                ))
+            }
+        }
+        _ => TargetPotential::None,
+    };
+    let mut potential = potential_for(&open, open_node_count);
+    let front = |edge: u32| graph.edge_source(edge as usize);
+
+    // The backward restriction state of `previous` prepended to a chain in
+    // `chain_state` that starts with `edge`, with the SAR penalty of the
+    // restrictions that completes; `None` when one bans it.
+    let prepend = |chain_state: u32, previous: u32, edge: u32| -> Option<(u32, f64)> {
+        let simple = graph.simple_restricted(previous, edge, query.profile_bit);
+        match query.restriction_penalty {
+            None => {
+                if simple {
+                    return None;
+                }
+                automata
+                    .backward_prepend(&graph, chain_state, previous)
+                    .map(|next| (next, 0.0))
+            }
+            Some(penalty) => {
+                let (next, complex) = automata.backward_step(&graph, chain_state, previous);
+                Some((next, penalty * f64::from(u32::from(simple) + complex)))
+            }
+        }
+    };
+
+    // Seeds: each destination point covers its edge up to the point, plus
+    // its approach cost, as a row's finish charges them.
+    for (index, destination) in destinations.iter().enumerate() {
+        let cost = search.cost(destination.edge);
+        if !cost.is_finite() {
+            continue;
+        }
+        let start = cost * destination.fraction.clamp(0.0, 1.0) + destination.approach;
+        let priority = start + potential.bound(front(destination.edge));
+        if !priority.is_finite() {
+            continue;
+        }
+        // A one-edge chain never holds a whole forbidden sequence.
+        let chain_state = automata.backward_step(&graph, ROOT, destination.edge).0;
+        let end = (index as u32, NO_EDGE);
+        note_gap(
+            &mut gaps,
+            search.state,
+            &label_end,
+            destination.edge,
+            chain_state,
+            start,
+            end,
+            NO_LABEL,
+        );
+        if search.push(
+            destination.edge,
+            NO_LABEL,
+            start,
+            0.0,
+            0.0,
+            priority,
+            chain_state,
+        ) {
+            label_end.push(end);
+        }
+    }
+    // The edges of the chain at `label`, in path order (`label`'s first,
+    // the destination point's last).
+    let chain = |label: u32, analysis_labels: &[AnalysisLabel]| {
+        let mut edges = Vec::new();
+        let mut current = label;
+        while current != NO_LABEL {
+            edges.push(analysis_labels[current as usize].edge);
+            current = analysis_labels[current as usize].pred;
+        }
+        edges
+    };
+    // Whether starting at `origin` repeats the destination point's edge, as
+    // a row's finish there would (`finish_repeats` in [`matrix_row`]): the
+    // chain traverses it again before its end, or the origin's own piece of
+    // it overlaps the destination's.
+    let start_repeats = |label: u32,
+                         origin: AnalysisPoint,
+                         traversed: bool,
+                         label_end: &[(u32, u32)],
+                         analysis_labels: &[AnalysisLabel]| {
+        let destination = destinations[end_of(label_end, label).0 as usize];
+        let mut current = label;
+        while current != NO_LABEL {
+            let entry = analysis_labels[current as usize];
+            if entry.pred != NO_LABEL && entry.edge == destination.edge {
+                return true;
+            }
+            current = entry.pred;
+        }
+        traversed
+            && origin.edge == destination.edge
+            && origin.fraction.clamp(0.0, 1.0) <= destination.fraction.clamp(0.0, 1.0)
+    };
+
+    let mut best = (0..source_count)
+        .map(|_| None::<ColumnFinish>)
+        .collect::<Vec<_>>();
+    // Per source: the least cost of its other finishes evaluated, and
+    // whether one came within the tie window of its direct path.
+    let mut runner_up = vec![f64::INFINITY; source_count];
+    let mut tied = vec![false; source_count];
+    let best_cost = |best: &[Option<ColumnFinish>], source: usize| {
+        best[source]
+            .as_ref()
+            .map_or(f64::INFINITY, |finish| finish.cost)
+            .min(direct_total[source])
+    };
+    let mut open_bests = std::collections::BinaryHeap::<OpenBest>::new();
+    for source in (0..source_count).filter(|source| open[*source]) {
+        let cost = best_cost(&best, source);
+        if cost.is_finite() {
+            open_bests.push(OpenBest {
+                cost,
+                target: source,
+            });
+        }
+    }
+    let least_open_best = |open_bests: &mut std::collections::BinaryHeap<OpenBest>,
+                           best: &[Option<ColumnFinish>],
+                           open: &[bool]| {
+        while let Some(top) = open_bests.peek() {
+            if open[top.target] && best_cost(best, top.target) == top.cost {
+                return top.cost;
+            }
+            open_bests.pop();
+        }
+        f64::INFINITY
+    };
+    let mut settle_at = least_open_best(&mut open_bests, &best, &open);
+    let close = |source: usize,
+                 open: &mut [bool],
+                 node_open: &mut FxHashMap<u32, u32>,
+                 open_node_count: &mut usize| {
+        open[source] = false;
+        let mut nodes = candidates_of(source)
+            .filter_map(source_node)
+            .map(|(node, _)| node)
+            .collect::<Vec<_>>();
+        nodes.sort_unstable();
+        nodes.dedup();
+        for node in nodes {
+            if let Some(count) = node_open.get_mut(&node) {
+                *count -= 1;
+                if *count == 0 {
+                    *open_node_count -= 1;
+                }
+            }
+        }
+    };
+    'search: while let Some((label_index, label, label_state, priority)) = search.pop() {
+        if priority >= settle_at {
+            let was_open = open_sources;
+            // Ties are searched too, so the tie-break sees them all.
+            while let Some(top) = open_bests.peek().copied() {
+                if !open[top.target] || best_cost(&best, top.target) != top.cost {
+                    open_bests.pop();
+                    continue;
+                }
+                if top.cost + tie_window(top.cost) >= priority {
+                    break;
+                }
+                open_bests.pop();
+                close(top.target, &mut open, &mut node_open, &mut open_node_count);
+                open_sources -= 1;
+            }
+            if open_sources == 0 {
+                break;
+            }
+            settle_at = least_open_best(&mut open_bests, &best, &open);
+            if open_sources < was_open {
+                let next = potential_for(&open, open_node_count);
+                if !matches!(
+                    (&potential, &next),
+                    (TargetPotential::None, TargetPotential::None)
+                ) {
+                    potential = next;
+                    search.rekey_at(&potential, front);
+                }
+            }
+        }
+        column.counters.settled_edge_count += 1;
+        let node = front(label.edge);
+
+        if let Some(at_node) = candidates_by_node.get(&node) {
+            for &index in at_node {
+                let candidate = candidates[index];
+                if !open[candidate.source] {
+                    continue;
+                }
+                let origin = candidate.point;
+                let edge_cost = search.cost(origin.edge);
+                if !edge_cost.is_finite() {
+                    continue;
+                }
+                let remaining = (1.0 - origin.fraction).clamp(0.0, 1.0);
+                let traversed = remaining > SEED_TRAVERSED_FRACTION_EPSILON;
+                // A candidate that traverses nothing is outside every
+                // restriction, and turns onto a lone destination point for
+                // free (a row's untraversed seed).
+                let penalty = if traversed {
+                    match prepend(label_state, origin.edge, label.edge) {
+                        Some((_, penalty)) => penalty,
+                        None => continue,
+                    }
+                } else {
+                    0.0
+                };
+                let turn = if traversed || label.pred != NO_LABEL {
+                    graph.turn_cost(origin.edge, label.edge)
+                } else {
+                    0.0
+                };
+                if !turn.is_finite() {
+                    continue;
+                }
+                let cost = label.cost + turn + penalty + edge_cost * remaining + origin.approach;
+                let source = candidate.source;
+                // Near the direct path, the row's tie rule decides, on its
+                // own sums: leave it to the row.
+                if direct_total[source].is_finite()
+                    && within_tie((cost - direct_total[source]).abs(), direct_total[source])
+                {
+                    tied[source] = true;
+                }
+                #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                let may_beat = !(cost >= direct_total[source] - tie_window(direct_total[source]))
+                    && best[source]
+                        .as_ref()
+                        .is_none_or(|current| cost <= current.cost + tie_window(current.cost));
+                if !may_beat {
+                    if let Some(current) = &best[source] {
+                        runner_up[source] = runner_up[source].min(cost.max(current.cost));
+                    }
+                    continue;
+                }
+                let labels = &search.state.analysis_labels;
+                if start_repeats(label_index, origin, traversed, &label_end, labels) {
+                    continue;
+                }
+
+                // Ties go to the route search's order: fewer edges, then
+                // lexicographically smaller ids (the row's key).
+                let key = |label: u32, origin: AnalysisPoint| {
+                    let traversed =
+                        1.0 - origin.fraction.clamp(0.0, 1.0) > SEED_TRAVERSED_FRACTION_EPSILON;
+                    let mut ids = Vec::new();
+                    if traversed {
+                        ids.push(graph.edge_id(origin.edge as usize));
+                    }
+                    ids.extend(
+                        chain(label, labels)
+                            .into_iter()
+                            .map(|edge| graph.edge_id(edge as usize)),
+                    );
+                    (ids.len(), ids)
+                };
+                // Two paths that share their finish meet on one label of a
+                // row, which keeps the strictly cheaper; between other
+                // finishes the row breaks ties.
+                let finish_end = |label: u32, origin: AnalysisPoint| {
+                    let (seed, last) = end_of(&label_end, label);
+                    (seed, if last == NO_EDGE { origin.edge } else { last })
+                };
+                let shared = |current: &ColumnFinish| {
+                    shares_finish(
+                        automata,
+                        finish_end(label_index, origin),
+                        finish_end(current.label, candidates[current.candidate].point),
+                    )
+                };
+                // Between two that tie but for rounding, the row keeps the
+                // one its label took first (see `row_tie`).
+                let mut resolved = false;
+                let better = match &best[source] {
+                    None => true,
+                    Some(current)
+                        if shared(current)
+                            && within_tie((cost - current.cost).abs() * 100.0, current.cost) =>
+                    {
+                        let current_origin = candidates[current.candidate].point;
+                        let full = |label: u32, origin: AnalysisPoint| {
+                            let mut edges = vec![origin.edge];
+                            edges.extend(chain(label, labels));
+                            edges
+                        };
+                        match row_tie(
+                            graph,
+                            query,
+                            automata,
+                            (origin, &full(label_index, origin), index),
+                            (
+                                current_origin,
+                                &full(current.label, current_origin),
+                                current.candidate,
+                            ),
+                        ) {
+                            Some(new_wins) => {
+                                resolved = true;
+                                new_wins
+                            }
+                            None => cost < current.cost,
+                        }
+                    }
+                    Some(current) if shared(current) => cost < current.cost,
+                    Some(current) => {
+                        cost < current.cost - tie_window(current.cost)
+                            || ((cost - current.cost).abs() <= tie_window(current.cost)
+                                && key(label_index, origin)
+                                    < key(current.label, candidates[current.candidate].point))
+                    }
+                };
+                // The other finish's gap to the best, as `gaps` counts them.
+                if let Some(current) = best[source].as_ref().filter(|_| !resolved) {
+                    let scale = if shared(current) { 100.0 } else { 1.0 };
+                    let (kept, other) = if better {
+                        (cost, current.cost)
+                    } else {
+                        (current.cost, cost)
+                    };
+                    runner_up[source] = runner_up[source].min(kept + (other - kept) * scale);
+                }
+                if better {
+                    best[source] = Some(ColumnFinish {
+                        label: label_index,
+                        candidate: index,
+                        cost,
+                    });
+                    open_bests.push(OpenBest {
+                        cost,
+                        target: source,
+                    });
+                    settle_at = settle_at.min(cost);
+                }
+            }
+        }
+
+        let (seed, last) = end_of(&label_end, label_index);
+        for (previous, _) in graph.in_edges(node as usize) {
+            column.counters.visited_edge_count += 1;
+            if query
+                .cancellation
+                .interrupted_at(column.counters.visited_edge_count)
+            {
+                column.interrupted = true;
+                break 'search;
+            }
+            let Some((chain_state, penalty)) = prepend(label_state, previous, label.edge) else {
+                continue;
+            };
+            let edge_cost = search.cost(previous);
+            if !edge_cost.is_finite() {
+                continue;
+            }
+            let turn = graph.turn_cost(previous, label.edge) + penalty;
+            if !turn.is_finite() {
+                continue;
+            }
+            let cost = label.cost + edge_cost + turn;
+            let priority = cost + potential.bound(front(previous));
+            if !priority.is_finite() {
+                continue;
+            }
+            let end = (seed, if last == NO_EDGE { previous } else { last });
+            note_gap(
+                &mut gaps,
+                search.state,
+                &label_end,
+                previous,
+                chain_state,
+                cost,
+                end,
+                label_index,
+            );
+            if search.push(previous, label_index, cost, 0.0, 0.0, priority, chain_state) {
+                label_end.push(end);
+            }
+        }
+    }
+
+    // Each path, added up forwards as the row from its source adds it up,
+    // unless another came within the tie window.
+    for (source, finish) in best.into_iter().enumerate() {
+        let Some(finish) = finish else {
+            column.paths[source] = direct[source].as_ref().map(|(_, path)| path.clone());
+            continue;
+        };
+        let labels = &search.state.analysis_labels;
+        let mut close_call = tied[source]
+            || within_tie(runner_up[source] - finish.cost, finish.cost)
+            || tie_window(finish.cost) * 1.01 > COLUMN_TIE_GAP;
+        let origin = candidates[finish.candidate].point;
+        let edges = chain(finish.label, labels);
+        // The path's labels within the tie window of one they dropped: those
+        // that share their finish with it are settled as the row settles
+        // them, if their sums tell (`row_choice`).
+        let mut current = finish.label;
+        let mut at = 1;
+        let mut full = None::<Vec<u32>>;
+        while !close_call && current != NO_LABEL {
+            if let Some(call) = gaps
+                .get(&current)
+                .filter(|call| within_tie(call.gap, finish.cost))
+            {
+                close_call = call.dropped == NO_LABEL || {
+                    let full = full.get_or_insert_with(|| {
+                        let mut full = vec![origin.edge];
+                        full.extend_from_slice(&edges);
+                        full
+                    });
+                    let mut other = full[..=at].to_vec();
+                    other.extend(chain(call.dropped, labels));
+                    row_choice(graph, query, automata, origin, full, &other, at) != Some(true)
+                };
+            }
+            current = labels[current as usize].pred;
+            at += 1;
+        }
+        if close_call {
+            column.tied.push(source);
+            continue;
+        }
+        let destination = destinations[end_of(&label_end, finish.label).0 as usize];
+        let path = forward_sums(graph, query, automata, origin, &edges, destination);
+        column.paths[source] = Some(if keep_edges {
+            let traversed = 1.0 - origin.fraction.clamp(0.0, 1.0) > SEED_TRAVERSED_FRACTION_EPSILON;
+            let mut path_edges = Vec::with_capacity(edges.len() + 1);
+            if traversed {
+                path_edges.push(origin.edge);
+            }
+            path_edges.extend(edges);
+            AnalysisPath {
+                edges: path_edges,
+                ..path
+            }
+        } else {
+            path
+        });
+    }
+    column
+}
+
+/// Which of two paths of one source a row keeps where they meet, when
+/// they share their finish and tie but for rounding: `Some(true)` for the
+/// first, `Some(false)` for the second, `None` when only the order the row
+/// searched in would tell. Each is (origin, its edges from the origin's,
+/// its candidate's index; candidates of a source are seeded in index
+/// order). The row's label on the first edge of their common end keeps the
+/// strictly cheaper of the two, as it adds them up, and else the one pushed
+/// first: a seed (every seed is pushed before the search expands), the
+/// earlier of two.
+fn row_tie(
+    graph: SearchGraph<'_>,
+    query: &AnalysisQuery<'_>,
+    automata: &ComplexAutomata,
+    (first_origin, first, first_index): (AnalysisPoint, &[u32], usize),
+    (second_origin, second, second_index): (AnalysisPoint, &[u32], usize),
+) -> Option<bool> {
+    let common = first
+        .iter()
+        .rev()
+        .zip(second.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (first_at, second_at) = (first.len() - common, second.len() - common);
+    if common == 0 || automata.has_states(first[first_at]) {
+        return None;
+    }
+    let first_cost = forward_prefix_cost(graph, query, automata, first_origin, first, first_at);
+    let second_cost = forward_prefix_cost(graph, query, automata, second_origin, second, second_at);
+    if first_cost != second_cost {
+        return Some(first_cost < second_cost);
+    }
+    match (first_at == 0, second_at == 0) {
+        (true, true) => Some(first_index < second_index),
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => None,
+    }
+}
+
+/// Whether a row keeps `path` over `other` (both from `origin`'s edge, the
+/// same up to `at`, after which they part, and the same again from some
+/// edge on to their end): `None` when only the order the row searched in
+/// would tell. The row's label on the first edge of their common end keeps
+/// the strictly cheaper of the two, as it adds them up; between equal sums
+/// over one edge each of the same two nodes (a road mapped twice), it keeps
+/// the one through the edge of the lower index, which it queued first. The
+/// backward row kept that one too: its label on `path[at]` keeps the first
+/// of the two prepended there, and it queues a node's in-edges in index
+/// order.
+fn row_choice(
+    graph: SearchGraph<'_>,
+    query: &AnalysisQuery<'_>,
+    automata: &ComplexAutomata,
+    origin: AnalysisPoint,
+    path: &[u32],
+    other: &[u32],
+    at: usize,
+) -> Option<bool> {
+    let common = path
+        .iter()
+        .rev()
+        .zip(other.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (path_at, other_at) = (path.len() - common, other.len() - common);
+    if common == 0
+        || path_at <= at
+        || other_at <= at
+        || path_at == other_at && path_at == at + 1
+        || path[at..=path_at]
+            .iter()
+            .chain(&other[at + 1..other_at])
+            .any(|edge| automata.has_states(*edge))
+    {
+        return None;
+    }
+    let kept = forward_prefix_cost(graph, query, automata, origin, path, path_at);
+    let dropped = forward_prefix_cost(graph, query, automata, origin, other, other_at);
+    if kept != dropped {
+        return Some(kept < dropped);
+    }
+    let (edge, twin) = (path[at + 1] as usize, other[at + 1] as usize);
+    (path_at == at + 2
+        && other_at == at + 2
+        && graph.edge_source(edge) == graph.edge_source(twin)
+        && graph.edge_target[edge] == graph.edge_target[twin])
+        .then_some(edge < twin)
+}
+
+/// The cost of a row's label on `edges[upto]` along `edges` (the origin's
+/// edge first), as the row adds it up: its seed, then each edge relaxed.
+fn forward_prefix_cost(
+    graph: SearchGraph<'_>,
+    query: &AnalysisQuery<'_>,
+    automata: &ComplexAutomata,
+    origin: AnalysisPoint,
+    edges: &[u32],
+    upto: usize,
+) -> f64 {
+    let cost_of = |edge: u32| f64::from(query.edge_cost(graph, edge));
+    let remaining = (1.0 - origin.fraction).clamp(0.0, 1.0);
+    let mut traversed = remaining > SEED_TRAVERSED_FRACTION_EPSILON;
+    let mut state = if traversed {
+        automata.forward_next(&graph, ROOT, origin.edge)
+    } else {
+        ROOT
+    };
+    let mut cost = cost_of(origin.edge) * remaining + origin.approach;
+    for pair in edges[..=upto].windows(2) {
+        let (previous, next) = (pair[0], pair[1]);
+        let paid = row_penalty(graph, query, automata, state, previous, traversed, next);
+        cost = cost + cost_of(next) + graph.turn_cost(previous, next) + paid;
+        state = automata.forward_next(&graph, state, next);
+        traversed = true;
+    }
+    cost
+}
+
+/// `Expansion::restriction_penalty` of a move a found path makes (so not
+/// banned): the SAR penalty, else nothing.
+fn row_penalty(
+    graph: SearchGraph<'_>,
+    query: &AnalysisQuery<'_>,
+    automata: &ComplexAutomata,
+    state: u32,
+    from: u32,
+    traversed: bool,
+    to: u32,
+) -> f64 {
+    match query.restriction_penalty {
+        None => 0.0,
+        Some(penalty) => {
+            let simple = traversed && graph.simple_restricted(from, to, query.profile_bit);
+            penalty * f64::from(u32::from(simple) + automata.forbidden_count(state, to))
+        }
+    }
+}
+
+/// The path from `origin` along `edges` (the last on `destination`'s edge)
+/// added up as [`matrix_row`] adds up its labels and finish: its cost
+/// without approach costs, distance and duration, with both access
+/// stretches, to the same bits. No edges.
+fn forward_sums(
+    graph: SearchGraph<'_>,
+    query: &AnalysisQuery<'_>,
+    automata: &ComplexAutomata,
+    origin: AnalysisPoint,
+    edges: &[u32],
+    destination: AnalysisPoint,
+) -> AnalysisPath {
+    let column = &query.column;
+    let cost_of = |edge: u32| f64::from(query.edge_cost(graph, edge));
+    let penalty = |state: u32, from: u32, traversed: bool, to: u32| {
+        row_penalty(graph, query, automata, state, from, traversed, to)
+    };
+    let remaining = (1.0 - origin.fraction).clamp(0.0, 1.0);
+    let mut traversed = remaining > SEED_TRAVERSED_FRACTION_EPSILON;
+    let mut state = if traversed {
+        automata.forward_next(&graph, ROOT, origin.edge)
+    } else {
+        ROOT
+    };
+    let mut cost = cost_of(origin.edge) * remaining + origin.approach;
+    let mut duration_s = f64::from(column.duration(origin.edge)) * remaining;
+    let mut distance_m = f64::from(graph.edge_length[origin.edge as usize]) * remaining;
+    let mut previous = origin.edge;
+    let (last, between) = edges.split_last().expect("a chain ends on its destination");
+    debug_assert_eq!(*last, destination.edge);
+    for &next in between {
+        let paid = penalty(state, previous, traversed, next);
+        cost = cost + cost_of(next) + graph.turn_cost(previous, next) + paid;
+        duration_s = duration_s
+            + graph.junction_delay(column, previous, next)
+            + f64::from(column.duration(next));
+        distance_m += f64::from(graph.edge_length[next as usize]);
+        state = automata.forward_next(&graph, state, next);
+        previous = next;
+        traversed = true;
+    }
+    let paid = penalty(state, previous, traversed, destination.edge);
+    let (turn, junction_s) = if traversed {
+        (
+            graph.turn_cost(previous, destination.edge),
+            graph.junction_delay(column, previous, destination.edge),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let fraction = destination.fraction.clamp(0.0, 1.0);
+    let finish = cost + turn + cost_of(destination.edge) * fraction + destination.approach + paid;
+    AnalysisPath {
+        edges: Vec::new(),
+        cost: finish - origin.approach - destination.approach,
+        distance_m: distance_m + f64::from(graph.edge_length[destination.edge as usize]) * fraction,
+        duration_s: duration_s
+            + junction_s
+            + f64::from(column.duration(destination.edge)) * fraction,
+    }
+    .with_access(origin.access, destination.access)
 }
 
 /// Records that `edge` was reached at (`cost`, `duration_s`, `distance_m`),

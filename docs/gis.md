@@ -82,8 +82,9 @@ can't do.
   `maxDistanceM`) a catchment matrix is fast: 5,000 x 5,000 walks within 30
   minutes took 56 s on Małopolskie with 4 threads. Without one, every
   origin searches the whole region: 1,000 x 1,000 by car took about 6.5
-  minutes, and 2,000 origins to 75 targets on foot about 8 minutes. Set a
-  cut-off whenever the study has one.
+  minutes. Walks with many origins and few targets search backwards from
+  the targets: 2,000 origins to 75 targets on foot took 28 s, 2,000 to
+  300 about 1.7 minutes. Set a cut-off whenever the study has one.
 - **File formats.** Wayfarer reads and writes GeoJSON, CSV and GPX, and
   writes GeoTIFF rasters. It has no GDAL dependency by design: convert other
   formats with `ogr2ogr` or in QGIS.

@@ -13,9 +13,10 @@ use crate::package::SearchGraph;
 use crate::package::destination::relax_split_costs;
 use crate::package::search::SearchState;
 use crate::package::search::analysis::{
-    AnalysisPath, AnalysisPoint, AnalysisQuery, MatrixTargetCandidate, PathPace, RowDetail,
-    RowLimit, matrix_cell, matrix_row, overlay_split_costs, override_bounds,
-    request_cost_overrides, request_duration_overrides, resolve_edge_id, resolve_location,
+    AnalysisPath, AnalysisPoint, AnalysisQuery, MatrixSourceCandidate, MatrixTargetCandidate,
+    PathPace, RowDetail, RowLimit, matrix_cell, matrix_column, matrix_row, overlay_split_costs,
+    override_bounds, request_cost_overrides, request_duration_overrides, resolve_edge_id,
+    resolve_location,
 };
 use crate::package::search::patch::{
     PatchCosts, PatchCounters, PatchGraph, PatchOutcome, PatchPath, PatchQuery, analysis_overlay,
@@ -1068,12 +1069,24 @@ impl RoutingEngine {
                 .max()
                 .unwrap_or(0),
         };
+        // Backward rows (`matrix_column`) give a full pass's cells without a
+        // cut-off, stop, budget, overlay patch or unblocked pockets (whose
+        // paths the pocket check reads).
+        let column_sources = (stop_after.is_none()
+            && patch.is_none()
+            && limit.is_none()
+            && retry.is_none()
+            && confined.is_none()
+            && unblocked.is_empty()
+            && request.options.max_visited_edge_count.is_none())
+        .then(|| sources.iter().filter(|points| !points.is_empty()).count());
         let mode = if stop_after.is_some() {
             MatrixMode::Rows
         } else {
             matrix_mode(
                 request.profile,
                 row_targets,
+                column_sources,
                 view.cch.is_some() && query.column.potential.is_some(),
                 limit.is_some(),
             )
@@ -1088,6 +1101,58 @@ impl RoutingEngine {
                 |edge| column.duration(edge),
             )
         });
+        // Rows (and backward rows, the other way round) search towards
+        // every target of theirs until it is final, so one target no source
+        // can reach (in a strict pass, one ringed by destination-only roads)
+        // floods the whole component from every source. Targets whose few
+        // reaching edges are known leave the rows of the sources outside
+        // them (their cells find no path, as the flood did). A visited-edge
+        // budget applies to a whole row, so with one the rows keep every
+        // target.
+        #[cfg(test)]
+        let prune = !test_mode::keep_unreachable_targets();
+        #[cfg(not(test))]
+        let prune = true;
+        // Rows that stop early stop before any flood of theirs (weak
+        // components aside, which `connected` rules out) has a target to
+        // wait for once they have enough, so they skip the pruning.
+        let reaching = if mode != MatrixMode::Pairwise
+            && prune
+            && stop_after.is_none()
+            && patch.is_none()
+            && request.options.max_visited_edge_count.is_none()
+        {
+            // A pass limited to retried targets needs their sets only.
+            let wanted = |target: usize| {
+                !retried_targets_only || (0..sources.len()).any(|source| retries(source, target))
+            };
+            target_edges
+                .par_iter()
+                .enumerate()
+                .map(|(target, edges)| {
+                    wanted(target)
+                        .then(|| {
+                            reaching_edges(
+                                view,
+                                edges,
+                                |edge| query.edge_cost(view, edge).is_finite(),
+                                &request.options.cancellation,
+                            )
+                        })
+                        .flatten()
+                })
+                .collect::<Vec<_>>()
+        } else {
+            vec![None; target_count]
+        };
+        let may_reach = |source: usize, target: usize| {
+            reaching[target].as_ref().is_none_or(|reaching| {
+                source_edges[source]
+                    .iter()
+                    .any(|edge| reaching.contains(edge))
+            })
+        };
+        let (mut column_visited, mut column_settled) = (0, 0);
         let rows = if mode == MatrixMode::Pairwise {
             // Few targets: one bidirectional A* search per cell. Each explores
             // little beyond the corridor between its two points, where a shared
@@ -1159,58 +1224,137 @@ impl RoutingEngine {
                 }
             }
             rows
+        } else if mode == MatrixMode::Columns {
+            // Many sources, fewer targets: one backward row per target, in
+            // parallel, its cells the forward rows' (see `matrix_column`).
+            // Every source's points finish it; a source that cannot reach
+            // the target (`may_reach`, `connected`) is left out, as the
+            // forward row leaves the target out.
+            let origins = sources
+                .iter()
+                .enumerate()
+                .flat_map(|(source, points)| {
+                    points.iter().map(move |point| MatrixSourceCandidate {
+                        source,
+                        point: *point,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let columns = (0..target_count)
+                .into_par_iter()
+                .map(|target| {
+                    if targets[target].is_empty() {
+                        return None;
+                    }
+                    let candidates = origins
+                        .iter()
+                        .filter(|candidate| {
+                            connected[candidate.source][target]
+                                && may_reach(candidate.source, target)
+                        })
+                        .copied()
+                        .collect::<Vec<_>>();
+                    let mut state = graph.take_state();
+                    let column = matrix_column(
+                        view,
+                        &mut state,
+                        &query,
+                        &targets[target],
+                        &candidates,
+                        sources.len(),
+                        request.include_edge_ids,
+                    );
+                    graph.return_state(state);
+                    Some(column)
+                })
+                .collect::<Vec<_>>();
+            let mut rows = sources
+                .iter()
+                .map(|origins| {
+                    (!origins.is_empty() && searchable_targets > 0).then(|| MatrixRowCells {
+                        paths: vec![None; target_count],
+                        budget_exceeded: vec![false; target_count],
+                        visited_edge_count: 0,
+                        settled_edge_count: 0,
+                        open_bounds: Vec::new(),
+                        limited: Vec::new(),
+                        left: Vec::new(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            // Each backward row's counters go to the request's totals.
+            let mut tied = vec![Vec::new(); sources.len()];
+            for (target, column) in columns.into_iter().enumerate() {
+                let Some(column) = column else {
+                    continue;
+                };
+                column_visited += column.counters.visited_edge_count;
+                column_settled += column.counters.settled_edge_count;
+                for (source, path) in column.paths.into_iter().enumerate() {
+                    if let Some(row) = rows[source].as_mut() {
+                        row.paths[target] = path.map(compact_path);
+                    }
+                }
+                #[cfg(test)]
+                let column_tied = if test_mode::all_tied() {
+                    (0..sources.len())
+                        .filter(|source| rows[*source].is_some())
+                        .collect()
+                } else {
+                    column.tied
+                };
+                #[cfg(not(test))]
+                let column_tied = column.tied;
+                for source in column_tied {
+                    tied[source].push(target);
+                }
+            }
+            // Cells whose path another came within the tie window of: a
+            // forward row from their source, towards those targets only,
+            // breaks the tie as the forward rows do (each target's path is
+            // exact whatever the others, as for the relaxed pass's rows).
+            let again = tied
+                .par_iter()
+                .enumerate()
+                .filter(|(_, wanted)| !wanted.is_empty())
+                .map(|(source, wanted)| {
+                    let candidates = candidates
+                        .iter()
+                        .filter(|candidate| wanted.binary_search(&candidate.target).is_ok())
+                        .copied()
+                        .collect::<Vec<_>>();
+                    let mut state = graph.take_state();
+                    let row = matrix_row(
+                        view,
+                        &mut state,
+                        &query,
+                        &sources[source],
+                        &candidates,
+                        target_count,
+                        None,
+                        RowDetail {
+                            edges: request.include_edge_ids,
+                            marked: None,
+                            limit: None,
+                            pace: None,
+                        },
+                    );
+                    graph.return_state(state);
+                    (source, row)
+                })
+                .collect::<Vec<_>>();
+            for (source, mut row) in again {
+                column_visited += row.counters.visited_edge_count;
+                column_settled += row.counters.settled_edge_count;
+                if let Some(cells) = rows[source].as_mut() {
+                    for target in &tied[source] {
+                        cells.paths[*target] = row.paths[*target].take().map(compact_path);
+                    }
+                }
+            }
+            rows
         } else {
             // Many targets: one shared expansion per source row, in parallel.
-            // A row runs until its last target is final, so one target no
-            // source can reach (in a strict pass, one ringed by
-            // destination-only roads) floods the whole component from every
-            // source. Targets whose few reaching edges are known leave the
-            // rows of the sources outside them (their cells find no path, as
-            // the flood did). A visited-edge budget applies to a whole row,
-            // so with one the rows keep every target.
-            #[cfg(test)]
-            let prune = !test_mode::keep_unreachable_targets();
-            #[cfg(not(test))]
-            let prune = true;
-            // Rows that stop early stop before any flood of theirs (weak
-            // components aside, which `connected` rules out) has a target to
-            // wait for once they have enough, so they skip the pruning.
-            let reaching = if prune
-                && stop_after.is_none()
-                && patch.is_none()
-                && request.options.max_visited_edge_count.is_none()
-            {
-                // A pass limited to retried targets needs their sets only.
-                let wanted = |target: usize| {
-                    !retried_targets_only
-                        || (0..sources.len()).any(|source| retries(source, target))
-                };
-                target_edges
-                    .par_iter()
-                    .enumerate()
-                    .map(|(target, edges)| {
-                        wanted(target)
-                            .then(|| {
-                                reaching_edges(
-                                    view,
-                                    edges,
-                                    |edge| query.edge_cost(view, edge).is_finite(),
-                                    &request.options.cancellation,
-                                )
-                            })
-                            .flatten()
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                vec![None; target_count]
-            };
-            let may_reach = |source: usize, target: usize| {
-                reaching[target].as_ref().is_none_or(|reaching| {
-                    source_edges[source]
-                        .iter()
-                        .any(|edge| reaching.contains(edge))
-                })
-            };
             let mut rows = sources
                 .par_iter()
                 .enumerate()
@@ -1363,7 +1507,7 @@ impl RoutingEngine {
         // Cancelled searches stop as if out of budget: every searched cell
         // fails instead.
         request.options.cancellation.check()?;
-        let (mut expansions, mut visited, mut settled) = (0, 0, 0);
+        let (mut expansions, mut visited, mut settled) = (0, column_visited, column_settled);
         for (source_index, row) in rows.into_iter().enumerate() {
             let Some(row) = row else {
                 continue;
@@ -1644,30 +1788,59 @@ pub(crate) enum MatrixMode {
     Pairwise,
     /// One shared expansion per source row.
     Rows,
+    /// One shared backward expansion per target (`matrix_column`), for
+    /// many sources and fewer targets.
+    Columns,
 }
 
 /// The search mode for a matrix of `targets` searchable targets
-/// (`potentials`: CCH potentials bound the cells);
-/// [`crate::debug::matrix_mode`] forces one.
+/// (`potentials`: CCH potentials bound the cells), and `sources`
+/// searchable sources where backward rows can search it (none: they
+/// cannot); [`crate::debug::matrix_mode`] forces one (backward rows only
+/// where they can search the matrix, else rows).
+///
+/// The pairwise cut-off weighs one row against a source's cells, and so
+/// one backward row against a target's: walks with more sources than that
+/// and fewer targets than sources search backward rows, as many as their
+/// targets, instead of a row per source or a cell per pair. Vehicles keep
+/// their cells and rows (their strict passes regroup cells by pocket,
+/// which backward rows leave to rows).
 fn matrix_mode(
     profile: MobilityProfile,
     targets: usize,
+    sources: Option<usize>,
     potentials: bool,
     limited: bool,
 ) -> MatrixMode {
     let forced = crate::debug::matrix_mode().and_then(|name| match name.as_str() {
         "pairwise" => Some(MatrixMode::Pairwise),
         "rows" => Some(MatrixMode::Rows),
+        "columns" => Some(MatrixMode::Columns),
         _ => None,
     });
     #[cfg(test)]
     let forced = test_mode::get().or(forced);
-    forced.unwrap_or(
-        if targets <= matrix_pairwise_max_targets(profile, potentials, limited) {
-            MatrixMode::Pairwise
-        } else {
-            MatrixMode::Rows
-        },
+    let pairwise_max = matrix_pairwise_max_targets(profile, potentials, limited);
+    match forced {
+        Some(MatrixMode::Columns) if sources.is_none() => MatrixMode::Rows,
+        Some(mode) => mode,
+        None if walks(profile)
+            && sources.is_some_and(|sources| sources > pairwise_max && targets < sources) =>
+        {
+            MatrixMode::Columns
+        }
+        None if targets <= pairwise_max => MatrixMode::Pairwise,
+        None => MatrixMode::Rows,
+    }
+}
+
+/// The profiles that take the walking cut-offs
+/// ([`matrix_pairwise_max_targets`]).
+#[allow(deprecated)]
+fn walks(profile: MobilityProfile) -> bool {
+    matches!(
+        profile,
+        MobilityProfile::OnFoot | MobilityProfile::Legged | MobilityProfile::Bicycle
     )
 }
 
@@ -1683,6 +1856,17 @@ pub(crate) mod test_mode {
         static KEEP_UNREACHABLE_TARGETS: Cell<bool> = const { Cell::new(false) };
         static REQUEST_METRIC: Cell<Option<bool>> = const { Cell::new(None) };
         static BLOCK_CELLS: Cell<Option<usize>> = const { Cell::new(None) };
+        static ALL_TIED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Takes every cell of backward rows as tied, so that forward rows
+    /// search them again.
+    pub(crate) fn set_all_tied(all: bool) {
+        ALL_TIED.with(|cell| cell.set(all));
+    }
+
+    pub(crate) fn all_tied() -> bool {
+        ALL_TIED.with(Cell::get)
     }
 
     /// Searches matrices in blocks of about this many cells.
@@ -1981,21 +2165,82 @@ mod tests {
             MobilityProfile::Emergency,
         ] {
             assert_eq!(
-                matrix_mode(profile, 1_500, true, false),
+                matrix_mode(profile, 1_500, None, true, false),
                 MatrixMode::Pairwise
             );
-            assert_eq!(matrix_mode(profile, 1_501, true, false), MatrixMode::Rows);
-            assert_eq!(matrix_mode(profile, 300, true, true), MatrixMode::Pairwise);
-            assert_eq!(matrix_mode(profile, 301, true, true), MatrixMode::Rows);
-            assert_eq!(matrix_mode(profile, 50, false, false), MatrixMode::Pairwise);
-            assert_eq!(matrix_mode(profile, 51, false, false), MatrixMode::Rows);
+            assert_eq!(
+                matrix_mode(profile, 1_501, None, true, false),
+                MatrixMode::Rows
+            );
+            assert_eq!(
+                matrix_mode(profile, 300, None, true, true),
+                MatrixMode::Pairwise
+            );
+            assert_eq!(
+                matrix_mode(profile, 301, None, true, true),
+                MatrixMode::Rows
+            );
+            assert_eq!(
+                matrix_mode(profile, 50, None, false, false),
+                MatrixMode::Pairwise
+            );
+            assert_eq!(
+                matrix_mode(profile, 51, None, false, false),
+                MatrixMode::Rows
+            );
+            // Vehicles keep their modes with many sources.
+            assert_eq!(
+                matrix_mode(profile, 75, Some(2_000), true, false),
+                MatrixMode::Pairwise
+            );
+            assert_eq!(
+                matrix_mode(profile, 1_600, Some(2_000), true, false),
+                MatrixMode::Rows
+            );
         }
         for profile in [MobilityProfile::OnFoot, MobilityProfile::Legged] {
-            assert_eq!(matrix_mode(profile, 64, true, false), MatrixMode::Pairwise);
-            assert_eq!(matrix_mode(profile, 65, true, false), MatrixMode::Rows);
-            assert_eq!(matrix_mode(profile, 13, false, false), MatrixMode::Rows);
-            assert_eq!(matrix_mode(profile, 16, true, true), MatrixMode::Pairwise);
-            assert_eq!(matrix_mode(profile, 17, true, true), MatrixMode::Rows);
+            assert_eq!(
+                matrix_mode(profile, 64, None, true, false),
+                MatrixMode::Pairwise
+            );
+            assert_eq!(
+                matrix_mode(profile, 65, None, true, false),
+                MatrixMode::Rows
+            );
+            assert_eq!(
+                matrix_mode(profile, 13, None, false, false),
+                MatrixMode::Rows
+            );
+            assert_eq!(
+                matrix_mode(profile, 16, None, true, true),
+                MatrixMode::Pairwise
+            );
+            assert_eq!(matrix_mode(profile, 17, None, true, true), MatrixMode::Rows);
+            // Many sources and fewer targets: backward rows.
+            assert_eq!(
+                matrix_mode(profile, 75, Some(2_000), true, false),
+                MatrixMode::Columns
+            );
+            assert_eq!(
+                matrix_mode(profile, 10, Some(2_000), true, false),
+                MatrixMode::Columns
+            );
+            assert_eq!(
+                matrix_mode(profile, 64, Some(64), true, false),
+                MatrixMode::Pairwise
+            );
+            assert_eq!(
+                matrix_mode(profile, 65, Some(65), true, false),
+                MatrixMode::Rows
+            );
+            assert_eq!(
+                matrix_mode(profile, 1_000, Some(1_000), true, false),
+                MatrixMode::Rows
+            );
+            assert_eq!(
+                matrix_mode(profile, 999, Some(1_000), true, false),
+                MatrixMode::Columns
+            );
         }
     }
 }
