@@ -17,7 +17,7 @@ from qgis.core import (
 )
 
 from .. import engine, native
-from .base import WayfarerAlgorithm
+from .base import WayfarerAlgorithm, tr
 
 # Profiles a package can store a cost column for, and the attribute group
 # each needs in the package.
@@ -72,147 +72,174 @@ class CompilePackage(WayfarerAlgorithm):
                 fileFilter=self.tr("OSM PBF extracts (*.osm.pbf *.pbf);;All files (*.*)"),
             )
         )
-        self.addParameter(
-            QgsProcessingParameterFileDestination(
-                self.OUTPUT,
-                self.tr("Routing package"),
-                fileFilter=self.tr("Wayfarer routing packages (*.mrt)"),
-            )
-        )
-        self.addParameter(
-            QgsProcessingParameterEnum(
-                self.PROFILES,
-                self.tr("Profiles to store cost columns for"),
-                options=[self.tr(label) for _, label in COMPILE_PROFILES],
-                allowMultiple=True,
-                defaultValue=[0, 1],
-            )
-        )
-        self.addParameter(
-            QgsProcessingParameterBoolean(
-                self.MAKE_DEFAULT,
-                self.tr("Use as the default package for the Wayfarer tools"),
-                defaultValue=True,
-            )
-        )
-        advanced = [
-            QgsProcessingParameterString(
-                self.COUNTRY, self.tr("ISO country code recorded in the package (e.g. PL)"), optional=True
-            ),
-            QgsProcessingParameterString(
-                self.TIME_ZONE,
-                self.tr("Time zone for conditional restrictions (IANA, e.g. Europe/Warsaw)"),
-                optional=True,
-            ),
-            QgsProcessingParameterEnum(
-                self.MEMORY,
-                self.tr("Memory use"),
-                options=[self.tr("Standard"), self.tr("Low (slower, same package)")],
-                defaultValue=0,
-            ),
-            QgsProcessingParameterNumber(
-                self.THREADS,
-                self.tr("Threads (0: all cores)"),
-                type=QgsProcessingParameterNumber.Integer,
-                minValue=0,
-                defaultValue=0,
-            ),
-            QgsProcessingParameterFile(
-                self.TERRAIN,
-                self.tr("Terrain file for climb and grades (.wtr)"),
-                behavior=QgsProcessingParameterFile.File,
-                fileFilter=self.tr("Wayfarer terrain (*.wtr)"),
-                optional=True,
-            ),
-        ]
-        for param in advanced:
-            param.setFlags(param.flags() | QgsProcessingParameterDefinition.FlagAdvanced)
-            self.addParameter(param)
-        self.addOutput(QgsProcessingOutputString(self.REPORT, self.tr("Compile result (JSON)")))
+        add_compile_parameters(self)
 
     def processAlgorithm(self, parameters, context, feedback):
-        try:
-            lib = engine.library()
-        except native.LibraryNotFound as error:
-            raise QgsProcessingException(str(error))
-        if not lib.has_compiler:
-            raise QgsProcessingException(
-                self.tr(
-                    "The Wayfarer library in use has no compiler. Install the plugin "
-                    "build that bundles the compiler, or point the plugin settings at "
-                    "a wayfarer-ffi-compiler library."
-                )
-            )
+        lib = compiler_library()
         source = self.parameterAsFile(parameters, self.INPUT, context)
         output = self.parameterAsFileOutput(parameters, self.OUTPUT, context)
         if not output.lower().endswith(".mrt"):
             output += ".mrt"
-        profile_indexes = self.parameterAsEnums(parameters, self.PROFILES, context) or [0, 1]
-        profiles = [COMPILE_PROFILES[i][0] for i in profile_indexes]
-        request = {"input": source, "output": output, "profiles": profiles}
-        groups = sorted({PROFILE_GROUPS[p] for p in profiles if p in PROFILE_GROUPS})
-        terrain = self.parameterAsFile(parameters, self.TERRAIN, context)
-        if terrain:
-            request["terrain"] = terrain
-            groups.append("elevation")
-        if groups:
-            request["attributeGroups"] = groups
-        country = (self.parameterAsString(parameters, self.COUNTRY, context) or "").strip()
-        if country:
-            request["country"] = country.upper()
-        zone = (self.parameterAsString(parameters, self.TIME_ZONE, context) or "").strip()
-        if zone:
-            request["timeZone"] = zone
-        if self.parameterAsEnum(parameters, self.MEMORY, context) == 1:
-            request["memory"] = "low"
-        threads = self.parameterAsInt(parameters, self.THREADS, context)
-        if threads:
-            request["threads"] = threads
-        os.makedirs(os.path.dirname(os.path.abspath(output)) or ".", exist_ok=True)
-
+        request = {"input": source, "output": output}
+        request.update(compile_options(self, parameters, context))
         feedback.pushInfo(self.tr("Compiling {} to {}").format(source, output))
-        token = lib.cancel_token()
-        feedback.canceled.connect(token.cancel)
-        started = time.time()
-        try:
-            job = lib.compile_start(request, token)
-            last_stage = None
-            while not job.is_finished():
-                progress = job.progress()
-                stage = progress.get("stage")
-                if stage != last_stage:
-                    feedback.setProgressText(self.tr("Compiling: {}").format(stage.replace("_", " ")))
-                    feedback.pushInfo(
-                        "{:6.1f} s  {}".format(time.time() - started, stage.replace("_", " "))
-                    )
-                    last_stage = stage
-                feedback.setProgress(100.0 * float(progress.get("overall") or 0.0))
-                time.sleep(0.2)
-            result = job.wait()
-        except native.WayfarerError as error:
-            if error.cancelled:
-                raise QgsProcessingException(self.tr("Compile cancelled; no package was written."))
-            raise QgsProcessingException(self.tr("Compile failed: ") + str(error))
-        finally:
-            try:
-                feedback.canceled.disconnect(token.cancel)
-            except TypeError:
-                pass
-        feedback.setProgress(100)
-        feedback.pushInfo(
-            self.tr("Package written in {:.1f} s: {} nodes, {} edges, {:.1f} MiB, dataset {}").format(
-                time.time() - started,
-                result.get("nodeCount"),
-                result.get("edgeCount"),
-                (result.get("byteLen") or 0) / 1048576.0,
-                (result.get("datasetHash") or "")[:12],
-            )
-        )
+        report = run_compile(self, lib, request, feedback)
         if self.parameterAsBool(parameters, self.MAKE_DEFAULT, context):
             engine.set_setting("packagePath", output)
-        report = dict(result)
-        report.pop("report", None)
         return {self.OUTPUT: output, self.REPORT: json.dumps(report)}
+
+
+def compiler_library():
+    """The library, refused with a clear message when it has no compiler."""
+    try:
+        lib = engine.library()
+    except native.LibraryNotFound as error:
+        raise QgsProcessingException(str(error))
+    if not lib.has_compiler:
+        raise QgsProcessingException(
+            tr(
+                "The Wayfarer library in use has no compiler. Install the plugin "
+                "build that bundles the compiler, or point the plugin settings at "
+                "a wayfarer-ffi-compiler library."
+            )
+        )
+    return lib
+
+
+def add_compile_parameters(alg):
+    """The output, profiles and advanced compile options every compile tool
+    shares; ``alg`` names them with :class:`CompilePackage`'s keys."""
+    alg.addParameter(
+        QgsProcessingParameterFileDestination(
+            CompilePackage.OUTPUT,
+            tr("Routing package"),
+            fileFilter=tr("Wayfarer routing packages (*.mrt)"),
+        )
+    )
+    alg.addParameter(
+        QgsProcessingParameterEnum(
+            CompilePackage.PROFILES,
+            tr("Profiles to store cost columns for"),
+            options=[tr(label) for _, label in COMPILE_PROFILES],
+            allowMultiple=True,
+            defaultValue=[0, 1],
+        )
+    )
+    alg.addParameter(
+        QgsProcessingParameterBoolean(
+            CompilePackage.MAKE_DEFAULT,
+            tr("Use as the default package for the Wayfarer tools"),
+            defaultValue=True,
+        )
+    )
+    advanced = [
+        QgsProcessingParameterString(
+            CompilePackage.COUNTRY, tr("ISO country code recorded in the package (e.g. PL)"), optional=True
+        ),
+        QgsProcessingParameterString(
+            CompilePackage.TIME_ZONE,
+            tr("Time zone for conditional restrictions (IANA, e.g. Europe/Warsaw)"),
+            optional=True,
+        ),
+        QgsProcessingParameterEnum(
+            CompilePackage.MEMORY,
+            tr("Memory use"),
+            options=[tr("Standard"), tr("Low (slower, same package)")],
+            defaultValue=0,
+        ),
+        QgsProcessingParameterNumber(
+            CompilePackage.THREADS,
+            tr("Threads (0: all cores)"),
+            type=QgsProcessingParameterNumber.Integer,
+            minValue=0,
+            defaultValue=0,
+        ),
+        QgsProcessingParameterFile(
+            CompilePackage.TERRAIN,
+            tr("Terrain file for climb and grades (.wtr)"),
+            behavior=QgsProcessingParameterFile.File,
+            fileFilter=tr("Wayfarer terrain (*.wtr)"),
+            optional=True,
+        ),
+    ]
+    for param in advanced:
+        param.setFlags(param.flags() | QgsProcessingParameterDefinition.FlagAdvanced)
+        alg.addParameter(param)
+    alg.addOutput(QgsProcessingOutputString(CompilePackage.REPORT, tr("Compile result (JSON)")))
+
+
+def compile_options(alg, parameters, context):
+    """The compile request fields from :func:`add_compile_parameters`."""
+    keys = CompilePackage
+    profile_indexes = alg.parameterAsEnums(parameters, keys.PROFILES, context) or [0, 1]
+    profiles = [COMPILE_PROFILES[i][0] for i in profile_indexes]
+    request = {"profiles": profiles}
+    groups = sorted({PROFILE_GROUPS[p] for p in profiles if p in PROFILE_GROUPS})
+    terrain = alg.parameterAsFile(parameters, keys.TERRAIN, context)
+    if terrain:
+        request["terrain"] = terrain
+        groups.append("elevation")
+    if groups:
+        request["attributeGroups"] = groups
+    country = (alg.parameterAsString(parameters, keys.COUNTRY, context) or "").strip()
+    if country:
+        request["country"] = country.upper()
+    zone = (alg.parameterAsString(parameters, keys.TIME_ZONE, context) or "").strip()
+    if zone:
+        request["timeZone"] = zone
+    if alg.parameterAsEnum(parameters, keys.MEMORY, context) == 1:
+        request["memory"] = "low"
+    threads = alg.parameterAsInt(parameters, keys.THREADS, context)
+    if threads:
+        request["threads"] = threads
+    return request
+
+
+def run_compile(alg, lib, request, feedback, progress_from=0.0):
+    """Runs a compile with progress and Cancel; returns its result without
+    the full report. ``progress_from`` (0 to 100) is where the bar starts,
+    for tools that do work of their own first."""
+    output = request["output"]
+    os.makedirs(os.path.dirname(os.path.abspath(output)) or ".", exist_ok=True)
+    token = lib.cancel_token()
+    feedback.canceled.connect(token.cancel)
+    started = time.time()
+    span = 100.0 - progress_from
+    try:
+        job = lib.compile_start(request, token)
+        last_stage = None
+        while not job.is_finished():
+            progress = job.progress()
+            stage = progress.get("stage") or ""
+            if stage != last_stage:
+                feedback.setProgressText(tr("Compiling: {}").format(stage.replace("_", " ")))
+                feedback.pushInfo("{:6.1f} s  {}".format(time.time() - started, stage.replace("_", " ")))
+                last_stage = stage
+            feedback.setProgress(progress_from + span * float(progress.get("overall") or 0.0))
+            time.sleep(0.2)
+        result = job.wait()
+    except native.WayfarerError as error:
+        if error.cancelled:
+            raise QgsProcessingException(tr("Compile cancelled; no package was written."))
+        raise QgsProcessingException(tr("Compile failed: ") + str(error))
+    finally:
+        try:
+            feedback.canceled.disconnect(token.cancel)
+        except TypeError:
+            pass
+    feedback.setProgress(100)
+    feedback.pushInfo(
+        tr("Package written in {:.1f} s: {} nodes, {} edges, {:.1f} MiB, dataset {}").format(
+            time.time() - started,
+            result.get("nodeCount"),
+            result.get("edgeCount"),
+            (result.get("byteLen") or 0) / 1048576.0,
+            (result.get("datasetHash") or "")[:12],
+        )
+    )
+    report = dict(result)
+    report.pop("report", None)
+    return report
 
 
 class PackageInfo(WayfarerAlgorithm):

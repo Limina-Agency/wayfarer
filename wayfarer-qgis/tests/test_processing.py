@@ -1,6 +1,7 @@
 """Every Processing algorithm, run headless in QGIS on a real package."""
 
 import json
+import os
 
 import pytest
 
@@ -51,6 +52,7 @@ def test_provider_lists_every_algorithm(qgis_app):
     names = {a.name() for a in QgsApplication.processingRegistry().providerById("wayfarer").algorithms()}
     assert {
         "compile_package",
+        "compile_from_layers",
         "package_info",
         "route_through_points",
         "routes_between_layers",
@@ -81,6 +83,139 @@ def test_compile_package(run, tmp_path, library):
     report = json.loads(result["REPORT"])
     assert report["edgeCount"] > 1000
     assert result["OUTPUT"] == out
+
+
+def monaco_layer(name):
+    from qgis.core import QgsVectorLayer
+
+    from conftest import MONACO_PBF
+
+    layer = QgsVectorLayer("{}|layername={}".format(MONACO_PBF, name), name, "ogr")
+    assert layer.isValid()
+    return layer
+
+
+def editable_copy(layer, path):
+    """The layer saved to a GeoPackage, as someone would before editing it."""
+    from qgis.core import QgsCoordinateTransformContext, QgsVectorFileWriter, QgsVectorLayer
+
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    error = QgsVectorFileWriter.writeAsVectorFormatV3(layer, path, QgsCoordinateTransformContext(), options)
+    assert error[0] == QgsVectorFileWriter.NoError, error
+    copy = QgsVectorLayer(path, "roads", "ogr")
+    assert copy.isValid()
+    return copy
+
+
+def durations(library, package, pairs, profile="wheeled"):
+    handle = library.open(package)
+    out = []
+    for a, b in pairs:
+        request = {
+            "profile": profile,
+            "locations": [{"point": {"lat": a[0], "lng": a[1]}}, {"point": {"lat": b[0], "lng": b[1]}}],
+        }
+        out.append(round(handle.route(request)["durationS"], 1))
+    handle.close()
+    return out
+
+
+def test_compile_from_unedited_layers_matches_the_extract(run, tmp_path, library, package_path, points):
+    if not library.has_compiler:
+        pytest.skip("library without compiler")
+    from conftest import MONACO_PBF
+
+    out = str(tmp_path / "layers.mrt")
+    kept = str(tmp_path / "kept.osm.pbf")
+    result = run(
+        "compile_from_layers",
+        {
+            "ROADS": [monaco_layer("lines"), monaco_layer("multipolygons")],
+            "NODES": monaco_layer("points"),
+            "ORIGINAL": MONACO_PBF,
+            "OUTPUT": out,
+            "PROFILES": [0, 1, 2],
+            "COUNTRY": "MC",
+            "MAKE_DEFAULT": False,
+            "PBF_OUT": kept,
+            "PACKAGE": None,
+        },
+    )
+    report = json.loads(result["REPORT"])
+    layers = report["layers"]
+    assert layers["ways"] > 2000 and layers["nodeTagsApplied"] > 100
+    assert result["RESTRICTIONS"] >= 40 and layers["relationsKept"] >= 40
+    assert os.path.exists(kept)
+    pairs = [(a, b) for a in points for b in points if a != b]
+    for profile in ("wheeled", "on_foot"):
+        assert durations(library, out, pairs, profile) == durations(library, package_path, pairs, profile)
+
+
+def test_compile_from_edited_layers(run, tmp_path, library, package_path, points):
+    """A deleted road is gone and a road drawn in QGIS is used."""
+    if not library.has_compiler:
+        pytest.skip("library without compiler")
+    from qgis.core import QgsFeature, QgsGeometry, QgsPointXY
+
+    from conftest import MONACO_PBF
+
+    roads = editable_copy(monaco_layer("lines"), str(tmp_path / "roads.gpkg"))
+    a, b = points[0], points[2]
+    # The road drawn between two points 1.4 km apart, its ends 1 m from
+    # where the points snap: the loose ends are joined to those roads.
+    handle = library.open(package_path)
+    snapped = []
+    for lat, lng in (a, b):
+        hit = handle.snap({"point": {"lat": lat, "lng": lng}, "profile": "wheeled", "candidateLimit": 1})
+        snapped.append(hit["candidates"][0]["snappedPoint"])
+    handle.close()
+    before = durations(library, package_path, [(a, b)])[0]
+    roads.startEditing()
+    feature = QgsFeature(roads.fields())
+    feature["highway"] = "primary"
+    feature["other_tags"] = '"maxspeed"=>"90"'
+    line = [QgsPointXY(p["lng"], p["lat"] + 0.000009) for p in snapped]
+    feature.setGeometry(QgsGeometry.fromPolylineXY(line))
+    assert roads.addFeature(feature)
+    assert roads.commitChanges()
+
+    out = str(tmp_path / "edited.mrt")
+    result = run(
+        "compile_from_layers",
+        {
+            "ROADS": [roads],
+            "ORIGINAL": MONACO_PBF,
+            "CONNECT_ENDS": 2.0,
+            "OUTPUT": out,
+            "PROFILES": [0],
+            "MAKE_DEFAULT": False,
+            "PACKAGE": None,
+        },
+    )
+    assert json.loads(result["REPORT"])["layers"]["endsConnected"] == 2
+    after = durations(library, out, [(a, b)])[0]
+    assert after < before * 0.7
+
+    # Take the new road away again by clearing its highway: a line without
+    # one is not a road.
+    roads.startEditing()
+    new_id = max(f.id() for f in roads.getFeatures())
+    roads.changeAttributeValue(new_id, roads.fields().lookupField("highway"), None)
+    assert roads.commitChanges()
+    out2 = str(tmp_path / "reverted.mrt")
+    run(
+        "compile_from_layers",
+        {
+            "ROADS": [roads],
+            "ORIGINAL": MONACO_PBF,
+            "OUTPUT": out2,
+            "PROFILES": [0],
+            "MAKE_DEFAULT": False,
+            "PACKAGE": None,
+        },
+    )
+    assert durations(library, out2, [(a, b)])[0] == pytest.approx(before, rel=0.05)
 
 
 def test_package_info(run):

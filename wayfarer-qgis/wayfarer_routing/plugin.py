@@ -21,6 +21,46 @@ def tr(text):
     return QCoreApplication.translate("Wayfarer", text)
 
 
+COMPILE_FROM_EXTRACT = "wayfarer:compile_package"
+COMPILE_FROM_LAYERS = "wayfarer:compile_from_layers"
+
+
+def compile_dialog_parameters(algorithm, layers):
+    """Starting values for a compile dialog: for the layers tool, the chosen
+    line and polygon layers as roads and the first point layer as barriers."""
+    from qgis.core import QgsVectorLayer, QgsWkbTypes
+
+    params = {}
+    if algorithm != COMPILE_FROM_LAYERS:
+        return params
+    roads = []
+    for layer in layers:
+        if not isinstance(layer, QgsVectorLayer):
+            continue
+        kind = layer.geometryType()
+        if kind in (QgsWkbTypes.LineGeometry, QgsWkbTypes.PolygonGeometry):
+            roads.append(layer)
+        elif kind == QgsWkbTypes.PointGeometry and "NODES" not in params:
+            params["NODES"] = layer
+    if roads:
+        params["ROADS"] = roads
+    return params
+
+
+def open_compile_dialog(iface, algorithm):
+    """Opens a compile tool's dialog, filled from the layers selected in the
+    Layers panel (else the active layer). Returns its results, or None."""
+    import processing
+
+    layers = []
+    view = getattr(iface, "layerTreeView", None)
+    if view is not None and view() is not None:
+        layers = list(view().selectedLayers())
+    if not layers and hasattr(iface, "activeLayer") and iface.activeLayer() is not None:
+        layers = [iface.activeLayer()]
+    return processing.execAlgorithmDialog(algorithm, compile_dialog_parameters(algorithm, layers))
+
+
 class WayfarerPlugin:
     def __init__(self, iface):
         self.iface = iface
@@ -59,7 +99,11 @@ class WayfarerPlugin:
         settings.triggered.connect(self.show_settings)
         tools = QAction(tr("Wayfarer Processing tools"), self.iface.mainWindow())
         tools.triggered.connect(self.show_toolbox)
-        for action in (panel, tools, settings):
+        from_extract = QAction(tr("Compile routing package from OSM extract…"), self.iface.mainWindow())
+        from_extract.triggered.connect(lambda: self.compile(COMPILE_FROM_EXTRACT))
+        from_layers = QAction(tr("Compile routing package from edited road layers…"), self.iface.mainWindow())
+        from_layers.triggered.connect(lambda: self.compile(COMPILE_FROM_LAYERS))
+        for action in (panel, from_extract, from_layers, tools, settings):
             self.iface.addPluginToMenu(MENU, action)
             self.actions.append(action)
         self.toolbar.addAction(panel)
@@ -94,6 +138,11 @@ class WayfarerPlugin:
             self.iface.addDockWidget(Qt.RightDockWidgetArea, self.dock)
             self.dock.visibilityChanged.connect(self.panel_action.setChecked)
         self.dock.setVisible(bool(checked))
+
+    def compile(self, algorithm):
+        open_compile_dialog(self.iface, algorithm)
+        if self.dock is not None:
+            self.dock.reload_package_path()
 
     def show_settings(self):
         from .gui.settings_dialog import SettingsDialog
