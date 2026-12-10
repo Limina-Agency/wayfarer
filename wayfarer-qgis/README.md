@@ -51,6 +51,7 @@ QGIS 3.28 or later. Tested on QGIS 3.34 (Linux).
 | Network analysis | OD matrix | Long table `sourceId, targetId, status, distanceM, durationS, minutes, cost`; optional straight lines |
 | | Nearest facilities | The k cheapest facilities per incident, from or to the facility, with the route line |
 | | Service areas (isochrones) | Polygons within minutes or kilometres of each point, or of all points together; forward or reverse |
+| | Travel-time raster to the nearest facility | A GeoTIFF of minutes to or from the nearest facility in every cell, roads and the ground between them; optional nearest-facility and road-distance bands (needs a library with `wayfarer_travel_time_raster`) |
 | | Service areas from polygons | The same from an area (a flooded district, a search sector) |
 | Hazard scenarios | Hazard impact on access | Per place: nearest facility before and after, extra minutes, `cut_off`; coverage before, after, lost and gained |
 | | Critical roads | Bridges, tunnels, fords or a layer's features ranked by what closing each costs a set of trips (needs a library with `wayfarer_criticality`) |

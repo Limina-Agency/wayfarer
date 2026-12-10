@@ -306,7 +306,8 @@ two or more locations with closures and other overlays (as geometry or package
 edges), matrices, trip optimisation, isochrones (forward or reverse, from a
 point or from an area: `wayfarer_area_isochrone`), map matching, snapping a
 point to the road, projecting geometry onto package edges, and hazard
-scenarios and criticality scans (`wayfarer_scenario`, `wayfarer_criticality`). The open
+scenarios and criticality scans (`wayfarer_scenario`, `wayfarer_criticality`), and
+travel-time rasters written to a GeoTIFF (`wayfarer_travel_time_raster`). The open
 options take a trust token from `wayfarer_verify` (`"validation"`) and a
 memory budget (`"memoryBudgetBytes"`), and `wayfarer_info` reports which
 checks the open ran and the memory the package holds. Errors are `{"code", "message"}` with a

@@ -11,7 +11,7 @@ result types from them (Swift, Kotlin, TypeScript, …).
 | `matrix-request.json`, `matrix-result.json` | `wayfarer_matrix` |
 | `isochrone-request.json`, `isochrone-result.json` | `wayfarer_isochrone` |
 | `area-isochrone-request.json`, `area-isochrone-result.json` | `wayfarer_area_isochrone` |
-| `travel-time-raster-request.json`, `travel-time-raster-summary.json` | `wayfarer raster --request` and its summary on stdout (Rust: `RoutingEngine::travel_time_raster`) |
+| `travel-time-raster-request.json`, `travel-time-raster-summary.json` | `wayfarer raster --request` and its summary on stdout, and `wayfarer_travel_time_raster` (with `path` and `compress` added to the request, `output` and `bytes` to the summary) (Rust: `RoutingEngine::travel_time_raster`) |
 | `map-match-request.json`, `map-match-result.json` | `wayfarer_map_match` |
 | `nearest-request.json`, `nearest-result.json` | `wayfarer_nearest` |
 | `optimize-trip-request.json`, `optimize-trip-result.json` | `wayfarer_optimize_trip` |

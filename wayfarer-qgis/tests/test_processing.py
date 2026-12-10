@@ -61,6 +61,7 @@ def test_provider_lists_every_algorithm(qgis_app):
         "nearest_facilities",
         "service_areas",
         "area_reach",
+        "travel_time_raster",
         "hazard_impact",
         "critical_roads",
         "map_match",
@@ -694,3 +695,31 @@ def test_vehicle_options_reach_the_request(run, points):
         points,
         {"TRUCK_HEIGHT": 3.2, "TRUCK_WEIGHT": 12, "TRUCK_HAZMAT": [0, 2], "TRUCK_TUNNEL": 2, "BICYCLE_TYPE": 0},
     )
+
+
+def test_travel_time_raster(run, points, tmp_path, library):
+    from qgis.core import QgsPointXY, QgsRasterLayer
+    from qgis.PyQt.QtCore import QVariant
+
+    if not hasattr(library._lib, "wayfarer_travel_time_raster"):
+        pytest.skip("library without wayfarer_travel_time_raster")
+    facilities = point_layer(
+        [(lat, lng, {"code": 10 + i}) for i, (lat, lng) in enumerate(points[:2])],
+        fields=[("code", QVariant.Int)],
+    )
+    out = str(tmp_path / "minutes.tif")
+    result = run(
+        "travel_time_raster",
+        {"INPUT": facilities, "ID_FIELD": "code", "MAX_MINUTES": 5, "CELL": 2, "FACILITY_BAND": True, "OUTPUT": out},
+    )
+    summary = json.loads(result["SUMMARY"])
+    assert summary["bands"] == ["time", "facility"] and summary["reachedCells"] > 0
+    raster = QgsRasterLayer(result["OUTPUT"], "minutes")
+    assert raster.isValid() and raster.bandCount() == 2
+    assert raster.crs().authid() == "EPSG:4326"
+    provider = raster.dataProvider()
+    lat, lng = points[0]
+    value, ok = provider.sample(QgsPointXY(lng, lat), 1)
+    assert ok and 0 <= value < 2
+    facility, ok = provider.sample(QgsPointXY(lng, lat), 2)
+    assert ok and facility == 10
