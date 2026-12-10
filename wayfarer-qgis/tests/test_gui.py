@@ -173,3 +173,41 @@ def test_compile_dialog_starts_from_the_selected_layers(iface):
     assert params == {"ROADS": [lines, squares], "NODES": gates}
     assert compile_dialog_parameters(COMPILE_FROM_EXTRACT, [lines]) == {}
 
+
+
+def test_route_dock_traffic_speeds_at_a_departure_time(iface, package_path, points):
+    from qgis.core import QgsFeature, QgsField, QgsPointXY, QgsProject, QgsVectorLayer
+    from qgis.PyQt.QtCore import QDateTime, Qt, QVariant
+
+    from wayfarer_routing.gui.route_dock import RouteDock
+
+    rules = QgsVectorLayer("None", "peak", "memory")
+    rules.dataProvider().addAttributes(
+        [QgsField(name, QVariant.String) for name in ("road_class", "factor", "days", "start", "end")]
+    )
+    rules.updateFields()
+    feature = QgsFeature(rules.fields())
+    every_class = "motorway;primary;secondary;tertiary;residential;other"
+    feature.setAttributes([every_class, "0.5", "Mo-Fr", "07:00", "09:30"])
+    rules.dataProvider().addFeatures([feature])
+    QgsProject.instance().addMapLayer(rules)
+
+    dock = RouteDock(iface)
+    dock.package.setFilePath(package_path)
+    for lat, lng in (points[0], points[2]):
+        dock.add_point(QgsPointXY(lng, lat))
+    assert wait_for(lambda: dock.task is None and dock.last_result is not None)
+    free = dock.last_result[1]["durationS"]
+
+    dock.depart_at.setDateTime(QDateTime.fromString("2026-12-07T07:00:00Z", Qt.ISODate))
+    dock.depart_on.setChecked(True)
+    dock.traffic.setLayer(rules)
+    kind, request = dock.build_request()
+    assert request["departureAtMs"] == 1796626800000
+    assert request["trafficSpeeds"]["rules"][0]["times"][0]["days"] == "Mo-Fr"
+    dock.last_result = None
+    dock.recompute()
+    assert wait_for(lambda: dock.task is None and dock.last_result is not None), dock.summary.text()
+    assert dock.last_result[1]["durationS"] > free * 1.5
+    dock.shutdown()
+    QgsProject.instance().removeMapLayer(rules.id())

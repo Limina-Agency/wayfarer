@@ -273,6 +273,48 @@ def overlays_from_source(
     return overlays
 
 
+def traffic_rules_from_source(source, context, feedback=None):
+    """A layer or table of traffic speed rules as a list of rule dicts.
+
+    Fields are the CSV columns of a traffic speeds file (``factor`` or
+    ``speed_kph``, ``road_class``, ``highway``, ``osm_way_id``,
+    ``direction``, ``profiles``, ``days``, ``start``, ``end``, ``id``); a
+    feature's geometry, when it has one, is the area or line the rule covers
+    (a multi-part feature gives one rule per part), with
+    ``projectionDistanceM`` from a field of that name (default 20 m). A table
+    without geometry (a CSV file added as a layer) gives rules that select
+    roads by their fields alone."""
+    from . import traffic
+
+    transform = to_wgs84_transform(source.sourceCrs(), context)
+    names = [field.name() for field in source.fields()]
+    rules = []
+    for feature in source.getFeatures():
+        if feedback is not None and feedback.isCanceled():
+            break
+        values = {}
+        for name, value in zip(names, feature.attributes()):
+            if value is None or (hasattr(value, "isNull") and value.isNull()):
+                continue
+            values[name] = value
+        rule = traffic.rule_from_values(values, "feature {}".format(feature.id()))
+        geometry = feature.geometry()
+        if geometry is None or geometry.isEmpty():
+            rules.append(rule)
+            continue
+        projection = _field_value(feature, ["projectionDistanceM", "projection_distance_m"])
+        for kind, pts, _ in geometry_parts_wgs84(geometry, transform):
+            ring = list(pts)
+            if kind == "polygon" and len(ring) > 1 and ring[0] == ring[-1]:
+                ring = ring[:-1]
+            part = dict(rule)
+            part["geometry"] = {"kind": kind, "points": [geo_point(p) for p in ring]}
+            if projection is not None:
+                part["geometry"]["projectionDistanceM"] = int(round(float(projection)))
+            rules.append(part)
+    return rules
+
+
 def chunks(items, size):
     for start in range(0, len(items), size):
         yield start, items[start : start + size]

@@ -62,8 +62,40 @@ QGIS 3.28 or later. Tested on QGIS 3.34 (Linux).
 Every routing tool takes a travel profile (car, truck, bicycle, on foot,
 emergency vehicle, tracked vehicle, legged), an optional overlay layer, and
 advanced options: avoid motorways, tolls or ferries, the snapping radius, a
-departure time for conditional restrictions, and any other route option as
-JSON (`RouteOptions` in `schema/route-request.json`).
+departure time, traffic speeds, the vehicle (top speed; a truck's height,
+width, length, weight, axle load, dangerous goods and ADR tunnel code; a
+bicycle's type, cruising speed and willingness to ride with cars), and any
+other route option as JSON (`RouteOptions` in `schema/route-request.json`).
+
+### Time of day: traffic speeds
+
+A package stores one speed per road and profile. Traffic speeds change
+those speeds per run, optionally only in weekly time bands, so the same
+package answers a weekday 08:00 question and a Sunday noon question
+differently (`docs/time-of-day.md`). Every routing tool takes them in its
+advanced options (critical roads does not yet), and the routing panel has
+*Traffic speeds* and *Depart at*:
+
+- **A file**, `.csv` or `.json`, the same file `wayfarer --speeds` reads:
+
+  ```csv
+  id,road_class,factor,speed_kph,days,start,end
+  am-arterials,primary;secondary,0.45,,Mo-Fr,07:00,09:30
+  ```
+
+- **A layer or table** with the same fields, one rule per feature. A
+  feature's polygon or line is the area or road the rule covers
+  (`projectionDistanceM` for how far from a line, default 20 m); a table
+  without geometry (a CSV added as a layer) selects roads by `road_class`,
+  `highway` or `osm_way_id` alone.
+
+Each rule gives `factor` (of the profile's speed) or `speed_kph`, and by
+default applies to the motor vehicles (`profiles` to choose). A rule with
+`days`, `start` and `end` applies when the departure time falls in its band,
+in the package's time zone; such rules need a departure time
+(`2026-12-07T08:00:00+01:00`). The departure time also decides which
+conditional restrictions (`no @ (Mo-Fr 07:00-09:00)`) and timed overlays
+apply.
 
 ### Layers in, layers out
 
@@ -166,8 +198,10 @@ Cancel, keeps the ranking of the candidates evaluated so far.
 package and a profile, press *Add points on map* and click: with two or more
 points you get the route (start, vias, end) with turn-by-turn directions;
 click a direction to centre the map there. *Service area* mode draws the
-areas within the given minutes of the clicked points. A closures layer and
-avoid options apply to every request. Results go to memory layers in a
+areas within the given minutes of the clicked points. A closures layer, a
+traffic speeds layer, the departure time and avoid options apply to every
+request. *Build…* compiles a package from an OSM extract or from road layers
+you edited, and the panel switches to it. Results go to memory layers in a
 *Wayfarer* group, replaced by each new result; *Keep* copies the current one
 to a layer of its own. Requests run in the background, and a new click
 cancels the one in flight.
@@ -179,9 +213,9 @@ languages (`guidanceLanguages` in `wayfarer_versions`), English otherwise.
 
 - **Public transport** is not routed (a Wayfarer 1.0 non-goal); r5py and r5r
   do transit accessibility.
-- **No time of day:** no traffic data and no departure-time routing, so
-  peak-hour studies are out of reach. The departure time only decides which
-  conditional restrictions and timed overlays apply.
+- **No live traffic:** time of day comes from the traffic speeds you give
+  (rules by road class, area or way, in weekly bands); Wayfarer ships no
+  traffic data of its own.
 - **Large matrices** are pairwise searches: 200 × 200 on Małopolskie took
   about 8 s on a 4-core cloud machine. Hundreds of thousands of cells work
   (the tool splits them into requests of 250,000) but take minutes.

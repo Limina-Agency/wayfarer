@@ -22,7 +22,7 @@ from qgis.core import (
 )
 from qgis.PyQt.QtCore import QCoreApplication, QVariant
 
-from .. import engine, geo, native
+from .. import engine, geo, native, traffic
 
 GROUPS = {
     "package": "Routing packages",
@@ -81,6 +81,16 @@ def fields_of(*items):
     return fields
 
 
+HAZMAT_CLASSES = [
+    ("general", "Any dangerous goods"),
+    ("explosive", "Explosives"),
+    ("flammable", "Flammable"),
+    ("gas", "Gas"),
+    ("water", "Harmful to water"),
+]
+BICYCLE_TYPES = [("road", "Road"), ("hybrid", "Hybrid"), ("city", "City"), ("mountain", "Mountain")]
+
+
 def minutes(seconds):
     return None if seconds is None else round(float(seconds) / 60.0, 3)
 
@@ -103,6 +113,19 @@ class WayfarerAlgorithm(QgsProcessingAlgorithm):
     DEPARTURE = "DEPARTURE"
     SNAP_RADIUS = "SNAP_RADIUS"
     OPTIONS_JSON = "OPTIONS_JSON"
+    TRAFFIC_LAYER = "TRAFFIC_LAYER"
+    TRAFFIC_FILE = "TRAFFIC_FILE"
+    TOP_SPEED = "TOP_SPEED"
+    TRUCK_HEIGHT = "TRUCK_HEIGHT"
+    TRUCK_WIDTH = "TRUCK_WIDTH"
+    TRUCK_LENGTH = "TRUCK_LENGTH"
+    TRUCK_WEIGHT = "TRUCK_WEIGHT"
+    TRUCK_AXLE_LOAD = "TRUCK_AXLE_LOAD"
+    TRUCK_HAZMAT = "TRUCK_HAZMAT"
+    TRUCK_TUNNEL = "TRUCK_TUNNEL"
+    BICYCLE_TYPE = "BICYCLE_TYPE"
+    BICYCLE_SPEED = "BICYCLE_SPEED"
+    BICYCLE_USE_ROADS = "BICYCLE_USE_ROADS"
 
     def tr(self, text):
         return tr(text)
@@ -180,7 +203,10 @@ class WayfarerAlgorithm(QgsProcessingAlgorithm):
             )
         )
 
-    def add_routing_options(self, snap=True):
+    def add_routing_options(self, snap=True, traffic=True, vehicle=True):
+        """The advanced options every routing tool shares. ``traffic`` adds
+        the traffic speeds inputs (for the requests that take them) and
+        ``vehicle`` the truck and bicycle options."""
         advanced = []
         for key, label in (
             (self.AVOID_MOTORWAYS, "Avoid motorways (0 to 1)"),
@@ -212,12 +238,35 @@ class WayfarerAlgorithm(QgsProcessingAlgorithm):
             QgsProcessingParameterString(
                 self.DEPARTURE,
                 self.tr(
-                    "Departure time for conditional restrictions and timed overlays "
-                    "(ISO 8601, e.g. 2026-12-08T08:00:00Z; empty: none apply)"
+                    "Departure time for traffic speeds, conditional restrictions and timed "
+                    "overlays (ISO 8601, e.g. 2026-12-08T08:00:00+01:00; empty: none apply)"
                 ),
                 optional=True,
             )
         )
+        if traffic:
+            advanced.append(
+                QgsProcessingParameterFeatureSource(
+                    self.TRAFFIC_LAYER,
+                    self.tr(
+                        "Traffic speeds: a layer or table of rules (factor or speed_kph, "
+                        "road_class, days, start, end...)"
+                    ),
+                    types=[QgsProcessing.TypeVector],
+                    optional=True,
+                )
+            )
+            advanced.append(
+                QgsProcessingParameterFile(
+                    self.TRAFFIC_FILE,
+                    self.tr("Traffic speeds file (.csv or .json)"),
+                    behavior=QgsProcessingParameterFile.File,
+                    fileFilter=self.tr("Traffic speeds (*.csv *.json);;All files (*.*)"),
+                    optional=True,
+                )
+            )
+        if vehicle:
+            advanced.extend(self._vehicle_parameters())
         advanced.append(
             QgsProcessingParameterString(
                 self.OPTIONS_JSON,
@@ -229,6 +278,54 @@ class WayfarerAlgorithm(QgsProcessingAlgorithm):
         for param in advanced:
             param.setFlags(param.flags() | QgsProcessingParameterDefinition.FlagAdvanced)
             self.addParameter(param)
+
+    def _vehicle_parameters(self):
+        def number(key, label, minimum, maximum):
+            return QgsProcessingParameterNumber(
+                key,
+                self.tr(label),
+                type=QgsProcessingParameterNumber.Double,
+                minValue=minimum,
+                maxValue=maximum,
+                optional=True,
+            )
+
+        return [
+            number(self.TOP_SPEED, "Top speed of the vehicle (km/h; empty: the profile's)", 1.0, 300.0),
+            number(self.TRUCK_HEIGHT, "Truck: height (m; empty: 4.0)", 0.5, 10.0),
+            number(self.TRUCK_WIDTH, "Truck: width (m; empty: 2.55)", 0.5, 6.0),
+            number(self.TRUCK_LENGTH, "Truck: length (m; empty: 16.5)", 1.0, 50.0),
+            number(self.TRUCK_WEIGHT, "Truck: gross weight (t; empty: 40)", 0.5, 200.0),
+            number(self.TRUCK_AXLE_LOAD, "Truck: heaviest axle load (t; empty: 11.5)", 0.5, 50.0),
+            QgsProcessingParameterEnum(
+                self.TRUCK_HAZMAT,
+                self.tr("Truck: dangerous goods carried"),
+                options=[self.tr(label) for _, label in HAZMAT_CLASSES],
+                allowMultiple=True,
+                optional=True,
+            ),
+            QgsProcessingParameterEnum(
+                self.TRUCK_TUNNEL,
+                self.tr("Truck: ADR tunnel restriction code of the load"),
+                options=[self.tr("None")] + ["B", "C", "D", "E"],
+                defaultValue=0,
+            ),
+            QgsProcessingParameterEnum(
+                self.BICYCLE_TYPE,
+                self.tr("Bicycle: type"),
+                options=[self.tr(label) for _, label in BICYCLE_TYPES],
+                defaultValue=1,
+            ),
+            number(
+                self.BICYCLE_SPEED, "Bicycle: cruising speed on smooth asphalt (km/h; empty: the type's)", 3.0, 60.0
+            ),
+            number(
+                self.BICYCLE_USE_ROADS,
+                "Bicycle: willingness to ride with cars, 0 (quiet streets) to 1 (empty: 0.5)",
+                0.0,
+                1.0,
+            ),
+        ]
 
     # -- reading shared parameters ----------------------------------------
 
@@ -286,6 +383,7 @@ class WayfarerAlgorithm(QgsProcessingAlgorithm):
                 value = self.parameterAsDouble(parameters, key, context)
                 if value:
                     costing[option] = value
+        costing.update(self.vehicle_costing(parameters, context, names))
         if costing:
             options["costing"] = costing
         if self.SNAP_RADIUS in names:
@@ -304,6 +402,88 @@ class WayfarerAlgorithm(QgsProcessingAlgorithm):
                 options = deep_merge(options, extra)
         return options
 
+    def _optional_number(self, parameters, key, context):
+        """An optional number parameter, None when left empty."""
+        value = parameters.get(key)
+        if value is None or value == "":
+            return None
+        return self.parameterAsDouble(parameters, key, context)
+
+    def vehicle_costing(self, parameters, context, names=None):
+        """The costing fields of the vehicle options that were set."""
+        names = names if names is not None else [p.name() for p in self.parameterDefinitions()]
+        if self.TRUCK_HEIGHT not in names:
+            return {}
+        costing = {}
+        top = self._optional_number(parameters, self.TOP_SPEED, context)
+        if top:
+            costing["topSpeedKph"] = top
+        truck = {}
+        for key, field in (
+            (self.TRUCK_HEIGHT, "heightM"),
+            (self.TRUCK_WIDTH, "widthM"),
+            (self.TRUCK_LENGTH, "lengthM"),
+            (self.TRUCK_WEIGHT, "weightT"),
+            (self.TRUCK_AXLE_LOAD, "axleLoadT"),
+        ):
+            value = self._optional_number(parameters, key, context)
+            if value:
+                truck[field] = value
+        hazmat = self.parameterAsEnums(parameters, self.TRUCK_HAZMAT, context)
+        if hazmat:
+            truck["hazmat"] = [HAZMAT_CLASSES[i][0] for i in hazmat]
+        tunnel = self.parameterAsEnum(parameters, self.TRUCK_TUNNEL, context)
+        if tunnel:
+            truck["adrTunnelCode"] = "BCDE"[tunnel - 1]
+        if truck:
+            costing["truck"] = truck
+        bicycle = {}
+        kind = self.parameterAsEnum(parameters, self.BICYCLE_TYPE, context)
+        if BICYCLE_TYPES[kind][0] != "hybrid":
+            bicycle["bicycleType"] = BICYCLE_TYPES[kind][0]
+        speed = self._optional_number(parameters, self.BICYCLE_SPEED, context)
+        if speed:
+            bicycle["cyclingSpeedKph"] = speed
+        roads = self._optional_number(parameters, self.BICYCLE_USE_ROADS, context)
+        if roads is not None:
+            bicycle["useRoads"] = roads
+        if bicycle:
+            costing["bicycle"] = bicycle
+        return costing
+
+    def traffic_speeds(self, parameters, context, feedback):
+        """The traffic speeds document from the layer and the file, or None."""
+        names = [p.name() for p in self.parameterDefinitions()]
+        if self.TRAFFIC_FILE not in names:
+            return None
+        documents = []
+        path = self.parameterAsFile(parameters, self.TRAFFIC_FILE, context)
+        if path:
+            try:
+                documents.append(traffic.load_file(path))
+            except (OSError, traffic.TrafficSpeedsError) as error:
+                raise QgsProcessingException(self.tr("Traffic speeds: ") + str(error))
+        source = self.parameterAsSource(parameters, self.TRAFFIC_LAYER, context)
+        if source is not None:
+            try:
+                rules = geo.traffic_rules_from_source(source, context, feedback)
+            except traffic.TrafficSpeedsError as error:
+                raise QgsProcessingException(self.tr("Traffic speeds: ") + str(error))
+            documents.append(traffic.document(rules, source.sourceName()))
+        speeds = traffic.merge(documents)
+        if speeds is not None:
+            feedback.pushInfo(self.tr("{} traffic speed rules.").format(len(speeds["rules"])))
+            if self.departure_ms(parameters, context) is None and any(
+                rule.get("times") for rule in speeds["rules"]
+            ):
+                raise QgsProcessingException(
+                    self.tr(
+                        "Some traffic speed rules apply only in time bands (days, start, end): "
+                        "set a departure time in the advanced options."
+                    )
+                )
+        return speeds
+
     def base_request(self, parameters, context, feedback, profile=None, overlays=None):
         """The fields every request shares: profile, options, overlays and
         departure time."""
@@ -318,6 +498,9 @@ class WayfarerAlgorithm(QgsProcessingAlgorithm):
         departure = self.departure_ms(parameters, context)
         if departure is not None:
             request["departureAtMs"] = departure
+        speeds = self.traffic_speeds(parameters, context, feedback)
+        if speeds is not None:
+            request["trafficSpeeds"] = speeds
         return request
 
     # -- running requests -------------------------------------------------
