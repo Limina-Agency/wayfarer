@@ -1140,6 +1140,61 @@ fn exports_the_network_to_files() {
     unsafe { wayfarer_close(package) };
 }
 
+#[test]
+fn writes_travel_time_rasters_to_geotiff() {
+    let package = open();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("minutes.tif");
+    let request = json!({
+        "path": path.to_str().unwrap(),
+        "facilities": [{"id": 7, "point": {"lat": 52.0, "lng": 21.0002}}],
+        "profile": "wheeled",
+        "maxTimeS": 600,
+        "grid": {"bbox": [20.999, 51.999, 21.003, 52.001], "cellArcSeconds": 1},
+        "bands": ["time", "facility"],
+    })
+    .to_string();
+    let (status, summary) =
+        call_with_cancel(wayfarer_travel_time_raster, package, &request, ptr::null());
+    assert_eq!(status, WAYFARER_OK, "{summary}");
+    assert_eq!(summary["output"], path.to_str().unwrap());
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(summary["bytes"].as_u64().unwrap(), bytes.len() as u64);
+    assert!(bytes.starts_with(b"II*\0") || bytes.starts_with(b"II+\0"));
+    assert!(summary["reachedCells"].as_u64().unwrap() > 0);
+    assert_eq!(summary["bands"], json!(["time", "facility"]));
+    // No file is left beside it.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    let mut no_path: Value = serde_json::from_str(&request).unwrap();
+    no_path.as_object_mut().unwrap().remove("path");
+    let (status, error) = call_with_cancel(
+        wayfarer_travel_time_raster,
+        package,
+        &no_path.to_string(),
+        ptr::null(),
+    );
+    assert_eq!(status, WAYFARER_INVALID_ARGUMENT, "{error}");
+    assert_eq!(error["message"], "request: path");
+
+    let cancel = wayfarer_cancel_token_new(0);
+    unsafe { wayfarer_cancel_token_cancel(cancel) };
+    let cancelled = dir.path().join("cancelled.tif");
+    let mut request: Value = serde_json::from_str(&request).unwrap();
+    request["path"] = json!(cancelled.to_str().unwrap());
+    let (status, error) = call_with_cancel(
+        wayfarer_travel_time_raster,
+        package,
+        &request.to_string(),
+        cancel,
+    );
+    assert_eq!(status, WAYFARER_CANCELLED, "{error}");
+    assert!(!cancelled.exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    unsafe { wayfarer_cancel_token_free(cancel) };
+    unsafe { wayfarer_close(package) };
+}
+
 /// Every result carries the wire version and the warnings its request drew;
 /// a request may name the version, and another version is refused.
 #[test]

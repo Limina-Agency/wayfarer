@@ -24,11 +24,12 @@ from qgis.core import (
     QgsWkbTypes,
 )
 from qgis.gui import QgsDockWidget, QgsFileWidget, QgsMapLayerComboBox, QgsMapToolEmitPoint, QgsRubberBand
-from qgis.PyQt.QtCore import Qt, QVariant, pyqtSignal
+from qgis.PyQt.QtCore import QDateTime, Qt, QVariant, pyqtSignal
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDateTimeEdit,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -44,7 +45,7 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 
-from .. import engine, geo, native
+from .. import engine, geo, native, traffic
 from ..plugin import COMPILE_FROM_EXTRACT, COMPILE_FROM_LAYERS, open_compile_dialog, tr
 
 GROUP_NAME = "Wayfarer"
@@ -160,6 +161,31 @@ class RouteDock(QgsDockWidget):
         self.closures.setLayer(None)
         self.closures.layerChanged.connect(self.recompute)
         form.addRow(tr("Closures"), self.closures)
+        self.traffic = QgsMapLayerComboBox()
+        self.traffic.setFilters(QgsMapLayerProxyModel.VectorLayer)
+        self.traffic.setAllowEmptyLayer(True)
+        self.traffic.setLayer(None)
+        self.traffic.setToolTip(
+            tr(
+                "A layer or table of traffic speed rules (factor or speed_kph, road_class, "
+                "days, start, end); rules with times apply at the departure time"
+            )
+        )
+        self.traffic.layerChanged.connect(self.recompute)
+        form.addRow(tr("Traffic speeds"), self.traffic)
+        depart = QHBoxLayout()
+        self.depart_on = QCheckBox()
+        self.depart_on.setToolTip(tr("Route at this local time: traffic speeds, conditional restrictions"))
+        self.depart_at = QDateTimeEdit(QDateTime.currentDateTime())
+        self.depart_at.setCalendarPopup(True)
+        self.depart_at.setDisplayFormat("yyyy-MM-dd HH:mm")
+        self.depart_at.setEnabled(False)
+        self.depart_on.toggled.connect(self.depart_at.setEnabled)
+        self.depart_on.toggled.connect(self.recompute)
+        self.depart_at.dateTimeChanged.connect(self.recompute)
+        depart.addWidget(self.depart_on)
+        depart.addWidget(self.depart_at, 1)
+        form.addRow(tr("Depart at"), depart)
         layout.addLayout(form)
 
         options = QFormLayout()
@@ -337,6 +363,18 @@ class RouteDock(QgsDockWidget):
             return []
         return geo.overlays_from_source(layer, QgsProject.instance())
 
+    def _traffic_speeds(self):
+        layer = self.traffic.currentLayer()
+        if layer is None:
+            return None
+        rules = geo.traffic_rules_from_source(layer, QgsProject.instance())
+        return traffic.document(rules, layer.name())
+
+    def departure_ms(self):
+        if not self.depart_on.isChecked():
+            return None
+        return int(self.depart_at.dateTime().toMSecsSinceEpoch())
+
     def build_request(self):
         """The request for the current points and options, and its kind."""
         request = {"profile": self.profile.currentData()}
@@ -344,6 +382,12 @@ class RouteDock(QgsDockWidget):
         overlays = self._overlays()
         if overlays:
             request["overlays"] = overlays
+        departure = self.departure_ms()
+        if departure is not None:
+            request["departureAtMs"] = departure
+        speeds = self._traffic_speeds()
+        if speeds is not None:
+            request["trafficSpeeds"] = speeds
         if self.mode.currentData() == "route":
             if len(self.points) < 2:
                 return None, None

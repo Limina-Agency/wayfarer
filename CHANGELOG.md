@@ -288,6 +288,28 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   the same as the extract. The plugin menu and a *Build…* button in the
   routing panel open both compile tools, filled from the selected layers.
 
+- **Added (QGIS): traffic speeds and vehicle options.** Every routing tool
+  but critical roads takes traffic speeds in its advanced options, from a
+  `.csv` or `.json` file (read as `wayfarer --speeds` reads it) or from a
+  layer or table whose fields are the same columns and whose geometry is the
+  area or road a rule covers; rules in time bands apply at the departure
+  time, and a tool refuses them without one. The tools also take a vehicle
+  top speed, a truck's height, width, length, weight, axle load, dangerous
+  goods and ADR tunnel code, and a bicycle's type, cruising speed and
+  willingness to ride with cars. The routing panel gains *Traffic speeds*
+  and *Depart at*. Hazard impact compares places through two matrix runs
+  when traffic speeds are given, since the engine's nearest scenario takes
+  none.
+
+- **Added: travel-time rasters from C and QGIS.** `wayfarer_travel_time_raster`
+  (C ABI version 1, additive) writes the raster of a
+  `TravelTimeRasterRequest` to the GeoTIFF at its `path` (`compress`,
+  Deflate, default true), beside and renamed into place, and returns the
+  summary with `output` and `bytes`. The QGIS plugin's *Travel-time raster
+  to the nearest facility* uses it: minutes to or from the nearest facility
+  in every cell, with optional nearest-facility and road-distance bands,
+  loaded as a raster layer.
+
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or

@@ -199,6 +199,7 @@ class Library:
             "wayfarer_export_network",
             "wayfarer_scenario",
             "wayfarer_criticality",
+            "wayfarer_travel_time_raster",
         ):
             if hasattr(lib, name):
                 fn = getattr(lib, name)
@@ -490,6 +491,15 @@ class Package:
     @property
     def can_criticality(self):
         return hasattr(self._library._lib, "wayfarer_criticality")
+
+    def travel_time_raster(self, request, cancel=None):
+        """Writes a travel-time GeoTIFF to the request's "path"; its summary.
+        Libraries without the call raise ``unsupported``."""
+        return self._call_cancel("wayfarer_travel_time_raster", request, cancel)
+
+    @property
+    def can_travel_time_raster(self):
+        return hasattr(self._library._lib, "wayfarer_travel_time_raster")
 
     def sar_reach(self, request, cancel=None):
         return self._call_cancel("wayfarer_sar_reach", request, cancel)

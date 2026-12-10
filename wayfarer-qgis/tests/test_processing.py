@@ -61,6 +61,7 @@ def test_provider_lists_every_algorithm(qgis_app):
         "nearest_facilities",
         "service_areas",
         "area_reach",
+        "travel_time_raster",
         "hazard_impact",
         "critical_roads",
         "map_match",
@@ -635,3 +636,90 @@ def test_export_network_needs_a_new_library(run, library, tmp_path):
 
     with pytest.raises(QgsProcessingException):
         run("export_network", {"OUTPUT": str(tmp_path / "net.geojson")})
+
+
+def route_minutes(run, points, extra):
+    layer = point_layer([points[0], points[2]])
+    params = {"INPUT": layer, "PROFILE": 0, "OUTPUT": "memory:"}
+    params.update(extra)
+    result = run("route_through_points", params)
+    (row,) = features(layer_of(result, "OUTPUT"))
+    assert row["status"] == "ok"
+    return row["durationS"], result
+
+
+def test_traffic_speeds_file_applies_in_its_time_band(run, points, tmp_path):
+    speeds = tmp_path / "peak.csv"
+    speeds.write_text(
+        "id,road_class,factor,days,start,end\n"
+        "peak,motorway;primary;secondary;tertiary;residential;other,0.5,Mo-Fr,07:00,09:30\n"
+    )
+    free, _ = route_minutes(run, points, {})
+    # Monday 2026-12-07 08:00 in Monaco (UTC+1), then Sunday noon.
+    peak, result = route_minutes(
+        run, points, {"TRAFFIC_FILE": str(speeds), "DEPARTURE": "2026-12-07T08:00:00+01:00"}
+    )
+    sunday, _ = route_minutes(run, points, {"TRAFFIC_FILE": str(speeds), "DEPARTURE": "2026-12-06T12:00:00+01:00"})
+    assert peak > free * 1.5
+    assert sunday == pytest.approx(free, rel=0.01)
+    from qgis.core import QgsProcessingException
+
+    with pytest.raises(QgsProcessingException, match="departure time"):
+        route_minutes(run, points, {"TRAFFIC_FILE": str(speeds)})
+
+
+def test_traffic_speeds_layer_covers_an_area(run, points):
+    from qgis.PyQt.QtCore import QVariant
+
+    lats = [p[0] for p in points]
+    lngs = [p[1] for p in points]
+    ring = [
+        (min(lats) - 0.01, min(lngs) - 0.01),
+        (min(lats) - 0.01, max(lngs) + 0.01),
+        (max(lats) + 0.01, max(lngs) + 0.01),
+        (max(lats) + 0.01, min(lngs) - 0.01),
+    ]
+    area = polygon_layer([ring], fields=[("speed_kph", QVariant.Double)], values=[{"speed_kph": 10.0}])
+    free, _ = route_minutes(run, points, {})
+    slow, _ = route_minutes(run, points, {"TRAFFIC_LAYER": area})
+    assert slow > free * 1.5
+
+
+def test_vehicle_options_reach_the_request(run, points):
+    free, _ = route_minutes(run, points, {})
+    capped, _ = route_minutes(run, points, {"TOP_SPEED": 15})
+    assert capped > free * 1.2
+    # Truck dimensions and loads are accepted (Monaco has no limits to hit).
+    route_minutes(
+        run,
+        points,
+        {"TRUCK_HEIGHT": 3.2, "TRUCK_WEIGHT": 12, "TRUCK_HAZMAT": [0, 2], "TRUCK_TUNNEL": 2, "BICYCLE_TYPE": 0},
+    )
+
+
+def test_travel_time_raster(run, points, tmp_path, library):
+    from qgis.core import QgsPointXY, QgsRasterLayer
+    from qgis.PyQt.QtCore import QVariant
+
+    if not hasattr(library._lib, "wayfarer_travel_time_raster"):
+        pytest.skip("library without wayfarer_travel_time_raster")
+    facilities = point_layer(
+        [(lat, lng, {"code": 10 + i}) for i, (lat, lng) in enumerate(points[:2])],
+        fields=[("code", QVariant.Int)],
+    )
+    out = str(tmp_path / "minutes.tif")
+    result = run(
+        "travel_time_raster",
+        {"INPUT": facilities, "ID_FIELD": "code", "MAX_MINUTES": 5, "CELL": 2, "FACILITY_BAND": True, "OUTPUT": out},
+    )
+    summary = json.loads(result["SUMMARY"])
+    assert summary["bands"] == ["time", "facility"] and summary["reachedCells"] > 0
+    raster = QgsRasterLayer(result["OUTPUT"], "minutes")
+    assert raster.isValid() and raster.bandCount() == 2
+    assert raster.crs().authid() == "EPSG:4326"
+    provider = raster.dataProvider()
+    lat, lng = points[0]
+    value, ok = provider.sample(QgsPointXY(lng, lat), 1)
+    assert ok and 0 <= value < 2
+    facility, ok = provider.sample(QgsPointXY(lng, lat), 2)
+    assert ok and facility == 10

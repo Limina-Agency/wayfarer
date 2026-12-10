@@ -336,7 +336,9 @@ class HazardImpact(WayfarerAlgorithm):
         if places_src is not None and self.PLACES_OUT in parameters and parameters[self.PLACES_OUT] is not None:
             places = geo.read_points(places_src, context, place_id, feedback)
             feedback.setProgressText(self.tr("Access before and with the hazard"))
-            if package.can_scenario:
+            # The engine's nearest scenario takes no traffic speeds; the
+            # two matrix runs below do.
+            if package.can_scenario and "trafficSpeeds" not in before_base:
                 rows = self._places_scenario(
                     feedback, package, before_base, hazard, facilities, places, from_facility, threshold_s
                 )

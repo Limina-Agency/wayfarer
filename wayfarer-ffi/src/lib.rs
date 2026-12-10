@@ -56,6 +56,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wayfarer::network::{NetworkExportError, NetworkExportFileRequest};
+use wayfarer::raster::{
+    GeoTiffCompression, GeoTiffWriter, RasterError, TravelTimeRasterRequest,
+    TravelTimeRasterSummary,
+};
 use wayfarer::wire::{self, Warning, WireError};
 use wayfarer::{
     CancelToken, MapMatchRequest, NavigationPositionSample, NearestRequest, OptimizeTripRequest,
@@ -1082,6 +1086,108 @@ pub unsafe extern "C" fn wayfarer_export_network(
                         Failure::new(WAYFARER_INVALID_ARGUMENT, "io", error.to_string())
                     }
                 })
+        })
+    }
+}
+
+/// What [`wayfarer_travel_time_raster`] reads: a travel-time raster request
+/// and the GeoTIFF to write it to.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TravelTimeRasterFileRequest {
+    #[serde(flatten)]
+    request: TravelTimeRasterRequest,
+    /// The GeoTIFF to write.
+    #[serde(default)]
+    path: String,
+    /// Deflate the cells (default true).
+    #[serde(default = "default_true")]
+    compress: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// The summary of a raster written to `path`: the engine's summary with the
+/// file's path and size.
+#[derive(Serialize)]
+struct TravelTimeRasterFileSummary {
+    #[serde(flatten)]
+    summary: TravelTimeRasterSummary,
+    output: String,
+    bytes: u64,
+}
+
+/// Writes a travel-time raster to a GeoTIFF: `request_json` is a
+/// `TravelTimeRasterRequest` (`{"facilities", "profile", "maxTimeS",
+/// "grid": {"bbox", "cellArcSeconds"}, "bands", "timeUnit", "direction",
+/// "offRoad", "options", "overlays", "departureAtMs"}`;
+/// see `wayfarer::raster`) with `"path"`, the file to write, and
+/// `"compress"` (Deflate, default true). The file is written beside `path`
+/// and renamed into place, so a failed or cancelled raster leaves no file
+/// under its name. `*out_json` is the `TravelTimeRasterSummary` with
+/// `"output"` (the path) and `"bytes"`. A file that can't be written fails
+/// with `io`.
+///
+/// # Safety
+/// As for [`wayfarer_route`]; `cancel` is null or a live token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wayfarer_travel_time_raster(
+    package: *const WayfarerPackage,
+    request_json: *const c_char,
+    cancel: *const WayfarerCancelToken,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        respond(out_json, |warnings| {
+            let engine = engine(package)?;
+            let mut file: TravelTimeRasterFileRequest =
+                read_json(request_json, "request", warnings)?;
+            if file.path.is_empty() {
+                return Err(Failure::invalid("request: path"));
+            }
+            file.request.options.cancellation = cancellation(cancel);
+            let path = Path::new(&file.path);
+            let io = |error: std::io::Error| {
+                Failure::new(
+                    WAYFARER_INVALID_ARGUMENT,
+                    "io",
+                    format!("{}: {error}", path.display()),
+                )
+            };
+            let (partial, handle) =
+                wayfarer_package::temp_file::create_beside(path, "partial").map_err(io)?;
+            let compression = if file.compress {
+                GeoTiffCompression::Deflate
+            } else {
+                GeoTiffCompression::None
+            };
+            let mut writer =
+                GeoTiffWriter::new(std::io::BufWriter::new(handle)).with_compression(compression);
+            let result = engine.travel_time_raster(file.request, &mut writer);
+            drop(writer);
+            let summary = match result {
+                Ok(summary) => summary,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&partial);
+                    return Err(match error {
+                        RasterError::Route(error) => Failure::route(&error),
+                        RasterError::Output(error) => io(error),
+                        error @ RasterError::Terrain(_) => Failure::invalid(error.to_string()),
+                    });
+                }
+            };
+            if let Err(error) = std::fs::rename(&partial, path) {
+                let _ = std::fs::remove_file(&partial);
+                return Err(io(error));
+            }
+            let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            Ok(TravelTimeRasterFileSummary {
+                summary,
+                output: file.path.clone(),
+                bytes,
+            })
         })
     }
 }

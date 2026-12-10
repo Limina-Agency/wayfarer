@@ -351,6 +351,24 @@ int32_t wayfarer_export_network(const WayfarerPackage *package,
                                 const WayfarerCancelToken *cancel,
                                 char **out_json);
 
+/* Writes a travel-time raster to a GeoTIFF: the travel time to (or from)
+ * the nearest facility in every cell of a grid, roads and the ground between
+ * them. `request_json` is a TravelTimeRasterRequest ({"facilities": [{"id",
+ * "point"}], "profile", "maxTimeS", "grid": {"bbox", "cellArcSeconds"},
+ * "bands": ["time" | "road_distance" | "facility"], "timeUnit", "direction",
+ * "offRoad", "options", "overlays", "departureAtMs"}) with "path", the file
+ * to write, and "compress" (Deflate, default true). The file is written
+ * beside "path" and renamed into place, so a failed or cancelled raster
+ * leaves no file under its name. `cancel` may be NULL. `*out_json` is a
+ * TravelTimeRasterSummary ({"width", "height", "bbox", "cellArcSeconds",
+ * "bands", "nodata", "reachedCells", "truncated", ...}) with "output" (the
+ * path) and "bytes"; a file that can't be written fails with "io"
+ * (WAYFARER_INVALID_ARGUMENT). */
+int32_t wayfarer_travel_time_raster(const WayfarerPackage *package,
+                                    const char *request_json,
+                                    const WayfarerCancelToken *cancel,
+                                    char **out_json);
+
 /* Prepares a route for navigation progress from {"route": RouteResult} (as
  * wayfarer_route returns it) or {"input": RouteNavigationInput}. On
  * success `*route` is the handle and `*out_json` {"geometryPointCount",
