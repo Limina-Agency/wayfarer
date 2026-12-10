@@ -71,7 +71,10 @@ def test_plugin_loads_and_unloads(iface):
     assert registry.providerById("wayfarer") is not None
     plugin.toggle_dock(True)
     assert plugin.dock is not None
-    assert len(iface.menus["&Wayfarer"]) == 3
+    texts = [action.text() for action in iface.menus["&Wayfarer"]]
+    assert len(texts) == 5
+    assert any("edited road layers" in text for text in texts)
+    assert any("OSM extract" in text for text in texts)
     plugin.unload()
     assert registry.providerById("wayfarer") is None
     assert iface.menus["&Wayfarer"] == []
@@ -156,3 +159,17 @@ def test_route_dock_directions_follow_qgis_locale(iface, package_path, points, l
         dock.shutdown()
     finally:
         settings.setValue("locale/userLocale", old)
+
+
+def test_compile_dialog_starts_from_the_selected_layers(iface):
+    from qgis.core import QgsVectorLayer
+
+    from wayfarer_routing.plugin import COMPILE_FROM_EXTRACT, COMPILE_FROM_LAYERS, compile_dialog_parameters
+
+    lines = QgsVectorLayer("LineString?crs=EPSG:4326", "roads", "memory")
+    squares = QgsVectorLayer("Polygon?crs=EPSG:4326", "squares", "memory")
+    gates = QgsVectorLayer("Point?crs=EPSG:4326", "gates", "memory")
+    params = compile_dialog_parameters(COMPILE_FROM_LAYERS, [gates, lines, squares])
+    assert params == {"ROADS": [lines, squares], "NODES": gates}
+    assert compile_dialog_parameters(COMPILE_FROM_EXTRACT, [lines]) == {}
+

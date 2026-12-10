@@ -3,6 +3,7 @@
 from qgis.core import QgsProcessingProvider
 
 from .alg_criticality import CriticalRoads
+from .alg_layers import CompileFromLayers
 from .alg_analysis import AreaReach, NearestFacilities, OdMatrix, OptimizeTrip, ServiceAreas
 from .alg_network import ExportNetwork
 from .alg_package import CompilePackage, PackageInfo
@@ -13,6 +14,7 @@ from .alg_tracks import MapMatch, SnapPoints
 
 ALGORITHMS = [
     CompilePackage,
+    CompileFromLayers,
     PackageInfo,
     RouteThroughPoints,
     RoutesBetweenLayers,

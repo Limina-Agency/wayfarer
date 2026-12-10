@@ -233,6 +233,21 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   library (compiler and SAR build) for Linux x86-64 and ARM64, Windows x86-64
   and macOS on Apple silicon. CI runs its tests headless in QGIS 3.34.
 
+- **Added (QGIS): compile a routing package from edited road layers.**
+  *Compile routing package from road layers* builds a package from line
+  layers someone edited in QGIS (an `.osm.pbf` opened in QGIS and saved to a
+  GeoPackage, a QuickOSM layer, or a layer of one's own with a `highway`
+  field), not only from an extract as downloaded. Every field is an OSM tag
+  and GDAL's `other_tags` is read too; lines that share a vertex meet there,
+  ends of newly drawn lines within a set distance of a road are joined to it
+  (never across a bridge, tunnel or layer), barrier and signal points carry
+  their tags onto road vertices, and turn restrictions and road routes come
+  from the original extract, following the roads by their `osm_id`. The
+  plugin writes the `.osm.pbf` itself and compiles it as before: no new
+  compiler or C ABI fields. Monaco rebuilt from its own GDAL layers routes
+  the same as the extract. The plugin menu and a *Build…* button in the
+  routing panel open both compile tools, filled from the selected layers.
+
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or

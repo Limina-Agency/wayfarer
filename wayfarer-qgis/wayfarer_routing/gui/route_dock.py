@@ -35,15 +35,17 @@ from qgis.PyQt.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QSpinBox,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from .. import engine, geo, native
-from ..plugin import tr
+from ..plugin import COMPILE_FROM_EXTRACT, COMPILE_FROM_LAYERS, open_compile_dialog, tr
 
 GROUP_NAME = "Wayfarer"
 ROUTE_LAYER = "Wayfarer route"
@@ -128,7 +130,20 @@ class RouteDock(QgsDockWidget):
         self.package.setStorageMode(QgsFileWidget.GetFile)
         self.package.setFilter(tr("Wayfarer routing packages (*.mrt)"))
         self.package.fileChanged.connect(self.package_changed)
-        form.addRow(tr("Package"), self.package)
+        package_row = QHBoxLayout()
+        package_row.addWidget(self.package, 1)
+        self.build_button = QToolButton()
+        self.build_button.setText(tr("Build…"))
+        self.build_button.setToolTip(tr("Compile a routing package from an OSM extract or from road layers you edited"))
+        self.build_button.setPopupMode(QToolButton.InstantPopup)
+        build_menu = QMenu(self.build_button)
+        build_menu.addAction(tr("From OSM extract (.osm.pbf)…"), lambda: self.compile(COMPILE_FROM_EXTRACT))
+        build_menu.addAction(
+            tr("From road layers (selected in the Layers panel)…"), lambda: self.compile(COMPILE_FROM_LAYERS)
+        )
+        self.build_button.setMenu(build_menu)
+        package_row.addWidget(self.build_button)
+        form.addRow(tr("Package"), package_row)
         self.profile = QComboBox()
         for key, label in engine.PROFILES:
             self.profile.addItem(tr(label), key)
@@ -220,9 +235,16 @@ class RouteDock(QgsDockWidget):
         self.package.blockSignals(False)
         self.package_changed(self.package.filePath())
 
+    def compile(self, algorithm):
+        """Opens a compile tool; the package it writes becomes the panel's."""
+        open_compile_dialog(self.iface, algorithm)
+        self.reload_package_path()
+
     def package_changed(self, path):
         if not path:
-            self.summary.setText(tr("Pick a routing package (routing.mrt), or compile one with the Processing tool."))
+            self.summary.setText(
+                tr("Pick a routing package (routing.mrt), or build one from an OSM extract or edited road layers.")
+            )
             return
         try:
             package = engine.open_package(path)

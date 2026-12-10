@@ -43,6 +43,7 @@ QGIS 3.28 or later. Tested on QGIS 3.34 (Linux).
 | Group | Tool | What it gives |
 |---|---|---|
 | Routing packages | Compile routing package from OSM extract | A `routing.mrt` from an `.osm.pbf`, with progress and Cancel |
+| | Compile routing package from road layers | The same from line layers you edited in QGIS (an extract saved to a GeoPackage, QuickOSM, your own roads with a `highway` field) |
 | | Routing package information | Graph id, dataset hash (cite it in a study), counts, quality notes; optional full verification |
 | Routing | Route through points (one layer) | One route through a layer's points in order, or one per group (vehicle, team, day) |
 | | Shortest paths between two layers | Row-by-row or every-to-every routes, with up to 3 alternatives per pair |
@@ -86,6 +87,56 @@ output, so a layer means the same to both:
   `unreachable`); an origin of nearest facilities or service areas that
   fails is a feature without geometry, its reason in `error`. A matrix line
   from a point to itself has no geometry.
+
+### Routing on roads you edited
+
+Routing packages are compiled from OpenStreetMap, but the roads you route on
+need not be OSM as it was downloaded. Close a road that has been dug up,
+add the new bypass that is not mapped yet, lower a speed limit or open a
+private track to emergency vehicles, then compile a package from your
+edits:
+
+1. Open the extract in QGIS (drag the `.osm.pbf` in and take its `lines`
+   layer, or load roads with QuickOSM) and save it as a GeoPackage, which
+   you can edit.
+2. Edit it: delete features, draw new lines with snapping on, change
+   `highway`, or edit any tag in a column or in GDAL's `other_tags`
+   (`"maxspeed"=>"30","oneway"=>"yes"`).
+3. Run *Compile routing package from road layers* (also in the Wayfarer
+   menu, and *Build…* in the routing panel) on the edited layer, any layer of
+   new roads, the `points` layer for barriers and signals, and the original
+   extract for turn restrictions. The package becomes the default.
+
+How the layers become a network:
+
+- **Tags.** Every field is an OSM tag, except those listed in the advanced
+  options (`osm_id`, `z_order`, `other_tags` and the like); `other_tags` is
+  read too, and an edited column wins over it. A feature is a road when it
+  has `highway` (or `route=ferry`). A layer of your own works once it has a
+  `highway` field (and `maxspeed`, `oneway` or `surface` if you have them).
+  Polygons with `highway=pedestrian` are squares people walk across.
+- **Junctions.** Lines that share a vertex meet there; lines that cross
+  without one do not (bridges, tunnels). An end of a line you drew (no
+  `osm_id`) that stops within *Join loose line ends* (1 m by default) of
+  another line is joined to it, at its vertex or at a new vertex on it,
+  unless one is a bridge or tunnel or they are on different `layer`s. The
+  extract's own lines are never moved.
+- **Barriers, signals, crossings.** A point layer gives its tags to the road
+  vertex it sits on (within 0.5 m): gates and bollards block cars as they do
+  in OSM.
+- **Turn restrictions and road numbers** come from the original extract:
+  they name roads by OSM id, which the lines keep in `osm_id`. A road split
+  in QGIS keeps them on the part at the junction. A restriction on a road
+  you deleted, or redrew so the roads no longer meet, is dropped and
+  counted in the log. Without the original extract there are none.
+
+The tool writes an ordinary `.osm.pbf` and compiles it like an extract
+(keep the file with the advanced option to share it or check it in another
+tool). Monaco rebuilt from its own GDAL layers routes exactly like the
+extract.
+
+Temporary changes for one study (a flood, a closure for a week) need no
+compile: give them as an overlay layer to any tool, below.
 
 ### Hazard scenarios
 
