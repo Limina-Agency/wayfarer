@@ -9,7 +9,245 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+## 0.8.0 (2026-12-10)
+
+Package format 3 written (reads 2 and 3), costing model 1, C ABI version 1
+(additive), wire `apiVersion` 1. The first release on one tag (`v0.8.0`)
+and the first whose JSON results carry `apiVersion` and `warnings`.
+Format-3 packages gain optional sections, so their bytes are not 0.7.0's
+(their dataset hash is): the stored CCH topology and drive metric and a
+cell directory, which make the first drive on Poland about 40 ms instead of
+5 s for a package 30 to 35 % larger, and the package's time zone. This
+release also ships most of Tranche 2 (reverse and area isochrones, trip
+optimisation, bicycle and truck profiles, guidance in eleven languages,
+local-time conditional restrictions), time-of-day traffic speeds, hazard
+scenarios and criticality scans, travel-time rasters, network export,
+larger and streamed matrices, continent bundles (experimental), iOS and
+Android builds, and the first host packages: Python (`wayfarer-routing`),
+a QGIS plugin (experimental), a WebAssembly build (experimental) and an
+HTTP server (experimental, not released as a binary).
+
+### Migrating from 0.7
+
+- **Packages.** 0.8 reads 0.7's packages and routes on them as before,
+  but without a time zone their conditional restrictions are evaluated in
+  UTC, and the first route builds the CCH topology as 0.7 did. Recompile
+  for the stored potentials, the cell directory and local time
+  (`--country` or `--time-zone`). A package compiled with a time zone does
+  not open in 0.7 and older engines: the time zone is a must-understand
+  parameter, so an engine that would read the restrictions in UTC refuses
+  it (0.7 reports `TooNew`). The other new sections are optional and a 0.7 engine skips them.
+  `--stored-potentials none` leaves the potentials out (a smaller package,
+  0.7's first route).
+- **Conditional restrictions need a time.** `departureAtMs` now drives them
+  (`conditionalRestrictionEvalAtMs` still wins), in the package's local
+  time. The engine no longer reads the clock: a request without either
+  time applies no conditional restriction (0.7 used the wall clock), and an
+  overlay with a time window and no time fails with `InvalidRequest`.
+- **JSON.** Every result starts with `"apiVersion": 1` and `"warnings"`.
+  Requests are read as before but warn on unknown keys, snake_case aliases
+  and deprecated values; a request whose `apiVersion` is not `1` fails with
+  `unsupported_api_version`. The search and rescue reach and team plan
+  results moved their notes from `warnings` to `notes`. Route and map-match
+  edges gain `osmWayId`, routes on packages with elevation gain
+  `elevation`.
+- **C ABI** version 1, additive: `wayfarer_area_isochrone`,
+  `wayfarer_area_isochrone_with_cancel`, `wayfarer_optimize_trip`,
+  `wayfarer_scenario`, `wayfarer_criticality`, `wayfarer_export_network`
+  and `wayfarer_travel_time_raster`; the open options `"validation"` and
+  `"memoryBudgetBytes"`; `wayfarer_versions` reports `apiVersion` and
+  `guidanceLanguages`.
+- **Results that change on purpose:** straight access legs no longer cross
+  motorways (`access_crosses_barrier`), conditional restrictions follow
+  local time, and isochrone labels tied on time no longer depend on queue
+  order.
+- **Temp files and staging.** Compiles write `<output>.<process>-<n>.tmp`
+  (terrain: `<path>.<process>-<n>.partial`) instead of `<output>.tmp`, and
+  an interrupted `compile-bundle` leaves a `.staging-*` directory in its
+  output directory.
+- **Deprecated, still working:** `MobilityProfile::Default` (use
+  `Wheeled`; `"default"` on the wire warns), the `ssvg_*` fields and `Ssvg*`
+  variants, `TURN_COST_SECONDS_PER_LEGACY_UNIT` and `U_TURN_LEGACY_COST`.
+  They are removed no earlier than two releases and four weeks from now.
+- **Rust API (breaking),** from `cargo semver-checks` against 0.7.0 and
+  the pull requests' compatibility notes. Struct literals need the new
+  fields; `::new`, the new `with_*` setters and `Default` are the way to
+  build requests now.
+  - `wayfarer`: `RouteRequest`, `RouteMatrixRequest`, `NearestRequest` and
+    `RouteIsochroneRequest` gain `traffic_speeds`; `RouteMatrixRequest`
+    gains `max_duration_s` and `max_distance_m`; `RouteIsochroneRequest`
+    gains `direction`; `RouteOptions` gains `language`; `LegResult` and
+    `RouteResult` gain `elevation`; `RouteEdgeAttribution` gains
+    `osm_way_id`; `CorrelationRejectReason` gains `AccessCrossesBarrier`.
+    `RoutingEngine::package()` returns `&RoutingPackage` instead of
+    `&Arc<RoutingPackage>` (#146).
+  - `wayfarer-package`: `MobilityProfile` gains `Bicycle` and `Truck` (and
+    `MobilityMode` their bits); `Section` gains the CCH, region, cell
+    directory and elevation sections and `Presence` gains `Optional`;
+    `SharedEdgeInfo`, `GraphViewEdge`,
+    `RoutingPackageMetadata`, `Sections`, `PackageParams` and
+    `RoutingPackageVerification` (`trust_token`) gain fields;
+    `format::format_3_slots` takes a third argument.
+  - `wayfarer-costing`: `ProfilePolicy` gains `Bicycle` and `Truck`;
+    `RouteCostingOptions` gains `bicycle`, `truck` and
+    `conditional_restriction_utc_offset_s`; `EdgeCostInputs` gains
+    `profile_attrs` and `elevation`.
+  - `wayfarer-compiler`: `PackageBuildOptions` and `PackageBuildReport`
+    gain the stored potentials, time zone, cell directory, attribute
+    groups, terrain, container and elevation fields;
+    `bundle_compile::predicted_peak_bytes` takes a container input's bytes
+    instead of its map edge count (#145).
+  - `wayfarer-road-graph`: `RoadWayFacts` gains the cycleway, shoulder,
+    `maxlength`, `hgv`, `hov`, `indoor`, hazmat and cash-only toll fields.
+  - `wayfarer-sar`: `ReachResult` and `TeamPlanResult` rename `warnings`
+    to `notes`.
+  - `wayfarer-service`, `wayfarer-ffi`, `wayfarer-layer`,
+    `wayfarer-terrain`, `wayfarer-terrain-compiler` and
+    `wayfarer-line-network` have no breaking change.
+
 ### Changes
+
+- **Faster first route: stored CCH potentials** (#130, #131, #132). A
+  format-3 package stores its CCH topology (sections 322 and 323) and the
+  metric of the column `wheeled` routes on (324), and the engine reads them
+  in place instead of building them on the first route. The sections are
+  optional and outside the dataset hash; a 0.7.0 engine skips them and
+  routes as before. `wayfarer compile --stored-potentials` chooses them
+  (`none`, or any of `topology`, `all` and profile names; default
+  `wheeled`), as does `CompileRequest.storedPotentials`; the compile report
+  gains `storedPotentialsMs` and `storedPotentialsByteLen`, and `verify`
+  rebuilds them and compares them bit for bit. A default drive's strict
+  destination-only column is now the stored column read through a bitset of
+  the closed edges instead of a copy (3.3 MiB on Poland instead of 208 MiB).
+  Packages grow by 30 to 35 % (Małopolskie 170 to 220 MiB, Poland 1.79 to
+  2.36 GiB). The CCH build and customization moved to
+  `wayfarer_package::cch` so the compiler runs the engine's own code.
+- **Added: the paged package** (#139; PG-1 and PG-2 in
+  `docs/design/paged-package.md`). Format-3 packages store a cell directory
+  (section 321, optional, outside the dataset hash): two levels of cells,
+  each with where its nodes, edges, shared infos and shape bytes start and
+  a BLAKE3 of its slices; `wayfarer info` summarizes it. `verify` returns a
+  trust token (root checksum, length, modification time and build version),
+  and opening with it (`PackageValidation::Trusted`, the C ABI's
+  `"validation"` open option; the CLI prints the token) checks only the
+  header, table, cell tree, cell directory and top cells: 2 ms instead of
+  40 ms on Małopolskie. Destination-only pockets are found by a walk from
+  the endpoint, and derived and strict columns are costed a page at a time.
+  `RoutingPackage::memory_stats` reports what a package keeps between
+  requests and `set_memory_budget` bounds it (Mobile: 64 MiB by default; the
+  C ABI's `"memoryBudgetBytes"` open option, the stats in `wayfarer_info`).
+  With the stored potentials, the first drive on Poland takes about 40 ms and
+  keeps 20 MiB of heap with a warm page cache (0.7.0: 5 s and 1.5 GiB); the
+  first walk still customizes its own metric (about 2 s and 0.9 GiB). On
+  Małopolskie with a cold cache the first drive reads 0.8 MiB in 12 to
+  14 ms. The nightly workflow runs a cold-open and first-request probe.
+- **Changed: conditional restrictions in local time** (#139, FEAT-W0).
+  Packages store a time zone as a POSIX TZ rule (format-3 parameter 8,
+  must understand). `wayfarer compile --time-zone` takes an IANA zone or a
+  POSIX rule and defaults from `--country` when all of the country's zones
+  follow one rule (tzdata 2026e, `scripts/time_zones.py`). `departureAtMs`
+  now drives conditional restrictions for routes, matrices, isochrones and
+  nearest (`conditionalRestrictionEvalAtMs` still wins when set), evaluated
+  at the package's local time. The engine no longer reads the clock: without
+  a time no conditional restriction applies, and an overlay with a time
+  window is refused as an invalid request. Public and school holidays and
+  sun times are unsupported: a term that needs one never holds.
+- **Added: reverse isochrones and area reachability** (#139, FEAT-A3,
+  FEAT-A8). `RouteIsochroneRequest` gains `direction` (`forward` by
+  default; `reverse` measures travel to the origins, with turn costs,
+  restrictions, SAR penalties and destination-only pockets; CLI
+  `--reverse`). `RoutingEngine::area_isochrone` seeds the expansion from
+  every road with a stretch inside a polygon, forward or in reverse (C ABI
+  `wayfarer_area_isochrone` and `wayfarer_area_isochrone_with_cancel`,
+  `schema/area-isochrone-request.json` and `area-isochrone-result.json`,
+  CLI `--area`). Time-ordered isochrones let a label tied on time and no
+  dearer replace a slot's label, so cost contours from many origins no
+  longer depend on queue order.
+- **Added: trip optimisation** (#139, FEAT-A5).
+  `RoutingEngine::optimize_trip` returns the order to visit 2 to 12 stops
+  (`MAX_TRIP_STOPS`) that minimises route cost, travel time or distance over
+  the matrix between them, exact (Held-Karp) and deterministic (ties go to
+  the lexicographically smallest order). The start is the first stop or
+  any; the end the last stop, any, or back at the start.
+  `OptimizeTripRequest::route_request` builds the route through the order.
+  C ABI `wayfarer_optimize_trip`, schemas, CLI `wayfarer trip`.
+- **Changed: straight access legs don't cross motorways** (#139,
+  FEAT-X2a). With costed off-network access legs, a candidate whose
+  straight stretch crosses a motorway, a motorway link or a trunk motorroad
+  at ground level is dropped and reported as `access_crosses_barrier`.
+  Bridges and tunnels are not barriers, and a candidate's own road never
+  blocks it. Requests with a pricer (portals) and requests without
+  `offNetwork` are unchanged.
+- **Added: optional attribute groups and road elevation** (#139).
+  `wayfarer compile --attributes bicycle,truck,road-flags,lane-connectivity`
+  (or `all`; `CompileRequest::attribute_groups`) stores bicycle networks,
+  cycle lanes, dismount, truck length, HGV and hazmat tags, HOV, indoor and
+  cash-only tolls, and connectivity relations in leg attributes revision 2
+  (package parameter 12 lists the groups). `--attributes elevation
+  --terrain region.wtr` samples heights along every stored shape and writes
+  climb, descent and grade codes per shared info into the optional section
+  512 (`SegmentElevation`). Off by default: a build without groups is 0.7's
+  package apart from its metadata. On Małopolskie every group adds 0.27 %.
+  The road graph snapshot version is 2.
+- **Added (experimental): continent bundles** (#139, #142, #144, #145).
+  `wayfarer partition` cuts a package or an OSM extract into containers of
+  at most `--container-edges` edges (default 2 M) along its nested
+  dissection, as a frozen container map; `wayfarer split` writes each
+  container's input (footprint plus halo); `wayfarer compile --container`
+  compiles one container with stubs and portal edges (format-3 region
+  sections 257 to 262), and `wayfarer compile-bundle` splits, compiles the
+  containers side by side within a memory budget and writes the manifest
+  (`wayfarer bundle`, `match-portals` and `virtual-seam` are the pieces).
+  The partition and split hold an extract compactly and read node locations
+  in sequence, so Europe builds on a 4-core runner held to 8 GB in about
+  2 h 15 min: 297 containers, 449 M edges, every portal matched.
+  `wayfarer_compiler::memory` reads the machine's memory or a cgroup v2
+  limit. An isolated road piece joins the container with the most nodes in
+  the cell nearest it, not the one with the nearest bounding box (Europe's
+  packages 64.3 to 53.0 GB), and each container's compile is admitted by a
+  prediction from its input's bytes (256 MiB plus 28 bytes per byte;
+  `inputBytes` in the report). Routing across a bundle is a Rust prototype
+  behind the engine's `experimental-regions` feature
+  (`wayfarer::regions::Bundle`), not in the C ABI.
+- **Changed: long segments in the request grid** (#143). A segment whose
+  box spans several 0.02° detail cells both ways (sea ferries, long rural
+  straights) is listed only in the grid cells within the detail cells it
+  crosses, and lookups select exactly the same edges. City packages
+  (Monaco, Kraków, Małopolskie) are the same bytes; packages with ferries
+  shrink (Europe's bundle 64.3 to 61.7 GB, worst container 236 to 137 bytes
+  an edge). Old and new packages open in old and new engines.
+- **Fixed: the road-crossing repair under long segments** (#142). A
+  segment over 4,096 grid cells stays out of the repair grid and is tested
+  against the cells along it: Monaco with a synthetic ferry to 35° N 5° W
+  compiles in 1.5 s and 0.47 GB instead of 11.7 s and 1.64 GB, to the same
+  package.
+- **Fixed: build outputs under cancels, concurrent builds and aliased
+  paths** (#146). A cancelled or failed `compile-bundle` leaves the bundle
+  already there whole (containers compile into a `.staging-*` directory and
+  move into place once all are done). Every writer has its own temp file
+  (`<output>.<process>-<n>.tmp`, `<path>.<process>-<n>.partial`), a
+  compile reports the package it wrote itself, and an output that is the
+  input through `..`, a symbolic link or a hard link is refused.
+  `RoutingEngine::package()` returns `&RoutingPackage`, so a callback of
+  `RoutingService::execute` can't keep a package mapped after `invalidate`.
+- **Added: route edges name their OSM way** (#133).
+  `RouteEdgeAttribution::osm_way_id` (`osmWayId` on route and map-match
+  edges), absent where the compiler joined ways into one edge.
+- **Added: iOS and Android builds of the C library** (#139). CI builds
+  `wayfarer-ffi` for iPhone, the iOS simulator and Android's three ABIs on
+  every pull request. Releases attach an XCFramework (iOS, simulator,
+  macOS), a universal macOS archive, an AAR with Prefab metadata and a
+  `SHA256SUMS.txt`; the nightly workflow routes on Monaco with them in an
+  iOS simulator (through a SwiftPM binary target) and an Android emulator.
+- **Internal** (#134 to #138, #140, #141): `wayfarer-costing`, the
+  reference oracle, trips, the map matcher and the package tests split into
+  modules; the last redundant lint allows and the `wayfarer::spatial` and
+  `wayfarer::package::request` shims removed (crate-private);
+  `wayfarer-terrain` no longer depends on `flate2` or `thiserror`.
+- **Tests and tooling:** the nightly `leg_attrs` fuzz target, which failed
+  every night since leg attributes revision 2, accepts the one prefix of a
+  revision-2 record that is a whole format-2 record (revision 1's fields);
+  the codec was right. `examples/open_memory`, `examples/grid_parity`.
 
 - **Added: hazard scenarios.** `RoutingEngine::compare_scenario` (C ABI
   `wayfarer_scenario`, CLI `wayfarer scenario`) runs a matrix, a nearest
