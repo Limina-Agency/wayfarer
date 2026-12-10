@@ -203,3 +203,7 @@ host can reuse them:
 - C: `wayfarer_export_network(package, request_json, cancel, out_json)`
   writes the layers to `"path"` (a `NetworkExportFileRequest`) and returns
   the summary; a cancel token stops it between features.
+- Python: `wayfarer.geo.network(engine, "all", profiles=[...], bbox=...)`
+  returns a GeoDataFrame per layer; `engine.network_layers(..., path=...)`
+  streams them to files as the command does (see
+  [the package README](../wayfarer-python/README.md#the-road-network-as-gis-layers)).

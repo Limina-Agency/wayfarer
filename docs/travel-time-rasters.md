@@ -108,6 +108,12 @@ values:
 
 `gdalinfo er-access.tif` shows the same.
 
+From Python, `engine.raster_points(...)` (or `wayfarer.geo.travel_time_raster`
+on a GeoDataFrame of facilities) writes the same file with `path=`, or keeps
+the cells in memory as a NumPy array (`wayfarer.raster_array`) with the
+affine transform (`wayfarer.raster_transform`); `terrain=` is `--terrain`.
+See [the package README](../wayfarer-python/README.md#travel-time-rasters-and-terrain).
+
 ## Loading it in QGIS
 
 1. Drag `er-access.tif` onto the map, or use Layer > Add Layer > Add Raster

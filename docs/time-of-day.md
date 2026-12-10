@@ -161,6 +161,12 @@ On the command line, `--depart-at` takes ISO 8601: `2026-12-08T08:00` (or
 UTC; a local time that a daylight saving switch skips is read in standard
 time, and one that happens twice is the earlier.
 
+From Python, every keyword form and the `wayfarer.geo` helpers take
+`depart_at` (a naive `datetime` or ISO text is local time in the package's
+zone) and `traffic_speeds` (a document, or a JSON or CSV file);
+`wayfarer.geo.to_traffic_speeds` makes a document from a layer of speed
+zones. See [the package README](../wayfarer-python/README.md#time-of-day-and-traffic-speeds).
+
 ## From Rust
 
 ```rust

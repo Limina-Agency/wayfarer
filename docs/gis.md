@@ -30,8 +30,10 @@ does not fit, so you can decide before you start a study.
   GeoPackage, Shapefile or GeoParquet. See
   [`wayfarer-cli`](../wayfarer-cli/README.md#gis-files-in-and-out).
 - **Python.** `pip install wayfarer-routing` (imported as `wayfarer`)
-  returns GeoDataFrames and DataFrames from point GeoDataFrames, and
-  registers DuckDB functions for SQL users. See
+  returns GeoDataFrames and DataFrames from point GeoDataFrames (isochrones,
+  matrices, nearest facilities, routes, hazard scenarios, critical roads,
+  the road network, travel-time rasters as NumPy arrays, speed zones as
+  traffic speeds), and registers DuckDB functions for SQL users. See
   [the package README](../wayfarer-python/README.md).
 - **QGIS.** The Wayfarer Routing plugin adds Processing algorithms (compile,
   service areas, OD matrix, nearest facilities, shortest paths, map
