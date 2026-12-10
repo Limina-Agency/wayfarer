@@ -320,6 +320,22 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   1,460 s; vehicle matrices below 1,500 targets cost what they did.
   `benchmarks/matrix/matrix.sh` and
   `examples/matrix_scale` time them (not part of the checks).
+- **Faster walking matrices with many origins and few targets.** A walking
+  or cycling matrix with more origins than targets (and more origins than it
+  would search pairwise, 64 on a package with potentials) searches backwards
+  from each target once instead of forwards from every origin. Each path
+  found backwards is summed again in forward order, so its cost, duration
+  and distance are the forward row's to the bit; an origin whose path could
+  depend on how a near tie is broken is searched forwards as before, towards
+  those targets only. Results are byte-identical on the measured Małopolskie
+  matrices (only `visitedEdgeCount` and `settledNodeCount` drop). On foot
+  with 4 threads: 2,000 x 75 takes 28 s instead of 332 s (108 s of CPU
+  instead of 1,312), 2,000 x 16 6 s instead of 114 s, and 2,000 x 300 102 s
+  instead of 371 s. Peak memory grows by about 30 MB (190 MB at 2,000 x 16).
+  Vehicle matrices, and matrices with a cut-off, a search budget, an overlay
+  or destination-only pockets, search as before.
+  `WAYFARER_MATRIX_MODE=columns` forces the backward search where it
+  applies.
 - **Rust API (breaking):** `RouteMatrixRequest` gains `max_duration_s` and
   `max_distance_m` (struct literals need them; `::new` sets both to
   `None`).

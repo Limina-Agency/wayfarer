@@ -459,10 +459,11 @@ PERF-13, PERF-14 and PERF-16 landed in 0.3 and 0.4 (2.2); what is left is in
   cores, and 2,000 x 75 on foot nearly as much as 2,000 x 300. What a GIS
   study gets now: cut-offs (`maxDurationS`, `maxDistanceM`) that stop each
   search at the limit, streamed cells (`matrix_for_each`) up to 25
-  million, and 1,000,000 cells in one result. Next: rows searched backwards
-  from the targets when sources far outnumber them (2,000 x 75 on foot
-  would search 75 rows, not 2,000), and a cheaper priority queue for
-  region-wide rows.
+  million, and 1,000,000 cells in one result. Walking matrices with more
+  sources than targets now search backwards from the targets, exactly
+  (2026-12-09): 2,000 x 75 on foot takes 28 s instead of 332 s on 4
+  cores, 2,000 x 300 102 s instead of 371 s. Next: a cheaper priority queue
+  for region-wide rows.
 - **Latency budget in CI.** p50 and p95 on Małopolskie as gates, not only
   "within 3% of the previous release".
 
@@ -828,7 +829,7 @@ of **gates** at fixed versions says when breaking changes stop.
 | PERF-5 | Point-to-point on the hierarchy, exact against the `reference` oracle; p95 under 30 ms on Małopolskie (proposal) | P0 | PERF-4 |
 | PERF-6 | Overlays and SAR relaxations on the hierarchy, still exact | P0 | PERF-5, API-6 |
 | PERF-7 | Alternatives on the new search | P1 | PERF-5 |
-| PERF-8 | Bucket many-to-many; 1000×1000 measured. Changed: pairwise cells instead of buckets; vehicle matrices pairwise at any size on `main` (#79). **1000×1000 measured** (2026-12-08, 6.1); buckets dropped as inexact; cut-offs, streamed cells and 1,000,000-cell results instead; backward rows for many sources and few targets open | P1 | PERF-5 |
+| PERF-8 | Bucket many-to-many; 1000×1000 measured. Changed: pairwise cells instead of buckets; vehicle matrices pairwise at any size on `main` (#79). **1000×1000 measured** (2026-12-08, 6.1); buckets dropped as inexact; cut-offs, streamed cells and 1,000,000-cell results instead; **backward rows** for walking matrices with many sources and few targets (2026-12-09: 2,000 x 75 on foot 332 s → 28 s, byte-identical) | P1 | PERF-5 |
 | PERF-9 | Isochrones and map matching on the new structure where it helps | P2 | PERF-5 |
 | PERF-10 | Package size: landmark rows trimmed or optional; not larger than 0.1 | P1 | PERF-5 |
 | PERF-11 | p50/p95 budgets enforced in CI | P0 | PERF-5 |
@@ -860,8 +861,9 @@ PERF-15; numbers in 6.1, `benchmarks/matrix`). Bucket many-to-many is
 dropped: it cannot be exact with turn costs and restrictions. Matrices gain
 exact cut-offs, streamed cells and a 1,000,000-cell limit, and rows lose
 their per-target bookkeeping. Unlimited region-wide vehicle matrices cost
-about what they did (walks up to a third less): the open item is backward
-rows for many sources and few targets.
+about what they did (walks up to a third less). Walking matrices with
+many sources and few targets search backwards from the targets (2026-12-09),
+with identical results: 2,000 x 75 on foot in 28 s instead of 332 s.
 
 ### 7.5 Lane: FFI, bindings and portability (`FFI`)
 

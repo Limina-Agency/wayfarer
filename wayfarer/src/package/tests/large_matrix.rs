@@ -207,6 +207,92 @@ fn matrix_rows_equal_pairwise_cells_on_random_grids() {
     }
 }
 
+/// Backward rows (one search per target) give the forward rows' cells to
+/// the bit, and the reference's costs, on random matrices with more sources
+/// than targets: points on one edge, one-way streets, turn restrictions,
+/// with and without edge ids, and the SAR turn-restriction penalty.
+#[test]
+fn backward_rows_equal_forward_rows_on_random_grids() {
+    use super::sar_stage0::sar_turn_restrictions;
+    for (name, graph, span) in grids() {
+        let dir = tempdir().unwrap();
+        let reader = persist(&graph, &dir.path().join("grid.mrt"));
+        let (oracle, compact) = engines(&reader);
+        let mut draw = Draw(0x6a09_e667_f3bc_c909 ^ name.len() as u64);
+        let cases = [
+            (MobilityProfile::OnFoot, None),
+            (MobilityProfile::Wheeled, None),
+            (MobilityProfile::Wheeled, Some(45.0)),
+        ];
+        for (profile, penalty) in cases {
+            let random = random_points(&mut draw, 31, span);
+            let targets = random_points(&mut draw, 6, span);
+            // Sources just behind and ahead of targets, on their edges.
+            let mut sources = random.clone();
+            for target in &targets[..3] {
+                for offset in [-0.00004, 0.00004] {
+                    sources.push(GeoPoint::new(target.lat + offset, target.lng + offset));
+                }
+            }
+            let request = |sources: &[GeoPoint], include_edge_ids| {
+                let mut request = request(sources, &targets, profile);
+                request.include_edge_ids = include_edge_ids;
+                request.options.sar = penalty.map(sar_turn_restrictions);
+                request
+            };
+            // The reference has no SAR relaxations.
+            if penalty.is_none() {
+                assert_matrix_parity(
+                    &oracle.matrix(request(&random, false)),
+                    &in_mode(MatrixMode::Columns, || {
+                        compact.matrix(request(&random, false))
+                    }),
+                );
+            }
+            for include_edge_ids in [true, false] {
+                let context = format!("{name} {profile:?} {penalty:?} edge ids {include_edge_ids}");
+                let rows = in_mode(MatrixMode::Rows, || {
+                    compact.matrix(request(&sources, include_edge_ids))
+                });
+                let columns = in_mode(MatrixMode::Columns, || {
+                    compact.matrix(request(&sources, include_edge_ids))
+                });
+                // Every cell taken as tied: the forward rows that break ties
+                // search them all again.
+                test_mode::set_all_tied(true);
+                let retied = in_mode(MatrixMode::Columns, || {
+                    compact.matrix(request(&sources, include_edge_ids))
+                });
+                test_mode::set_all_tied(false);
+                assert_eq!(rows.source_expansion_count, columns.source_expansion_count);
+                let mut reachable = 0;
+                let cells = columns.cells.iter().zip(&retied.cells);
+                for (row, (column, retied)) in rows.cells.iter().zip(cells) {
+                    assert_eq!(retied, row, "{context} tied");
+                    let cell = format!("{context} {} -> {}", row.source_index, row.target_index);
+                    assert_eq!(
+                        (row.source_index, row.target_index),
+                        (column.source_index, column.target_index)
+                    );
+                    assert_eq!(row.status, column.status, "{cell}");
+                    assert_eq!(row.failure_reason, column.failure_reason, "{cell}");
+                    assert_eq!(row.edge_ids, column.edge_ids, "{cell}");
+                    let bits = |cell: &RouteMatrixCell| {
+                        [cell.cost, cell.duration_s, cell.distance_m]
+                            .map(|value| value.map(f64::to_bits))
+                    };
+                    assert_eq!(bits(row), bits(column), "{cell}: {row:?} vs {column:?}");
+                    reachable += usize::from(row.cost.is_some());
+                }
+                assert!(
+                    reachable >= targets.len() * 4,
+                    "{context}: {reachable} cells"
+                );
+            }
+        }
+    }
+}
+
 /// With a cut-off, every cell within it is the cell without it, and every
 /// other cell is `beyond_limit` (unless across components or unsnapped),
 /// in either mode, for limits in seconds, in metres and both.
