@@ -8,13 +8,13 @@ the first with a **scenario** and the second with a **criticality scan**. Both
 run on a compiled package with no recompile: a hazard is a set of overlays,
 the same ones a route request takes.
 
-| | Engine | C ABI | CLI | Schema |
-|---|---|---|---|---|
-| Scenario | `RoutingEngine::compare_scenario` | `wayfarer_scenario` | `wayfarer scenario` | `schema/scenario-request.json`, `scenario-result.json` |
-| Criticality scan | `RoutingEngine::scan_criticality` | `wayfarer_criticality` | `wayfarer criticality` | `schema/criticality-request.json`, `criticality-result.json` |
+| | Engine | C ABI | CLI | Python | Schema |
+|---|---|---|---|---|---|
+| Scenario | `RoutingEngine::compare_scenario` | `wayfarer_scenario` | `wayfarer scenario` | `Engine.scenario`, `wayfarer.geo.scenario_nearest` / `scenario_matrix` / `scenario_isochrones` | `schema/scenario-request.json`, `scenario-result.json` |
+| Criticality scan | `RoutingEngine::scan_criticality` | `wayfarer_criticality` | `wayfarer criticality` | `Engine.criticality`, `wayfarer.geo.critical_roads` | `schema/criticality-request.json`, `criticality-result.json` |
 
 Overlay sets (`"overlaySets"`) join either request through `wayfarer-service`,
-the C ABI and the CLI.
+the C ABI, the CLI and the Python package.
 
 ## A flood on the Vistula in Kraków
 
@@ -75,6 +75,27 @@ every pair before and after) or an isochrone (`{"base": {"isochrone": <an
 isochrone request>}}`, the catchment before and after, with
 `pointsOfInterest` to check, such as care homes inside the 15-minute
 contour).
+
+In Python (`pip install "wayfarer-routing[geo]"`), the same flood on
+GeoDataFrames, with the districts' and hospitals' columns kept:
+
+```python
+import geopandas as gpd
+import wayfarer
+import wayfarer.geo as wg
+
+engine = wayfarer.Engine("malopolskie.mrt")
+flood = gpd.read_file("flood.geojson")
+after = wg.scenario_nearest(engine, districts, hospitals, flood)   # one row per district
+after.attrs["summary"]                                              # the summary below
+bridges = wg.critical_roads(engine, districts, hospitals, kinds=["bridge"],
+                            bbox=(19.85, 50.0, 20.10, 50.10), max_candidates=2000, limit=10)
+```
+
+`wayfarer.geo.to_overlays` reads a layer as `--closures` does (a feature's
+`policy` and other columns override the defaults), and `Engine.scenario` and
+`Engine.criticality` take the JSON requests below as dicts. See the
+[package README](../wayfarer-python/README.md#hazard-scenarios-and-critical-roads).
 
 ## Reading a scenario
 

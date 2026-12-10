@@ -14,7 +14,7 @@ does not fit, so you can decide before you start a study.
 | Origin-destination matrices, nearest facility | Matrix (with time or distance cut-offs) and nearest-k by route cost | `wayfarer matrix`, `wayfarer nearest` |
 | Routing a day of field visits | Trip ordering | `wayfarer trip` |
 | Snapping GPS tracks to roads | Map matching with per-sample road attributes | `wayfarer match` |
-| Hazard scenarios: what a flood or fire cuts off | Closures from polygons, before and after comparison, criticality scan | [Hazard scenarios](hazard-scenarios.md) |
+| Hazard scenarios: what a flood or fire cuts off | Closures from polygons, before and after comparison, criticality scan | [Hazard scenarios](hazard-scenarios.md), `wayfarer scenario`, `wayfarer criticality`, [Python](../wayfarer-python/README.md#hazard-scenarios-and-critical-roads), [QGIS](../wayfarer-qgis/README.md) |
 | Peak-hour against off-peak accessibility | Time-banded traffic speeds, evaluated at a departure time | [Time of day](time-of-day.md) |
 | Minutes to the nearest facility for every cell | Travel-time rasters (GeoTIFF), roads plus an off-road walk | [Travel-time rasters](travel-time-rasters.md) |
 | Seeing what the router sees; finding broken data | Network export: edges with per-profile access and speeds, islands, one-way traps, suspect restrictions | [Network export](network-export.md) |
@@ -30,8 +30,10 @@ does not fit, so you can decide before you start a study.
   GeoPackage, Shapefile or GeoParquet. See
   [`wayfarer-cli`](../wayfarer-cli/README.md#gis-files-in-and-out).
 - **Python.** `pip install wayfarer-routing` (imported as `wayfarer`)
-  returns GeoDataFrames and DataFrames from point GeoDataFrames, and
-  registers DuckDB functions for SQL users. See
+  returns GeoDataFrames and DataFrames from point GeoDataFrames (isochrones,
+  matrices, nearest facilities, routes, hazard scenarios, critical roads,
+  the road network, travel-time rasters as NumPy arrays, speed zones as
+  traffic speeds), and registers DuckDB functions for SQL users. See
   [the package README](../wayfarer-python/README.md).
 - **QGIS.** The Wayfarer Routing plugin adds Processing algorithms (compile,
   service areas, OD matrix, nearest facilities, shortest paths, map

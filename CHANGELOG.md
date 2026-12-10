@@ -46,6 +46,46 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   `scenario-result.json`, `criticality-request.json`,
   `criticality-result.json`. Guide: `docs/hazard-scenarios.md`.
 
+- **Added: hazard scenarios and criticality scans in the Python package.**
+  `Engine.scenario` and `Engine.criticality` take the scenario and
+  criticality requests (with `overlaySets`) as dicts or JSON, with keyword
+  forms (`scenario_nearest_points`, `scenario_matrix_points`,
+  `scenario_isochrone_point`, `criticality_points`). `wayfarer.geo` adds
+  `scenario_nearest`, `scenario_matrix`, `scenario_isochrones` and
+  `critical_roads` on GeoDataFrames, and `to_overlays`, which reads a layer
+  of polygons, lines or points as the CLI's `--closures` does. A scan that
+  its time budget, `timeout` or `cancel` stops returns the candidates
+  evaluated so far, as in the C ABI.
+- **Fixed: hazard requests report unknown keys.** `ScenarioWorkflowRequest`
+  and `CriticalityWorkflowRequest` gain `from_wire` (as
+  `RouteWorkflowRequest` has): the engine request's keys beside
+  `overlaySets` are checked, so a misspelt key in a scenario or criticality
+  request now draws an `unknown_key` warning in the C ABI, the CLI and the
+  Python package instead of being dropped silently.
+- **Added: the rest of the engine in the Python package.** Network export
+  (`Engine.export_network`, keyword form `network_layers`, and
+  `wayfarer.geo.network`, which returns a GeoDataFrame per layer: edges,
+  components, unreachable, restrictions; in memory, or streamed to GeoJSON,
+  GeoJSON sequence or CSV files). Travel-time rasters
+  (`Engine.travel_time_raster`, `raster_points`,
+  `wayfarer.geo.travel_time_raster`): a GeoTIFF, or the cells in memory with
+  `wayfarer.raster_array` (NumPy, `(bands, height, width)`) and
+  `raster_transform`; `terrain=` prices the off-road leg over a terrain
+  file, as `wayfarer raster --terrain` does. `wayfarer.compile_terrain`
+  compiles a terrain file from DEM and land-cover tiles and an OSM extract
+  (progress, timeout, cancel). Time of day: every keyword form and the geo
+  helpers `isochrones`, `matrix`, `nearest` and `routes` take `depart_at`
+  (an instant, or a naive datetime or ISO text read as local time in the
+  package's zone: `Engine.departure_ms`) and `traffic_speeds` (a document,
+  or a JSON or CSV file: `wayfarer.read_traffic_speeds`,
+  `parse_traffic_speeds`); `wayfarer.geo.to_traffic_speeds` builds a
+  document from a layer of speed zones. `Engine.bind_traffic_speeds` reports
+  what each rule selected, and an engine keeps the last documents it bound,
+  so a batch binds its document once instead of once per request. Walking
+  pace: `wayfarer.default_pace_model` and `wayfarer.calibrate_pace` (GPX
+  files or point lists, as `wayfarer pace calibrate`), for the new
+  `sar_reach_point` keyword form. Also `area_isochrone_points`.
+
 - **Added: time-of-day traffic speeds.** A traffic speeds document
   (`wayfarer::traffic`, JSON or CSV, `schema/traffic-speeds.json`) is a list
   of rules that select edges by road class, OSM `highway` value, an area or

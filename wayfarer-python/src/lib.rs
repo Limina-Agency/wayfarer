@@ -1,14 +1,20 @@
 //! The native module of the Python package (`wayfarer._wayfarer`): the engine,
-//! the compiler and search and rescue planning, bound directly to the Rust
-//! crates. Requests are the JSON shapes of the C ABI and the CLI's
-//! `--request` files (`schema/`), passed as Python dicts (or JSON text) and
-//! returned as dicts. The Python layer (`python/wayfarer/`) adds keyword
+//! the compiler, hazard scenarios and criticality scans, travel-time rasters,
+//! network export, traffic speeds, search and rescue planning, the pace model
+//! and the terrain compiler, bound directly to the Rust crates. Requests are
+//! the JSON shapes of the C ABI and the CLI's `--request` files (`schema/`),
+//! passed as Python dicts (or JSON text) and returned as dicts. The Python layer (`python/wayfarer/`) adds keyword
 //! forms, the exception classes and the GeoPandas and DuckDB helpers.
 //!
 //! Every search runs with the GIL released, so an `Engine` serves several
 //! Python threads at once. A request takes a timeout in seconds and a
 //! `CancelToken`; on the main thread, Ctrl-C (KeyboardInterrupt) cancels it
 //! too.
+
+mod pace;
+mod raster;
+mod terrain;
+mod traffic;
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -21,18 +27,22 @@ use pyo3::types::{PyDict, PyString};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use wayfarer::network::{
+    NetworkExportError, NetworkExportFileRequest, NetworkExportFormat, NetworkExportRequest,
+};
+use wayfarer::raster::TravelTimeRasterRequest;
 use wayfarer::wire::{self, Warning, WireError};
 use wayfarer::{
     GeoPoint, MapMatchRequest, MobilityProfile, NearestRequest, OptimizeTripRequest,
     PackageQualityStatus, PackageValidation, ProjectRequest, RouteAreaIsochroneRequest,
     RouteCancellation, RouteError, RouteIsochroneRequest, RouteMatrixRequest,
-    RoutePackageMemoryProfile, RoutingEngine, RoutingPackage, RoutingPackageError, SnapRequest,
-    limits,
+    RoutePackageMemoryProfile, RoutingEngine, RoutingPackage, RoutingPackageError, ScenarioBase,
+    SnapRequest, limits,
 };
 use wayfarer_compiler::{CompileError, CompileJob, CompileRequest};
 use wayfarer_service::{
-    RouteWorkflowError, RouteWorkflowRequest, RouteWorkflowSourceContext, RoutingSourceId,
-    compile_route_workflow,
+    CriticalityWorkflowRequest, HazardError, RouteWorkflowError, RouteWorkflowRequest,
+    RouteWorkflowSourceContext, RoutingSourceId, ScenarioWorkflowRequest, compile_route_workflow,
 };
 
 // The extension's Rust allocations on mimalloc, as the C library's: the
@@ -146,6 +156,22 @@ impl Failure {
         }
     }
 
+    /// A scenario's or criticality scan's failure, with the codes the C
+    /// library gives it.
+    fn hazard(error: HazardError) -> Self {
+        match error {
+            HazardError::RequestTooLarge(_) => {
+                Self::new(Kind::InvalidRequest, "request_too_large", error.to_string())
+            }
+            HazardError::OverlaySet(_) => Self::new(
+                Kind::InvalidRequest,
+                "invalid_overlay_set",
+                error.to_string(),
+            ),
+            HazardError::Route(error) => Self::route(&error),
+        }
+    }
+
     fn compile(error: &CompileError) -> Self {
         let kind = match error {
             CompileError::InvalidRequest(_) => Kind::InvalidRequest,
@@ -163,6 +189,17 @@ impl Failure {
             }
             wayfarer_sar::SarError::Route(route) => Self::route(route),
             _ => Self::internal(error.to_string()),
+        }
+    }
+
+    /// A network export's failure: the request's, or `io` for a file that
+    /// can't be written, as the C library reports them.
+    fn network(error: NetworkExportError) -> Self {
+        match error {
+            NetworkExportError::Request(error) => Self::route(&error),
+            error @ NetworkExportError::Io { .. } => {
+                Self::new(Kind::InvalidRequest, "io", error.to_string())
+            }
         }
     }
 
@@ -267,22 +304,36 @@ fn parse_request<T: DeserializeOwned>(
     parse_request_with(request, what, wire::from_value)
 }
 
-/// [`parse_request`] with another `wire` reader (a route request's
-/// overlay-set fields sit beside the route's own).
+/// [`parse_request`] with another `wire` reader (a route, scenario or
+/// criticality request's overlay-set fields sit beside the engine
+/// request's own).
 fn parse_request_with<T>(
     request: &Bound<'_, PyAny>,
     what: &str,
     parse: impl FnOnce(Value) -> Result<wire::Parsed<T>, WireError>,
 ) -> Result<Parsed<T>, Failure> {
-    let value: Value = if let Ok(text) = request.cast::<PyString>() {
+    parse_value_with(request_value(request, what)?, what, parse)
+}
+
+/// A request as JSON: a dict (any JSON-like Python value) or JSON text.
+fn request_value(request: &Bound<'_, PyAny>, what: &str) -> Result<Value, Failure> {
+    if let Ok(text) = request.cast::<PyString>() {
         let text = text
             .to_str()
             .map_err(|error| Failure::invalid(format!("{what}: {error}")))?;
-        serde_json::from_str(text).map_err(|error| Failure::invalid(format!("{what}: {error}")))?
+        serde_json::from_str(text).map_err(|error| Failure::invalid(format!("{what}: {error}")))
     } else {
         pythonize::depythonize(request)
-            .map_err(|error| Failure::invalid(format!("{what}: {error}")))?
-    };
+            .map_err(|error| Failure::invalid(format!("{what}: {error}")))
+    }
+}
+
+/// [`parse_request_with`] on a request already read as JSON.
+fn parse_value_with<T>(
+    value: Value,
+    what: &str,
+    parse: impl FnOnce(Value) -> Result<wire::Parsed<T>, WireError>,
+) -> Result<Parsed<T>, Failure> {
     let parsed = parse(value).map_err(|error| {
         let mut failure = Failure::new(
             Kind::InvalidRequest,
@@ -471,7 +522,8 @@ fn run<T: Send>(
 // The engine
 
 /// An open routing package and the engine over it: route, matrix, nearest,
-/// trip, isochrone, map matching, snap and SAR requests as dicts.
+/// trip, isochrone, map matching, snap, hazard scenario, criticality and SAR
+/// requests as dicts.
 ///
 /// Thread safe: one engine serves any number of Python threads at once, and
 /// each search runs with the GIL released.
@@ -479,6 +531,8 @@ fn run<T: Send>(
 struct NativeEngine {
     engine: RwLock<Option<Arc<RoutingEngine>>>,
     path: PathBuf,
+    /// The traffic speeds documents bound last (see `traffic`).
+    traffic: traffic::TrafficCache,
 }
 
 impl NativeEngine {
@@ -595,6 +649,7 @@ impl NativeEngine {
         Ok(Self {
             engine: RwLock::new(Some(Arc::new(RoutingEngine::from_package(opened)))),
             path,
+            traffic: traffic::TrafficCache::default(),
         })
     }
 
@@ -620,6 +675,7 @@ impl NativeEngine {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        self.traffic.clear();
     }
 
     /// The package's info: format and costing versions, graph id, country,
@@ -653,6 +709,8 @@ impl NativeEngine {
             |engine, cancellation| {
                 let mut request = request;
                 request.route.options.cancellation = cancellation;
+                self.traffic
+                    .apply(engine, &mut request.route.traffic_speeds);
                 let package = engine.package();
                 let source = RouteWorkflowSourceContext {
                     source_id: RoutingSourceId::new(package.graph_id())
@@ -688,6 +746,7 @@ impl NativeEngine {
                 let mut request = request;
                 request.validate().map_err(|error| Failure::route(&error))?;
                 request.options.cancellation = cancellation;
+                self.traffic.apply(engine, &mut request.traffic_speeds);
                 let matrix = engine.matrix(request);
                 match matrix_cancelled(&matrix) {
                     Some(failure) => Err(failure),
@@ -718,6 +777,7 @@ impl NativeEngine {
             |engine, cancellation| {
                 let mut request = request;
                 request.options.cancellation = cancellation;
+                self.traffic.apply(engine, &mut request.traffic_speeds);
                 engine
                     .nearest(request)
                     .map_err(|error| Failure::route(&error))
@@ -745,6 +805,7 @@ impl NativeEngine {
             |engine, cancellation| {
                 let mut request = request;
                 request.options.cancellation = cancellation;
+                self.traffic.apply(engine, &mut request.traffic_speeds);
                 engine
                     .optimize_trip(request)
                     .map_err(|error| Failure::route(&error))
@@ -774,6 +835,7 @@ impl NativeEngine {
             |engine, cancellation| {
                 let mut request = request;
                 request.options.cancellation = cancellation;
+                self.traffic.apply(engine, &mut request.traffic_speeds);
                 engine
                     .isochrone(request)
                     .map_err(|error| Failure::route(&error))
@@ -803,6 +865,7 @@ impl NativeEngine {
             |engine, cancellation| {
                 let mut request = request;
                 request.options.cancellation = cancellation;
+                self.traffic.apply(engine, &mut request.traffic_speeds);
                 engine
                     .area_isochrone(request)
                     .map_err(|error| Failure::route(&error))
@@ -968,11 +1031,258 @@ impl NativeEngine {
         })
     }
 
-    // Hazard scenarios and the criticality scan (branch
-    // `feat/hazard-scenarios`) bind here once the engine has them, as
-    // `scenario(request, *, timeout, cancel)` and `criticality(...)`, in the
-    // shape of the methods above: parse the request, set its cancellation,
-    // call the engine through `self.call`.
+    /// Compares a base query with and without a hazard scenario, a
+    /// `ScenarioRequest` with optional `overlaySets`
+    /// (`schema/scenario-request.json`): `{"base": {"matrix" | "nearest" |
+    /// "isochrone": ...}, "overlays", "overlaySets", "pointsOfInterest",
+    /// "onlyChanged", "minChangeS"}`. Returns the `ScenarioResult`: per
+    /// matrix cell or place the travel before and after with a status
+    /// (`unchanged`, `slower`, `faster`, `cut_off`, `reconnected`,
+    /// `unreachable`) and a summary, or per isochrone contour the roads and
+    /// area lost and gained; `overlaySets` says how each set applied.
+    #[pyo3(signature = (request, *, timeout = None, cancel = None))]
+    fn scenario(
+        &self,
+        py: Python<'_>,
+        request: &Bound<'_, PyAny>,
+        timeout: Option<f64>,
+        cancel: Option<PyRef<'_, CancelToken>>,
+    ) -> PyResult<Py<PyAny>> {
+        let Parsed { request, warnings } =
+            parse_request_with(request, "request", ScenarioWorkflowRequest::from_wire_value)
+                .map_err(|failure| failure.into_py_err(py))?;
+        self.call(
+            py,
+            &warnings,
+            cancel.as_deref(),
+            timeout,
+            |engine, cancellation| {
+                let mut request = request;
+                request.scenario.cancellation = cancellation;
+                match &mut request.scenario.base {
+                    ScenarioBase::Matrix(base) => {
+                        self.traffic.apply(engine, &mut base.traffic_speeds)
+                    }
+                    ScenarioBase::Isochrone(base) => {
+                        self.traffic.apply(engine, &mut base.traffic_speeds)
+                    }
+                    ScenarioBase::Nearest(_) => {}
+                }
+                wayfarer_service::compare_scenario(engine, request).map_err(Failure::hazard)
+            },
+        )
+    }
+
+    /// Closes candidate roads one at a time and ranks them by what each
+    /// closure costs a set of trips, a `CriticalityRequest` with optional
+    /// `overlaySets` (`schema/criticality-request.json`): `{"origins",
+    /// "destinations"}` or `{"places", "facilities"}`, `"profile"`,
+    /// `"candidates": {"edges", "osmWayIds", "geometries", "auto"}`,
+    /// `"overlays"` (standing conditions), `"rankBy"`, `"limit"`,
+    /// `"timeBudgetMs"`, ... Returns the `CriticalityResult`.
+    ///
+    /// `timeBudgetMs`, `timeout` and `cancel` stop the scan with the
+    /// candidates evaluated so far (`"complete": false`, `"stopped"`), not
+    /// an error; only a baseline they stop raises. Ctrl-C still raises
+    /// `KeyboardInterrupt`.
+    #[pyo3(signature = (request, *, timeout = None, cancel = None))]
+    fn criticality(
+        &self,
+        py: Python<'_>,
+        request: &Bound<'_, PyAny>,
+        timeout: Option<f64>,
+        cancel: Option<PyRef<'_, CancelToken>>,
+    ) -> PyResult<Py<PyAny>> {
+        let Parsed { request, warnings } = parse_request_with(
+            request,
+            "request",
+            CriticalityWorkflowRequest::from_wire_value,
+        )
+        .map_err(|failure| failure.into_py_err(py))?;
+        self.call(
+            py,
+            &warnings,
+            cancel.as_deref(),
+            timeout,
+            |engine, cancellation| {
+                let mut request = request;
+                request.criticality.cancellation = cancellation;
+                wayfarer_service::scan_criticality(engine, request).map_err(Failure::hazard)
+            },
+        )
+    }
+
+    /// Writes the package's road network as GIS layers, a
+    /// `NetworkExportFileRequest` (`schema/network-export-request.json`):
+    /// `{"path", "layers", "profiles", "bbox", "format", "costing"}`.
+    /// `layers` are `edges` (every edge with its road class, names, flags
+    /// and each profile's access, one-way, speed, time and cost),
+    /// `components`, `unreachable` and `restrictions`, or `all`.
+    ///
+    /// With `path`, the features are streamed to the file (several layers
+    /// to `path` with `-<layer>` added to its name each) and the result is
+    /// the `NetworkExportSummary`; a failed or cancelled export leaves no
+    /// file under its name. Without `path`, the result is the summary with
+    /// the features as a GeoJSON FeatureCollection under `"collection"`
+    /// (each feature with a `networkLayer` property when there are several
+    /// layers): the format must then be GeoJSON.
+    #[pyo3(signature = (request, *, timeout = None, cancel = None))]
+    fn export_network(
+        &self,
+        py: Python<'_>,
+        request: &Bound<'_, PyAny>,
+        timeout: Option<f64>,
+        cancel: Option<PyRef<'_, CancelToken>>,
+    ) -> PyResult<Py<PyAny>> {
+        let mut value =
+            request_value(request, "request").map_err(|failure| failure.into_py_err(py))?;
+        let to_file = value.get("path").is_some_and(|path| !path.is_null());
+        if to_file {
+            let Parsed { request, warnings } = parse_value_with(
+                value,
+                "request",
+                wire::from_value::<NetworkExportFileRequest>,
+            )
+            .map_err(|failure| failure.into_py_err(py))?;
+            if request.path.is_empty() {
+                return Err(Failure::invalid("request: path is empty").into_py_err(py));
+            }
+            return self.call(
+                py,
+                &warnings,
+                cancel.as_deref(),
+                timeout,
+                |engine, cancellation| {
+                    let mut request = request;
+                    request.request.cancellation = cancellation;
+                    engine
+                        .export_network_to_path(
+                            &request.request,
+                            std::path::Path::new(&request.path),
+                        )
+                        .map_err(Failure::network)
+                },
+            );
+        }
+        if let Some(object) = value.as_object_mut() {
+            object.remove("path");
+        }
+        let Parsed { request, warnings } =
+            parse_value_with(value, "request", wire::from_value::<NetworkExportRequest>)
+                .map_err(|failure| failure.into_py_err(py))?;
+        if request
+            .format
+            .is_some_and(|format| format != NetworkExportFormat::Geojson)
+        {
+            return Err(Failure::invalid(
+                "request: only GeoJSON is returned in memory; give a path to write CSV or a \
+                 GeoJSON sequence",
+            )
+            .into_py_err(py));
+        }
+        self.call(
+            py,
+            &warnings,
+            cancel.as_deref(),
+            timeout,
+            |engine, cancellation| {
+                let mut request = request;
+                request.cancellation = cancellation;
+                request.format = Some(NetworkExportFormat::Geojson);
+                let mut bytes = Vec::new();
+                let summary = engine
+                    .write_network(&request, &mut bytes)
+                    .map_err(Failure::network)?;
+                let collection: Value = serde_json::from_slice(&bytes)
+                    .map_err(|error| Failure::internal(format!("network GeoJSON: {error}")))?;
+                let mut result = serde_json::to_value(&summary)
+                    .map_err(|error| Failure::internal(error.to_string()))?;
+                result["collection"] = collection;
+                Ok(result)
+            },
+        )
+    }
+
+    /// Computes a travel-time raster, a `TravelTimeRasterRequest`
+    /// (`schema/travel-time-raster-request.json`): minutes (or seconds) to
+    /// the nearest of `facilities` for every cell of `grid`, over the roads
+    /// and the ground between them, with optional road-distance and
+    /// facility bands.
+    ///
+    /// With `path`, the raster is written there as a GeoTIFF (Deflate
+    /// unless `compress=False`; written beside and renamed into place) and
+    /// the result is the `TravelTimeRasterSummary` with `output` and
+    /// `bytes`. Without it, the summary carries the cells under `samples`:
+    /// little-endian `float32` (or `uint32` for a lone facility band)
+    /// values, row by row from the north, one per band for each cell.
+    /// `terrain` is a terrain file (`compile_terrain`): the off-road leg is
+    /// then walked over its surface instead of a straight line.
+    #[pyo3(signature = (request, *, path = None, terrain = None, compress = true, timeout = None, cancel = None))]
+    fn travel_time_raster(
+        &self,
+        py: Python<'_>,
+        request: &Bound<'_, PyAny>,
+        path: Option<PathBuf>,
+        terrain: Option<PathBuf>,
+        compress: bool,
+        timeout: Option<f64>,
+        cancel: Option<PyRef<'_, CancelToken>>,
+    ) -> PyResult<Py<PyAny>> {
+        let Parsed { request, warnings } =
+            parse_request::<TravelTimeRasterRequest>(request, "request")
+                .map_err(|failure| failure.into_py_err(py))?;
+        let engine = self.engine().map_err(|failure| failure.into_py_err(py))?;
+        let output = match path {
+            Some(path) => raster::Output::File { path, compress },
+            None => raster::Output::Memory,
+        };
+        let computed = run(py, cancel.as_deref(), timeout, |cancellation| {
+            raster::compute(&engine, request, terrain.as_deref(), output, cancellation)
+        })?;
+        let result = respond(py, &computed.summary, &warnings)?;
+        if let Some(samples) = computed.samples {
+            result
+                .bind(py)
+                .set_item("samples", pyo3::types::PyBytes::new(py, &samples))?;
+        }
+        Ok(result)
+    }
+
+    /// Binds a traffic speeds document (`schema/traffic-speeds.json`, as a
+    /// dict or JSON text) to this package: resolves every rule's edges and
+    /// OSM ways once and reports what did not resolve. Requests that carry
+    /// the same document as `trafficSpeeds` then reuse the binding (the
+    /// engine keeps the last few). Returns `{"packageHash", "complete",
+    /// "hasTimeBands", "edgeCount", "rules": [{"index", "id", "edgeCount",
+    /// "unresolvedEdgeIds", "unresolvedOsmWayIds", "datasetMismatch"}]}`.
+    fn bind_traffic_speeds(
+        &self,
+        py: Python<'_>,
+        speeds: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let value = request_value(speeds, "speeds").map_err(|failure| failure.into_py_err(py))?;
+        let (document, warnings) =
+            traffic::parse_document(value).map_err(|failure| failure.into_py_err(py))?;
+        self.call(py, &warnings, None, None, |engine, _| {
+            let bound = self.traffic.bind(engine, &document).map_err(|error| {
+                Failure::new(
+                    Kind::InvalidRequest,
+                    "invalid_traffic_speeds",
+                    error.to_string(),
+                )
+            })?;
+            Ok(traffic::binding_report(&bound))
+        })
+    }
+
+    /// The UTC time (ms since the epoch) of a wall-clock time in the
+    /// package's time zone, given as milliseconds since the epoch read on
+    /// the local clock: what `departureAtMs` takes for "Tuesday 08:00
+    /// local". Daylight saving follows the package's zone rules.
+    fn utc_ms_from_local_ms(&self, py: Python<'_>, local_ms: i64) -> PyResult<i64> {
+        let engine = self.engine().map_err(|failure| failure.into_py_err(py))?;
+        Ok(engine.utc_ms_from_local_ms(local_ms))
+    }
 
     fn __repr__(&self) -> String {
         let state = if self.closed() { ", closed" } else { "" };
@@ -1077,6 +1387,7 @@ fn versions(py: Python<'_>) -> PyResult<Py<PyAny>> {
         ],
         "costingModel": wayfarer_costing::COSTING_MODEL_VERSION,
         "compiler": true,
+        "terrain": true,
         "sar": cfg!(feature = "sar"),
     });
     to_python(py, &value)
@@ -1228,7 +1539,12 @@ fn request_schemas(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         ("match", "map-match-request"),
         ("snap", "snap-request"),
         ("project", "project-request"),
+        ("scenario", "scenario-request"),
+        ("criticality", "criticality-request"),
         ("compile_request", "compile-request"),
+        ("export_network", "network-export-request"),
+        ("travel_time_raster", "travel-time-raster-request"),
+        ("bind_traffic_speeds", "traffic-speeds"),
         #[cfg(feature = "sar")]
         ("sar_reach", "sar-reach-request"),
         #[cfg(feature = "sar")]
@@ -1249,9 +1565,19 @@ fn _wayfarer(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compile_request, m)?)?;
     m.add_function(wrap_pyfunction!(verify, m)?)?;
     m.add_function(wrap_pyfunction!(versions, m)?)?;
+    m.add_function(wrap_pyfunction!(traffic::traffic_speeds_from_text, m)?)?;
+    m.add_function(wrap_pyfunction!(pace::default_pace_model, m)?)?;
+    m.add_function(wrap_pyfunction!(pace::calibrate_pace_tracks, m)?)?;
+    m.add_function(wrap_pyfunction!(terrain::compile_terrain, m)?)?;
     m.add("REQUEST_SCHEMAS", request_schemas(m.py())?)?;
     m.add("MAX_MATRIX_CELLS", limits::MAX_MATRIX_CELLS)?;
     m.add("MAX_NEAREST_TARGETS", limits::MAX_NEAREST_TARGETS)?;
+    m.add(
+        "MAX_CRITICALITY_CANDIDATES",
+        limits::MAX_CRITICALITY_CANDIDATES,
+    )?;
+    m.add("MAX_OVERLAYS", limits::MAX_ROUTE_OVERLAYS)?;
+    m.add("MAX_OVERLAY_POINTS", limits::MAX_ROUTE_OVERLAY_POINTS)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

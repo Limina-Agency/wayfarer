@@ -427,6 +427,21 @@ const CANCELLABLE: [(&str, CancellableCall, &str); 10] = [
     ("criticality", wayfarer_criticality, CRITICALITY),
 ];
 
+/// A result's warnings as `(code, path)`.
+fn warning_paths(result: &Value) -> Vec<(&str, &str)> {
+    result["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|warning| {
+            (
+                warning["code"].as_str().unwrap(),
+                warning["path"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn hazard_scenarios_and_criticality_scans_round_trip_as_json() {
     let package = open();
@@ -450,6 +465,34 @@ fn hazard_scenarios_and_criticality_scans_round_trip_as_json() {
     assert_eq!(candidate["id"], "second street");
     assert_eq!(candidate["cutOffPairCount"], 2, "{scan}");
     assert!(!candidate["geometry"].as_array().unwrap().is_empty());
+
+    // Unknown keys and deprecated values are found beside the overlay sets,
+    // in the engine request's fields and in the base query.
+    let noisy = SCENARIO
+        .replacen(
+            '{',
+            r#"{"apiVersion": 1, "colour": "red", "overlaySets": [], "#,
+            1,
+        )
+        .replace(
+            r#""profile": "wheeled""#,
+            r#""profile": "default", "hue": 1"#,
+        );
+    let (status, scenario) = call_with_cancel(wayfarer_scenario, package, &noisy, ptr::null());
+    assert_eq!(status, WAYFARER_OK, "{scenario}");
+    assert_eq!(
+        warning_paths(&scenario),
+        [
+            ("unknown_key", "colour"),
+            ("unknown_key", "base.matrix.hue"),
+            ("deprecated", "base.matrix.profile"),
+        ],
+        "{scenario}"
+    );
+    let noisy = CRITICALITY.replacen('{', r#"{"colour": "red", "overlaySets": [], "#, 1);
+    let (status, scan) = call_with_cancel(wayfarer_criticality, package, &noisy, ptr::null());
+    assert_eq!(status, WAYFARER_OK, "{scan}");
+    assert_eq!(warning_paths(&scan), [("unknown_key", "colour")], "{scan}");
 
     // A malformed request, and one beyond the limits.
     let (status, error) = call_with_cancel(
