@@ -3,8 +3,10 @@
 Offline road and walk routing for Python, in-process: compile an
 OpenStreetMap extract into a routing package on your own machine, then run
 routes, matrices, nearest-facility searches, isochrones and map matching on
-it from a notebook, along with flood and closure scenarios and critical-road
-scans. No routing server, no Java, no network once you have the extract.
+it from a notebook, along with flood and closure scenarios, critical-road
+scans, travel-time rasters, time-of-day traffic speeds, search and rescue
+planning and the road network itself as GIS layers. No routing server, no
+Java, no network once you have the extract.
 
 ```sh
 pip install wayfarer-routing            # the engine and the compiler
@@ -93,6 +95,10 @@ engine.isochrone_point((43.7397, 7.4275), minutes=[5, 10], profile="on_foot")
 engine.match_points(gps_points, times_ms=times)
 engine.snap_point((43.7397, 7.4275))
 engine.pairwise(sources, targets)               # sources[i] -> targets[i]
+engine.area_isochrone_points(park_ring, minutes=[10])
+engine.raster_points(clinics, max_minutes=30, bbox=(7.40, 43.72, 7.44, 43.75))
+engine.network_layers("edges", bbox=(7.41, 43.73, 7.43, 43.74))
+engine.sar_reach_point((43.7397, 7.4275), hours=2)
 
 # The full requests: the same JSON as the C library and `wayfarer route
 # --request` take (schema/ in the repository), as dicts or JSON text.
@@ -106,6 +112,7 @@ engine.matrix(...); engine.nearest(...); engine.trip(...); engine.isochrone(...)
 engine.area_isochrone(...); engine.match(...); engine.snap(...); engine.project(...)
 engine.scenario(...); engine.criticality(...)
 engine.sar_reach(...); engine.sar_plan_teams(...); engine.sar_coverage(...)
+engine.travel_time_raster(...); engine.export_network(...)
 ```
 
 Results are dicts with the engine's camelCase keys. `wayfarer.types` has every
@@ -118,7 +125,8 @@ scratch_dir, progress, timeout, cancel)` compiles in the calling process, with
 the GIL released; the package is the same bytes the `wayfarer compile` command
 writes. `wayfarer.compile_request(dict)` takes the CLI's `--request` JSON.
 `wayfarer.verify(path)` checks a package and returns a trust token for
-`Engine(path, trust_token=...)`.
+`Engine(path, trust_token=...)`. `wayfarer.compile_terrain(...)` compiles a
+terrain file (see [Travel-time rasters and terrain](#travel-time-rasters-and-terrain)).
 
 ### Threads, timeouts and cancellation
 
@@ -138,12 +146,12 @@ whole error object as `details` (route errors carry the search's
 
 | Exception | When | Codes |
 |---|---|---|
-| `InvalidRequestError` (a `ValueError`) | the request doesn't parse or breaks a limit | `invalid_argument`, `invalid_request`, `request_too_large`, `invalid_overlay_set` |
+| `InvalidRequestError` (a `ValueError`) | the request doesn't parse or breaks a limit, or a file can't be written | `invalid_argument`, `invalid_request`, `request_too_large`, `invalid_overlay_set`, `invalid_traffic_speeds`, `not_enough_data` (pace calibration), `terrain`, `io` |
 | `PackageError` | the package can't be opened or verified | `not_found`, `io`, `invalid_package`, `outdated_package`, `package_too_new`, `unsupported` |
 | `RouteError` | no answer | `no_candidate`, `no_path`, `disconnected`, `no_match`, ... |
 | `CancelledError` | the `CancelToken` was cancelled | `cancelled` |
 | `DeadlineExceededError` (a `CancelledError` and a `TimeoutError`) | the `timeout` passed | `deadline_exceeded` |
-| `CompileError` | the compile failed | `failed` |
+| `CompileError` | the compile (or terrain compile) failed | `failed`, `source`, `compile_failed` |
 | `InternalError` | a bug | `internal` |
 
 Every result starts with `apiVersion` (`1`) and `warnings`, as the C
@@ -225,6 +233,110 @@ the candidates evaluated so far (`"complete": false`, `"stopped"`,
 `"unevaluatedCandidateIndexes"`) instead of raising; only a scan stopped
 before its baseline finished raises.
 
+## Time of day and traffic speeds
+
+Every keyword form (`route_points`, `matrix_points`, `nearest_points`,
+`trip_points`, `isochrone_point`, `area_isochrone_points`) and the
+`wayfarer.geo` helpers `isochrones`, `matrix`, `nearest` and `routes` take
+`depart_at` and `traffic_speeds`. The guide is
+[docs/time-of-day.md](../docs/time-of-day.md).
+
+```python
+# When the trip leaves: a naive datetime or ISO text is local time in the
+# package's time zone (daylight saving included); an aware datetime, ISO text
+# with Z or an offset, or an int of UTC milliseconds is an instant.
+engine.departure_ms("2026-12-08T08:00")        # -> UTC ms for "Tuesday 08:00 local"
+
+# Traffic speeds: a document (schema/traffic-speeds.json), or a JSON or CSV
+# file of one (docs/time-of-day.md, "CSV form").
+speeds = wayfarer.read_traffic_speeds("peak.csv")
+engine.bind_traffic_speeds(speeds)             # what each rule selected; reused after
+peak = engine.route_points(points, depart_at="2026-12-08T08:00", traffic_speeds=speeds)
+noon = engine.route_points(points, depart_at="2026-12-08T12:00", traffic_speeds=speeds)
+
+# Speed zones drawn in a GIS (a school zone, roadworks, a congested corridor):
+zones = gpd.read_file("speed-zones.gpkg")      # columns: speedKph or factor, days, start, end
+speeds = wg.to_traffic_speeds(zones)
+od = wg.matrix(engine, schools, hospitals, depart_at="2026-12-08T08:00", traffic_speeds=speeds)
+```
+
+The engine binds a document to the package (resolves every rule to edges)
+once and keeps the last few, so a batch that carries the same document binds
+it once. A document with time bands needs a departure time: the engine never
+reads the clock. `wayfarer.parse_traffic_speeds(text)` reads JSON or CSV text.
+
+## Travel-time rasters and terrain
+
+Minutes to the nearest facility for every cell of a grid, over the roads and
+the ground between them, as `wayfarer raster` computes it
+([docs/travel-time-rasters.md](../docs/travel-time-rasters.md)):
+
+```python
+# In memory, as NumPy: shape (bands, height, width), NaN where unreached.
+result = engine.raster_points(clinics, max_minutes=60, bbox=(19.7, 49.9, 20.3, 50.2),
+                              cell_arcsec=3, bands=["time", "facility"])
+minutes, nearest_clinic = wayfarer.raster_array(result)
+transform = wayfarer.raster_transform(result)  # rasterio.Affine(*transform), EPSG:4326
+
+# Or a GeoTIFF (Deflate, written whole or not at all).
+engine.raster_points(clinics, 60, bbox, path="access.tif")
+
+# From a GeoDataFrame of facilities; the box defaults to theirs plus a margin.
+result = wg.travel_time_raster(engine, clinics_gdf, 60, facility_id="clinic_id")
+result["values"], result["transform"]
+```
+
+`direction="reverse"` measures travel to the facility; `off_road` prices the
+walk between a cell and the road (`maxDistanceM`, `paceMps`, `factor`). With
+`terrain=` (a terrain file) that walk is priced over the ground instead of a
+straight line. `wayfarer.compile_terrain` builds one from DEM and land-cover
+tiles and an OSM extract, as `wayfarer terrain compile` does:
+
+```python
+wayfarer.compile_terrain(
+    [["tiles/gem15"], ["tiles/glo30"]],        # height tiers, best first
+    "tatra.wtr",
+    bbox=(19.84, 49.2, 20.12, 49.38),          # min_lng, min_lat, max_lng, max_lat
+    land_cover="tiles/worldcover",
+    osm="malopolskie.osm.pbf",
+    progress=lambda p: print(f"{p['fraction']:4.0%}"),
+)
+engine.raster_points(huts, 120, bbox, profile="on_foot", terrain="tatra.wtr")
+wayfarer.compile("malopolskie.osm.pbf", "routing.mrt",
+                 attribute_groups=["elevation"], terrain="tatra.wtr")  # grades for bikes and trucks
+```
+
+## The road network as GIS layers
+
+What the engine routes on, for maps, data-quality checks and joins back to
+your own data, as `wayfarer export` writes it
+([docs/network-export.md](../docs/network-export.md)):
+
+```python
+edges = wg.network(engine, profiles=["wheeled", "on_foot"], bbox=district_gdf)
+edges[["edgeId", "osmWayId", "roadClass", "wheeledSpeedKph", "onFootDurationS"]]
+layers = wg.network(engine, "all")             # edges, components, unreachable, restrictions
+layers["components"].plot(column="profile")    # islands a profile can't leave or reach
+
+# A whole country: stream to files instead (GeoJSON, GeoJSON sequence or CSV).
+engine.network_layers("all", path="network.geojson")   # network-edges.geojson, ...
+```
+
+## Search and rescue
+
+`engine.sar_reach_point(last_known, hours, pace=..., polygons=True)` predicts
+where a missing person could be (the full requests are `sar_reach`,
+`sar_plan_teams` and `sar_coverage`). A team's own pace makes the prediction
+theirs: `wayfarer.calibrate_pace(gpx_files, label="team A", trail="path")`
+fits a walking pace model to GPS tracks, as `wayfarer pace calibrate` does,
+and `wayfarer.default_pace_model()` is the built-in one.
+
+```python
+team = wayfarer.calibrate_pace(["walk-1.gpx", "walk-2.gpx"], label="team A")
+reach = engine.sar_reach_point((49.2329, 19.9817), hours=6, pace=team["model"],
+                               polygons=True)
+```
+
 ## GeoPandas helpers (`wayfarer.geo`)
 
 | Function | Returns |
@@ -235,13 +347,17 @@ before its baseline finished raises.
 | `routes(engine, origins, destinations, profile=...)` | GeoDataFrame of LineStrings: `originId`, `destinationId`, `distanceM`, `durationS`, `cost`. Row pairs, not a matrix. |
 | `match(engine, track, profile=..., track_id=None, time_column=None)` | GeoDataFrame of matched LineStrings, one per matched stretch. Points (in order, grouped by `track_id`) or one LineString per track. |
 | `scenario_nearest`, `scenario_matrix`, `scenario_isochrones`, `critical_roads`, `to_overlays` | See [Hazard scenarios and critical roads](#hazard-scenarios-and-critical-roads). |
+| `network(engine, layers="edges", profiles=None, bbox=None)` | The road network: a GeoDataFrame per layer (`edges`, `components`, `unreachable`, `restrictions`; a dict of them for several). See [The road network as GIS layers](#the-road-network-as-gis-layers). |
+| `to_traffic_speeds(zones, speed_kph=None, factor=None, ...)` | A traffic speeds document from a layer of speed zones: one rule per part, the row's `speedKph` or `factor`, `days`, `start`, `end`, `profiles`, `direction`, ... columns. See [Time of day and traffic speeds](#time-of-day-and-traffic-speeds). |
+| `travel_time_raster(engine, facilities, max_minutes, bbox=None, ...)` | The raster's summary with `values` (NumPy, `(bands, height, width)`) and `transform`, or a GeoTIFF with `path=`. See [Travel-time rasters and terrain](#travel-time-rasters-and-terrain). |
 
 Points are WGS 84 (EPSG:4326): inputs with another CRS are reprojected with
 `to_crs`, inputs without a CRS are taken as EPSG:4326, and outputs are
 EPSG:4326. Ids come from the column you name (`origin_id="osm_id"`) or the
 frame's index. `errors="ignore"` keeps going past rows with no answer (with the
-code in an `error` column) instead of raising. The module needs only shapely,
-pandas and geopandas, not GDAL.
+code in an `error` column) instead of raising. `isochrones`, `matrix`,
+`nearest` and `routes` take `depart_at` and `traffic_speeds`. The module needs
+only shapely, pandas and geopandas, not GDAL.
 
 ## SQL with DuckDB (`wayfarer.duckdb`)
 
@@ -272,6 +388,16 @@ LineString, for the spatial extension's `ST_GeomFromGeoJSON`). They are NULL
 where an input is NULL or there is no path, and vectorised: rows of a batch
 that share an origin run as one matrix row.
 
+## What stays on the command line
+
+The Python package covers every query, analysis and compile the engine has.
+A few operator tools stay with the `wayfarer` command: splitting a continent
+into a bundle of packages (`partition`, `split`, `compile-bundle`, `bundle`,
+`match-portals`, `virtual-seam`), `terrain inspect`, and `info`/`verify` as
+printed reports (`Engine.info()` and `wayfarer.verify` return the same data).
+Turn-by-turn navigation progress (`wayfarer_navigation_*`) is in the C library
+for apps.
+
 ## Building from source
 
 The package is a PyO3 extension over the repository's Rust crates, built with
@@ -292,7 +418,8 @@ for the target whenever it builds, which `cargo test --workspace`, the MSRV,
 builds, lints and tests it. maturin 1.9.4 and later set
 `PYO3_BUILD_EXTENSION_MODULE` for wheels, so the crate has no
 `extension-module` feature. Cargo features: `sar` (the `sar_*` methods) and
-`mimalloc` (the extension's allocator), both on by default.
+`mimalloc` (the extension's allocator), both on by default. Terrain (the
+terrain compiler and rasters priced over a terrain) is always built in.
 
 ## Releasing
 

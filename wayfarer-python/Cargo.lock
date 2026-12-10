@@ -877,6 +877,7 @@ dependencies = [
  "thiserror",
  "wayfarer-costing",
  "wayfarer-package",
+ "wayfarer-terrain",
 ]
 
 [[package]]
@@ -960,6 +961,8 @@ dependencies = [
  "wayfarer-package",
  "wayfarer-sar",
  "wayfarer-service",
+ "wayfarer-terrain",
+ "wayfarer-terrain-compiler",
 ]
 
 [[package]]
@@ -1008,6 +1011,19 @@ dependencies = [
  "rayon",
  "wayfarer-costing",
  "wayfarer-layer",
+]
+
+[[package]]
+name = "wayfarer-terrain-compiler"
+version = "0.7.0"
+dependencies = [
+ "flate2",
+ "libm",
+ "osm-pbf-ingest",
+ "rayon",
+ "thiserror",
+ "wayfarer-package",
+ "wayfarer-terrain",
 ]
 
 [[package]]

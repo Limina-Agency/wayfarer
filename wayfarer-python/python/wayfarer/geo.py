@@ -1,5 +1,6 @@
 """GeoPandas helpers: isochrones, matrices, nearest facilities, routes, map
-matching, hazard scenarios and critical roads on GeoDataFrames (``pip install
+matching, hazard scenarios, critical roads, travel-time rasters, traffic
+speed zones and the road network itself, on GeoDataFrames (``pip install
 wayfarer-routing[geo]``).
 
 Every helper takes an :class:`wayfarer.Engine` and GeoDataFrames (or
@@ -18,7 +19,14 @@ threads search at once (default: the CPU count). Matrices are parallel
 inside the engine. ``timeout`` applies to each request; ``cancel`` (a
 :class:`wayfarer.CancelToken`) stops the whole batch, and so does Ctrl-C.
 
-Only shapely, pandas and geopandas are needed: no GDAL in this module.
+Time of day: ``isochrones``, ``matrix``, ``nearest`` and ``routes`` take
+``depart_at`` (when the trips leave; see :meth:`wayfarer.Engine.departure_ms`)
+and ``traffic_speeds`` (a document, a JSON or CSV file of one, or
+:func:`to_traffic_speeds` of a layer of speed zones). The engine binds a
+document to the package once for the whole batch.
+
+Only shapely, pandas and geopandas are needed: no GDAL in this module
+(``travel_time_raster`` needs NumPy, which pandas brings).
 """
 
 from __future__ import annotations
@@ -44,10 +52,14 @@ from . import (
     MAX_NEAREST_TARGETS,
     MAX_OVERLAY_POINTS,
     MAX_OVERLAYS,
+    NETWORK_LAYERS,
     CancelToken,
+    DepartAt,
     Engine,
     InvalidRequestError,
+    TrafficSpeedsLike,
     WayfarerError,
+    _traffic_document,
 )
 
 if TYPE_CHECKING:
@@ -60,12 +72,15 @@ __all__ = [
     "match",
     "matrix",
     "nearest",
+    "network",
     "routes",
     "scenario_isochrones",
     "scenario_matrix",
     "scenario_nearest",
     "to_overlays",
+    "to_traffic_speeds",
     "to_wgs84",
+    "travel_time_raster",
 ]
 
 MAX_ISOCHRONE_CONTOURS = 16
@@ -184,6 +199,20 @@ def _check_errors(errors: str) -> None:
         raise ValueError(f'errors must be "raise" or "ignore", not {errors!r}')
 
 
+def _timing(
+    engine: Engine, depart_at: DepartAt | None, traffic_speeds: TrafficSpeedsLike | None
+) -> dict[str, Any]:
+    """A request's ``departureAtMs`` and ``trafficSpeeds``, where given. A
+    file of traffic speeds is read once for the whole batch, and the engine
+    binds the document to the package once."""
+    fields: dict[str, Any] = {}
+    if depart_at is not None:
+        fields["departureAtMs"] = engine.departure_ms(depart_at)
+    if traffic_speeds is not None:
+        fields["trafficSpeeds"] = _traffic_document(traffic_speeds)
+    return fields
+
+
 def _nan(value: float | None) -> float:
     return math.nan if value is None else float(value)
 
@@ -203,6 +232,8 @@ def isochrones(
     polygons: Mapping[str, Any] | None = None,
     overlays: Sequence[Mapping[str, Any]] | None = None,
     options: Mapping[str, Any] | None = None,
+    depart_at: DepartAt | None = None,
+    traffic_speeds: TrafficSpeedsLike | None = None,
     workers: int | None = None,
     errors: str = "raise",
     timeout: float | None = None,
@@ -243,6 +274,7 @@ def isochrones(
             "polygons": dict(polygons or {}),
             "overlays": list(overlays) if overlays is not None else None,
             "options": dict(options) if options is not None else None,
+            **_timing(engine, depart_at, traffic_speeds),
         }
     )
 
@@ -322,6 +354,8 @@ def matrix(
     destination_id: str | None = None,
     overlays: Sequence[Mapping[str, Any]] | None = None,
     options: Mapping[str, Any] | None = None,
+    depart_at: DepartAt | None = None,
+    traffic_speeds: TrafficSpeedsLike | None = None,
     timeout: float | None = None,
     cancel: CancelToken | None = None,
 ) -> DataFrame:
@@ -349,6 +383,7 @@ def matrix(
         {
             "overlays": list(overlays) if overlays is not None else None,
             "options": dict(options) if options is not None else None,
+            **_timing(engine, depart_at, traffic_speeds),
         }
     )
     target_step = min(max(len(targets), 1), MAX_MATRIX_CELLS)
@@ -394,6 +429,8 @@ def nearest(
     direction: str = "from_source",
     overlays: Sequence[Mapping[str, Any]] | None = None,
     options: Mapping[str, Any] | None = None,
+    depart_at: DepartAt | None = None,
+    traffic_speeds: TrafficSpeedsLike | None = None,
     workers: int | None = None,
     errors: str = "raise",
     timeout: float | None = None,
@@ -425,6 +462,7 @@ def nearest(
         {
             "overlays": list(overlays) if overlays is not None else None,
             "options": dict(options) if options is not None else None,
+            **_timing(engine, depart_at, traffic_speeds),
         }
     )
 
@@ -487,6 +525,8 @@ def routes(
     destination_id: str | None = None,
     overlays: Sequence[Mapping[str, Any]] | None = None,
     options: Mapping[str, Any] | None = None,
+    depart_at: DepartAt | None = None,
+    traffic_speeds: TrafficSpeedsLike | None = None,
     workers: int | None = None,
     errors: str = "raise",
     timeout: float | None = None,
@@ -515,6 +555,7 @@ def routes(
         {
             "overlays": list(overlays) if overlays is not None else None,
             "options": dict(options) if options is not None else None,
+            **_timing(engine, depart_at, traffic_speeds),
         }
     )
 
@@ -1514,3 +1555,289 @@ def _lines(parts: Sequence[Sequence[Any]]) -> Any:
     if len(coords) == 1:
         return LineString(coords[0])
     return MultiLineString(coords)
+
+
+# ---------------------------------------------------------------------------
+# The road network
+
+
+def network(
+    engine: Engine,
+    layers: str | Sequence[str] = "edges",
+    *,
+    profiles: Sequence[str] | None = None,
+    bbox: Any = None,
+    costing: Mapping[str, Any] | None = None,
+    timeout: float | None = None,
+    cancel: CancelToken | None = None,
+) -> GeoDataFrame | dict[str, GeoDataFrame]:
+    """The package's road network as GeoDataFrames in EPSG:4326, as
+    ``wayfarer export`` writes it (``docs/network-export.md``): what the
+    engine routes on, for mapping, QA and joining back to your own data.
+
+    ``layers``: ``"edges"`` (one row per directed edge: ``edgeId``,
+    ``osmWayId``, ``roadClass``, ``highway``, ``name``, ``lengthM``, flags,
+    and per profile ``<profile>Access``, ``…Oneway``, ``…SpeedKph``,
+    ``…DurationS`` and ``…Cost``), ``"components"`` (islands a profile can't
+    leave or reach), ``"unreachable"`` (edges outside a profile's largest
+    component), ``"restrictions"`` (turn restrictions, flagged where they
+    look inconsistent) or ``"all"``. One layer gives a GeoDataFrame; several
+    give a dict of them by layer name.
+
+    ``bbox`` keeps what lies in an area: ``(min_lng, min_lat, max_lng,
+    max_lat)``, or a GeoDataFrame, GeoSeries or shapely geometry (by its
+    bounds). Connectivity is still worked out on the whole network.
+    ``costing`` is a route request's ``costing``. For a whole country,
+    write a file instead: ``engine.network_layers(path=...)``.
+    """
+    names = [layers] if isinstance(layers, str) else list(layers)
+    if "all" in names:
+        names = list(NETWORK_LAYERS)
+    result = engine.network_layers(
+        names,
+        profiles=profiles,
+        bbox=_bbox(bbox),
+        costing=costing,
+        timeout=timeout,
+        cancel=cancel,
+    )
+    features = result["collection"]["features"]
+    frames: dict[str, GeoDataFrame] = {}
+    for name in names:
+        chosen = (
+            features
+            if len(names) == 1
+            else [f for f in features if f["properties"].get("networkLayer") == name]
+        )
+        frame = gpd.GeoDataFrame.from_features(chosen, crs=WGS84)
+        if "networkLayer" in frame.columns:
+            frame = frame.drop(columns="networkLayer")
+        if frame.empty and frame.geometry.name not in frame.columns:
+            frame = gpd.GeoDataFrame(geometry=[], crs=WGS84)
+        frames[name] = frame
+    return frames[names[0]] if len(names) == 1 else frames
+
+
+# ---------------------------------------------------------------------------
+# Traffic speeds
+
+TRAFFIC_RULE_COLUMNS = {
+    "id": ["id", "ruleId", "rule_id"],
+    "speedKph": ["speedKph", "speed_kph"],
+    "factor": ["factor"],
+    "direction": ["direction"],
+    "profiles": ["profiles"],
+    "roadClasses": ["roadClasses", "road_classes", "roadClass", "road_class"],
+    "highways": ["highways", "highway"],
+    "osmWayIds": ["osmWayIds", "osm_way_ids", "osmWayId", "osm_way_id"],
+    "days": ["days"],
+    "start": ["start"],
+    "end": ["end"],
+    "projectionDistanceM": ["projectionDistanceM", "projection_distance_m"],
+}
+
+
+def _listed(value: Any) -> list[Any]:
+    """A cell that may list several values (``a;b``, ``a|b``, ``a,b`` or a
+    list) as a list."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if isinstance(value, str):
+        for separator in (";", "|", ","):
+            if separator in value:
+                return [part.strip() for part in value.split(separator) if part.strip()]
+        return [value.strip()]
+    return [value]
+
+
+def to_traffic_speeds(
+    frame: Frame,
+    *,
+    speed_kph: float | None = None,
+    factor: float | None = None,
+    profiles: Sequence[str] | None = None,
+    times: Sequence[Mapping[str, str]] | None = None,
+    projection_m: int | None = None,
+    name: str | None = None,
+) -> dict[str, Any]:
+    """A layer of speed zones (polygons, lines or points: a school zone, a
+    congested corridor, roadworks) as a traffic speeds document
+    (``docs/time-of-day.md``), one rule per feature part, in row order (a
+    later rule wins where rules overlap).
+
+    A polygon selects the roads inside or crossing it; a line or point the
+    roads within ``projection_m`` metres (default 20). Each row's columns
+    override the keywords: ``speedKph`` or ``factor`` (exactly one per
+    rule), ``profiles``, ``direction`` (``forward``/``backward``),
+    ``roadClasses``, ``highways`` and ``osmWayIds`` (further selectors: a
+    rule needs all to match), ``days``, ``start`` and ``end`` (one time band,
+    ``Mo-Fr``, ``07:00``, ``09:00``; or ``times`` for every rule),
+    ``projectionDistanceM`` and ``id`` (snake_case names work too). Rows
+    without geometry use only their other selectors. ``frame`` in another
+    CRS is reprojected to EPSG:4326 first.
+
+    Pass the document as ``traffic_speeds=`` to a request or helper, bind it
+    once with :meth:`wayfarer.Engine.bind_traffic_speeds` to see what it
+    selected, or save it as JSON for ``wayfarer route --speeds``.
+    """
+    frame = to_wgs84(frame)
+    attributes = _attributes(frame)
+    rules: list[dict[str, Any]] = []
+    for (_, record), geometry in zip(attributes.iterrows(), _geometries(frame)):
+        row = record.to_dict()
+        values = {key: _row_value(row, names) for key, names in TRAFFIC_RULE_COLUMNS.items()}
+        rule: dict[str, Any] = {}
+        if values["id"] is not None:
+            rule["id"] = str(values["id"])
+        speed = values["speedKph"] if values["speedKph"] is not None else speed_kph
+        scale = values["factor"] if values["factor"] is not None else factor
+        if values["speedKph"] is not None and values["factor"] is None:
+            scale = None
+        if values["factor"] is not None and values["speedKph"] is None:
+            speed = None
+        if (speed is None) == (scale is None):
+            raise InvalidRequestError(
+                "each speed zone needs exactly one of speedKph and factor "
+                "(a column, or speed_kph= / factor=)",
+                "invalid_argument",
+            )
+        if speed is not None:
+            rule["speedKph"] = float(speed)
+        else:
+            rule["factor"] = float(scale)  # type: ignore[arg-type]
+        row_profiles = values["profiles"] if values["profiles"] is not None else profiles
+        if row_profiles:
+            rule["profiles"] = [str(p) for p in _listed(row_profiles)]
+        if values["direction"] is not None:
+            rule["direction"] = str(values["direction"]).strip().lower()
+        if values["roadClasses"] is not None:
+            rule["roadClasses"] = [str(v) for v in _listed(values["roadClasses"])]
+        if values["highways"] is not None:
+            rule["highways"] = [str(v) for v in _listed(values["highways"])]
+        if values["osmWayIds"] is not None:
+            rule["osmWayIds"] = [int(v) for v in _listed(values["osmWayIds"])]
+        if values["start"] is not None or values["end"] is not None:
+            if values["start"] is None or values["end"] is None:
+                raise InvalidRequestError(
+                    "a time band needs both start and end", "invalid_argument"
+                )
+            band = {"start": str(values["start"]), "end": str(values["end"])}
+            if values["days"] is not None:
+                band["days"] = str(values["days"])
+            rule["times"] = [band]
+        elif times:
+            rule["times"] = [dict(band) for band in times]
+        distance = values["projectionDistanceM"]
+        if distance is None:
+            distance = projection_m if projection_m is not None else DEFAULT_PROJECTION_M
+        parts = _parts(geometry)
+        if not parts:
+            rules.append(rule)
+            continue
+        for index, (kind, coords, _) in enumerate(parts):
+            part_rule = dict(rule)
+            if "id" in part_rule and len(parts) > 1:
+                part_rule["id"] = f"{part_rule['id']}#{index + 1}"
+            part_rule["geometry"] = {
+                "kind": kind,
+                "points": _geo_points(coords),
+                "projectionDistanceM": int(round(float(distance))),
+            }
+            rules.append(part_rule)
+    document: dict[str, Any] = {"rules": rules}
+    if name is not None:
+        document["name"] = name
+    return document
+
+
+# ---------------------------------------------------------------------------
+# Travel-time rasters
+
+
+def travel_time_raster(
+    engine: Engine,
+    facilities: Frame,
+    max_minutes: float,
+    bbox: Any = None,
+    profile: str = "wheeled",
+    *,
+    facility_id: str | None = None,
+    cell_arcsec: float = 3.0,
+    bands: Sequence[str] | None = None,
+    direction: str = "forward",
+    margin_m: float | None = None,
+    off_road: Mapping[str, Any] | None = None,
+    overlays: Sequence[Mapping[str, Any]] | None = None,
+    options: Mapping[str, Any] | None = None,
+    depart_at: DepartAt | None = None,
+    path: str | os.PathLike[str] | None = None,
+    terrain: str | os.PathLike[str] | None = None,
+    compress: bool = True,
+    timeout: float | None = None,
+    cancel: CancelToken | None = None,
+) -> dict[str, Any]:
+    """A travel-time raster from a layer of facilities (health posts, fire
+    stations): minutes to the nearest one for every cell, over the roads
+    and the ground between them (``docs/travel-time-rasters.md``).
+
+    ``bbox`` is the area: ``(min_lng, min_lat, max_lng, max_lat)``, or a
+    GeoDataFrame, GeoSeries or shapely geometry (by its bounds); by default
+    the facilities' bounds widened by ``margin_m`` (default: the distance
+    at 60 km/h in ``max_minutes``, at most 50 km). ``facility_id`` names an
+    integer column for the ``"facility"`` band (default: each row's
+    position); ``bands``, ``direction``, ``off_road`` and ``terrain`` are as
+    for :meth:`wayfarer.Engine.raster_points`.
+
+    With ``path``, writes a GeoTIFF (EPSG:4326) and returns its summary.
+    Without, the summary carries ``"values"``: a NumPy array of shape
+    ``(bands, height, width)`` with NaN for nodata, and ``"transform"``, the
+    affine transform (``rasterio.Affine(*result["transform"])``).
+    """
+    facilities = to_wgs84(facilities)
+    points = _points(facilities)
+    ids = None
+    if facility_id is not None:
+        ids = [int(v) for v in _ids(facilities, facility_id)]  # type: ignore[call-overload]
+    area: Sequence[float] | None = _bbox(bbox)
+    if area is None:
+        if not points:
+            raise InvalidRequestError("no facilities", "invalid_argument")
+        margin = margin_m if margin_m is not None else min(50_000.0, max_minutes * 1000.0)
+        lats = [p["lat"] for p in points]
+        lngs = [p["lng"] for p in points]
+        dlat = margin / 111_195.0
+        dlng = dlat / max(0.01, math.cos(math.radians(min(85.0, max(abs(v) for v in lats)))))
+        area = [
+            max(-180.0, min(lngs) - dlng),
+            max(-90.0, min(lats) - dlat),
+            min(180.0, max(lngs) + dlng),
+            min(90.0, max(lats) + dlat),
+        ]
+    result = dict(
+        engine.raster_points(
+            [(p["lat"], p["lng"]) for p in points],
+            max_minutes,
+            area,
+            profile,
+            cell_arcsec=cell_arcsec,
+            bands=bands,
+            direction=direction,
+            facility_ids=ids,
+            off_road=off_road,
+            overlays=overlays,
+            options=options,
+            depart_at=depart_at,
+            path=path,
+            terrain=terrain,
+            compress=compress,
+            timeout=timeout,
+            cancel=cancel,
+        )
+    )
+    if path is None:
+        from . import raster_array, raster_transform
+
+        result["values"] = raster_array(result)
+        result["transform"] = raster_transform(result)
+        del result["samples"]
+    return result

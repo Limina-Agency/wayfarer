@@ -6,7 +6,7 @@ build-backend = "maturin"
 # "wayfarer" on PyPI is another project (spatial functions for networkx), so
 # the distribution is wayfarer-routing; the import name is `wayfarer`.
 name = "wayfarer-routing"
-description = "Offline road and walk routing in-process: compile OpenStreetMap extracts and query routes, matrices, isochrones and map matching, with GeoPandas and DuckDB helpers"
+description = "Offline road and walk routing in-process: compile OpenStreetMap extracts and query routes, matrices, isochrones, map matching, travel-time rasters and hazard scenarios, with GeoPandas and DuckDB helpers"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
