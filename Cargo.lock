@@ -1331,7 +1331,7 @@ checksum = "9ab365ce29ba0232367502b2894556ae77a9c214d33dbf453fdba7f586905918"
 
 [[package]]
 name = "wayfarer"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-compiler"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "flate2",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-costing"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "libm",
@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-ffi"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "libmimalloc-sys",
  "mimalloc",
@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-layer"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "flate2",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-line-network"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "libm",
  "rayon",
@@ -1452,7 +1452,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-package"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bincode",
  "blake3",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-road-graph"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "geo",
@@ -1486,7 +1486,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-sar"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "libm",
  "schemars",
@@ -1503,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-server"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "clap",
  "serde",
@@ -1516,7 +1516,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-service"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "schemars",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-terrain"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "libm",
@@ -1542,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-terrain-compiler"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "flate2",
  "libm",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "wayfarer-wasm"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "js-sys",
  "serde",
