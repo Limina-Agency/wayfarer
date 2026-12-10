@@ -201,7 +201,7 @@ class CriticalRoads(WayfarerAlgorithm):
                 defaultValue=0.5,
             )
         )
-        self.add_routing_options()
+        self.add_routing_options(traffic=False)
         self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT, self.tr("Critical roads"), QgsProcessing.TypeVectorLine

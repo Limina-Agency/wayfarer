@@ -635,3 +635,62 @@ def test_export_network_needs_a_new_library(run, library, tmp_path):
 
     with pytest.raises(QgsProcessingException):
         run("export_network", {"OUTPUT": str(tmp_path / "net.geojson")})
+
+
+def route_minutes(run, points, extra):
+    layer = point_layer([points[0], points[2]])
+    params = {"INPUT": layer, "PROFILE": 0, "OUTPUT": "memory:"}
+    params.update(extra)
+    result = run("route_through_points", params)
+    (row,) = features(layer_of(result, "OUTPUT"))
+    assert row["status"] == "ok"
+    return row["durationS"], result
+
+
+def test_traffic_speeds_file_applies_in_its_time_band(run, points, tmp_path):
+    speeds = tmp_path / "peak.csv"
+    speeds.write_text(
+        "id,road_class,factor,days,start,end\n"
+        "peak,motorway;primary;secondary;tertiary;residential;other,0.5,Mo-Fr,07:00,09:30\n"
+    )
+    free, _ = route_minutes(run, points, {})
+    # Monday 2026-12-07 08:00 in Monaco (UTC+1), then Sunday noon.
+    peak, result = route_minutes(
+        run, points, {"TRAFFIC_FILE": str(speeds), "DEPARTURE": "2026-12-07T08:00:00+01:00"}
+    )
+    sunday, _ = route_minutes(run, points, {"TRAFFIC_FILE": str(speeds), "DEPARTURE": "2026-12-06T12:00:00+01:00"})
+    assert peak > free * 1.5
+    assert sunday == pytest.approx(free, rel=0.01)
+    from qgis.core import QgsProcessingException
+
+    with pytest.raises(QgsProcessingException, match="departure time"):
+        route_minutes(run, points, {"TRAFFIC_FILE": str(speeds)})
+
+
+def test_traffic_speeds_layer_covers_an_area(run, points):
+    from qgis.PyQt.QtCore import QVariant
+
+    lats = [p[0] for p in points]
+    lngs = [p[1] for p in points]
+    ring = [
+        (min(lats) - 0.01, min(lngs) - 0.01),
+        (min(lats) - 0.01, max(lngs) + 0.01),
+        (max(lats) + 0.01, max(lngs) + 0.01),
+        (max(lats) + 0.01, min(lngs) - 0.01),
+    ]
+    area = polygon_layer([ring], fields=[("speed_kph", QVariant.Double)], values=[{"speed_kph": 10.0}])
+    free, _ = route_minutes(run, points, {})
+    slow, _ = route_minutes(run, points, {"TRAFFIC_LAYER": area})
+    assert slow > free * 1.5
+
+
+def test_vehicle_options_reach_the_request(run, points):
+    free, _ = route_minutes(run, points, {})
+    capped, _ = route_minutes(run, points, {"TOP_SPEED": 15})
+    assert capped > free * 1.2
+    # Truck dimensions and loads are accepted (Monaco has no limits to hit).
+    route_minutes(
+        run,
+        points,
+        {"TRUCK_HEIGHT": 3.2, "TRUCK_WEIGHT": 12, "TRUCK_HAZMAT": [0, 2], "TRUCK_TUNNEL": 2, "BICYCLE_TYPE": 0},
+    )
