@@ -1205,7 +1205,7 @@ def raster_array(result: Mapping[str, Any], *, nodata: float | None = math.nan) 
         )
     dtype = "<u4" if result.get("sampleFormat") == "uint32" else "<f4"
     bands = len(result["bands"])
-    values = np.frombuffer(samples, dtype=dtype).reshape(
+    values: Any = np.frombuffer(samples, dtype=dtype).reshape(
         int(result["height"]), int(result["width"]), bands
     )
     values = np.ascontiguousarray(values.transpose(2, 0, 1))
