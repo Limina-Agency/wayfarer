@@ -1,6 +1,6 @@
 # Travel-time rasters
 
-`wayfarer raster` (Rust: `RoutingEngine::travel_time_raster`) writes a GeoTIFF
+`wayfarer raster` (Rust: `RoutingEngine::travel_time_raster`; C: `wayfarer_travel_time_raster`; QGIS: *Travel-time raster to the nearest facility*) writes a GeoTIFF
 with the travel time to or from the nearest facility in every cell of a
 grid. It covers the roads and the ground between them, so each cell gets a
 value even where no road passes. It answers questions like these:

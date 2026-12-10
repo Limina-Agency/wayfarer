@@ -261,6 +261,15 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   when traffic speeds are given, since the engine's nearest scenario takes
   none.
 
+- **Added: travel-time rasters from C and QGIS.** `wayfarer_travel_time_raster`
+  (C ABI version 1, additive) writes the raster of a
+  `TravelTimeRasterRequest` to the GeoTIFF at its `path` (`compress`,
+  Deflate, default true), beside and renamed into place, and returns the
+  summary with `output` and `bytes`. The QGIS plugin's *Travel-time raster
+  to the nearest facility* uses it: minutes to or from the nearest facility
+  in every cell, with optional nearest-facility and road-distance bands,
+  loaded as a raster layer.
+
 - **Added: bicycle and truck profiles.** `MobilityProfile::Bicycle` and
   `MobilityProfile::Truck` route on format-3 packages compiled with the
   `bicycle` or `truck` attribute group (`--attributes bicycle,truck` or
