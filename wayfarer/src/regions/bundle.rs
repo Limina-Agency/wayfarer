@@ -212,9 +212,9 @@ impl Bundle {
     /// region ids and portal edges, matched by reference. Prepares each
     /// package's potentials.
     pub fn new(packages: Vec<Arc<RoutingPackage>>) -> Result<Self, BundleError> {
-        if packages.is_empty() || packages.len() > usize::from(u8::MAX) + 1 {
+        if packages.is_empty() || packages.len() > usize::from(u16::MAX) + 1 {
             return Err(BundleError::NotABundle(format!(
-                "{} packages (1 to 256)",
+                "{} packages (1 to 65,536)",
                 packages.len()
             )));
         }
@@ -375,7 +375,7 @@ impl Bundle {
                 .into_iter()
                 .find(|edge| !view.is_stub(view.edge_source(*edge as usize)))
                 .map(|edge| RegionEdge {
-                    region: at as u8,
+                    region: at as u16,
                     edge,
                 })
         })
@@ -395,7 +395,7 @@ impl Bundle {
             let there = region.package.file().view();
             let copy = find_edge(&view, edge, &there)?;
             (!there.is_stub(there.edge_source(copy as usize))).then_some(RegionEdge {
-                region: at as u8,
+                region: at as u16,
                 edge: copy,
             })
         })?;
