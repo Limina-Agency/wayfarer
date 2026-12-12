@@ -408,6 +408,17 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   or destination-only pockets, search as before.
   `WAYFARER_MATRIX_MODE=columns` forces the backward search where it
   applies.
+- **Faster continent splits: the split reuses the partition's work.**
+  `wayfarer partition <input.osm.pbf> --keep-roads DIR` keeps the extract's
+  road ways (with their tags and relations), road node ids and refs'
+  locations in `DIR`, and `wayfarer split --roads DIR` (or `compile-bundle
+  --roads DIR`) reads them instead of reading the ways and locating the road
+  nodes again, which was most of the split's time. The inputs are byte for
+  byte the same. Poland and Italy with five locate passes, as Europe takes
+  under 8 GiB: the split in 22–24 s instead of 69–85 s, the partition
+  unchanged. `DIR` takes about 15 bytes per way ref.
+- **Compiler API (breaking):** `PbfPartitionOptions` gains `keep_roads` and
+  `BundleCompile` gains `roads`; `split::split_by_map_from_roads` is new.
 - **Rust API (breaking):** `RouteMatrixRequest` gains `max_duration_s` and
   `max_distance_m` (struct literals need them; `::new` sets both to
   `None`).

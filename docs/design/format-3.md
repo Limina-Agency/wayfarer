@@ -823,7 +823,17 @@ its compile however long the edge, as on a motorway), and every
 restriction or route relation with one of those ways as a member. It holds
 the ways, their tags, the relations and the tagged nodes packed and the
 locations in a temporary file, as the partition does: Poland's inputs are
-byte for byte the earlier split's at 1.8 GiB instead of 3.8.
+byte for byte the earlier split's at 1.8 GiB instead of 3.8. The partition
+and the split read the same ways and locate the same road nodes, which on
+Europe under 8 GiB is 71 of their 106 minutes. `wayfarer partition
+--keep-roads DIR` keeps the ways (their tags and the relations read in the
+same pass), the node ids and the refs' locations file in `DIR` (about 15
+bytes per way ref; `roads.json`, written last, names the extract by its
+hash and length), and `wayfarer split --roads DIR` reads them back, so it
+reads the extract only for its tagged road nodes. The inputs are byte for
+byte the same: Poland's split 22 s instead of 69 s with five locate passes
+(22 s instead of 39 s with one), Italy's 24 s instead of 85 s (28 s instead
+of 45 s), on 4 cores; the partition takes the same time.
 `wayfarer compile-bundle`
 (`wayfarer_compiler::bundle_compile`) splits, compiles the containers by
 their inputs biggest first, as many at once as their predicted peaks (256

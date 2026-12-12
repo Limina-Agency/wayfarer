@@ -105,6 +105,14 @@ pub(crate) struct PartitionArgs {
     /// 1e-7 degrees.
     #[arg(long, value_name = "E7", default_value_t = wayfarer_compiler::partition_pbf::COARSE_CELL_E7)]
     coarse_cell_e7: i32,
+    /// For an extract: keep its road ways (with their tags and relations),
+    /// road node ids and refs' locations in DIR for `wayfarer split --roads
+    /// DIR` or `compile-bundle --roads DIR`, which then neither read the
+    /// ways nor locate the nodes again. About 15 bytes per way ref (Poland:
+    /// 0.75 GB, Europe: about 15 GB); the refs' locations are written there
+    /// instead of in the temporary directory. Remove DIR once split.
+    #[arg(long, value_name = "DIR")]
+    keep_roads: Option<PathBuf>,
 }
 
 /// Write a bundle's manifest: its regions (containers compiled with
@@ -163,6 +171,11 @@ pub(crate) fn partition(args: PartitionArgs) -> Result<(), Failure> {
     if path.extension().is_some_and(|extension| extension == "pbf") {
         return partition_extract(&args);
     }
+    if args.keep_roads.is_some() {
+        return Err(Failure::new(
+            "--keep-roads keeps an extract's roads: partition the extract (.pbf)",
+        ));
+    }
     let package = PackageFile::open(path)
         .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
     let (map, report) = wayfarer_package::container_map::partition(&package, args.container_edges)
@@ -202,6 +215,7 @@ fn partition_extract(args: &PartitionArgs) -> Result<(), Failure> {
     options.part_edges = args.part_edges;
     options.nodes_per_pass = args.nodes_per_pass;
     options.coarse_cell_e7 = args.coarse_cell_e7;
+    options.keep_roads = args.keep_roads.clone();
     options.temp_dir = args
         .temp_dir
         .clone()
