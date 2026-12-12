@@ -22,10 +22,10 @@ use super::cch::{
     CchMetric, CchPotentials, CompactPotential, GatedPotential, OwnMetric, POTENTIAL_MARGIN,
     PotentialGate, PotentialScratch,
 };
-use super::turn_cch::{TurnMetric, TurnMetricKey, TurnPotentials};
 use super::columns::{CostColumn, PotentialBase, metric_costs};
 use super::paged::PagedSlots;
 use super::restrictions::{ComplexAutomata, ROOT};
+use super::turn_cch::{TurnMetric, TurnMetricKey};
 use super::{
     EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_LINK, EDGE_FLAG_SHAPE_REVERSED,
     EDGE_FLAG_SIMPLE_RESTRICTION_FROM, NO_HEADING, NO_TOKEN, SearchGraph, chord_m, junction,
@@ -249,7 +249,6 @@ pub(crate) fn request_metric(
 
 /// How the turn potentials bound a query (see [`turn_plan`]).
 pub(crate) struct TurnPlan<'g> {
-    pub potentials: &'g TurnPotentials,
     pub metric: TurnMetric,
     /// Scales the stored column's metric to the query's costs.
     pub factor: f64,
@@ -284,12 +283,14 @@ pub(crate) fn turn_plan<'g>(
             column,
             profile_bit: q.profile_bit,
             transitions: metric_transitions(&g),
+            masked: false,
         },
     )?;
     Some(TurnPlan {
-        potentials,
         metric,
-        factor: plan.factor,
+        // Turn costs are not scaled with the column: a factor above 1
+        // (a column dearer than the stored one) would overstate them.
+        factor: plan.factor.min(1.0),
         costs,
     })
 }
@@ -298,7 +299,8 @@ pub(crate) fn turn_plan<'g>(
 /// view's barriers, unless a SAR request's transitions (whose barrier costs
 /// can be below a normal barrier's effect) are in play, then none.
 pub(crate) fn metric_transitions(g: &SearchGraph<'_>) -> Option<crate::transitions::Transitions> {
-    g.transitions.filter(|transitions| transitions.sar.is_none())
+    g.transitions
+        .filter(|transitions| transitions.sar.is_none())
 }
 
 /// How the CCH potentials bound a query (see [`potential_plan`]).
@@ -1686,6 +1688,10 @@ impl<'q> Run<'_, '_, 'q> {
                     let cost = f64::from(self.edge_cost(*edge));
                     let remaining = (1.0 - origin.fraction_along_edge).clamp(0.0, 1.0);
                     let start = cost * remaining + self.origin_approach[index];
+                    // An untraversed origin waives its first turn's
+                    // restriction (and a destination's turn straight after
+                    // it), which the metric's turns charge: node bounds.
+                    covered &= !cost.is_finite() || remaining > SEED_TRAVERSED_FRACTION_EPSILON;
                     cost.is_finite()
                         .then(|| (*edge, start / scale * (1.0 - 1e-12)))
                 })
@@ -1693,7 +1699,13 @@ impl<'q> Run<'_, '_, 'q> {
             covered.then(|| {
                 let metric = turn.metric.metric();
                 (
-                    CompactPotential::new(metric, &to_destinations, false, turn.factor, &scratch[0]),
+                    CompactPotential::new(
+                        metric,
+                        &to_destinations,
+                        false,
+                        turn.factor,
+                        &scratch[0],
+                    ),
                     CompactPotential::new(metric, &from_origins, true, turn.factor, &scratch[1]),
                     scale,
                     turn.costs,

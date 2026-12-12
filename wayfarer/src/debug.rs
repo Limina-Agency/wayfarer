@@ -119,7 +119,9 @@ pub(crate) fn cch_row_targets() -> Option<usize> {
 /// derives from the node order (benchmarking).
 pub(crate) fn turn_order() -> Option<String> {
     static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    VALUE.get_or_init(|| env_value("WAYFARER_TURN_ORDER")).clone()
+    VALUE
+        .get_or_init(|| env_value("WAYFARER_TURN_ORDER"))
+        .clone()
 }
 
 /// `WAYFARER_TURN_POTENTIALS` (`on` or `off`): build the turn CCH on first
