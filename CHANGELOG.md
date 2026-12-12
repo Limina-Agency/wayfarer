@@ -411,6 +411,23 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   to 130 s and 41.5 GB cold. Packages open side by side.
   `BundleRegionSummary::validation` says which checks ran.
   `Bundle::snap_in` snaps in the given containers only.
+- **The bundle overlay guided by landmarks** (`experimental-regions`).
+  Past the meeting of its two searches, the portal overlay's reversed side
+  had only the forward key as its heuristic, so long routes still settled
+  most of the bundle: on Europe about 90,000 of the two sides' 143,000
+  states, 129 ms of a 271 ms route. Per column the bundle now chooses 16 landmark states on first use
+  and measures the overlay's distances from and to each (1.1 to 1.3 s and
+  18 MB for Europe's car column; `Bundle::prepare_overlay` does it ahead of
+  the first route, `BundleMemory::landmark_bytes` reports it). Their
+  triangle-inequality bounds guide both overlay searches as A*s, and stand
+  in for the overlay's bound past the radius, which drops from 1.25 to
+  1.05 times the overlay's cost of the route. Every route is the same and
+  every search settles the same edges, on Poland as 246 containers (1,000
+  routes, car and on foot) and on Europe as 297 (336 car routes). On
+  Europe the 18 named long routes take 54 ms in the overlay instead of 129
+  and 160 ms a route instead of 271; 250 random pairs take 32 ms in the
+  overlay at the median instead of 89, and 197 ms a route instead of 265.
+  On Poland the overlay takes 5.9 ms a route instead of 14.3.
 - **Fixed: bundles of more than 256 containers** (`experimental-regions`).
   `RegionEdge::region` is a `u16` instead of a `u8`, and `Bundle::new` takes
   up to 65,536 packages instead of refusing more than 256, so Europe's
