@@ -22,8 +22,9 @@ release also ships most of Tranche 2 (reverse and area isochrones, trip
 optimisation, bicycle and truck profiles, guidance in eleven languages,
 local-time conditional restrictions), time-of-day traffic speeds, hazard
 scenarios and criticality scans, travel-time rasters, network export,
-larger and streamed matrices, continent bundles (experimental), iOS and
-Android builds, and the first host packages: Python (`wayfarer-routing`),
+larger and streamed matrices (and, opt-in, an edge-based CCH that answers
+a 1,000 x 1,000 car matrix in 9 s instead of 335 s), continent bundles
+(experimental), iOS and Android builds, and the first host packages: Python (`wayfarer-routing`),
 a QGIS plugin (experimental), a WebAssembly build (experimental) and an
 HTTP server (experimental, not released as a binary).
 
@@ -713,8 +714,9 @@ HTTP server (experimental, not released as a binary).
   unchanged. Europe under 8 GiB on one runner: the split in 17:40 instead
   of 91:54, all 297 inputs the same. `DIR` takes about 15 bytes per way ref
   (Europe about 15 GB).
-- **Compiler API (breaking):** `PbfPartitionOptions` gains `keep_roads` and
-  `BundleCompile` gains `roads`; `split::split_by_map_from_roads` is new.
+- **Compiler API:** `PbfPartitionOptions` gains `keep_roads` and
+  `BundleCompile` gains `roads`; `split::split_by_map_from_roads` is new
+  (all three are new in 0.8, so this breaks nothing from 0.7).
 - **Rust API (breaking):** `RouteMatrixRequest` gains `max_duration_s` and
   `max_distance_m` (struct literals need them; `::new` sets both to
   `None`).
