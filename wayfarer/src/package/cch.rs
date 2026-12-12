@@ -112,14 +112,10 @@ impl CchMetric {
         }
     }
 
-    /// The weights up and down, by arc.
+    /// The weights up and down, by arc (tests).
+    #[cfg(test)]
     pub(crate) fn weights(&self) -> (&[f32], &[f32]) {
         (&self.up, &self.down)
-    }
-
-    /// Bytes of heap the weights hold.
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.up.heap_bytes() + self.down.heap_bytes()
     }
 }
 

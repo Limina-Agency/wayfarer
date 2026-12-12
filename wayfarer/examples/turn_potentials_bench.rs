@@ -44,7 +44,9 @@ fn main() {
     for run in 0..runs {
         let package = RoutingPackage::open(Path::new(&path)).expect("a routing package");
         let before = rss_mib();
-        let node = package.prepare_potentials().expect("a package with a CCH order");
+        let node = package
+            .prepare_potentials()
+            .expect("a package with a CCH order");
         let after_node = rss_mib();
         let started = std::time::Instant::now();
         let stats = package

@@ -25,8 +25,11 @@
 //!    start at an edge's very end (where the cell search waives a turn or a
 //!    restriction), is left to the cell search ([`TurnCell::Search`]).
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
 use wayfarer_package::cch::NO_NODE;
 
 use super::cch::{CompactMetric, DirectedArcs};
@@ -180,32 +183,32 @@ pub(crate) enum TurnCell {
 }
 
 /// The query a turn matrix answers: its edge costs (at least the metric's
-/// column on every edge), durations, and the edges whose paths it leaves to
-/// the cell search.
+/// on every edge but the unblocked pockets'), durations, and restrictions.
 pub(crate) struct TurnMatrixQuery<'a> {
     pub column: CostColumn<'a>,
     /// The query's cost of an edge.
     pub edge_cost: &'a (dyn Fn(u32) -> f32 + Sync),
-    /// The stored column the metric was customized from.
-    pub stored: &'a [f32],
+    /// The edge costs the metric was customized from.
+    pub base: &'a [f32],
     pub transitions: Option<crate::transitions::Transitions>,
-    /// Edges a returned path may not enter (left to the cell search).
-    pub avoid: &'a FxHashSet<u32>,
-    /// The profile whose complex restrictions apply.
+    /// The destination-only pockets the query unblocks (edge, pocket),
+    /// which the metric cannot use: a path enters one only next to its own
+    /// endpoints, searched locally (see [`source_seeds`]).
+    pub pockets: &'a FxHashMap<u32, u32>,
+    /// The profile whose restrictions apply.
     pub profile_bit: u16,
 }
 
 /// One endpoint's elimination-tree search: by slot (ancestors in rank
-/// order), the distance, the slot and arc it came from, the candidate it
-/// started at, and once summed, the exact totals from the seed.
+/// order), the distance, the slot and arc it came from, the seed it started
+/// at, and once summed, the exact totals from the endpoint.
 struct Reach {
+    seeds: Vec<Seed>,
     rank: Vec<u32>,
     dist: Vec<f64>,
     pred: Vec<u32>,
     arc: Vec<u32>,
-    root: Vec<u32>,
-    /// A seed slot's totals (an untraversed candidate's first turn).
-    start: Vec<Sums>,
+    origin: Vec<u32>,
     sums: Vec<Sums>,
 }
 
@@ -214,9 +217,8 @@ struct Sums {
     cost: f64,
     duration_s: f64,
     distance_m: f64,
-    /// Why the path is left to the cell search, if it is (bits: 1 an edge
-    /// whose query cost is not the column's, 2 a complex restriction's
-    /// target, 4 an edge to avoid).
+    /// Why the path may not be the query's, if it may not (see
+    /// [`SEARCH_COST`] and [`SEARCH_COMPLEX`]).
     search: u8,
 }
 
@@ -229,27 +231,37 @@ impl Sums {
             search: self.search | other.search,
         }
     }
+
+    /// The same totals, keeping only the `kept` reasons.
+    fn keeping(self, kept: u8) -> Sums {
+        Sums {
+            search: self.search & kept,
+            ..self
+        }
+    }
 }
 
 const NO_SLOT: u32 = u32::MAX;
 
 /// A search's seed: a turn-graph vertex (by rank), its distance, the
-/// candidate it stands for, and the totals already on it.
+/// candidate it stands for, the totals between the endpoint and the
+/// vertex, and the edges between them (a source's: from its first edge to
+/// the vertex's own; a target's: after the vertex's own to the candidate's).
 struct Seed {
     rank: u32,
     dist: f64,
     candidate: u32,
     start: Sums,
+    local: Vec<u32>,
 }
 
 impl Reach {
-    /// From `seeds` (vertex rank, initial distance, candidate), upward
-    /// (`upward`: over up arcs, a source's search; else down arcs, a
-    /// target's).
-    fn new(m: &CompactMetric, seeds: &[Seed], upward: bool) -> Self {
+    /// From `seeds`, upward (`upward`: over up arcs, a source's search;
+    /// else down arcs, a target's).
+    fn new(m: &CompactMetric, seeds: Vec<Seed>, upward: bool) -> Self {
         let mut rank = Vec::new();
-        for Seed { rank: r, .. } in seeds {
-            let mut x = *r;
+        for seed in &seeds {
+            let mut x = seed.rank;
             while x != NO_NODE {
                 rank.push(x);
                 x = m.parent[x as usize];
@@ -261,14 +273,12 @@ impl Reach {
         let mut dist = vec![f64::INFINITY; len];
         let mut pred = vec![NO_SLOT; len];
         let mut arc = vec![NO_SLOT; len];
-        let mut root = vec![NO_SLOT; len];
-        let mut start = vec![Sums::default(); len];
-        for seed in seeds {
+        let mut origin = vec![NO_SLOT; len];
+        for (index, seed) in seeds.iter().enumerate() {
             let slot = rank.binary_search(&seed.rank).expect("a seed's own rank");
             if seed.dist < dist[slot] {
                 dist[slot] = seed.dist;
-                root[slot] = seed.candidate;
-                start[slot] = seed.start;
+                origin[slot] = index as u32;
             }
         }
         let (arcs, offset) = if upward {
@@ -294,25 +304,466 @@ impl Reach {
                     dist[from] = value;
                     pred[from] = i as u32;
                     arc[from] = a as u32 + offset;
-                    root[from] = root[i];
+                    origin[from] = origin[i];
                 }
             }
         }
         Self {
+            seeds,
             rank,
             dist,
             pred,
             arc,
-            root,
-            start,
+            origin,
             sums: Vec::new(),
         }
     }
+
+    /// The seed `slot`'s path starts (a source's) or ends (a target's) at.
+    fn seed(&self, slot: usize) -> &Seed {
+        &self.seeds[self.origin[slot] as usize]
+    }
+}
+
+/// A local search's label: the best known way between the endpoint and an
+/// edge's end (see [`Seed`]).
+struct Label {
+    dist: f64,
+    candidate: u32,
+    sums: Sums,
+    local: Vec<u32>,
+}
+
+/// Labels by edge, settled cheapest first.
+#[derive(Default)]
+struct LocalSearch {
+    labels: FxHashMap<u32, Label>,
+    heap: BinaryHeap<Reverse<(Distance, u32)>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Distance(f64);
+
+impl Eq for Distance {}
+
+impl Ord for Distance {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for Distance {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl LocalSearch {
+    fn offer(&mut self, edge: u32, label: Label) {
+        if self
+            .labels
+            .get(&edge)
+            .is_some_and(|known| known.dist <= label.dist)
+        {
+            return;
+        }
+        self.heap.push(Reverse((Distance(label.dist), edge)));
+        self.labels.insert(edge, label);
+    }
+
+    /// The next edge to settle, with its label's distance.
+    fn pop(&mut self) -> Option<u32> {
+        while let Some(Reverse((Distance(dist), edge))) = self.heap.pop() {
+            if self.labels[&edge].dist == dist {
+                return Some(edge);
+            }
+        }
+        None
+    }
+
+    fn seeds(&self, m: &CompactMetric) -> Vec<Seed> {
+        self.labels
+            .iter()
+            .map(|(edge, label)| Seed {
+                rank: m.rank[*edge as usize],
+                dist: label.dist,
+                candidate: label.candidate,
+                start: label.sums,
+                local: label.local.clone(),
+            })
+            .collect()
+    }
+}
+
+/// The unblocked pockets an endpoint's candidates lie in (its own, which
+/// a route between two points may enter).
+fn own_pockets(q: &TurnMatrixQuery<'_>, points: &[AnalysisPoint]) -> Vec<u32> {
+    let mut own = points
+        .iter()
+        .filter_map(|point| q.pockets.get(&point.edge).copied())
+        .collect::<Vec<_>>();
+    own.sort_unstable();
+    own.dedup();
+    own
+}
+
+/// Whether a path from or to an endpoint with pockets `own` may enter
+/// `edge` locally: an edge of its own pockets.
+fn in_own(q: &TurnMatrixQuery<'_>, own: &[u32], edge: u32) -> bool {
+    q.pockets
+        .get(&edge)
+        .is_some_and(|pocket| own.contains(pocket))
+}
+
+/// A source's seeds. A candidate seeds its edge's end at what the cell
+/// search charges there (`q(o) (1 - fraction) + approach`); an untraversed
+/// one (at its edge's very end, no turn's tail for restrictions) seeds the
+/// edges out of its end instead, each after its first turn.
+///
+/// The metric cannot enter the source's own unblocked pockets, so a local
+/// search over them seeds every pocket edge it reaches too, and a path
+/// that leaves them and comes back (over the metric, to an edge turning
+/// into them) seeds the pocket edge it enters, searched on from there,
+/// until no such return is cheaper. `None` (the source's cells left to the
+/// cell search) if that does not settle.
+fn source_seeds(
+    g: &SearchGraph<'_>,
+    m: &CompactMetric,
+    unpacking: &Unpacking,
+    q: &TurnMatrixQuery<'_>,
+    points: &[AnalysisPoint],
+) -> Option<Vec<Seed>> {
+    let own = own_pockets(q, points);
+    // A foreign pocket's edges are closed to this endpoint.
+    let open = |edge: u32| !q.pockets.contains_key(&edge) || in_own(q, &own, edge);
+    let mut search = LocalSearch::default();
+    for (index, point) in points.iter().enumerate() {
+        let c = f64::from((q.edge_cost)(point.edge));
+        if !c.is_finite() {
+            continue;
+        }
+        let remaining = (1.0 - point.fraction).clamp(0.0, 1.0);
+        let along = Sums {
+            cost: c * remaining,
+            duration_s: f64::from(q.column.duration(point.edge)) * remaining,
+            distance_m: f64::from(g.edge_length[point.edge as usize]) * remaining,
+            search: 0,
+        };
+        let at = along.cost + point.approach;
+        if remaining > SEED_TRAVERSED_FRACTION_EPSILON {
+            search.offer(
+                point.edge,
+                Label {
+                    dist: at,
+                    candidate: index as u32,
+                    sums: along,
+                    local: vec![point.edge],
+                },
+            );
+            continue;
+        }
+        let node = g.edge_target[point.edge as usize] as usize;
+        for f in g.first_out[node]..g.first_out[node + 1] {
+            // Exactly as the cell search charges it, with no restriction.
+            let first = turn_sums(g, q, point.edge, f).keeping(0);
+            if first.cost.is_finite() && open(f) {
+                search.offer(
+                    f,
+                    Label {
+                        dist: at + first.cost,
+                        candidate: index as u32,
+                        sums: along.plus(first),
+                        local: vec![f],
+                    },
+                );
+            }
+        }
+    }
+    if own.is_empty() {
+        return Some(search.seeds(m));
+    }
+    // Turns into the pockets from outside them: (from, into).
+    let entries = pocket_edges(q, &own)
+        .flat_map(|p| {
+            g.in_edges(g.edge_source(p as usize) as usize)
+                .map(move |(u, _)| (u, p))
+        })
+        .filter(|(u, p)| {
+            !q.pockets.contains_key(u)
+                && (q.edge_cost)(*u).is_finite()
+                && !g.simple_restricted(*u, *p, q.profile_bit)
+        })
+        .collect::<Vec<_>>();
+    for _ in 0..POCKET_ROUNDS {
+        while let Some(e) = search.pop() {
+            let node = g.edge_target[e as usize] as usize;
+            for f in g.first_out[node]..g.first_out[node + 1] {
+                if !in_own(q, &own, f) || g.simple_restricted(e, f, q.profile_bit) {
+                    continue;
+                }
+                let turn = turn_sums(g, q, e, f).keeping(SEARCH_COMPLEX);
+                if !turn.cost.is_finite() {
+                    continue;
+                }
+                let label = &search.labels[&e];
+                let mut local = label.local.clone();
+                local.push(f);
+                let next = Label {
+                    dist: label.dist + turn.cost,
+                    candidate: label.candidate,
+                    sums: label.sums.plus(turn),
+                    local,
+                };
+                search.offer(f, next);
+            }
+        }
+        // Returns into the pockets over the metric.
+        let reach = Reach::new(m, search.seeds(m), true);
+        let mut returned = false;
+        for (u, p) in &entries {
+            let into = turn_sums(g, q, *u, *p).keeping(SEARCH_COMPLEX);
+            let known = search
+                .labels
+                .get(p)
+                .map_or(f64::INFINITY, |label| label.dist);
+            if !into.cost.is_finite() {
+                continue;
+            }
+            let to_u = Reach::new(
+                m,
+                vec![Seed {
+                    rank: m.rank[*u as usize],
+                    dist: 0.0,
+                    candidate: 0,
+                    start: Sums::default(),
+                    local: Vec::new(),
+                }],
+                false,
+            );
+            // The metric is a lower bound: only a cheaper bound may return.
+            let Some((bound, sslot, tslot)) = meet(&reach, &to_u) else {
+                continue;
+            };
+            if bound + into.cost >= known {
+                continue;
+            }
+            let seed = reach.seed(sslot);
+            let mut local = seed.local.clone();
+            let from = local.len() - 1;
+            path_edges(m, unpacking, &reach, sslot, &to_u, tslot, &mut local);
+            let sums = seed.start.plus(sum_turns(g, q, &local[from..])).plus(into);
+            let dist = sums.cost + (seed.dist - seed.start.cost);
+            if dist < known {
+                local.push(*p);
+                search.offer(
+                    *p,
+                    Label {
+                        dist,
+                        candidate: seed.candidate,
+                        sums,
+                        local,
+                    },
+                );
+                returned = true;
+            }
+        }
+        if !returned {
+            return Some(search.seeds(m));
+        }
+    }
+    None
+}
+
+/// A target's seeds: a candidate's edge at `q(d) fraction + approach -
+/// q(d)` (the arc into `d` charges all of `q(d)`), and, the metric
+/// entering none of the target's own unblocked pockets, every edge a local
+/// search back over them reaches, at its cost from that edge's end; a path
+/// that leaves the pockets and comes back over the metric is searched as
+/// for a source ([`source_seeds`]). `None` (the target's cells left to the
+/// cell search) for a candidate on an edge outside them whose query cost is
+/// not the metric's, or if the returns do not settle.
+fn target_seeds(
+    g: &SearchGraph<'_>,
+    m: &CompactMetric,
+    unpacking: &Unpacking,
+    q: &TurnMatrixQuery<'_>,
+    points: &[AnalysisPoint],
+) -> Option<Vec<Seed>> {
+    let own = own_pockets(q, points);
+    let mut search = LocalSearch::default();
+    for (index, point) in points.iter().enumerate() {
+        let cost = (q.edge_cost)(point.edge);
+        if !cost.is_finite() {
+            continue;
+        }
+        if !in_own(q, &own, point.edge) && cost.to_bits() != q.base[point.edge as usize].to_bits() {
+            return None;
+        }
+        let c = f64::from(cost);
+        let fraction = point.fraction.clamp(0.0, 1.0);
+        let duration = f64::from(q.column.duration(point.edge));
+        let length = f64::from(g.edge_length[point.edge as usize]);
+        let along = Sums {
+            cost: c * fraction - c,
+            duration_s: duration * fraction - duration,
+            distance_m: length * fraction - length,
+            search: 0,
+        };
+        search.offer(
+            point.edge,
+            Label {
+                dist: along.cost + point.approach,
+                candidate: index as u32,
+                sums: along,
+                local: Vec::new(),
+            },
+        );
+    }
+    if own.is_empty() {
+        return Some(search.seeds(m));
+    }
+    // Turns out of the pockets: (from, onto).
+    let exits = pocket_edges(q, &own)
+        .flat_map(|p| {
+            let node = g.edge_target[p as usize] as usize;
+            (g.first_out[node]..g.first_out[node + 1]).map(move |v| (p, v))
+        })
+        .filter(|(p, v)| {
+            !q.pockets.contains_key(v)
+                && (q.edge_cost)(*v).is_finite()
+                && !g.simple_restricted(*p, *v, q.profile_bit)
+        })
+        .collect::<Vec<_>>();
+    for _ in 0..POCKET_ROUNDS {
+        while let Some(f) = search.pop() {
+            // Only the turns into the pockets are the local search's.
+            if !in_own(q, &own, f) {
+                continue;
+            }
+            for (e, _) in g.in_edges(g.edge_source(f as usize) as usize) {
+                let open = !q.pockets.contains_key(&e) || in_own(q, &own, e);
+                if !open
+                    || !(q.edge_cost)(e).is_finite()
+                    || g.simple_restricted(e, f, q.profile_bit)
+                {
+                    continue;
+                }
+                let turn = turn_sums(g, q, e, f).keeping(SEARCH_COMPLEX);
+                if !turn.cost.is_finite() {
+                    continue;
+                }
+                let label = &search.labels[&f];
+                let mut local = Vec::with_capacity(label.local.len() + 1);
+                local.push(f);
+                local.extend_from_slice(&label.local);
+                let next = Label {
+                    dist: label.dist + turn.cost,
+                    candidate: label.candidate,
+                    sums: turn.plus(label.sums),
+                    local,
+                };
+                search.offer(e, next);
+            }
+        }
+        // Leaving the pockets over the metric, to come back or not.
+        let reach = Reach::new(m, search.seeds(m), false);
+        let mut returned = false;
+        for (p, v) in &exits {
+            let onto = turn_sums(g, q, *p, *v).keeping(SEARCH_COMPLEX);
+            let known = search
+                .labels
+                .get(p)
+                .map_or(f64::INFINITY, |label| label.dist);
+            if !onto.cost.is_finite() {
+                continue;
+            }
+            // From `v`'s end: the turn onto it charged `q(v)` already.
+            let from_v = Reach::new(
+                m,
+                vec![Seed {
+                    rank: m.rank[*v as usize],
+                    dist: 0.0,
+                    candidate: 0,
+                    start: Sums::default(),
+                    local: Vec::new(),
+                }],
+                true,
+            );
+            let Some((bound, sslot, tslot)) = meet(&from_v, &reach) else {
+                continue;
+            };
+            if onto.cost + bound >= known {
+                continue;
+            }
+            let seed = reach.seed(tslot);
+            let mut local = Vec::new();
+            path_edges(m, unpacking, &from_v, sslot, &reach, tslot, &mut local);
+            let sums = onto.plus(sum_turns(g, q, &local)).plus(seed.start);
+            let dist = sums.cost + (seed.dist - seed.start.cost);
+            if dist < known {
+                local.extend_from_slice(&seed.local);
+                search.offer(
+                    *p,
+                    Label {
+                        dist,
+                        candidate: seed.candidate,
+                        sums,
+                        local,
+                    },
+                );
+                returned = true;
+            }
+        }
+        if !returned {
+            return Some(search.seeds(m));
+        }
+    }
+    None
+}
+
+/// Rounds of returns into an endpoint's pockets (see [`source_seeds`])
+/// before its cells are left to the cell search.
+const POCKET_ROUNDS: usize = 8;
+
+/// The edges of the unblocked pockets `own`.
+fn pocket_edges<'a>(q: &'a TurnMatrixQuery<'_>, own: &'a [u32]) -> impl Iterator<Item = u32> + 'a {
+    q.pockets
+        .iter()
+        .filter(|(_, pocket)| own.contains(pocket))
+        .map(|(edge, _)| *edge)
+}
+
+/// The least sum of an upward search's and a downward search's distances
+/// over the vertices both reach, with the two slots.
+fn meet(up: &Reach, down: &Reach) -> Option<(f64, usize, usize)> {
+    let (mut i, mut j) = (0, 0);
+    let mut best: Option<(f64, usize, usize)> = None;
+    while i < up.rank.len() && j < down.rank.len() {
+        match up.rank[i].cmp(&down.rank[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                let value = up.dist[i] + down.dist[j];
+                if value.is_finite() && best.is_none_or(|(known, _, _)| value < known) {
+                    best = Some((value, i, j));
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    best
+}
+
+/// The exact totals of entering each of `edges` after the first, in turn.
+fn sum_turns(g: &SearchGraph<'_>, q: &TurnMatrixQuery<'_>, edges: &[u32]) -> Sums {
+    edges.windows(2).fold(Sums::default(), |sums, pair| {
+        sums.plus(turn_sums(g, q, pair[0], pair[1]))
+    })
 }
 
 /// The cells `pairs` (source, target) of a matrix whose endpoints have the
 /// candidates `sources` and `targets`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn turn_matrix(
     g: &SearchGraph<'_>,
     m: &CompactMetric,
@@ -322,105 +773,34 @@ pub(crate) fn turn_matrix(
     targets: &[Vec<AnalysisPoint>],
     pairs: &[(usize, usize)],
 ) -> Vec<TurnCell> {
-    let cost = |edge: u32| f64::from((q.edge_cost)(edge));
-    let traversed = |point: &AnalysisPoint| {
-        (1.0 - point.fraction).clamp(0.0, 1.0) > SEED_TRAVERSED_FRACTION_EPSILON
-    };
-    // An untraversed candidate's first turn, as the cell search charges it:
-    // exactly, with no restriction.
-    let first_turn = |e: u32, f: u32| -> Sums {
-        let sums = turn_sums(g, q, e, f);
-        Sums {
-            search: sums.search & SEARCH_AVOID,
-            ..sums
-        }
-    };
-    // A target whose candidates the metric does not stand for exactly (on
-    // an edge whose query cost is not the column's) leaves its cells to
-    // the cell search.
-    let exact_edge = |edge: u32| {
-        let c = (q.edge_cost)(edge);
-        !c.is_finite() || c.to_bits() == q.stored[edge as usize].to_bits()
-    };
-    // A source's own edge costs only `q(o) (1 - fraction)`: the metric's
-    // turns charge their heads. An untraversed candidate (at its edge's
-    // very end) is no turn's tail for restrictions, so it seeds the edges
-    // out of its end instead, each at its first turn.
-    let source_seeds = |points: &[AnalysisPoint]| -> Vec<Seed> {
-        let mut seeds = Vec::new();
-        for (index, point) in points.iter().enumerate() {
-            let c = cost(point.edge);
-            if !c.is_finite() {
-                continue;
-            }
-            let remaining = (1.0 - point.fraction).clamp(0.0, 1.0);
-            let at = c * remaining + point.approach;
-            if traversed(point) {
-                seeds.push(Seed {
-                    rank: m.rank[point.edge as usize],
-                    dist: at,
-                    candidate: index as u32,
-                    start: Sums::default(),
-                });
-                continue;
-            }
-            let node = g.edge_target[point.edge as usize] as usize;
-            for f in g.first_out[node]..g.first_out[node + 1] {
-                let first = first_turn(point.edge, f);
-                if first.cost.is_finite() {
-                    seeds.push(Seed {
-                        rank: m.rank[f as usize],
-                        dist: at + first.cost,
-                        candidate: index as u32,
-                        start: first,
-                    });
-                }
-            }
-        }
-        seeds
-    };
-    let target_seeds = |points: &[AnalysisPoint]| -> Option<Vec<Seed>> {
-        let mut seeds = Vec::new();
-        for (index, point) in points.iter().enumerate() {
-            let c = cost(point.edge);
-            if !c.is_finite() {
-                continue;
-            }
-            if !exact_edge(point.edge) {
-                return None;
-            }
-            let fraction = point.fraction.clamp(0.0, 1.0);
-            seeds.push(Seed {
-                rank: m.rank[point.edge as usize],
-                dist: c * fraction + point.approach - c,
-                candidate: index as u32,
-                start: Sums::default(),
-            });
-        }
-        Some(seeds)
-    };
     let mut wanted_sources = vec![false; sources.len()];
     let mut wanted_targets = vec![false; targets.len()];
     for (s, t) in pairs {
         wanted_sources[*s] = true;
         wanted_targets[*t] = true;
     }
-    let source_reach = (0..sources.len())
+    let mut source_reach = (0..sources.len())
         .into_par_iter()
         .map(|s| {
             wanted_sources[s]
-                .then(|| Reach::new(m, &source_seeds(&sources[s]), true))
+                .then(|| {
+                    source_seeds(g, m, unpacking, q, &sources[s])
+                        .map(|seeds| Reach::new(m, seeds, true))
+                })
+                .flatten()
         })
         .collect::<Vec<_>>();
     let mut target_reach = (0..targets.len())
         .into_par_iter()
         .map(|t| {
             wanted_targets[t]
-                .then(|| target_seeds(&targets[t]).map(|seeds| Reach::new(m, &seeds, false)))
+                .then(|| {
+                    target_seeds(g, m, unpacking, q, &targets[t])
+                        .map(|seeds| Reach::new(m, seeds, false))
+                })
                 .flatten()
         })
         .collect::<Vec<_>>();
-    let mut source_reach = source_reach;
 
     // Exact sums of every arc the trees use, unpacked.
     let arc_sums = ArcSums::build(g, m, unpacking, q, &source_reach, &target_reach);
@@ -429,8 +809,10 @@ pub(crate) fn turn_matrix(
         for i in 0..reach.rank.len() {
             sums[i] = if reach.pred[i] != NO_SLOT {
                 sums[reach.pred[i] as usize].plus(arc_sums.get(reach.arc[i]))
+            } else if reach.origin[i] != NO_SLOT {
+                reach.seed(i).start
             } else {
-                reach.start[i]
+                Sums::default()
             };
         }
         reach.sums = sums;
@@ -471,28 +853,24 @@ pub(crate) fn turn_matrix(
         })
         .collect::<Vec<_>>();
 
-    // Per source, its cells' best meeting.
-    let mut by_source = vec![Vec::new(); sources.len()];
-    for (index, (s, t)) in pairs.iter().enumerate() {
-        by_source[*s].push((*t, index));
-    }
     // Cells the trees do not stand for: endpoints on one edge, or a
     // destination straight out of an untraversed candidate's end (the cell
     // search charges no turn there).
+    let untraversed = |point: &AnalysisPoint| {
+        (1.0 - point.fraction).clamp(0.0, 1.0) <= SEED_TRAVERSED_FRACTION_EPSILON
+    };
     let shares_edge = |s: usize, t: usize| {
         sources[s].iter().any(|o| {
             targets[t].iter().any(|d| {
                 d.edge == o.edge
-                    || (!traversed(o)
+                    || (untraversed(o)
                         && g.edge_source(d.edge as usize) == g.edge_target[o.edge as usize])
             })
         })
     };
-    if crate::debug::trace() {
-        let none_s = source_reach.iter().zip(&wanted_sources).filter(|(r, w)| **w && r.is_none()).count();
-        let none_t = target_reach.iter().zip(&wanted_targets).filter(|(r, w)| **w && r.is_none()).count();
-        let shared = pairs.iter().filter(|(s, t)| shares_edge(*s, *t)).count();
-        eprintln!("turn matrix: sources left {none_s}, targets left {none_t}, cells sharing an edge {shared}");
+    let mut by_source = vec![Vec::new(); sources.len()];
+    for (index, (s, t)) in pairs.iter().enumerate() {
+        by_source[*s].push((*t, index));
     }
     let mut cells = vec![TurnCell::Search; pairs.len()];
     let filled = by_source
@@ -523,17 +901,21 @@ pub(crate) fn turn_matrix(
                 let cell = match (&target_reach[*t], best[*t]) {
                     (None, _) => TurnCell::Search,
                     _ if shares_edge(s, *t) => TurnCell::Search,
-                    (Some(_), (value, _, _)) if !value.is_finite() => TurnCell::NoPath,
+                    // A pocket's local searches may miss a path: search it.
+                    (Some(_), (value, _, _)) if !value.is_finite() => {
+                        if q.pockets.is_empty() {
+                            TurnCell::NoPath
+                        } else {
+                            TurnCell::Search
+                        }
+                    }
                     (Some(target), (_, sslot, tslot)) => {
                         let (sslot, tslot) = (sslot as usize, tslot as usize);
                         let path = reach.sums[sslot].plus(target.sums[tslot]);
                         let violates = || {
-                            let o = &sources[s][reach.root[sslot] as usize];
-                            let mut edges = Vec::new();
-                            if traversed(o) {
-                                edges.push(o.edge);
-                            }
+                            let mut edges = reach.seed(sslot).local.clone();
                             path_edges(m, unpacking, reach, sslot, target, tslot, &mut edges);
+                            edges.extend_from_slice(&target.seed(tslot).local);
                             violates_complex(g, q.profile_bit, &edges)
                         };
                         let search = if path.search & SEARCH_COMPLEX != 0 && !violates() {
@@ -542,30 +924,14 @@ pub(crate) fn turn_matrix(
                             path.search
                         };
                         if search != 0 {
-                            if crate::debug::trace() {
-                                REASONS[usize::from(search & 7)]
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
                             TurnCell::Search
                         } else {
-                            let o = &sources[s][reach.root[sslot] as usize];
-                            let d = &targets[*t][target.root[tslot] as usize];
-                            let remaining = (1.0 - o.fraction).clamp(0.0, 1.0);
-                            let fraction = d.fraction.clamp(0.0, 1.0);
-                            let (co, cd) = (cost(o.edge), cost(d.edge));
-                            let duration =
-                                |edge: u32| f64::from(q.column.duration(edge));
-                            let length = |edge: u32| f64::from(g.edge_length[edge as usize]);
                             TurnCell::Path {
-                                cost: co * remaining + path.cost - cd + cd * fraction,
-                                duration_s: duration(o.edge) * remaining + path.duration_s
-                                    - duration(d.edge)
-                                    + duration(d.edge) * fraction,
-                                distance_m: length(o.edge) * remaining + path.distance_m
-                                    - length(d.edge)
-                                    + length(d.edge) * fraction,
-                                origin_index: reach.root[sslot] as usize,
-                                destination_index: target.root[tslot] as usize,
+                                cost: path.cost,
+                                duration_s: path.duration_s,
+                                distance_m: path.distance_m,
+                                origin_index: reach.seed(sslot).candidate as usize,
+                                destination_index: target.seed(tslot).candidate as usize,
                             }
                         }
                     }
@@ -578,18 +944,8 @@ pub(crate) fn turn_matrix(
     for (index, cell) in filled.into_iter().flatten() {
         cells[index] = cell;
     }
-    if crate::debug::trace() {
-        let reasons = REASONS
-            .iter()
-            .map(|r| r.swap(0, std::sync::atomic::Ordering::Relaxed))
-            .collect::<Vec<_>>();
-        eprintln!("turn matrix: paths left by reason bits {reasons:?}");
-    }
     cells
 }
-
-static REASONS: [std::sync::atomic::AtomicUsize; 8] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 8];
 
 /// Exact sums of arcs, unpacked to turns: those the searches' trees use and
 /// every arc they unpack to.
@@ -704,7 +1060,10 @@ impl ArcSums {
                             let (e, f) = if arc < up_len {
                                 (m.node[x], m.node[m.up.head[arc as usize] as usize])
                             } else {
-                                (m.node[m.down.head[(arc - up_len) as usize] as usize], m.node[x])
+                                (
+                                    m.node[m.down.head[(arc - up_len) as usize] as usize],
+                                    m.node[x],
+                                )
                             };
                             turn_sums(g, q, e, f)
                         }
@@ -720,23 +1079,23 @@ impl ArcSums {
     }
 }
 
+/// A path entering an edge whose query cost is not the metric's: the
+/// metric's least path may not be the query's.
 const SEARCH_COST: u8 = 1;
+/// A path taking a complex restriction's last turn: banned if it took the
+/// whole sequence (checked on the unpacked path).
 const SEARCH_COMPLEX: u8 = 2;
-const SEARCH_AVOID: u8 = 4;
 
 /// The turn `e` to `f`'s exact totals (`f` entered whole), and why a path
 /// through it may not be the query's.
 fn turn_sums(g: &SearchGraph<'_>, q: &TurnMatrixQuery<'_>, e: u32, f: u32) -> Sums {
     let c = (q.edge_cost)(f);
     let mut search = 0;
-    if c.to_bits() != q.stored[f as usize].to_bits() {
+    if c.to_bits() != q.base[f as usize].to_bits() {
         search |= SEARCH_COST;
     }
     if completes_complex(g, q.profile_bit, e, f) {
         search |= SEARCH_COMPLEX;
-    }
-    if q.avoid.contains(&f) {
-        search |= SEARCH_AVOID;
     }
     Sums {
         cost: f64::from(c) + turn_cost(g, q.transitions, e, f),
@@ -778,15 +1137,14 @@ fn completes_complex(g: &SearchGraph<'_>, profile_bit: u16, e: u32, f: u32) -> b
 /// restriction's whole sequence (as the cell search bans it).
 fn violates_complex(g: &SearchGraph<'_>, profile_bit: u16, edges: &[u32]) -> bool {
     (1..edges.len()).any(|index| {
-        complex_rows(g, profile_bit, edges[index])
-            .any(|prefix| edges[..index].ends_with(prefix))
+        complex_rows(g, profile_bit, edges[index]).any(|prefix| edges[..index].ends_with(prefix))
     })
 }
 
 /// The edges a cell's path enters, in order: up the source's tree from its
 /// seed to `sslot`, then down the target's from `tslot` to its seed, each
-/// arc unpacked to turns. An untraversed source's first turn sits on its
-/// seed; its head is the seed's own edge.
+/// arc unpacked to turns (after the source seed's local edges, which end
+/// at the seed's own).
 fn path_edges(
     m: &CompactMetric,
     unpacking: &Unpacking,

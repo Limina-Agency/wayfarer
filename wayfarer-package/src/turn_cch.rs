@@ -200,8 +200,8 @@ mod tests {
             lone_in_present: &lone_in_present,
         };
         let t = TurnGraph::build(&g).expect("small");
-        for e in 0..g.edge_count() {
-            let head = edge_target[e] as usize;
+        for (e, head) in edge_target.iter().enumerate() {
+            let head = *head as usize;
             let turns = &t.arc_target[t.first_out[e] as usize..t.first_out[e + 1] as usize];
             let expected = (first_out[head]..first_out[head + 1]).collect::<Vec<_>>();
             assert_eq!(turns, expected.as_slice());

@@ -38,10 +38,10 @@ pub(crate) mod destination;
 pub(crate) mod paged;
 pub(crate) mod restrictions;
 pub(crate) mod search;
-pub(crate) mod turn_cch;
-pub(crate) mod turn_matrix;
 #[cfg(test)]
 mod tests;
+pub(crate) mod turn_cch;
+pub(crate) mod turn_matrix;
 
 use std::ops::Deref;
 use std::path::Path;
@@ -589,9 +589,14 @@ impl RoutingPackage {
     /// directed edges whose arcs are turns, in an order derived from the
     /// stored node order (no package format change). Searches then bound
     /// with turn-aware potentials where a query allows them (see
-    /// `package::turn_cch`). Each (column, profile) metric is customized on
-    /// first use; `profiles` customizes those ahead. `None` without a node
-    /// order or past the 31-bit arc ids.
+    /// `package::turn_cch`), and large vehicle matrices are answered from
+    /// it (see `package::turn_matrix`). Each metric is customized on first
+    /// use; `profiles` customizes theirs ahead, two per profile: routes'
+    /// and strict matrix passes' (destination-only edges unusable). On
+    /// Małopolskie (2.57 M edges, 4 threads) the order and topology take
+    /// about 0.9 s, each car metric about 1 s and 190 MB, each foot metric
+    /// about 1.6 s and 350 MB; the topology (about 580 MB) is dropped after
+    /// customizing. `None` without a node order or past the 31-bit arc ids.
     pub fn prepare_turn_potentials(
         &self,
         profiles: &[crate::types::MobilityProfile],
@@ -602,7 +607,12 @@ impl RoutingPackage {
         let hold = turns.hold_topology(&sections);
         for profile in profiles {
             let column = sections.profiles.column(*profile);
-            if let Some(column) = column {
+            let Some(column) = column else {
+                continue;
+            };
+            // Routes' metric, and strict matrix passes' (destination-only
+            // edges masked).
+            for masked in [false, true] {
                 turns.metric(
                     &view,
                     turn_cch::TurnMetricKey {
@@ -616,6 +626,7 @@ impl RoutingPackage {
                             )
                             .without_sar(),
                         ),
+                        masked,
                     },
                 );
             }

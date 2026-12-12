@@ -82,6 +82,9 @@ pub(crate) struct TurnMetricKey {
     pub column: usize,
     pub profile_bit: u16,
     pub transitions: Option<crate::transitions::Transitions>,
+    /// The column with its destination-only edges unusable (a strict
+    /// matrix pass's masked column, see `columns::DerivedValues::Masked`).
+    pub masked: bool,
 }
 
 /// The turn graph's order and elimination tree, and its metrics, customized
@@ -199,8 +202,7 @@ impl TurnPotentials {
     /// The metric of stored column `key.column` under `key.profile_bit`'s
     /// restrictions, customized on first use; `None` without that column.
     pub(crate) fn metric(&self, g: &SearchGraph<'_>, key: TurnMetricKey) -> Option<TurnMetric> {
-        let cost = g
-            .edge_cost
+        g.edge_cost
             .get(key.column * g.edge_count..(key.column + 1) * g.edge_count)?;
         let slot = {
             let mut metrics = self.metrics.lock().ok()?;
@@ -216,10 +218,12 @@ impl TurnPotentials {
         if slot.built().is_none() {
             let topology = self.topology(g)?;
             slot.get_or_build(|| {
-                let weights = self.turn_weights(g, cost, key.profile_bit, key.transitions);
+                let base = base_costs(g, key);
+                let weights = self.turn_weights(g, &base, key.profile_bit, key.transitions);
                 let metric = topology.customize(g, &weights);
                 drop(weights);
                 TurnMetricData {
+                    base,
                     compact: CompactMetric::new(
                         &topology,
                         &metric,
@@ -275,24 +279,22 @@ impl TurnPotentials {
     /// Statistics: the topology's, and the metrics customized so far.
     pub(crate) fn stats(&self) -> TurnPotentialStats {
         let mut stats = self.stats.clone();
-        stats.heap_bytes = (self.first_turn.len() + self.rank.len() + self.node.len() + self.parent.len()) * 4
-            + self
-                .topology
-                .lock()
-                .ok()
-                .and_then(|held| held.as_ref().map(|t| t.heap_size()))
-                .unwrap_or(0);
+        stats.heap_bytes =
+            (self.first_turn.len() + self.rank.len() + self.node.len() + self.parent.len()) * 4
+                + self
+                    .topology
+                    .lock()
+                    .ok()
+                    .and_then(|held| held.as_ref().map(|t| t.heap_size()))
+                    .unwrap_or(0);
         if let Ok(metrics) = self.metrics.lock() {
             for (_, slot) in metrics.iter() {
                 if let Some((data, ms)) = slot.built() {
                     let metric = &data.compact;
                     stats.heap_bytes += data.unpacking.get().map_or(0, Unpacking::heap_bytes);
+                    stats.heap_bytes += data.base.len() * size_of::<f32>();
                     if stats.metric_count == 0 {
-                        stats.finite_arcs = [
-                            metric.up.head.len(),
-                            metric.down.head.len(),
-                            0,
-                        ];
+                        stats.finite_arcs = [metric.up.head.len(), metric.down.head.len(), 0];
                     }
                     stats.metric_count += 1;
                     stats.customize_ms += ms;
@@ -349,6 +351,8 @@ fn node_graph<'g>(g: &Sections<'g>) -> CchGraph<'g> {
 
 /// A turn metric's compact arcs, and their unpacking once a matrix needs it.
 pub(crate) struct TurnMetricData {
+    /// The edge costs it was customized from (see [`base_costs`]).
+    base: Vec<f32>,
     compact: CompactMetric,
     unpacking: OnceLock<Unpacking>,
 }
@@ -362,7 +366,10 @@ pub(crate) struct TurnMetric {
 
 impl TurnMetric {
     fn data(&self) -> &TurnMetricData {
-        self.slot.built().expect("customized before it is handed out").0
+        self.slot
+            .built()
+            .expect("customized before it is handed out")
+            .0
     }
 
     pub(crate) fn metric(&self) -> &CompactMetric {
@@ -380,11 +387,15 @@ impl TurnMetric {
         let data = self.data();
         data.unpacking.get_or_init(|| {
             let key = self.key;
-            let cost = &g.edge_cost[key.column * g.edge_count..(key.column + 1) * g.edge_count];
             Unpacking::build(g, &data.compact, |e, f| {
-                turn_weight(g, cost, key.profile_bit, key.transitions, e, f)
+                turn_weight(g, &data.base, key.profile_bit, key.transitions, e, f)
             })
         })
+    }
+
+    /// The edge costs the metric was customized from.
+    pub(crate) fn base(&self) -> &[f32] {
+        &self.data().base
     }
 }
 
@@ -408,6 +419,23 @@ impl TurnCache {
             .get_or_init(|| TurnPotentials::build(g, self.keep_topology).map(Arc::new))
             .as_ref()
     }
+}
+
+/// The edge costs `key`'s metric is customized from: its stored column,
+/// masked if it is.
+pub(crate) fn base_costs(g: &SearchGraph<'_>, key: TurnMetricKey) -> Vec<f32> {
+    let stored = &g.edge_cost[key.column * g.edge_count..(key.column + 1) * g.edge_count];
+    stored
+        .par_iter()
+        .enumerate()
+        .map(|(edge, cost)| {
+            if key.masked && super::columns::masks(g, edge) {
+                f32::INFINITY
+            } else {
+                *cost
+            }
+        })
+        .collect()
 }
 
 fn round_down(value: f64) -> f32 {

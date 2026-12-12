@@ -4,7 +4,6 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::access::AccessTotals;
-use crate::package::turn_matrix::TurnCell;
 use crate::cancellation::RouteCancellation;
 use crate::correlator::{CandidateSearch, Correlator};
 use crate::costing::CostingPolicy;
@@ -23,6 +22,7 @@ use crate::package::search::patch::{
     PatchCosts, PatchCounters, PatchGraph, PatchOutcome, PatchPath, PatchQuery, analysis_overlay,
     matrix_row as patch_row, run as run_patch,
 };
+use crate::package::turn_matrix::TurnCell;
 use crate::search::RoutingEngine;
 use crate::trip::{
     apply_query_overlays, invalid_point, validate_query_options, validate_query_overlays,
@@ -823,10 +823,49 @@ impl RoutingEngine {
                     .count()
             })
             .sum::<usize>();
+        // Exact many-to-many on the turn CCH where the request is one it
+        // stands for (see `package::turn_matrix`): no overlay, cut-off,
+        // early stop, budget, edge ids or SAR penalty, and costs at least
+        // the metric's on every edge outside the unblocked pockets (which
+        // it searches locally). Its cells need no request metric.
+        let turn = (overlay.is_none()
+            && limit.is_none()
+            && stop_after.is_none()
+            && !request.include_edge_ids
+            && request.options.max_visited_edge_count.is_none()
+            && crate::sar::restriction_penalty(&request.options).is_none())
+        .then(|| {
+            turn_matrix_plan(
+                view,
+                &column,
+                |edge| {
+                    cost_overrides
+                        .get(&edge)
+                        .copied()
+                        .unwrap_or_else(|| column.cost(edge))
+                },
+                view.profile_bit(request.profile),
+                &unblocked_pockets,
+            )
+        })
+        .flatten()
+        .filter(|_| {
+            #[cfg(test)]
+            if let Some(turns) = test_mode::turns() {
+                return turns;
+            }
+            let forced = crate::debug::matrix_mode();
+            match forced.as_deref() {
+                Some("turns") => true,
+                Some(_) => false,
+                None => searches >= TURN_MATRIX_MIN_CELLS,
+            }
+        });
         let forced = crate::debug::request_metric();
         #[cfg(test)]
         let forced = test_mode::request_metric().or(forced);
         let request_metric = (overlay.is_none()
+            && turn.is_none()
             && forced.unwrap_or_else(|| bounds.wants_request_metric(searches)))
         .then(|| {
             crate::package::search::request_metric(view, |edge| {
@@ -1081,48 +1120,6 @@ impl RoutingEngine {
             && unblocked.is_empty()
             && request.options.max_visited_edge_count.is_none())
         .then(|| sources.iter().filter(|points| !points.is_empty()).count());
-        // Exact many-to-many on the turn CCH where the request is one it
-        // stands for (see `package::turn_matrix`): no overlay, cut-off, early
-        // stop, budget, edge ids, SAR penalty or request metric, and costs at
-        // least the metric's column on every edge (a strict pass's unblocked
-        // pockets are gates of the strict column, not discounts of the
-        // stored one).
-        if crate::debug::trace() {
-            eprintln!(
-                "turn matrix eligibility: patch {} limit {} stop {} ids {} budget {} penalty {} gates {} request_metric {} overrides {} unblocked {} searches {searches}",
-                patch.is_some(),
-                limit.is_some(),
-                stop_after.is_some(),
-                request.include_edge_ids,
-                request.options.max_visited_edge_count.is_some(),
-                query.restriction_penalty.is_some(),
-                query.gates.len(),
-                query.request_metric.is_some(),
-                query.cost_overrides.len(),
-                unblocked.len(),
-            );
-        }
-        let turn = (patch.is_none()
-            && limit.is_none()
-            && stop_after.is_none()
-            && !request.include_edge_ids
-            && request.options.max_visited_edge_count.is_none()
-            && query.restriction_penalty.is_none()
-            && query.request_metric.is_none())
-        .then(|| turn_matrix_plan(view, &query))
-        .flatten()
-        .filter(|_| {
-            #[cfg(test)]
-            if let Some(turns) = test_mode::turns() {
-                return turns;
-            }
-            let forced = crate::debug::matrix_mode();
-            match forced.as_deref() {
-                Some("turns") => true,
-                Some(_) => false,
-                None => searches >= TURN_MATRIX_MIN_CELLS,
-            }
-        });
         let mode = if stop_after.is_some() {
             MatrixMode::Rows
         } else if turn.is_some() {
@@ -1138,16 +1135,15 @@ impl RoutingEngine {
         };
         // The turn matrix's cells, the rest searched one by one.
         let turn_cells = |pairs: &[(usize, usize)]| {
-            let (metric, stored) = turn.as_ref().expect("a turn plan");
+            let metric = turn.as_ref().expect("a turn plan");
             let unpacking = metric.unpacking(&view);
             let edge_cost = |edge: u32| query.edge_cost(view, edge);
-            let avoid = unblocked.keys().copied().collect::<FxHashSet<u32>>();
             let turn_query = crate::package::turn_matrix::TurnMatrixQuery {
                 column: query.column,
                 edge_cost: &edge_cost,
-                stored,
+                base: metric.base(),
                 transitions: metric.key().transitions,
-                avoid: &avoid,
+                pockets: &unblocked_pockets,
                 profile_bit: metric.key().profile_bit,
             };
             let outcomes = crate::package::turn_matrix::turn_matrix(
@@ -1868,53 +1864,69 @@ const MATRIX_PAIRWISE_MAX_TARGETS_VEHICLE_POTENTIALS: usize = 1_500;
 const MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_ON_FOOT: usize = 16;
 const MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_VEHICLE: usize = 300;
 
-/// The pairwise cut-off for `profile` (`potentials`: CCH potentials bound
-/// the cells); [`crate::debug::matrix_pairwise_max_targets`] overrides it
-/// for every profile.
-#[allow(deprecated)]
 /// Cells from which a matrix the turn CCH stands for is answered by it
 /// (`package::turn_matrix`) rather than searched.
 const TURN_MATRIX_MIN_CELLS: usize = 2_500;
 
-/// The turn metric a matrix query can be answered with, and the stored
-/// column it was customized from: the package's turn potentials built, the
-/// query's costs (column and overrides) at least the stored column's on
-/// every edge, and no SAR transitions.
-fn turn_matrix_plan<'g>(
-    view: SearchGraph<'g>,
-    query: &AnalysisQuery<'_>,
-) -> Option<(crate::package::turn_cch::TurnMetric, &'g [f32])> {
-    use crate::package::columns::PotentialBase;
+/// The turn metric a matrix query on `column` (with overrides, `edge_cost`)
+/// can be answered with: the package's turn potentials built, no SAR
+/// transitions, and the query's costs at least the metric's on every edge
+/// outside the unblocked `pockets`. A strict pass's masked column gets a
+/// metric with destination-only edges masked too.
+fn turn_matrix_plan(
+    view: SearchGraph<'_>,
+    column: &crate::package::columns::CostColumn<'_>,
+    edge_cost: impl Fn(u32) -> f32 + Sync,
+    profile_bit: u16,
+    pockets: &FxHashMap<u32, u32>,
+) -> Option<crate::package::turn_cch::TurnMetric> {
+    use crate::package::columns::{PotentialBase, masks};
     let turns = view.turn_cch?;
     if view.transitions.is_some_and(|t| t.sar.is_some()) {
         return None;
     }
-    let (PotentialBase::Stored(column), _) = query.column.potential? else {
+    let (PotentialBase::Stored(stored_column), _) = column.potential? else {
         return None;
     };
     let stored = view
         .edge_cost
-        .get(column * view.edge_count..(column + 1) * view.edge_count)?;
-    // The column's own promise is only to within its factor (a derived
-    // column's margin): check every edge, a few milliseconds.
+        .get(stored_column * view.edge_count..(stored_column + 1) * view.edge_count)?;
+    // A strict pass's column is the stored one with destination-only edges
+    // masked; its metric masks them too.
+    let masked = column.blocked.is_some();
+    // Outside the unblocked pockets (which the matrix searches locally),
+    // the query must cost at least the metric. The column's own promise
+    // is only to within its factor (a derived column's margin): check
+    // every edge, a few milliseconds.
     let below = (0..view.edge_count as u32)
         .into_par_iter()
         .with_min_len(1 << 14)
-        .any(|edge| query.edge_cost(view, edge) < stored[edge as usize]);
+        .any(|edge| {
+            let base = if masked && masks(&view, edge as usize) {
+                f32::INFINITY
+            } else {
+                stored[edge as usize]
+            };
+            edge_cost(edge) < base && !pockets.contains_key(&edge)
+        });
     if below {
         return None;
     }
-    let metric = turns.metric(
+    turns.metric(
         &view,
         crate::package::turn_cch::TurnMetricKey {
-            column,
-            profile_bit: query.profile_bit,
+            column: stored_column,
+            profile_bit,
             transitions: crate::package::search::metric_transitions(&view),
+            masked,
         },
-    )?;
-    Some((metric, stored))
+    )
 }
 
+/// The pairwise cut-off for `profile` (`potentials`: CCH potentials bound
+/// the cells); [`crate::debug::matrix_pairwise_max_targets`] overrides it
+/// for every profile.
+#[allow(deprecated)]
 fn matrix_pairwise_max_targets(profile: MobilityProfile, potentials: bool, limited: bool) -> usize {
     crate::debug::matrix_pairwise_max_targets().unwrap_or(match profile {
         MobilityProfile::OnFoot | MobilityProfile::Legged | MobilityProfile::Bicycle => {
