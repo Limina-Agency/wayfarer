@@ -388,8 +388,9 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   (1.25 times the overlay's cost), capping the other states' bounds so the
   potentials stay admissible and consistent. The forward overlay reads a
   transposed copy of the portal bounds, and its labels are flat and pooled.
-  On Poland as 246 containers the overlay takes 17.6 ms a route instead of
-  46.7 (3.9 instead of 39.9 on short drives), every route still equals the
+  On Poland as 246 containers (1,000 routes) the overlay takes 16.5 ms a
+  route instead of 45.9 (3.6 instead of 37.9 on the shortest quarter of
+  drives) and a route 132 ms instead of 166; every route still equals the
   single package's, and the searches settle the same edges.
 - **Faster walking matrices with many origins and few targets.** A walking
   or cycling matrix with more origins than targets (and more origins than it
