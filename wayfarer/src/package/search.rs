@@ -283,6 +283,7 @@ pub(crate) fn turn_plan<'g>(
         TurnMetricKey {
             column,
             profile_bit: q.profile_bit,
+            transitions: metric_transitions(&g),
         },
     )?;
     Some(TurnPlan {
@@ -291,6 +292,13 @@ pub(crate) fn turn_plan<'g>(
         factor: plan.factor,
         costs,
     })
+}
+
+/// The transition costs a turn metric for `g`'s requests counts: the
+/// view's barriers, unless a SAR request's transitions (whose barrier costs
+/// can be below a normal barrier's effect) are in play, then none.
+pub(crate) fn metric_transitions(g: &SearchGraph<'_>) -> Option<crate::transitions::Transitions> {
+    g.transitions.filter(|transitions| transitions.sar.is_none())
 }
 
 /// How the CCH potentials bound a query (see [`potential_plan`]).
@@ -363,7 +371,7 @@ fn opposing_edge(g: &SearchGraph<'_>, edge: u32, usable: impl Fn(u32) -> bool) -
 }
 
 const NO_LABEL: u32 = u32::MAX;
-const SEED_TRAVERSED_FRACTION_EPSILON: f64 = 1e-9;
+pub(crate) const SEED_TRAVERSED_FRACTION_EPSILON: f64 = 1e-9;
 
 /// Costs within this window of each other are ties: f32 edge weights summed
 /// in a different order differ in the last bits for the same physical route.

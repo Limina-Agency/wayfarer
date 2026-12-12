@@ -4,6 +4,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::access::AccessTotals;
+use crate::package::turn_matrix::TurnCell;
 use crate::cancellation::RouteCancellation;
 use crate::correlator::{CandidateSearch, Correlator};
 use crate::costing::CostingPolicy;
@@ -1080,8 +1081,52 @@ impl RoutingEngine {
             && unblocked.is_empty()
             && request.options.max_visited_edge_count.is_none())
         .then(|| sources.iter().filter(|points| !points.is_empty()).count());
+        // Exact many-to-many on the turn CCH where the request is one it
+        // stands for (see `package::turn_matrix`): no overlay, cut-off, early
+        // stop, budget, edge ids, SAR penalty or request metric, and costs at
+        // least the metric's column on every edge (a strict pass's unblocked
+        // pockets are gates of the strict column, not discounts of the
+        // stored one).
+        if crate::debug::trace() {
+            eprintln!(
+                "turn matrix eligibility: patch {} limit {} stop {} ids {} budget {} penalty {} gates {} request_metric {} overrides {} unblocked {} searches {searches}",
+                patch.is_some(),
+                limit.is_some(),
+                stop_after.is_some(),
+                request.include_edge_ids,
+                request.options.max_visited_edge_count.is_some(),
+                query.restriction_penalty.is_some(),
+                query.gates.len(),
+                query.request_metric.is_some(),
+                query.cost_overrides.len(),
+                unblocked.len(),
+            );
+        }
+        let turn = (patch.is_none()
+            && limit.is_none()
+            && stop_after.is_none()
+            && !request.include_edge_ids
+            && request.options.max_visited_edge_count.is_none()
+            && query.restriction_penalty.is_none()
+            && query.request_metric.is_none())
+        .then(|| turn_matrix_plan(view, &query))
+        .flatten()
+        .filter(|_| {
+            #[cfg(test)]
+            if let Some(turns) = test_mode::turns() {
+                return turns;
+            }
+            let forced = crate::debug::matrix_mode();
+            match forced.as_deref() {
+                Some("turns") => true,
+                Some(_) => false,
+                None => searches >= TURN_MATRIX_MIN_CELLS,
+            }
+        });
         let mode = if stop_after.is_some() {
             MatrixMode::Rows
+        } else if turn.is_some() {
+            MatrixMode::Pairwise
         } else {
             matrix_mode(
                 request.profile,
@@ -1090,6 +1135,74 @@ impl RoutingEngine {
                 view.cch.is_some() && query.column.potential.is_some(),
                 limit.is_some(),
             )
+        };
+        // The turn matrix's cells, the rest searched one by one.
+        let turn_cells = |pairs: &[(usize, usize)]| {
+            let (metric, stored) = turn.as_ref().expect("a turn plan");
+            let unpacking = metric.unpacking(&view);
+            let edge_cost = |edge: u32| query.edge_cost(view, edge);
+            let avoid = unblocked.keys().copied().collect::<FxHashSet<u32>>();
+            let turn_query = crate::package::turn_matrix::TurnMatrixQuery {
+                column: query.column,
+                edge_cost: &edge_cost,
+                stored,
+                transitions: metric.key().transitions,
+                avoid: &avoid,
+                profile_bit: metric.key().profile_bit,
+            };
+            let outcomes = crate::package::turn_matrix::turn_matrix(
+                &view,
+                metric.metric(),
+                unpacking,
+                &turn_query,
+                &sources,
+                &targets,
+                pairs,
+            );
+            let searched = pairs
+                .iter()
+                .zip(&outcomes)
+                .filter(|(_, cell)| matches!(cell, TurnCell::Search))
+                .map(|(pair, _)| *pair)
+                .collect::<Vec<_>>();
+            if crate::debug::trace() {
+                eprintln!(
+                    "turn matrix: {} cells, {} left to the cell search",
+                    pairs.len(),
+                    searched.len()
+                );
+            }
+            let mut searched_cells = search_cells(&searched).into_iter();
+            pairs
+                .iter()
+                .zip(outcomes)
+                .map(|((source, target), cell)| match cell {
+                    TurnCell::Search => searched_cells.next().expect("one per searched pair"),
+                    TurnCell::NoPath => (None, 0, 0, false),
+                    TurnCell::Path {
+                        cost,
+                        duration_s,
+                        distance_m,
+                        origin_index,
+                        destination_index,
+                    } => {
+                        let access = sources[*source][origin_index]
+                            .access
+                            .plus(targets[*target][destination_index].access);
+                        (
+                            Some(MatrixPath {
+                                edge_ids: Vec::new(),
+                                distance_m: distance_m + access.distance_m,
+                                duration_s: duration_s + access.duration_s,
+                                cost: cost + access.cost,
+                            }),
+                            0,
+                            0,
+                            false,
+                        )
+                    }
+                })
+                .collect::<Vec<_>>()
         };
         // With a cut-off, rows bound labels by the straight line to their
         // open targets at the query's best pace, and cells by the straight
@@ -1190,7 +1303,11 @@ impl RoutingEngine {
                 }),
                 _ => (pairs, Vec::new()),
             };
-            let cells = search_cells(&pairs);
+            let cells = if turn.is_some() {
+                turn_cells(&pairs)
+            } else {
+                search_cells(&pairs)
+            };
             let mut rows = sources
                 .iter()
                 .enumerate()
@@ -1755,6 +1872,49 @@ const MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_VEHICLE: usize = 300;
 /// the cells); [`crate::debug::matrix_pairwise_max_targets`] overrides it
 /// for every profile.
 #[allow(deprecated)]
+/// Cells from which a matrix the turn CCH stands for is answered by it
+/// (`package::turn_matrix`) rather than searched.
+const TURN_MATRIX_MIN_CELLS: usize = 2_500;
+
+/// The turn metric a matrix query can be answered with, and the stored
+/// column it was customized from: the package's turn potentials built, the
+/// query's costs (column and overrides) at least the stored column's on
+/// every edge, and no SAR transitions.
+fn turn_matrix_plan<'g>(
+    view: SearchGraph<'g>,
+    query: &AnalysisQuery<'_>,
+) -> Option<(crate::package::turn_cch::TurnMetric, &'g [f32])> {
+    use crate::package::columns::PotentialBase;
+    let turns = view.turn_cch?;
+    if view.transitions.is_some_and(|t| t.sar.is_some()) {
+        return None;
+    }
+    let (PotentialBase::Stored(column), _) = query.column.potential? else {
+        return None;
+    };
+    let stored = view
+        .edge_cost
+        .get(column * view.edge_count..(column + 1) * view.edge_count)?;
+    // The column's own promise is only to within its factor (a derived
+    // column's margin): check every edge, a few milliseconds.
+    let below = (0..view.edge_count as u32)
+        .into_par_iter()
+        .with_min_len(1 << 14)
+        .any(|edge| query.edge_cost(view, edge) < stored[edge as usize]);
+    if below {
+        return None;
+    }
+    let metric = turns.metric(
+        &view,
+        crate::package::turn_cch::TurnMetricKey {
+            column,
+            profile_bit: query.profile_bit,
+            transitions: crate::package::search::metric_transitions(&view),
+        },
+    )?;
+    Some((metric, stored))
+}
+
 fn matrix_pairwise_max_targets(profile: MobilityProfile, potentials: bool, limited: bool) -> usize {
     crate::debug::matrix_pairwise_max_targets().unwrap_or(match profile {
         MobilityProfile::OnFoot | MobilityProfile::Legged | MobilityProfile::Bicycle => {
@@ -1857,6 +2017,17 @@ pub(crate) mod test_mode {
         static REQUEST_METRIC: Cell<Option<bool>> = const { Cell::new(None) };
         static BLOCK_CELLS: Cell<Option<usize>> = const { Cell::new(None) };
         static ALL_TIED: Cell<bool> = const { Cell::new(false) };
+        static TURNS: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// Answers every matrix the turn CCH stands for with it (`Some(true)`),
+    /// or none (`Some(false)`), whatever its size.
+    pub(crate) fn set_turns(turns: Option<bool>) {
+        TURNS.with(|cell| cell.set(turns));
+    }
+
+    pub(crate) fn turns() -> Option<bool> {
+        TURNS.with(Cell::get)
     }
 
     /// Takes every cell of backward rows as tied, so that forward rows

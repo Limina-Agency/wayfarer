@@ -39,6 +39,7 @@ pub(crate) mod paged;
 pub(crate) mod restrictions;
 pub(crate) mod search;
 pub(crate) mod turn_cch;
+pub(crate) mod turn_matrix;
 #[cfg(test)]
 mod tests;
 
@@ -607,6 +608,14 @@ impl RoutingPackage {
                     turn_cch::TurnMetricKey {
                         column,
                         profile_bit: view.profile_bit(*profile),
+                        transitions: Some(
+                            crate::transitions::Transitions::of(
+                                &Default::default(),
+                                *profile,
+                                view.profile_bit(*profile),
+                            )
+                            .without_sar(),
+                        ),
                     },
                 );
             }
