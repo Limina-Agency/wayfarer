@@ -382,6 +382,15 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   1,460 s; vehicle matrices below 1,500 targets cost what they did.
   `benchmarks/matrix/matrix.sh` and
   `examples/matrix_scale` time them (not part of the checks).
+- **Faster routes across a bundle** (`experimental-regions`). The portal
+  overlay no longer sweeps every container on every route: it runs from
+  both ends until they meet, then only over an ellipse around the route
+  (1.25 times the overlay's cost), capping the other states' bounds so the
+  potentials stay admissible and consistent. The forward overlay reads a
+  transposed copy of the portal bounds, and its labels are flat and pooled.
+  On Poland as 246 containers the overlay takes 17.6 ms a route instead of
+  46.7 (3.9 instead of 39.9 on short drives), every route still equals the
+  single package's, and the searches settle the same edges.
 - **Faster walking matrices with many origins and few targets.** A walking
   or cycling matrix with more origins than targets (and more origins than it
   would search pairwise, 64 on a package with potentials) searches backwards
