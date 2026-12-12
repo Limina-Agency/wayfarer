@@ -236,6 +236,13 @@ pub(crate) struct PagedMask {
     filled: AtomicUsize,
 }
 
+/// Whether a masked column (see [`DerivedValues::Masked`]) blocks `edge`:
+/// a destination-only edge.
+pub(crate) fn masks(view: &SearchGraph<'_>, edge: usize) -> bool {
+    let tuple = view.cost_tuple(view.edge_shared_info[edge] as usize);
+    EdgeCostFlags(view.si_cost_flags[tuple]).has(EdgeCostFlags::DESTINATION_ONLY)
+}
+
 impl PagedMask {
     fn new(edge_count: usize) -> Self {
         Self {
@@ -261,8 +268,7 @@ impl PagedMask {
             let mut words = Box::new([0u64; PAGE_WORDS]);
             let first = page * PAGE_EDGES;
             for edge in first..(first + PAGE_EDGES).min(view.edge_count) {
-                let tuple = view.cost_tuple(view.edge_shared_info[edge] as usize);
-                if EdgeCostFlags(view.si_cost_flags[tuple]).has(EdgeCostFlags::DESTINATION_ONLY) {
+                if masks(view, edge) {
                     let offset = edge - first;
                     words[offset / 64] |= 1 << (offset % 64);
                 }

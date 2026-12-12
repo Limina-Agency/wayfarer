@@ -26,6 +26,11 @@
 //! pairs) and every other road node (its location and the skeleton node
 //! before it, in a second temporary file), and the ways, the node ids and
 //! the locations are dropped before the dissection.
+//!
+//! With [`PbfPartitionOptions::keep_roads`], the ways (with their tags and
+//! the restriction and route relations, read in the same pass), the node
+//! ids and the refs' locations are kept in a directory instead, for the
+//! split of the same extract ([`crate::split::split_by_map_from_roads`]).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -44,8 +49,8 @@ use wayfarer_package::container_map::{
 use wayfarer_package::format::{fixed_xyz, unit_xyz};
 
 use crate::road_extract::{
-    NodeIds, PackedWays, Spill, get_varint, locate_way_refs, put_varint, read_road_ways,
-    road_node_ids, slot_location, unzigzag, zigzag,
+    KeepRoads, NodeIds, PackedRelations, PackedWays, Spill, get_varint, is_kept_relation,
+    locate_way_refs, put_varint, read_road_ways, road_node_ids, slot_location, unzigzag, zigzag,
 };
 
 /// The side of the coarse grid that groups skeleton nodes before a big
@@ -76,6 +81,13 @@ pub struct PbfPartitionOptions {
     pub temp_dir: PathBuf,
     /// The coarse grid's side for the cut into parts, in 1e-7 degrees.
     pub coarse_cell_e7: i32,
+    /// Where to keep the extract's road ways (with their tags and the
+    /// restriction and route relations), road node ids and refs' locations
+    /// for [`crate::split::split_by_map_from_roads`], which then reads
+    /// neither the ways nor the node locations again. About 15 bytes per
+    /// way ref in all (Poland: 0.75 GB); the refs' locations are written
+    /// there instead of in `temp_dir`. `None`: nothing is kept.
+    pub keep_roads: Option<PathBuf>,
 }
 
 impl PbfPartitionOptions {
@@ -87,6 +99,7 @@ impl PbfPartitionOptions {
             nodes_per_pass: None,
             temp_dir: std::env::temp_dir(),
             coarse_cell_e7: COARSE_CELL_E7,
+            keep_roads: None,
         }
     }
 }
@@ -202,16 +215,48 @@ fn partition_in_pool(
     let mut report = PbfPartitionReport::default();
     let started = Instant::now();
     on_event("reading the road ways");
-    let mut ways = PackedWays::new();
+    // Kept for the split: the ways' tags and the relations it reads too.
+    let keep = options
+        .keep_roads
+        .as_deref()
+        .map(KeepRoads::start)
+        .transpose()?;
+    let mut ways = match &keep {
+        Some(keep) => PackedWays::with_tags(keep.dir())?,
+        None => PackedWays::new(),
+    };
+    let mut relations = PackedRelations::default();
+    let mut on_relations = |batch: osm_pbf_ingest::RelationBatch| {
+        for relation in &batch.relations {
+            if is_kept_relation(relation) {
+                relations.push(relation);
+            }
+        }
+    };
     let hash = std::thread::scope(|scope| {
         let hashing = scope.spawn(|| hash_file(input));
-        let read = read_road_ways(input, threads, &mut ways, None, &is_cancelled);
+        let read = read_road_ways(
+            input,
+            threads,
+            &mut ways,
+            keep.is_some()
+                .then_some(&mut on_relations as &mut dyn FnMut(osm_pbf_ingest::RelationBatch)),
+            &is_cancelled,
+        );
         let hash = hashing.join().expect("the hash thread");
         read.map(|()| hash)
     })?;
     let dataset_hash = hash.map_err(|error| format!("{}: {error}", input.display()))?;
     report.way_count = ways.len();
+    if let Some(keep) = &keep {
+        relations.finish();
+        keep.save_relations(&relations)?;
+    }
+    drop(relations);
     let (ids, shared) = road_node_ids(&ways);
+    if let Some(keep) = &keep {
+        keep.save_node_ids(&ids, &shared)?;
+    }
     report.read_ms = started.elapsed().as_millis();
     if cancel.is_cancelled() {
         return Err(cancelled());
@@ -224,7 +269,8 @@ fn partition_in_pool(
         &ids,
         &ways,
         threads,
-        &options.temp_dir,
+        keep.as_ref()
+            .map_or(&options.temp_dir as &Path, KeepRoads::dir),
         options.nodes_per_pass,
         &is_cancelled,
     )?;
@@ -347,7 +393,14 @@ fn partition_in_pool(
             return Err(cancelled());
         }
     }
-    drop((coords, ids, ways));
+    drop(ids);
+    match keep {
+        Some(keep) => {
+            on_event("keeping the road extract for the split");
+            keep.finish(ways, coords, node_count, input, &dataset_hash)?;
+        }
+        None => drop((coords, ways)),
+    }
     let positions: Vec<u64> = positions.into_iter().map(AtomicU64::into_inner).collect();
     let edges: Vec<u16> = edges.into_iter().map(AtomicU16::into_inner).collect();
     report.skeleton_pair_count = pair_count;

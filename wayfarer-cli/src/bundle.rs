@@ -37,8 +37,14 @@ pub(crate) struct SplitArgs {
     /// Road nodes located per read of the extract's nodes (about 20 bytes
     /// each while read; default: as many as six tenths of the memory
     /// available holds).
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", conflicts_with = "roads")]
     nodes_per_pass: Option<usize>,
+    /// The road extract `wayfarer partition --keep-roads DIR` kept from the
+    /// same extract: its ways, relations and node locations are read from
+    /// DIR instead of found again, which skips most of the split's time.
+    /// The inputs are the same. DIR is left as it is.
+    #[arg(long, value_name = "DIR")]
+    roads: Option<PathBuf>,
 }
 
 /// Compile every container of a container map from one extract: split it
@@ -78,6 +84,11 @@ pub(crate) struct CompileBundleArgs {
     /// same map and halo instead of splitting an extract (they are kept).
     #[arg(long, value_name = "DIR", conflicts_with = "input")]
     inputs: Option<PathBuf>,
+    /// Split with the road extract `wayfarer partition --keep-roads DIR`
+    /// kept from the same extract (as `wayfarer split --roads`). DIR is
+    /// left as it is.
+    #[arg(long, value_name = "DIR", conflicts_with = "inputs")]
+    roads: Option<PathBuf>,
 }
 
 fn threads(requested: Option<NonZeroUsize>) -> usize {
@@ -103,15 +114,27 @@ fn read_map(path: &PathBuf) -> Result<ContainerMap, Failure> {
 pub(crate) fn split(args: SplitArgs) -> Result<(), Failure> {
     let map = read_map(&args.map)?;
     let started = std::time::Instant::now();
-    let report = wayfarer_compiler::split::split_by_map_with(
-        &args.input,
-        &map,
-        args.halo_m,
-        &args.output,
-        threads(args.threads),
-        args.nodes_per_pass,
-        &|line| eprintln!("{:8.1} s  {line}", started.elapsed().as_secs_f64()),
-    )
+    let on_event = |line: &str| eprintln!("{:8.1} s  {line}", started.elapsed().as_secs_f64());
+    let report = match &args.roads {
+        Some(roads) => wayfarer_compiler::split::split_by_map_from_roads(
+            &args.input,
+            &map,
+            args.halo_m,
+            &args.output,
+            threads(args.threads),
+            roads,
+            &on_event,
+        ),
+        None => wayfarer_compiler::split::split_by_map_with(
+            &args.input,
+            &map,
+            args.halo_m,
+            &args.output,
+            threads(args.threads),
+            args.nodes_per_pass,
+            &on_event,
+        ),
+    }
     .map_err(|error| Failure::new(format!("{}: {error}", args.input.display())))?;
     print_json(&report)
 }
@@ -130,6 +153,7 @@ pub(crate) fn compile_bundle_command(args: CompileBundleArgs) -> Result<(), Fail
         country: args.country,
         keep_inputs: args.keep_inputs,
         split_inputs: args.inputs,
+        roads: args.roads,
     };
     let started = std::time::Instant::now();
     let report = compile_bundle(&job, &CancelToken::new(), &|event| {

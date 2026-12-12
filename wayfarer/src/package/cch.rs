@@ -152,13 +152,22 @@ pub(crate) struct OwnMetric {
 /// on it (cells of a matrix): it then customizes a copy, since waiting would
 /// never end, and the first metric stored wins. The two are the same bits
 /// (customization does not depend on the order of its parallel work).
-#[derive(Default)]
-struct StoredMetric {
+pub(crate) struct StoredMetric<M = CchMetric> {
     /// The metric and its customization time, milliseconds.
-    ready: OnceLock<(CchMetric, f64)>,
+    ready: OnceLock<(M, f64)>,
     /// The thread customizing it, if any.
     building: Mutex<Option<std::thread::ThreadId>>,
     built: Condvar,
+}
+
+impl<M> Default for StoredMetric<M> {
+    fn default() -> Self {
+        Self {
+            ready: OnceLock::new(),
+            building: Mutex::new(None),
+            built: Condvar::new(),
+        }
+    }
 }
 
 impl StoredMetric {
@@ -168,6 +177,14 @@ impl StoredMetric {
         g: &Sections<'_>,
         cost: &[f32],
     ) -> &CchMetric {
+        self.get_or_build(|| topology.customize(g, cost))
+    }
+}
+
+impl<M> StoredMetric<M> {
+    /// The metric, built by `build` on first use (see the type's docs on
+    /// threads).
+    pub(crate) fn get_or_build(&self, build: impl FnOnce() -> M) -> &M {
         if let Some((metric, _)) = self.ready.get() {
             return metric;
         }
@@ -197,16 +214,23 @@ impl StoredMetric {
         // unwinds: one of them then customizes.
         let _done = owner.then_some(Built(self));
         let started = crate::clock::Stopwatch::start();
-        let metric = topology.customize(g, cost);
+        let metric = build();
         let _ = self.ready.set((metric, started.elapsed_ms()));
         &self.ready.get().expect("a metric is stored").0
     }
 }
 
-/// See [`StoredMetric::get_or_customize`].
-struct Built<'a>(&'a StoredMetric);
+impl<M> StoredMetric<M> {
+    /// The metric and its build time (milliseconds), once built.
+    pub(crate) fn built(&self) -> Option<(&M, f64)> {
+        self.ready.get().map(|(metric, ms)| (metric, *ms))
+    }
+}
 
-impl Drop for Built<'_> {
+/// See [`StoredMetric::get_or_customize`].
+struct Built<'a, M>(&'a StoredMetric<M>);
+
+impl<M> Drop for Built<'_, M> {
     fn drop(&mut self) {
         *self
             .0
@@ -472,6 +496,22 @@ impl CchTopology {
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(arrays));
         stats.topology_ms = started.elapsed_ms();
         Some((topology, stats))
+    }
+
+    /// A topology built from another graph than the package's node graph
+    /// (the turn graph, see `package::turn_cch`), holding the
+    /// customization arrays it was built with for good.
+    pub(crate) fn from_built(arcs: CchArcs, arrays: CustomizationArrays) -> Self {
+        Self {
+            arcs,
+            customization: Mutex::new(Some(Arc::new(arrays))),
+            keep_customization: true,
+        }
+    }
+
+    /// Bytes of heap: arcs and customization arrays.
+    pub(crate) fn heap_size(&self) -> usize {
+        self.heap_bytes()
     }
 
     /// [`Self::build`] the way it was first written: from the node graph,
@@ -2014,4 +2054,250 @@ pub(crate) fn exactness_mismatches(g: &Sections<'_>, potentials: &CchPotentials)
         }
     }
     (pairs, mismatches)
+}
+
+// -------------------------------------------------------------------------
+// Compact metrics
+// -------------------------------------------------------------------------
+
+/// One direction of a [`CompactMetric`]: by rank `x`, the arcs to higher
+/// ranks `y` with a finite weight that way, `first[x]..first[x + 1]`, heads
+/// ascending.
+pub(crate) struct DirectedArcs {
+    pub first: Vec<u32>,
+    pub head: Vec<u32>,
+    pub weight: Vec<f32>,
+}
+
+impl DirectedArcs {
+    #[inline]
+    pub(crate) fn arcs(&self, x: usize) -> std::ops::Range<usize> {
+        self.first[x] as usize..self.first[x + 1] as usize
+    }
+
+    fn heap_bytes(&self) -> usize {
+        (self.first.len() + self.head.len() + self.weight.len()) * 4
+    }
+
+    /// The arcs of `topology` whose `weights` are finite.
+    fn of(topology: &CchArcs, weights: &[f32]) -> Self {
+        let n = topology.node_count();
+        let counts = (0..n)
+            .into_par_iter()
+            .with_min_len(1 << 12)
+            .map(|x| {
+                weights[topology.up(x)]
+                    .iter()
+                    .filter(|w| w.is_finite())
+                    .count() as u32
+            })
+            .collect::<Vec<_>>();
+        let mut first = Vec::with_capacity(n + 1);
+        first.push(0u32);
+        let mut total = 0u32;
+        for count in counts {
+            total += count;
+            first.push(total);
+        }
+        let mut head = Vec::with_capacity(total as usize);
+        let mut weight = Vec::with_capacity(total as usize);
+        for x in 0..n {
+            let arcs = topology.up(x);
+            for (y, w) in topology.up_head[arcs.clone()].iter().zip(&weights[arcs]) {
+                if w.is_finite() {
+                    head.push(*y);
+                    weight.push(*w);
+                }
+            }
+        }
+        Self {
+            first,
+            head,
+            weight,
+        }
+    }
+}
+
+/// A customized metric without its infinite arcs, each direction apart, with
+/// the elimination tree: all the potentials need, without the topology. On a
+/// turn graph most arcs are infinite at least one way (turns are directed,
+/// and a column leaves many edges unusable), so this is a fraction of the
+/// topology and metric it was made from.
+pub(crate) struct CompactMetric {
+    /// Node (package edge, for a turn graph) → rank.
+    pub rank: Arc<Vec<u32>>,
+    /// Rank → node.
+    pub node: Arc<Vec<u32>>,
+    /// By rank: the elimination-tree parent, or [`NO_NODE`].
+    pub parent: Arc<Vec<u32>>,
+    /// Finite weights lower → higher rank.
+    pub up: DirectedArcs,
+    /// Finite weights higher → lower rank, by the lower rank.
+    pub down: DirectedArcs,
+    id: u64,
+}
+
+impl CompactMetric {
+    /// `metric` on `topology` without its infinite arcs; `rank` and `parent`
+    /// are the topology's order and elimination tree (shared by the
+    /// metrics of one topology).
+    pub(crate) fn new(
+        topology: &CchArcs,
+        metric: &CchMetric,
+        rank: Arc<Vec<u32>>,
+        node: Arc<Vec<u32>>,
+        parent: Arc<Vec<u32>>,
+    ) -> Self {
+        let (up, down) = rayon::join(
+            || DirectedArcs::of(topology, &metric.up),
+            || DirectedArcs::of(topology, &metric.down),
+        );
+        Self {
+            rank,
+            node,
+            parent,
+            up,
+            down,
+            id: NEXT_METRIC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// Bytes of heap, the shared order and tree left out.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.up.heap_bytes() + self.down.heap_bytes()
+    }
+
+    pub(crate) fn node_count(&self) -> usize {
+        self.parent.len()
+    }
+}
+
+/// [`CchPotential`] on a [`CompactMetric`].
+pub(crate) struct CompactPotential<'a> {
+    metric: &'a CompactMetric,
+    reversed: bool,
+    factor: f64,
+    scratch: &'a RefCell<PotentialScratch>,
+}
+
+impl<'a> CompactPotential<'a> {
+    /// `targets` are (node, initial distance) pairs; `factor` scales the
+    /// metric to the query's (≤ 1).
+    pub(crate) fn new(
+        metric: &'a CompactMetric,
+        targets: &[(u32, f64)],
+        reversed: bool,
+        factor: f64,
+        scratch: &'a RefCell<PotentialScratch>,
+    ) -> Self {
+        let potential = Self {
+            metric,
+            reversed,
+            factor: factor * POTENTIAL_MARGIN,
+            scratch,
+        };
+        let key = MemoKey {
+            metric: metric.id,
+            reversed,
+            targets: targets
+                .iter()
+                .map(|(node, initial)| (*node, initial.to_bits()))
+                .collect(),
+        };
+        if scratch.borrow().key.as_ref() != Some(&key) {
+            potential.init(targets);
+            scratch.borrow_mut().key = Some(key);
+        }
+        potential
+    }
+
+    fn init(&self, targets: &[(u32, f64)]) {
+        let m = self.metric;
+        let mut s = self.scratch.borrow_mut();
+        let s = &mut *s;
+        s.begin(m.node_count());
+        s.ancestors.clear();
+        for (node, initial) in targets {
+            let r = m.rank[*node as usize];
+            if let Some(index) = s.find(r) {
+                let b = &mut s.entries[index].b;
+                *b = b.min(*initial);
+                continue;
+            }
+            let index = s.entry(r);
+            s.entries[index].b = *initial;
+            s.ancestors.push(r);
+            let mut x = m.parent[r as usize];
+            while x != NO_NODE && s.find(x).is_none() {
+                s.entry(x);
+                s.ancestors.push(x);
+                x = m.parent[x as usize];
+            }
+        }
+        s.ancestors.sort_unstable();
+        // B(y) = min over downward arcs (y, x) of w(y -> x) + B(x) (forward;
+        // reversed: w(x -> y)).
+        let toward = if self.reversed { &m.up } else { &m.down };
+        for i in 0..s.ancestors.len() {
+            let x = s.ancestors[i];
+            let bx = s.entries[s.slot.get(x) as usize].b;
+            if !bx.is_finite() {
+                continue;
+            }
+            let arcs = toward.arcs(x as usize);
+            for (y, w) in toward.head[arcs.clone()].iter().zip(&toward.weight[arcs]) {
+                let value = bx + f64::from(*w);
+                let b = &mut s.entries[s.slot.get(*y) as usize].b;
+                if value < *b {
+                    *b = value;
+                }
+            }
+        }
+    }
+
+    /// The potential at `node` (infinite: no target reachable), scaled.
+    #[inline]
+    pub(crate) fn get(&self, node: u32) -> f64 {
+        let m = self.metric;
+        let r = m.rank[node as usize];
+        let mut s = self.scratch.borrow_mut();
+        let s = &mut *s;
+        let memoised = s.find(r).map(|index| s.entries[index].pot);
+        let value = match memoised {
+            Some(value) if !value.is_nan() => value,
+            _ => {
+                s.path.clear();
+                let mut x = r;
+                while x != NO_NODE {
+                    let index = s.entry(x);
+                    if !s.entries[index].pot.is_nan() {
+                        break;
+                    }
+                    s.path.push(index as u32);
+                    x = m.parent[x as usize];
+                }
+                let away = if self.reversed { &m.down } else { &m.up };
+                let mut best = f64::INFINITY;
+                for i in (0..s.path.len()).rev() {
+                    let index = s.path[i] as usize;
+                    let ScratchEntry { rank: x, b, .. } = s.entries[index];
+                    best = b;
+                    let arcs = away.arcs(x as usize);
+                    for (y, w) in away.head[arcs.clone()].iter().zip(&away.weight[arcs]) {
+                        let value = f64::from(*w) + s.entries[s.slot.get(*y) as usize].pot;
+                        if value < best {
+                            best = value;
+                        }
+                    }
+                    s.entries[index].pot = best;
+                }
+                best
+            }
+        };
+        if value < f64::INFINITY {
+            value * self.factor
+        } else {
+            f64::INFINITY
+        }
+    }
 }

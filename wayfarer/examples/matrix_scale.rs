@@ -22,6 +22,9 @@
 //!   instead of one result, each written as a CSV line to a counting sink;
 //! - `MATRIX_DUMP=<file>`: the whole result as JSON, for exact before/after
 //!   diffs (not with `MATRIX_STREAM`).
+//! - `MATRIX_TURNS=1`: prepare the edge-based (turn) CCH for the profile
+//!   in the warm-up (`RoutingPackage::prepare_turn_potentials`), so that
+//!   large vehicle matrices are answered from it;
 //! - `MATRIX_REQUEST=<file>`: write the request as JSON and stop, to time
 //!   the same matrix with `wayfarer matrix --request <file>`.
 
@@ -174,6 +177,9 @@ fn main() {
 
     // The profile's first matrix prepares its potentials.
     let warm = Instant::now();
+    if std::env::var_os("MATRIX_TURNS").is_some() {
+        engine.package().prepare_turn_potentials(&[profile]);
+    }
     let mut warmup = RouteMatrixRequest::new(vec![sources[0]], vec![targets[0]], profile);
     warmup.include_edge_ids = false;
     engine.matrix(warmup);

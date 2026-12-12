@@ -438,7 +438,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
         let own_destination = {
             let destination = &self.destinations[usize::from(label.destination)];
             RegionEdge {
-                region: destination.region as u8,
+                region: destination.region as u16,
                 edge: destination.edge,
             }
         };
@@ -500,7 +500,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
     ) {
         let q = self.q;
         let owner = RegionEdge {
-            region: region as u8,
+            region: region as u16,
             edge,
         };
         let g = q.sides[region].g;
@@ -573,7 +573,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
     ) {
         let q = self.q;
         let at_target = RegionEdge {
-            region: region as u8,
+            region: region as u16,
             edge,
         };
         let g = q.sides[region].g;
@@ -597,7 +597,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
         };
         if skip
             == Some(RegionEdge {
-                region: region as u8,
+                region: region as u16,
                 edge,
             })
         {
@@ -734,7 +734,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
             steps.push((
                 label.owner,
                 RegionEdge {
-                    region: label.region as u8,
+                    region: label.region,
                     edge: label.edge,
                 },
             ));
@@ -746,7 +746,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
             let label = self.b_labels[chain as usize];
             steps.push((
                 RegionEdge {
-                    region: label.region as u8,
+                    region: label.region,
                     edge: label.edge,
                 },
                 label.at_target,
@@ -850,7 +850,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
     }
 
     /// The tie-break key: (edge count, (container, edge id) of each edge).
-    fn path_key(&self, edges: &[RegionEdge]) -> (usize, Vec<(u8, u64)>) {
+    fn path_key(&self, edges: &[RegionEdge]) -> (usize, Vec<(u16, u64)>) {
         (
             edges.len(),
             edges

@@ -134,7 +134,7 @@ fn check_cut(router: &SeamRouter) {
                 );
             }
             let id = router.region_edge(edge);
-            assert_eq!(id.region, router.region_of_node(node));
+            assert_eq!(id.region, u16::from(router.region_of_node(node)));
             assert_eq!(router.package_edge(id), Some(edge));
         }
     }
