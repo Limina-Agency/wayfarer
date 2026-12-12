@@ -833,7 +833,11 @@ hash and length), and `wayfarer split --roads DIR` reads them back, so it
 reads the extract only for its tagged road nodes. The inputs are byte for
 byte the same: Poland's split 22 s instead of 69 s with five locate passes
 (22 s instead of 39 s with one), Italy's 24 s instead of 85 s (28 s instead
-of 45 s), on 4 cores; the partition takes the same time.
+of 45 s), on 4 cores; the partition takes the same time. Europe under 8
+GiB (the same extract and map as before): the split from the kept roads
+took 17:40 and the split reading the extract 91:54 on the same runner, a
+slow one (europe-6's split took 53:37), with all 297 inputs byte-identical;
+keeping the roads took the partition 16 s and about 15 GB of disk.
 `wayfarer compile-bundle`
 (`wayfarer_compiler::bundle_compile`) splits, compiles the containers by
 their inputs biggest first, as many at once as their predicted peaks (256
