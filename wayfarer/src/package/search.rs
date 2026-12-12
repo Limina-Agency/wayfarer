@@ -19,8 +19,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use wayfarer_package::format::{ColumnPieceKinds, PieceKind};
 
 use super::cch::{
-    CchMetric, CchPotentials, GatedPotential, OwnMetric, PotentialGate, PotentialScratch,
+    CchMetric, CchPotentials, CompactPotential, GatedPotential, OwnMetric, POTENTIAL_MARGIN,
+    PotentialGate, PotentialScratch,
 };
+use super::turn_cch::{TurnMetric, TurnMetricKey, TurnPotentials};
 use super::columns::{CostColumn, PotentialBase, metric_costs};
 use super::paged::PagedSlots;
 use super::restrictions::{ComplexAutomata, ROOT};
@@ -243,6 +245,52 @@ pub(crate) fn request_metric(
         metric: potentials.topology.customize(&g, &costs),
         costs,
     }))
+}
+
+/// How the turn potentials bound a query (see [`turn_plan`]).
+pub(crate) struct TurnPlan<'g> {
+    pub potentials: &'g TurnPotentials,
+    pub metric: TurnMetric,
+    /// Scales the stored column's metric to the query's costs.
+    pub factor: f64,
+    /// The stored column the metric was customized from.
+    pub costs: &'g [f32],
+}
+
+/// The turn potentials' plan for a query whose node potentials follow
+/// `plan`, when the package has them built and the query allows them: a
+/// stored column scaled without gates (gates bound discounts the turn
+/// metric cannot see), no request metric (its own costs) and no SAR
+/// restriction penalty (which turns banned turns into dear ones, below the
+/// turn metric's infinity). Otherwise the node potentials bound it.
+pub(crate) fn turn_plan<'g>(
+    g: SearchGraph<'g>,
+    plan: &PotentialPlan<'g>,
+    q: &SearchQuery<'_>,
+) -> Option<TurnPlan<'g>> {
+    let potentials = g.turn_cch?;
+    if plan.gated || q.request_metric.is_some() || q.restriction_penalty.is_some() {
+        return None;
+    }
+    let PlanMetric::Stored(_, costs) = plan.metric else {
+        return None;
+    };
+    let Some((PotentialBase::Stored(column), _)) = q.column.potential else {
+        return None;
+    };
+    let metric = potentials.metric(
+        &g,
+        TurnMetricKey {
+            column,
+            profile_bit: q.profile_bit,
+        },
+    )?;
+    Some(TurnPlan {
+        potentials,
+        metric,
+        factor: plan.factor,
+        costs,
+    })
 }
 
 /// How the CCH potentials bound a query (see [`potential_plan`]).
@@ -692,7 +740,8 @@ impl SearchState {
     /// Makes room for a bidirectional search on a graph of these counts.
     pub(crate) fn ensure_route_len(&mut self, edge_count: usize, node_count: usize) {
         self.b_edge_label.ensure_len(edge_count);
-        self.node_bounds.ensure_len(node_count);
+        // Node bounds, or per-edge bounds with turn potentials.
+        self.node_bounds.ensure_len(node_count.max(edge_count));
     }
 
     /// Bytes held by the paged per-edge, per-node and per-rank slots.
@@ -1591,7 +1640,59 @@ impl<'q> Run<'_, '_, 'q> {
         // them. A candidate on an impassable edge is never seeded or
         // finished, so it bounds nothing.
         let plan = Self::potentials(g, self.q);
-        let cch = plan.as_ref().map(|plan| {
+        let q = self.q;
+        let query_cost = move |edge: u32| -> f64 {
+            let base = q.column.cost(edge);
+            let cost = if q.cost_overrides.is_empty() {
+                base
+            } else {
+                q.cost_overrides.get(&edge).copied().unwrap_or(base)
+            };
+            f64::from(cost)
+        };
+        // Turn-aware potentials where the query allows them (see
+        // `package::turn_cch`): per-edge bounds instead of per-node ones.
+        let turn = plan.as_ref().and_then(|plan| turn_plan(g, plan, self.q));
+        let turn = turn.as_ref().and_then(|turn| {
+            let scale = turn.factor * POTENTIAL_MARGIN;
+            let mut covered = true;
+            let to_destinations = destinations
+                .iter()
+                .enumerate()
+                .filter_map(|(index, d)| {
+                    let cost = f64::from(self.edge_cost(d.edge));
+                    let offset = cost * d.fraction + self.destination_approach[index];
+                    let stored = f64::from(turn.costs[d.edge as usize]);
+                    covered &= !cost.is_finite() || stored.is_finite();
+                    (cost.is_finite() && stored.is_finite())
+                        .then(|| (d.edge, offset / scale * (1.0 - 1e-12) - stored))
+                })
+                .collect::<Vec<_>>();
+            let from_origins = self
+                .q
+                .origins
+                .iter()
+                .zip(origins)
+                .enumerate()
+                .filter_map(|(index, (origin, edge))| {
+                    let cost = f64::from(self.edge_cost(*edge));
+                    let remaining = (1.0 - origin.fraction_along_edge).clamp(0.0, 1.0);
+                    let start = cost * remaining + self.origin_approach[index];
+                    cost.is_finite()
+                        .then(|| (*edge, start / scale * (1.0 - 1e-12)))
+                })
+                .collect::<Vec<_>>();
+            covered.then(|| {
+                let metric = turn.metric.metric();
+                (
+                    CompactPotential::new(metric, &to_destinations, false, turn.factor, &scratch[0]),
+                    CompactPotential::new(metric, &from_origins, true, turn.factor, &scratch[1]),
+                    scale,
+                    turn.costs,
+                )
+            })
+        });
+        let cch = plan.as_ref().filter(|_| turn.is_none()).map(|plan| {
             let to_destinations = destinations
                 .iter()
                 .enumerate()
@@ -1632,18 +1733,41 @@ impl<'q> Run<'_, '_, 'q> {
                 ),
             )
         });
-        let forward_h = |node: u32| {
-            let geometric = k * (chord_m(g.xyz(node), d_center) - d_radius).max(0.0);
-            match &cch {
-                Some((forward, _)) => forward.get(node).max(geometric),
-                None => geometric,
+        let turn_mode = turn.is_some();
+        let geometric_to = |node: u32| k * (chord_m(g.xyz(node), d_center) - d_radius).max(0.0);
+        let geometric_from = |node: u32| k * (chord_m(g.xyz(node), o_center) - o_radius).max(0.0);
+        // Node mode: the bounds at a node. Turn mode: `F(e)` and `B(e)` of an
+        // edge (see `package::turn_cch`).
+        let forward_h = |key: u32| match &turn {
+            Some((forward, ..)) => {
+                let geometric = geometric_to(g.edge_target[key as usize]);
+                forward.get(key).max(0.0).max(geometric)
+            }
+            None => {
+                let geometric = geometric_to(key);
+                match &cch {
+                    Some((forward, _)) => forward.get(key).max(geometric),
+                    None => geometric,
+                }
             }
         };
-        let backward_h = |node: u32| {
-            let geometric = k * (chord_m(g.xyz(node), o_center) - o_radius).max(0.0);
-            match &cch {
-                Some((_, backward)) => backward.get(node).max(geometric),
-                None => geometric,
+        let backward_h = |key: u32| match &turn {
+            Some((_, backward, scale, costs)) => {
+                let reached = backward.get(key);
+                if !reached.is_finite() {
+                    return f64::INFINITY;
+                }
+                let geometric = geometric_from(g.edge_source(key as usize));
+                (reached - scale * f64::from(costs[key as usize]))
+                    .max(0.0)
+                    .max(geometric)
+            }
+            None => {
+                let geometric = geometric_from(key);
+                match &cch {
+                    Some((_, backward)) => backward.get(key).max(geometric),
+                    None => geometric,
+                }
             }
         };
         // Average potentials (Ikeda et al.): p_f = (h_f - h_b) / 2 and
@@ -1657,20 +1781,30 @@ impl<'q> Run<'_, '_, 'q> {
         // side's best key reaches the best joined cost. An infinite own-side
         // bound proves the node useless; the other side's bound is then
         // irrelevant and clamped.
+        //
+        // In turn mode both sides are keyed on the end of a forward label's
+        // edge: a forward label on `e` is bounded by `F(e)` ahead and
+        // `B(e) + q(e)` behind; a backward label on `f` (whose cost includes
+        // `f`) by `B(f)` behind and `q(f) + F(f)` ahead.
         let exact = crate::debug::exact_stop();
-        let bounds = |node: u32| {
+        let bounds = |key: u32| {
             let mut cache = cache.borrow_mut();
-            let cached = cache.0.get(node);
+            let cached = cache.0.get(key);
             if !cached.0.is_nan() {
                 return cached;
             }
-            let value = (forward_h(node), backward_h(node));
-            cache.0.set(node, value);
-            cache.1.push(node);
+            let value = (forward_h(key), backward_h(key));
+            cache.0.set(key, value);
+            cache.1.push(key);
             value
         };
-        let forward_potential = |node: u32| {
-            let (to_target, from_source) = bounds(node);
+        let forward_potential = |edge: u32| {
+            let (to_target, from_source) = if turn_mode {
+                let (ahead, behind) = bounds(edge);
+                (ahead, behind + query_cost(edge))
+            } else {
+                bounds(g.edge_target[edge as usize])
+            };
             if to_target.is_infinite() {
                 return f64::INFINITY;
             }
@@ -1684,8 +1818,13 @@ impl<'q> Run<'_, '_, 'q> {
             };
             (to_target - from_source) * 0.5
         };
-        let backward_potential = |node: u32| {
-            let (to_target, from_source) = bounds(node);
+        let backward_potential = |edge: u32| {
+            let (to_target, from_source) = if turn_mode {
+                let (ahead, behind) = bounds(edge);
+                (query_cost(edge) + ahead, behind)
+            } else {
+                bounds(g.edge_source(edge as usize))
+            };
             if from_source.is_infinite() {
                 return f64::INFINITY;
             }
@@ -1699,10 +1838,17 @@ impl<'q> Run<'_, '_, 'q> {
             };
             (from_source - to_target) * 0.5
         };
-        self.counters.origin_heuristic = origin_nodes
-            .iter()
-            .map(|node| forward_h(*node))
-            .fold(f64::INFINITY, f64::min);
+        self.counters.origin_heuristic = if turn_mode {
+            origins
+                .iter()
+                .map(|edge| forward_h(*edge))
+                .fold(f64::INFINITY, f64::min)
+        } else {
+            origin_nodes
+                .iter()
+                .map(|node| forward_h(*node))
+                .fold(f64::INFINITY, f64::min)
+        };
 
         for (origin_index, (origin, edge)) in self.q.origins.iter().zip(origins).enumerate() {
             let cost = f64::from(self.edge_cost(*edge));
@@ -1711,11 +1857,10 @@ impl<'q> Run<'_, '_, 'q> {
             }
             let remaining = (1.0 - origin.fraction_along_edge).clamp(0.0, 1.0);
             let start = cost * remaining + self.origin_approach[origin_index];
-            let target = g.edge_target[*edge as usize];
             self.push_seed(
                 *edge,
                 start,
-                start + forward_potential(target),
+                start + forward_potential(*edge),
                 origin_index as u16,
                 remaining > SEED_TRAVERSED_FRACTION_EPSILON,
             );
@@ -1735,7 +1880,7 @@ impl<'q> Run<'_, '_, 'q> {
                 destination.edge,
                 NO_LABEL,
                 start,
-                start + backward_potential(destination.source),
+                start + backward_potential(destination.edge),
                 index as u16,
                 state,
             );
@@ -1836,7 +1981,7 @@ impl<'q> Run<'_, '_, 'q> {
                             WalkEnd::PerEdge => {}
                         }
                     }
-                    let potential = forward_potential(g.edge_target[next as usize]);
+                    let potential = forward_potential(next);
                     if potential.is_infinite() {
                         continue;
                     }
@@ -1920,7 +2065,7 @@ impl<'q> Run<'_, '_, 'q> {
                             WalkEnd::PerEdge => {}
                         }
                     }
-                    let potential = backward_potential(previous_source);
+                    let potential = backward_potential(previous);
                     if potential.is_infinite() {
                         continue;
                     }
@@ -1942,14 +2087,18 @@ impl<'q> Run<'_, '_, 'q> {
                 best.as_ref().map(|b| b.cost),
                 self.state.heap.peek().map(|e| e.priority),
                 self.state.b_heap.peek().map(|e| e.priority),
-                origin_nodes
+                if turn_mode { origins } else { &origin_nodes }
                     .iter()
                     .map(|n| forward_h(*n))
                     .fold(f64::INFINITY, f64::min),
-                target_nodes
-                    .iter()
-                    .map(|n| backward_h(*n))
-                    .fold(f64::INFINITY, f64::min),
+                if turn_mode {
+                    destinations.iter().map(|d| d.edge).collect::<Vec<_>>()
+                } else {
+                    target_nodes.clone()
+                }
+                .iter()
+                .map(|n| backward_h(*n))
+                .fold(f64::INFINITY, f64::min),
             );
         }
         let Some(best) = best else {
@@ -2104,7 +2253,7 @@ impl<'q> Run<'_, '_, 'q> {
                 return WalkEnd::Exhausted;
             }
             let back_cost = cost + f64::from(self.edge_cost(back)) + turn;
-            let bound = potential(g.edge_source(first as usize));
+            let bound = potential(back);
             if back_cost.is_finite() && bound.is_finite() {
                 self.push_label(
                     Label {
@@ -2159,7 +2308,7 @@ impl<'q> Run<'_, '_, 'q> {
             if next.is_none() && !at_end {
                 return WalkEnd::Done;
             }
-            let bound = potential(g.edge_target[edge as usize]);
+            let bound = potential(edge);
             if bound.is_finite() {
                 self.push_label(
                     Label {
@@ -2215,7 +2364,7 @@ impl<'q> Run<'_, '_, 'q> {
                 return WalkEnd::Exhausted;
             }
             let back_cost = cost + f64::from(self.edge_cost(back)) + turn;
-            let bound = potential(g.edge_source(back as usize));
+            let bound = potential(back);
             if let Some(back_state) = self.automata.backward_prepend(&g, state, back)
                 && back_cost.is_finite()
                 && bound.is_finite()
@@ -2270,7 +2419,7 @@ impl<'q> Run<'_, '_, 'q> {
             if previous.is_none() && !at_end {
                 return WalkEnd::Done;
             }
-            let bound = potential(g.edge_source(edge as usize));
+            let bound = potential(edge);
             if bound.is_finite() {
                 let (path_len, path_hash, path_pow) = path;
                 self.push_backward_label(
@@ -2643,7 +2792,7 @@ impl SearchGraph<'_> {
     }
 
     #[inline]
-    fn legacy_turn_cost(&self, previous: u32, next: u32) -> f64 {
+    pub(crate) fn legacy_turn_cost(&self, previous: u32, next: u32) -> f64 {
         let (previous, next) = (previous as usize, next as usize);
         let (si_previous, si_next) = (self.edge_shared_info[previous], self.edge_shared_info[next]);
         // One segment: straight on along it (a closed loop), or a U-turn onto

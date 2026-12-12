@@ -38,6 +38,7 @@ pub(crate) mod destination;
 pub(crate) mod paged;
 pub(crate) mod restrictions;
 pub(crate) mod search;
+pub(crate) mod turn_cch;
 #[cfg(test)]
 mod tests;
 
@@ -220,6 +221,9 @@ pub struct RoutingPackage {
     /// CCH lower-bound potentials, built on first use (or by
     /// [`RoutingPackage::prepare_potentials`]).
     cch: cch::CchCache,
+    /// Edge-based (turn) CCH potentials, built by
+    /// [`RoutingPackage::prepare_turn_potentials`].
+    turn_cch: turn_cch::TurnCache,
     /// See [`RoutingPackage::set_memory_budget`]; `usize::MAX`: unbounded.
     memory_budget: AtomicUsize,
 }
@@ -413,6 +417,7 @@ impl RoutingPackage {
             destination_pockets: Default::default(),
             profile_attrs: OnceLock::new(),
             cch: cch::CchCache::new(memory.keeps_customization_arrays()),
+            turn_cch: turn_cch::TurnCache::default(),
             memory_budget: AtomicUsize::new(memory.default_memory_budget().unwrap_or(usize::MAX)),
         })
     }
@@ -579,6 +584,38 @@ impl RoutingPackage {
             .map(|potentials| potentials.stats())
     }
 
+    /// Builds the edge-based (turn-expanded) CCH: a CCH over the package's
+    /// directed edges whose arcs are turns, in an order derived from the
+    /// stored node order (no package format change). Searches then bound
+    /// with turn-aware potentials where a query allows them (see
+    /// `package::turn_cch`). Each (column, profile) metric is customized on
+    /// first use; `profiles` customizes those ahead. `None` without a node
+    /// order or past the 31-bit arc ids.
+    pub fn prepare_turn_potentials(
+        &self,
+        profiles: &[crate::types::MobilityProfile],
+    ) -> Option<turn_cch::TurnPotentialStats> {
+        let sections = self.file.view();
+        let turns = self.turn_cch.prepare(&sections)?.clone();
+        let view = self.view();
+        let hold = turns.hold_topology(&sections);
+        for profile in profiles {
+            let column = sections.profiles.column(*profile);
+            if let Some(column) = column {
+                turns.metric(
+                    &view,
+                    turn_cch::TurnMetricKey {
+                        column,
+                        profile_bit: view.profile_bit(*profile),
+                    },
+                );
+            }
+        }
+        drop(hold);
+        turns.release_after_hold();
+        Some(turns.stats())
+    }
+
     /// The sections, with the complex-restriction automata the searches build.
     pub(crate) fn view(&self) -> SearchGraph<'_> {
         let sections = self.file.view();
@@ -587,12 +624,19 @@ impl RoutingPackage {
         } else {
             self.cch.prepare(&sections)
         };
+        let turn_cch = match crate::debug::turn_potentials() {
+            _ if cch.is_none() => None,
+            Some(false) => None,
+            Some(true) => self.turn_cch.prepare(&sections),
+            None => self.turn_cch.built(),
+        };
         SearchGraph {
             sections,
             complex_automata: &self.complex_automata,
             profile_attrs: (&self.profile_attrs, &self.file),
             transitions: None,
             cch: cch.map(std::sync::Arc::as_ref),
+            turn_cch: turn_cch.map(std::sync::Arc::as_ref),
         }
     }
 
@@ -659,6 +703,9 @@ pub(crate) struct SearchGraph<'g> {
     /// The package's CCH potentials (`None`: no stored order, or turned
     /// off for a harness).
     pub(crate) cch: Option<&'g cch::CchPotentials>,
+    /// The package's turn potentials, when built (see
+    /// [`RoutingPackage::prepare_turn_potentials`]).
+    pub(crate) turn_cch: Option<&'g turn_cch::TurnPotentials>,
 }
 
 impl<'g> Deref for SearchGraph<'g> {

@@ -131,6 +131,7 @@ pub mod internals {
     }
 }
 pub use package::cch::PotentialStats;
+pub use package::turn_cch::TurnPotentialStats;
 pub use package::{
     PackageBytes, PackageCounts, PackageQuality, PackageQualityStatus, PackageSource,
     PackageValidation, ROUTING_PACKAGE_FORMAT_VERSION, RoutePackageMemoryProfile,
