@@ -907,6 +907,31 @@ impl PotentialScratch {
         }
     }
 
+    /// Bytes the scratch holds between queries: its slots (dense, or the
+    /// pages written) and the capacity of its entries and walks.
+    pub(crate) fn held_bytes(&self) -> usize {
+        let slots = match &self.slot {
+            RankSlots::Dense(slots) => slots.capacity() * size_of::<u32>(),
+            RankSlots::Paged(slots) => slots.page_bytes(),
+        };
+        slots
+            + self.entries.capacity() * size_of::<ScratchEntry>()
+            + (self.ancestors.capacity() + self.path.capacity()) * size_of::<u32>()
+    }
+
+    /// Frees all [`Self::held_bytes`] (and the memo): the next query
+    /// allocates what it touches again.
+    pub(crate) fn free(&mut self) {
+        match &mut self.slot {
+            RankSlots::Dense(slots) => *slots = Vec::new(),
+            RankSlots::Paged(slots) => slots.release(),
+        }
+        self.entries = Vec::new();
+        self.ancestors = Vec::new();
+        self.path = Vec::new();
+        self.key = None;
+    }
+
     fn begin(&mut self, n: usize) {
         self.key = None;
         self.slot.ensure_len(n);
