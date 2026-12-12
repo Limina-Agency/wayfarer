@@ -392,6 +392,26 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   route instead of 45.9 (3.6 instead of 37.9 on the shortest quarter of
   drives) and a route 132 ms instead of 166; every route still equals the
   single package's, and the searches settle the same edges.
+- **Fixed: bundles of more than 256 containers** (`experimental-regions`).
+  `RegionEdge::region` is a `u16` instead of a `u8`, and `Bundle::new` takes
+  up to 65,536 packages instead of refusing more than 256, so Europe's
+  297-container bundle opens and routes.
+- **Added: an edge-based (turn) CCH, opt-in.**
+  `RoutingPackage::prepare_turn_potentials(&profiles)` builds a CCH over the
+  package's directed edges with turns as arcs, in an order derived from the
+  stored node order (no package format change), and returns
+  `TurnPotentialStats`. Routes then bound their search with its per-edge
+  potentials (turn costs and simple restrictions included) wherever the
+  query allows, and vehicle matrices of 500 cells and more (no overlay,
+  cut-off, stop, budget, edge ids or SAR penalty) are answered by bucket
+  searches over it; a cell it can't stand for (a complex restriction on the
+  path, an overridden edge, a shared edge, ...) goes to the per-cell search.
+  Results equal the per-cell search's: on Małopolskie a 1,000 x 1,000 car
+  matrix takes 9 s instead of 335 s (28 s of CPU instead of 1,314), every
+  cell equal. Preparing takes about 3 s and 370 MiB per car profile (each
+  foot metric about 350 MiB more), and about 580 MiB more at its peak.
+  Without the call nothing changes. `examples/matrix_scale` takes
+  `MATRIX_TURNS=1`.
 - **Faster walking matrices with many origins and few targets.** A walking
   or cycling matrix with more origins than targets (and more origins than it
   would search pairwise, 64 on a package with potentials) searches backwards
