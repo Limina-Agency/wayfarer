@@ -106,6 +106,7 @@ impl<T: Copy> PagedSlots<T> {
 
     /// Bytes held whatever is written: the page directory and the empty
     /// page.
+    #[cfg(feature = "experimental-regions")]
     pub(crate) fn fixed_bytes(&self) -> usize {
         self.dir.capacity() * size_of::<u32>() + PAGE_LEN.min(self.data.capacity()) * size_of::<T>()
     }
