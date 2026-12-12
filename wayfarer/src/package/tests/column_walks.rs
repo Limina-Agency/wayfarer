@@ -127,6 +127,24 @@ fn derived_column_walks_match_where_the_column_opens_an_edge_at_a_marked_node() 
     );
 }
 
+/// An engine over the fixture's graph with a CCH order and the turn
+/// potentials prepared for every profile (see `package::turn_cch`).
+fn turn_potential_engine(fixture: &Fixture, path: &Path) -> RoutingEngine {
+    let file = path.with_file_name("turn-potentials.mrt");
+    let options = PackageBuildOptions {
+        cch_order: true,
+        ..crate::test_support::test_options()
+    };
+    wayfarer_compiler::package_build::write_package(&fixture.graph, None, &file, &options).unwrap();
+    let package = RoutingPackage::open(&file).unwrap();
+    let stats = package
+        .prepare_turn_potentials(&ALL_TEST_PROFILES)
+        .expect("turn potentials");
+    assert_eq!(stats.vertex_count, package.counts().edge_count);
+    assert!(stats.metric_count > 0);
+    RoutingEngine::from_package(Arc::new(package))
+}
+
 /// Engines over the fixture's graph: one package without a CCH order (bounded
 /// by the straight line alone), one with it (what the compiler writes by
 /// default), its potentials prepared.
@@ -585,7 +603,8 @@ fn routes_bounded_by_cch_potentials_equal_routes_bounded_by_the_straight_line() 
     let path = dir.path().join("costing.mrt");
     let graph = costing_grid_graph();
     let fixture = persist(&graph, &path);
-    let (straight, potentials) = straight_line_and_potential_engines(&fixture, &path);
+    let (straight, node_potentials) = straight_line_and_potential_engines(&fixture, &path);
+    let turn_potentials = turn_potential_engine(&fixture, &path);
     let points = grid_points()
         .into_iter()
         .chain(many_grid_targets().into_iter().step_by(30))
@@ -632,8 +651,12 @@ fn routes_bounded_by_cch_potentials_equal_routes_bounded_by_the_straight_line() 
                             }
                             request
                         };
-                        let context =
-                            format!("{name} {variant} {profile:?} {origin:?} -> {destination:?}");
+                        for (bound, potentials) in
+                            [("node", &node_potentials), ("turn", &turn_potentials)]
+                        {
+                        let context = format!(
+                            "{bound}: {name} {variant} {profile:?} {origin:?} -> {destination:?}"
+                        );
                         let expected = straight.route_leg(request());
                         let actual = potentials.route_leg(request());
                         match (expected, actual) {
@@ -669,6 +692,7 @@ fn routes_bounded_by_cch_potentials_equal_routes_bounded_by_the_straight_line() 
                                 actual.map(|result| result.cost).map_err(|f| f.error)
                             ),
                         }
+                        }
                     }
                 }
             }
@@ -694,8 +718,14 @@ fn routes_under_random_complex_restrictions_are_unchanged_by_cch_potentials() {
     for seed in 1..=4 {
         let path = dir.path().join(format!("restricted-{seed}.mrt"));
         let fixture = persist(&randomly_restricted_grid(seed), &path);
-        let (straight, potentials) = straight_line_and_potential_engines(&fixture, &path);
-        for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+        let (straight, node_potentials) = straight_line_and_potential_engines(&fixture, &path);
+        let turn_potentials = turn_potential_engine(&fixture, &path);
+        for (potentials, profile) in [
+            (&node_potentials, MobilityProfile::Wheeled),
+            (&node_potentials, MobilityProfile::OnFoot),
+            (&turn_potentials, MobilityProfile::Wheeled),
+            (&turn_potentials, MobilityProfile::OnFoot),
+        ] {
             for origin in &points {
                 for destination in &points {
                     if origin == destination {
@@ -703,7 +733,7 @@ fn routes_under_random_complex_restrictions_are_unchanged_by_cch_potentials() {
                     }
                     let context = format!("seed {seed} {profile:?} {origin:?} -> {destination:?}");
                     let expected = route(&straight, *origin, *destination, profile, |_| {});
-                    let actual = route(&potentials, *origin, *destination, profile, |_| {});
+                    let actual = route(potentials, *origin, *destination, profile, |_| {});
                     assert_eq!(expected.is_some(), actual.is_some(), "{context}");
                     let (Some(expected), Some(actual)) = (expected, actual) else {
                         continue;
@@ -729,6 +759,7 @@ fn matrices_bounded_by_cch_potentials_equal_matrices_bounded_by_the_straight_lin
     let graph = costing_grid_graph();
     let fixture = persist(&graph, &path);
     let (straight, potentials) = straight_line_and_potential_engines(&fixture, &path);
+    let turn_potentials = turn_potential_engine(&fixture, &path);
     let sources = grid_points();
     let targets = many_grid_targets()
         .into_iter()
@@ -760,9 +791,11 @@ fn matrices_bounded_by_cch_potentials_equal_matrices_bounded_by_the_straight_lin
                     };
                     test_mode::set(Some(mode));
                     let expected = straight.matrix(request());
-                    let actual = potentials.matrix(request());
+                    let node = potentials.matrix(request());
+                    let turn = turn_potentials.matrix(request());
                     test_mode::set(None);
-                    let context = format!("{name} {variant} {profile:?} {mode:?}");
+                    for (bound, actual) in [("node", node), ("turn", turn)] {
+                    let context = format!("{bound}: {name} {variant} {profile:?} {mode:?}");
                     assert_eq!(expected.cells.len(), actual.cells.len(), "{context}");
                     for (expected, actual) in expected.cells.iter().zip(&actual.cells) {
                         let cell = format!(
@@ -782,6 +815,7 @@ fn matrices_bounded_by_cch_potentials_equal_matrices_bounded_by_the_straight_lin
                         expected_edges.dedup();
                         actual_edges.dedup();
                         assert_eq!(expected_edges, actual_edges, "{cell}");
+                    }
                     }
                 }
             }
