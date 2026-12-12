@@ -87,15 +87,20 @@ const OFFSET_MARGIN: f64 = 1.0 - 1e-9;
 /// [`Bundle::guidance`]): this share of the estimate, plus
 /// [`RADIUS_SLACK`] in the column's metric. Any radius keeps routes exact;
 /// past it a state's bound is the landmarks' rather than the overlay's, so
-/// one under the route's cost only weakens the potentials. On 1,000 Poland
-/// routes over 246 containers (wheeled and on foot), 1.1 left every search
-/// settling the same edges as 1.25 did (and 1.05 did on 200 of them; at
-/// 1.0, 83 of the 200 settled more, all on foot).
-const RADIUS_FACTOR: f64 = 1.1;
+/// one under the route's cost only weakens the potentials. At 1.05 every
+/// search settled the same edges as with the overlay to 1.25 on 1,000
+/// Poland routes over 246 containers (wheeled and on foot) and 286 car
+/// routes across Europe's 297. At 1.0, 83 of 200 Poland routes settled
+/// more (all on foot), and 10 of 250 random European ones (one 4.5 times
+/// as many edges).
+const RADIUS_FACTOR: f64 = 1.05;
 const RADIUS_SLACK: f64 = 600.0;
 
 /// Landmarks the overlay chooses per column ([`Landmarks`]).
 const LANDMARK_COUNT: usize = 16;
+
+/// Landmarks a route's overlay uses per side ([`LandmarkBound`]).
+const ACTIVE_LANDMARKS: usize = 4;
 
 /// States tried for one that reaches most of the overlay, to choose the
 /// landmarks from.
@@ -1165,26 +1170,30 @@ impl Bundle {
     ///
     /// The forward side (bounds to the targets) runs as an A* towards the
     /// sources, its heuristic the landmarks' lower bound on the cost from
-    /// the sources ([`Landmarks`]). The first state it settles that the
+    /// the sources ([`Landmarks`], [`LandmarkBound`]: computed for every
+    /// state in one pass per side). The first state it settles that the
     /// sources seed gives the overlay's cost of the route (or a route
     /// within one container, if cheaper), a lower bound on its real cost,
     /// and the radius `R` is a share of it ([`RADIUS_FACTOR`],
     /// [`RADIUS_SLACK`]); the side stops once its key passes `R`. The
     /// reversed side (bounds from the sources) then runs as an A* towards
-    /// the targets to the same radius, its heuristic the larger of the
-    /// landmarks' bound and the forward side's final labels. Only states
+    /// the targets to the same radius, its heuristic the forward side's
+    /// final labels. Only states
     /// whose bounds from the sources and to the targets add up to at most
     /// about `R` are settled: an ellipse around the route rather than the
     /// whole bundle.
     ///
-    /// Each label `E` then reads as `max(0, min(E, R - h))`, `h` its side's
-    /// heuristic ([`Overlay`]). That is exact: the A* proves `E + h > R`
-    /// for a state it hasn't settled, so the label is still a lower bound,
-    /// and it is consistent over the overlay (a minimum and maximum of
-    /// consistent functions: `E`, `0`, and `R - h` with `h` consistent the
-    /// other way). The potentials made from these labels are therefore
-    /// admissible and consistent as before, and only weaker for nodes off a
-    /// route costing more than `R`. Without a meeting there is no route
+    /// Each label `E` of a state the side didn't settle then reads as
+    /// `max(min(E, R - h), b)`, `h` its side's heuristic and `b` the
+    /// landmarks' bound on the label itself, at least zero ([`Overlay`]).
+    /// That is exact: the A* proves `E + h > R` for a state it hasn't
+    /// settled, so the label is still a lower bound, and it is consistent
+    /// over the overlay (a minimum and maximum of consistent functions:
+    /// `E`, `b`, and `R - h` with `h` consistent the other way). The
+    /// potentials made from these labels are therefore admissible and
+    /// consistent as before, and only weaker (the landmarks' bound rather
+    /// than the overlay's) for nodes off a route costing more than `R`.
+    /// Without a meeting there is no route
     /// over the overlay and no radius: each side runs to the end without a
     /// heuristic, so an infinite bound still proves a node useless.
     #[allow(clippy::too_many_arguments)]
@@ -1270,23 +1279,27 @@ impl Bundle {
             }
         }
         let landmarks = self.landmarks(column, bounds);
-        let from_sources_bound = LandmarkBound::new(
+        let mut from_sources = std::mem::take(&mut forward.ahead);
+        let mut to_targets = std::mem::take(&mut backward.ahead);
+        LandmarkBound::new(
             landmarks,
             backward_seeds
                 .iter()
                 .map(|state| (*state, backward.label[*state as usize])),
             false,
-        );
-        let to_targets_bound = LandmarkBound::new(
+            &forward_seeds,
+        )
+        .fill(landmarks, &mut from_sources);
+        LandmarkBound::new(
             landmarks,
             forward_seeds
                 .iter()
                 .map(|state| (*state, forward.label[*state as usize])),
             true,
-        );
+            &backward_seeds,
+        )
+        .fill(landmarks, &mut to_targets);
         drop((forward_seeds, backward_seeds));
-        let mut forward_ahead = std::mem::take(&mut forward.ahead);
-        let mut backward_ahead = std::mem::take(&mut backward.ahead);
 
         // 1. The forward side as an A* towards the sources, until its key
         // passes the radius of the best meeting so far. A state's meeting
@@ -1304,8 +1317,7 @@ impl Bundle {
         let mut reached = 0;
         let mut meeting = direct;
         {
-            let mut ahead =
-                |state: usize| cached(&mut forward_ahead, state, |s| from_sources_bound.get(s));
+            let mut ahead = |state: usize| from_sources[state];
             forward.rekey(&mut ahead);
             loop {
                 let key = forward.top();
@@ -1320,30 +1332,13 @@ impl Bundle {
         let radius = radius_of(meeting);
         if radius.is_finite() {
             // 2. The reversed side as an A* towards the targets, to the
-            // radius, its heuristic the larger of the landmarks' bound and
-            // the forward side's final labels (both lower bounds on the
-            // cost to the targets, and consistent).
-            let mut ahead = |state: usize| {
-                cached(&mut backward_ahead, state, |s| {
-                    let target_bound = to_targets_bound.get(s);
-                    let label = final_label(
-                        &forward,
-                        radius,
-                        s,
-                        || {
-                            let h = forward_ahead[s];
-                            if h >= 0.0 {
-                                h
-                            } else {
-                                from_sources_bound.get(s)
-                            }
-                        },
-                        || target_bound,
-                    );
-                    target_bound.max(label)
-                })
-            };
+            // radius, its heuristic the forward side's final labels (a
+            // consistent lower bound on the cost to the targets, at least
+            // the landmarks' bound).
             if bidirectional {
+                let mut ahead = |state: usize| {
+                    forward_final(&forward, radius, state, &from_sources, &to_targets)
+                };
                 backward.rekey(&mut ahead);
                 reached += self.run_to(&mut backward, &mut ahead, radius, bounds, column, true);
             }
@@ -1388,10 +1383,8 @@ impl Bundle {
         let overlay = Rc::new(Overlay {
             forward,
             backward,
-            forward_ahead,
-            backward_ahead,
-            from_sources: from_sources_bound,
-            to_targets: to_targets_bound,
+            from_sources,
+            to_targets,
             radius,
         });
         let built = || (0..self.regions.len()).map(|_| OnceCell::new()).collect();
@@ -1520,8 +1513,10 @@ impl Bundle {
     }
 
     /// [`LANDMARK_COUNT`] states, each as far over the overlay from the
-    /// ones before as any (the first: the farthest from state 0), and the
-    /// overlay's distances from and to each.
+    /// ones before as any, there and back, and the overlay's distances from
+    /// and to each. Measuring there and back keeps the landmarks in the part
+    /// of the overlay where most states reach each other: the farthest state
+    /// one way is often a dead end, which bounds nothing.
     fn choose_landmarks(&self, column: usize, bounds: &[&[f32]]) -> Landmarks {
         let started = crate::clock::Stopwatch::start();
         let count = self.state_region.len();
@@ -1539,64 +1534,56 @@ impl Bundle {
             );
             side.label
         };
-        let farthest = |values: &[f64]| {
-            values
+        let both = |start: u32| rayon::join(|| distances(start, true), || distances(start, false));
+        // The state whose least round trip to a chosen one is the longest.
+        let farthest = |nearest: &[f64]| {
+            nearest
                 .iter()
                 .enumerate()
                 .filter(|(_, value)| value.is_finite() && **value > 0.0)
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map(|(state, _)| state as u32)
         };
-        let mut chosen = Vec::new();
-        let mut from_rows = Vec::new();
-        let mut nearest = vec![f64::INFINITY; count];
-        // The first: the farthest from a state that reaches at least half
-        // the overlay (a few evenly spread tries; a state in a small piece,
-        // such as roads one can't walk on, reaches little of it).
+        let round_trips =
+            |from: &[f64], to: &[f64]| from.iter().zip(to).map(|(a, b)| a + b).collect::<Vec<_>>();
+        // Where to start: a state in the biggest part of the overlay whose
+        // states reach each other (a few evenly spread tries; a state in a
+        // small piece, such as roads one can't walk on, reaches little).
         let mut next = None;
         let mut best_reach = 0;
         for attempt in 0..START_ATTEMPTS {
-            let start = (count * attempt / START_ATTEMPTS) as u32;
             if count == 0 {
                 break;
             }
-            let row = distances(start, true);
-            let reach = row.iter().filter(|value| value.is_finite()).count();
+            let start = (count * attempt / START_ATTEMPTS) as u32;
+            let (from, to) = both(start);
+            let trips = round_trips(&from, &to);
+            let reach = trips.iter().filter(|value| value.is_finite()).count();
             if reach > best_reach {
                 best_reach = reach;
-                next = farthest(&row).or(Some(start));
+                next = farthest(&trips).or(Some(start));
             }
             if 2 * reach >= count {
                 break;
             }
         }
+        let mut chosen = Vec::new();
+        let (mut from_rows, mut to_rows) = (Vec::new(), Vec::new());
+        let mut nearest = vec![f64::INFINITY; count];
         while let Some(landmark) = next.filter(|_| chosen.len() < LANDMARK_COUNT) {
-            let row = distances(landmark, true);
-            for (nearest, value) in nearest.iter_mut().zip(&row) {
-                *nearest = nearest.min(*value);
+            let (from, to) = both(landmark);
+            for ((nearest, a), b) in nearest.iter_mut().zip(&from).zip(&to) {
+                *nearest = nearest.min(a + b);
             }
             chosen.push(landmark);
-            from_rows.push(row);
+            from_rows.push(from);
+            to_rows.push(to);
             next = farthest(&nearest);
         }
-        let to_rows = chosen
-            .par_iter()
-            .map(|landmark| distances(*landmark, false))
-            .collect::<Vec<_>>();
-        let k = chosen.len();
-        let interleave = |rows: &[Vec<f64>]| {
-            let mut out = vec![f64::INFINITY; count * k];
-            for (l, row) in rows.iter().enumerate() {
-                for (state, value) in row.iter().enumerate() {
-                    out[state * k + l] = *value;
-                }
-            }
-            out.into_boxed_slice()
-        };
         Landmarks {
-            count: k,
-            from: interleave(&from_rows),
-            to: interleave(&to_rows),
+            count: chosen.len(),
+            from: from_rows.concat().into_boxed_slice(),
+            to: to_rows.concat().into_boxed_slice(),
             build_ms: started.elapsed_ms(),
         }
     }
@@ -1619,19 +1606,6 @@ impl Bundle {
         {
             pool.push(labels);
         }
-    }
-}
-
-/// `cache[state]`, computed by `compute` if not yet (negative).
-#[inline]
-fn cached(cache: &mut [f64], state: usize, compute: impl FnOnce(usize) -> f64) -> f64 {
-    let value = cache[state];
-    if value >= 0.0 {
-        value
-    } else {
-        let value = compute(state);
-        cache[state] = value;
-        value
     }
 }
 
@@ -1672,9 +1646,9 @@ struct OverlayCounts {
 pub(super) struct Landmarks {
     /// Landmarks.
     count: usize,
-    /// By state, `count` each: from each landmark to the state.
+    /// By landmark, one per state: from the landmark to the state.
     from: Box<[f64]>,
-    /// By state, `count` each: from the state to each landmark.
+    /// By landmark, one per state: from the state to the landmark.
     to: Box<[f64]>,
     /// Choosing and measuring them, milliseconds.
     build_ms: f64,
@@ -1683,6 +1657,17 @@ pub(super) struct Landmarks {
 impl Landmarks {
     fn bytes(&self) -> usize {
         (self.from.len() + self.to.len()) * size_of::<f64>()
+    }
+
+    /// States.
+    fn states(&self) -> usize {
+        self.from.len() / self.count.max(1)
+    }
+
+    /// Landmark `l`'s distances from it and to it, by state.
+    fn rows(&self, l: usize) -> (&[f64], &[f64]) {
+        let n = self.states();
+        (&self.from[l * n..(l + 1) * n], &self.to[l * n..(l + 1) * n])
     }
 }
 
@@ -1698,157 +1683,196 @@ impl Landmarks {
 ///   q) - o_q)`.
 ///
 /// Each is a distance to (or from) a fixed state plus a constant, hence
-/// consistent, and so is their maximum. A term whose subtrahend is
-/// infinite tells nothing and is skipped; an infinite minuend proves the
-/// state can't reach the seeds (or be reached from them).
-struct LandmarkBound<'l> {
-    landmarks: &'l Landmarks,
-    /// Per landmark, the constants of its two terms: with the `to` and the
-    /// `from` distances.
-    with_to: Vec<f64>,
-    with_from: Vec<f64>,
+/// consistent, and so is their maximum over any of the landmarks. A term
+/// whose subtrahend is infinite tells nothing and is skipped; an infinite
+/// minuend proves the state can't reach the seeds (or be reached from
+/// them). A route uses the [`ACTIVE_LANDMARKS`] landmarks that bound best
+/// where it matters (see [`Self::new`]).
+struct LandmarkBound {
+    /// Per active landmark: its index and the constants of its two terms,
+    /// with the `to` and the `from` distances.
+    terms: Vec<(usize, f64, f64)>,
     towards: bool,
 }
 
-impl<'l> LandmarkBound<'l> {
+impl LandmarkBound {
+    /// The bound for `seeds`, using the landmarks whose least bound over
+    /// `probes` (states the other side starts from) is the highest.
     fn new(
-        landmarks: &'l Landmarks,
-        seeds: impl Iterator<Item = (u32, f64)>,
+        landmarks: &Landmarks,
+        seeds: impl Iterator<Item = (u32, f64)> + Clone,
         towards: bool,
+        probes: &[u32],
     ) -> Self {
-        let k = landmarks.count;
-        let (mut with_to, mut with_from) = if towards {
-            (vec![f64::NEG_INFINITY; k], vec![f64::INFINITY; k])
-        } else {
-            (vec![f64::INFINITY; k], vec![f64::NEG_INFINITY; k])
-        };
-        let mut any = false;
-        for (state, offset) in seeds {
-            any = true;
-            let at = state as usize * k;
-            let (to, from) = (&landmarks.to[at..at + k], &landmarks.from[at..at + k]);
-            for l in 0..k {
+        let mut terms = Vec::with_capacity(landmarks.count);
+        for l in 0..landmarks.count {
+            let (from, to) = landmarks.rows(l);
+            let (mut with_to, mut with_from) = if towards {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            } else {
+                (f64::INFINITY, f64::NEG_INFINITY)
+            };
+            let mut any = false;
+            for (state, offset) in seeds.clone() {
+                any = true;
+                let (to, from) = (to[state as usize], from[state as usize]);
                 if towards {
-                    with_to[l] = with_to[l].max(to[l] - offset);
-                    with_from[l] = with_from[l].min(from[l] + offset);
+                    with_to = with_to.max(to - offset);
+                    with_from = with_from.min(from + offset);
                 } else {
-                    with_to[l] = with_to[l].min(offset + to[l]);
-                    with_from[l] = with_from[l].max(from[l] - offset);
+                    with_to = with_to.min(offset + to);
+                    with_from = with_from.max(from - offset);
                 }
             }
+            if !any {
+                // No seeds: no bound (the side has nothing to reach).
+                break;
+            }
+            terms.push((l, with_to, with_from));
         }
-        if !any {
-            // No seeds: no bound (the side has nothing to reach).
-            with_to.clear();
-            with_from.clear();
+        let mut bound = Self { terms, towards };
+        if bound.terms.len() > ACTIVE_LANDMARKS {
+            let score = |term: &(usize, f64, f64)| {
+                probes
+                    .iter()
+                    .map(|probe| bound.term(landmarks, term, *probe as usize))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let mut scored = bound
+                .terms
+                .iter()
+                .map(|term| (score(term), *term))
+                .collect::<Vec<_>>();
+            // Highest first; a NaN score (no probe) last.
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            bound.terms = scored
+                .into_iter()
+                .take(ACTIVE_LANDMARKS)
+                .map(|(_, term)| term)
+                .collect();
         }
-        Self {
-            landmarks,
-            with_to,
-            with_from,
-            towards,
-        }
+        bound
     }
 
-    /// The bound at `state`, lowered by a hair against rounding (at least
-    /// zero; infinite if the state can't reach the seeds, or be reached).
+    /// One landmark's bound at `state` (not lowered; minus infinity or NaN
+    /// when it tells nothing).
     ///
     /// A skipped term needs no branch: with an infinite subtrahend the
     /// difference is minus infinity, or NaN if the minuend is infinite too,
     /// and `f64::max` ignores NaN.
-    fn get(&self, state: usize) -> f64 {
-        let k = self.with_to.len();
-        if k == 0 {
-            return 0.0;
-        }
-        let at = state * k;
-        let (to, from) = (
-            &self.landmarks.to[at..at + k],
-            &self.landmarks.from[at..at + k],
-        );
+    #[inline]
+    fn term(
+        &self,
+        landmarks: &Landmarks,
+        &(l, with_to, with_from): &(usize, f64, f64),
+        state: usize,
+    ) -> f64 {
+        let (from, to) = landmarks.rows(l);
         // Towards: `to - with_to` and `with_from - from`; from the seeds
         // the other way round.
         let sign = if self.towards { 1.0 } else { -1.0 };
-        let mut best = 0.0f64;
-        for l in 0..k {
-            best = best
-                .max(sign * (to[l] - self.with_to[l]))
-                .max(sign * (self.with_from[l] - from[l]));
+        (sign * (to[state] - with_to)).max(sign * (with_from - from[state]))
+    }
+
+    /// The bound at `state`, lowered by a hair against rounding (at least
+    /// zero; infinite if the state can't reach the seeds, or be reached).
+    #[cfg(test)]
+    fn get(&self, landmarks: &Landmarks, state: usize) -> f64 {
+        self.terms
+            .iter()
+            .map(|term| self.term(landmarks, term, state))
+            .fold(0.0, f64::max)
+            * HEURISTIC_MARGIN
+    }
+
+    /// The bound at every state, into `out`, as [`Self::get`] gives it: one
+    /// pass per active landmark down its rows.
+    fn fill(&self, landmarks: &Landmarks, out: &mut [f64]) {
+        out.fill(0.0);
+        let sign = if self.towards { 1.0 } else { -1.0 };
+        for &(l, with_to, with_from) in &self.terms {
+            let (from, to) = landmarks.rows(l);
+            for ((out, to), from) in out.iter_mut().zip(to).zip(from) {
+                *out = out
+                    .max(sign * (to - with_to))
+                    .max(sign * (with_from - from));
+            }
         }
-        best * HEURISTIC_MARGIN
+        for out in out.iter_mut() {
+            *out *= HEURISTIC_MARGIN;
+        }
     }
 }
 
-/// Both sides of a route's overlay, done: their labels, heuristics and
-/// radius, which give each state's final label ([`Bundle::guidance`]).
-struct Overlay<'l> {
+/// Both sides of a route's overlay, done: their labels, the landmarks'
+/// bounds and the radius, which give each state's final label
+/// ([`Bundle::guidance`]).
+struct Overlay {
     forward: OverlayLabels,
     backward: OverlayLabels,
-    /// The sides' heuristics where their A*s computed them (negative where
-    /// not).
-    forward_ahead: Vec<f64>,
-    backward_ahead: Vec<f64>,
-    /// The landmarks' bounds from the sources (the forward side's
-    /// heuristic) and to the targets.
-    from_sources: LandmarkBound<'l>,
-    to_targets: LandmarkBound<'l>,
+    /// By state, the landmarks' bounds: from the sources (the forward
+    /// side's heuristic) and to the targets.
+    from_sources: Vec<f64>,
+    to_targets: Vec<f64>,
     /// Infinite without a meeting.
     radius: f64,
 }
 
-impl Overlay<'_> {
-    /// The forward side's heuristic at `state`: a lower bound on the cost
-    /// from the sources.
-    fn forward_heuristic(&self, state: usize) -> f64 {
-        let value = self.forward_ahead[state];
-        if value >= 0.0 {
-            value
-        } else {
-            self.from_sources.get(state)
-        }
-    }
-
+impl Overlay {
     /// The final bound from entering state `state` to the targets.
     fn forward_label(&self, state: usize) -> f64 {
-        final_label(
+        forward_final(
             &self.forward,
             self.radius,
             state,
-            || self.forward_heuristic(state),
-            || self.to_targets.get(state),
+            &self.from_sources,
+            &self.to_targets,
         )
     }
 
-    /// The final bound from the sources to entering state `state`.
+    /// The final bound from the sources to entering state `state`; its
+    /// side's heuristic was the forward side's final labels.
     fn backward_label(&self, state: usize) -> f64 {
         final_label(
             &self.backward,
             self.radius,
             state,
-            || {
-                let value = self.backward_ahead[state];
-                if value >= 0.0 {
-                    value
-                } else {
-                    self.to_targets.get(state).max(self.forward_label(state))
-                }
-            },
-            || self.from_sources.get(state),
+            || self.forward_label(state),
+            || self.from_sources[state],
         )
     }
 
     /// The pooled parts back to `bundle`.
     fn give_back(self, bundle: &Bundle) {
         let (mut forward, mut backward) = (self.forward, self.backward);
-        forward.ahead = self.forward_ahead;
-        backward.ahead = self.backward_ahead;
+        forward.ahead = self.from_sources;
+        backward.ahead = self.to_targets;
         bundle.give_back(forward);
         bundle.give_back(backward);
     }
 }
 
+/// The forward side's final label of `state`, its heuristic the bound from
+/// the sources and its fallback the bound to the targets.
+#[inline]
+fn forward_final(
+    forward: &OverlayLabels,
+    radius: f64,
+    state: usize,
+    from_sources: &[f64],
+    to_targets: &[f64],
+) -> f64 {
+    final_label(
+        forward,
+        radius,
+        state,
+        || from_sources[state],
+        || to_targets[state],
+    )
+}
+
 /// One side of the overlay: a label per state, whether it is settled,
-/// the heap of (key, state, label), and room for the side's heuristic.
+/// the heap of (key, state, label), and room for a landmarks' bound.
 #[derive(Default)]
 struct OverlayLabels {
     label: Vec<f64>,
@@ -1864,15 +1888,14 @@ impl OverlayLabels {
         labels
     }
 
-    /// All `count` labels infinite, nothing settled, no heuristic yet.
+    /// All `count` labels infinite, nothing settled.
     fn reset(&mut self, count: usize) {
         self.label.clear();
         self.label.resize(count, f64::INFINITY);
         self.settled.clear();
         self.settled.resize(count, false);
         self.heap.clear();
-        self.ahead.clear();
-        self.ahead.resize(count, -1.0);
+        self.ahead.resize(count, 0.0);
     }
 
     /// A seed: `value` if below the state's label, keyed by itself.
@@ -1998,7 +2021,7 @@ struct Guided<'s, 'a> {
     scratch: &'s [&'a RefCell<PotentialScratch>],
     /// By container: the ends it holds, in the column's metric.
     ends: Vec<Vec<(u32, f64)>>,
-    overlay: Rc<Overlay<'s>>,
+    overlay: Rc<Overlay>,
     reversed: bool,
     built: Vec<OnceCell<Option<CchPotential<'a>>>>,
 }
@@ -2134,8 +2157,8 @@ mod tests {
         const INF: f64 = f64::INFINITY;
         Landmarks {
             count: 2,
-            from: vec![0.0, 10.0, 5.0, 15.0, 8.0, 0.0, INF, INF].into_boxed_slice(),
-            to: vec![0.0, 8.0, 13.0, 3.0, 10.0, 0.0, INF, INF].into_boxed_slice(),
+            from: vec![0.0, 5.0, 8.0, INF, 10.0, 15.0, 0.0, INF].into_boxed_slice(),
+            to: vec![0.0, 13.0, 10.0, INF, 8.0, 3.0, 0.0, INF].into_boxed_slice(),
             build_ms: 0.0,
         }
     }
@@ -2149,33 +2172,41 @@ mod tests {
     fn landmark_bounds_are_lower_bounds_with_infinities() {
         let landmarks = landmarks();
         // To state 2 at 1: d(s, 2) + 1, exact through landmark 2.
-        let towards = LandmarkBound::new(&landmarks, [(2, 1.0)].into_iter(), true);
+        let towards = LandmarkBound::new(&landmarks, [(2, 1.0)].into_iter(), true, &[0]);
         for (state, want) in [(0, 9.0), (1, 4.0), (2, 1.0)] {
-            close(towards.get(state), want);
+            close(towards.get(&landmarks, state), want);
         }
         // State 3 reaches neither landmark, which the target reaches.
-        assert_eq!(towards.get(3), f64::INFINITY);
+        assert_eq!(towards.get(&landmarks, 3), f64::INFINITY);
         // From state 0 at 2: 2 + d(0, s), exact through landmark 0.
-        let from = LandmarkBound::new(&landmarks, [(0, 2.0)].into_iter(), false);
+        let from = LandmarkBound::new(&landmarks, [(0, 2.0)].into_iter(), false, &[2]);
         for (state, want) in [(0, 2.0), (1, 7.0), (2, 10.0)] {
-            close(from.get(state), want);
+            close(from.get(&landmarks, state), want);
         }
-        assert_eq!(from.get(3), f64::INFINITY);
+        assert_eq!(from.get(&landmarks, 3), f64::INFINITY);
         // A seed no landmark reaches or is reached from: the states the
         // landmarks reach can't reach it either, and the seed's own bound
         // tells nothing (no NaN).
-        let lost = LandmarkBound::new(&landmarks, [(3, 0.0)].into_iter(), true);
+        let lost = LandmarkBound::new(&landmarks, [(3, 0.0)].into_iter(), true, &[0]);
         for state in 0..3 {
-            assert_eq!(lost.get(state), f64::INFINITY);
+            assert_eq!(lost.get(&landmarks, state), f64::INFINITY);
         }
-        assert_eq!(lost.get(3), 0.0);
-        let mixed = LandmarkBound::new(&landmarks, [(2, 1.0), (3, 0.0)].into_iter(), true);
+        assert_eq!(lost.get(&landmarks, 3), 0.0);
+        let mixed = LandmarkBound::new(&landmarks, [(2, 1.0), (3, 0.0)].into_iter(), true, &[0]);
         for state in 0..3 {
-            let value = mixed.get(state);
+            let value = mixed.get(&landmarks, state);
             assert!(!value.is_nan() && value <= [9.0, 4.0, 1.0][state]);
         }
         // No seeds: no bound.
-        let none = LandmarkBound::new(&landmarks, std::iter::empty(), false);
-        assert_eq!(none.get(1), 0.0);
+        let none = LandmarkBound::new(&landmarks, std::iter::empty(), false, &[]);
+        assert_eq!(none.get(&landmarks, 1), 0.0);
+        // A pass over every state gives the same.
+        for bound in [&towards, &from, &lost, &mixed, &none] {
+            let mut all = vec![-1.0; 4];
+            bound.fill(&landmarks, &mut all);
+            for (state, value) in all.iter().enumerate() {
+                assert_eq!(value.to_bits(), bound.get(&landmarks, state).to_bits());
+            }
+        }
     }
 }
