@@ -50,7 +50,8 @@ use super::cch::{CchTopology, CompactMetric, StoredMetric};
 use super::turn_matrix::Unpacking;
 use super::{SearchGraph, Sections};
 
-/// What [`TurnPotentials::build`] built, and how long it took.
+/// What [`RoutingPackage::prepare_turn_potentials`](crate::RoutingPackage::prepare_turn_potentials)
+/// built, and how long it took.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct TurnPotentialStats {
