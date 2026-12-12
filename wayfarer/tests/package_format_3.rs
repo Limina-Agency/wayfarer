@@ -3600,6 +3600,14 @@ fn a_container_map_cuts_a_package_into_containers_that_route_as_it() {
         assert_eq!(summary.matched_leaving, summary.portal_edges_leaving);
     }
     let plain = Arc::new(RoutingPackage::from_bytes(&monaco().1).unwrap());
+    // The overlay's landmarks, chosen before the routes: the parity holds
+    // with the overlay guided by them.
+    assert!(bundle.prepare_overlay(MobilityProfile::Wheeled).unwrap() >= 0.0);
+    assert!(bundle.memory().landmark_bytes > 0);
+    assert_eq!(
+        bundle.prepare_overlay(MobilityProfile::Wheeled).unwrap(),
+        0.0
+    );
     let (routed, crossing, same_edges) = bundle_route_parity(&bundle, &plain, 120);
     assert!(routed >= 60, "{routed} routes");
     assert!(crossing >= 20, "{crossing} routes crossed containers");

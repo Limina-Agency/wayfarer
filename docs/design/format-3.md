@@ -904,16 +904,25 @@ origins and its entering portals' sources. The two sides use average
 potentials, so the package search's stopping test holds, and a join is
 checked against complex restrictions on the whole joined path.
 
-The two overlay Dijkstras don't sweep the whole bundle. They run from both
-ends until they meet, which gives the route's cost over the overlay; then
-each goes on as an A* (the other side's labels as its heuristic) only until
-its key passes 1.25 times that cost plus a small slack, so only the states
-in an ellipse around the route are settled. Every other label `E` becomes
-`max(0, min(E, R - h))` for radius `R` and heuristic `h`: still a lower
-bound, since the A* proves `E + h > R` there, and still consistent, so the
-search stays exact and only nodes off routes costing more than `R` get
-weaker potentials. The forward side walks a column of the bounds per state;
-it reads a transposed copy of each container's bounds, made on first use.
+The two overlay Dijkstras don't sweep the whole bundle. Per column the
+bundle chooses 16 landmark states on first use (each as far over the overlay
+from the ones before as any) and measures the overlay's distances from and
+to each, which bound the distance between any two states from below by the
+triangle inequality (ALT). The forward side runs as an A* towards the
+sources with that bound as its heuristic; the first seeded state it settles
+gives the route's cost over the overlay, and it stops once its key passes
+1.1 times that cost plus a small slack. The reversed side then runs as an A*
+towards the targets to the same radius, its heuristic the larger of the
+landmarks' bound and the forward side's final labels. So only the states in
+an ellipse around the route are settled. Every other label `E` becomes
+`max(min(E, R - h), b)` for radius `R`, heuristic `h` and the landmarks'
+bound `b` on the label: still a lower bound, since the A* proves `E + h > R`
+there, and still consistent (a maximum and minimum of consistent
+functions), so the search stays exact. Nodes off routes costing more than
+`R` get the landmarks' bound instead of the exact one, which is why the
+radius can be this tight. The forward side walks a column of the bounds per
+state; it reads a transposed copy of each container's bounds, made on first
+use.
 
 `CchFirstUp` is u64 because arc counts reach 2^31 between Europe and the
 planet (section 10); the engine's in-memory `UP_BIT` packing is its own business.
