@@ -1865,8 +1865,13 @@ const MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_ON_FOOT: usize = 16;
 const MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_VEHICLE: usize = 300;
 
 /// Cells from which a matrix the turn CCH stands for is answered by it
-/// (`package::turn_matrix`) rather than searched.
-const TURN_MATRIX_MIN_CELLS: usize = 2_500;
+/// (`package::turn_matrix`) rather than searched. Measured 2026-12-12 on
+/// Malopolskie (4 threads, random road points, wheeled, turn CCH prepared,
+/// wall and process CPU, cell searches against the turn matrix): 10x10
+/// 0.05 s and 0.17 s, 20x20 0.25 s (1.0 s CPU) and 0.28 s (0.6 s CPU),
+/// 30x30 0.57 s and 0.30 s, 100x100 4.3 s and 2.2 s, 1000x1000 440 s and
+/// 10.8 s.
+const TURN_MATRIX_MIN_CELLS: usize = 500;
 
 /// The turn metric a matrix query on `column` (with overrides, `edge_cost`)
 /// can be answered with: the package's turn potentials built, no SAR

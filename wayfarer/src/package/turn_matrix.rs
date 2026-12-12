@@ -4,26 +4,38 @@
 //!
 //! 1. **Searches.** A source's candidates seed their turn-graph vertices
 //!    (the end of the candidate's edge) at what the cell search charges
-//!    there (`q(o) (1 - fraction) + approach`), and every ancestor in the
+//!    there (`q(o) (1 - fraction) + approach`; an untraversed candidate, at
+//!    its edge's very end, seeds the edges out of it after its first turn,
+//!    unrestricted as the cell search has it), and every ancestor in the
 //!    elimination tree gets its distance over upward arcs, in rank order. A
 //!    target's candidates seed theirs at `q(d) fraction + approach - q(d)`
 //!    (the arc into `d` charges all of `q(d)`), over downward arcs. Every
 //!    shortest path of a CCH is an up-down path through a common ancestor,
 //!    so a cell's cost is the least sum over the ancestors both reach
 //!    (bucket scans).
-//! 2. **Exact totals.** The metric is f32 rounded down; the reported cost,
+//! 2. **Destination-only pockets.** A strict pass (see
+//!    `package::destination`) runs on a metric with destination-only edges
+//!    masked; a route between two points may still use its own endpoints'
+//!    pockets. Each endpoint searches its own pockets locally (exact query
+//!    costs, simple restrictions) and seeds every edge that search reaches,
+//!    and paths that leave the pockets and come back over the metric are
+//!    folded in until none is cheaper. Other endpoints' pockets stay
+//!    closed, as `RoutingEngine::confine_to_own_pockets` leaves them.
+//! 3. **Exact totals.** The metric is f32 rounded down; the reported cost,
 //!    duration and distance are f64 sums over the path's edges, as the cell
 //!    search sums them (up to the order of the additions): each arc keeps
 //!    the triangle it was customized from ([`Unpacking`]), the arcs on the
 //!    searches' trees are unpacked once per request into per-arc sums, and
 //!    each tree slot accumulates them from its seed, so a cell is one
 //!    addition.
-//! 3. **Fallback.** A path is the query's only where the metric is: a path
-//!    that enters an edge whose query cost differs from the column's (a
-//!    blocked edge, an unblocked destination-only pocket), or the target of
-//!    a complex restriction, or a cell whose endpoints share an edge or
-//!    start at an edge's very end (where the cell search waives a turn or a
-//!    restriction), is left to the cell search ([`TurnCell::Search`]).
+//! 4. **Fallback.** A path is the query's only where the metric is: a path
+//!    over the metric through an edge whose query cost differs from the
+//!    metric's (an override), a path that takes a complex restriction's
+//!    whole sequence (checked on the unpacked path when it takes a last
+//!    turn of one), a cell whose endpoints share an edge or whose
+//!    destination is straight out of an untraversed origin (where the cell
+//!    search waives a turn), and a cell with no path while pockets are
+//!    unblocked are left to the cell search ([`TurnCell::Search`]).
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
