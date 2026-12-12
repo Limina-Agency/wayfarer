@@ -890,6 +890,17 @@ origins and its entering portals' sources. The two sides use average
 potentials, so the package search's stopping test holds, and a join is
 checked against complex restrictions on the whole joined path.
 
+The two overlay Dijkstras don't sweep the whole bundle. They run from both
+ends until they meet, which gives the route's cost over the overlay; then
+each goes on as an A* (the other side's labels as its heuristic) only until
+its key passes 1.25 times that cost plus a small slack, so only the states
+in an ellipse around the route are settled. Every other label `E` becomes
+`max(0, min(E, R - h))` for radius `R` and heuristic `h`: still a lower
+bound, since the A* proves `E + h > R` there, and still consistent, so the
+search stays exact and only nodes off routes costing more than `R` get
+weaker potentials. The forward side walks a column of the bounds per state;
+it reads a transposed copy of each container's bounds, made on first use.
+
 `CchFirstUp` is u64 because arc counts reach 2^31 between Europe and the
 planet (section 10); the engine's in-memory `UP_BIT` packing is its own business.
 
