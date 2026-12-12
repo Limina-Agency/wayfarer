@@ -1,0 +1,153 @@
+name: Continent bundle
+# This copy (ci/split-reuse-europe): the partition keeps its road extract
+# (--keep-roads) and the split reads it (--roads); then the extract is split
+# again without it, and the two splits' inputs are compared byte for byte.
+# No compile: the inputs decide it.
+
+# A continent's extract cut into containers, split and compiled as a bundle
+# on a GitHub-hosted runner (4 cores, 16 GB), with each step's wall time and
+# peak memory in the job summary (resident anonymous and file-backed memory
+# apart, the file-backed being the node locations' temporary file, and a
+# series of both every 10 s): the R5 gate of the dataset architecture plan.
+# Each variant may cap the steps' memory (a systemd scope with MemoryMax and
+# no swap) and fix the node-location pass size. By hand (Actions >
+# Continent bundle > Run workflow) with a choice of extract, or on a push to
+# ci/bundle-memory-estimate (Europe). The extract and the packages stay on the
+# runner; the map and the reports are kept as a 90-day artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      extract:
+        description: The extract's URL
+        default: https://download.openstreetmap.fr/extracts/europe-latest.osm.pbf
+      container_edges:
+        description: The most edges a container holds
+        default: "2000000"
+  push:
+    branches: [ci/split-reuse-europe]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # No cap, passes sized by the memory available (off while
+          # another run measures it).
+          # - variant: free
+          #   nodes_per_pass: ""
+          #   memory_max: ""
+          #   memory_gib: ""
+          # Everything under 8 GB, the compiles admitted by the default
+          # budget (three quarters of the cap) on peaks predicted from
+          # their inputs.
+          - variant: cap8
+            nodes_per_pass: ""
+            memory_max: 8G
+            memory_gib: ""
+    env:
+      EXTRACT: ${{ inputs.extract || 'https://download.openstreetmap.fr/extracts/europe-latest.osm.pbf' }}
+      CONTAINER_EDGES: ${{ inputs.container_edges || '2000000' }}
+      NODES_PER_PASS: ${{ matrix.nodes_per_pass }}
+      MEMORY_MAX: ${{ matrix.memory_max }}
+      MEMORY_GIB: ${{ matrix.memory_gib }}
+      WORK: /mnt/work
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/local/.ghcup /usr/share/swift
+          sudo docker image prune --all --force >/dev/null || true
+          sudo apt-get install -y time >/dev/null
+          sudo mkdir -p "$WORK" && sudo chown "$USER" "$WORK"
+          df -h / /mnt
+          free -g
+          nproc
+          echo "variant=${{ matrix.variant }} nodes_per_pass=$NODES_PER_PASS memory_max=$MEMORY_MAX memory_gib=$MEMORY_GIB" >> "$WORK/steps.env"
+          # run CMD...: CMD, under the variant's memory cap if it has one.
+          {
+            echo 'run() {'
+            echo '  if [ -n "$MEMORY_MAX" ]; then'
+            echo '    sudo systemd-run --scope --quiet -p MemoryMax="$MEMORY_MAX" -p MemorySwapMax=0 -- sudo -u "$USER" -- "$@"'
+            echo '  else "$@"; fi'
+            echo '}'
+            echo 'passes() { [ -n "$NODES_PER_PASS" ] && echo --nodes-per-pass "$NODES_PER_PASS"; true; }'
+          } > "$WORK/run.sh"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: continent
+      - run: cargo build --release --locked -p wayfarer-cli
+      - name: Download the extract
+        run: |
+          start=$(date +%s)
+          curl -fsSL --http1.1 --retry 8 --retry-delay 30 --retry-all-errors -C - -o "$WORK/extract.osm.pbf" "$EXTRACT"
+          echo "download_s=$(( $(date +%s) - start ))" >> "$WORK/steps.env"
+          ls -l "$WORK/extract.osm.pbf"
+          df -h /mnt
+      - name: Partition
+        run: |
+          source "$WORK/run.sh"
+          bash scripts/peak-sample.sh "$WORK/partition.peak" wayfarer &
+          trap "kill $!" EXIT
+          run /usr/bin/time -v -o "$WORK/partition.time" target/release/wayfarer partition \
+            "$WORK/extract.osm.pbf" -o "$WORK/map.json" --container-edges "$CONTAINER_EDGES" \
+            --temp-dir "$WORK" --keep-roads "$WORK/roads" $(passes) > "$WORK/partition.json" 2> >(tee "$WORK/partition.err" >&2)
+          tail -n 25 "$WORK/partition.time"
+          du -sh "$WORK/roads" "$WORK"/roads/*
+          df -h /mnt
+      - name: Split
+        run: |
+          source "$WORK/run.sh"
+          bash scripts/peak-sample.sh "$WORK/split.peak" wayfarer &
+          trap "kill $!" EXIT
+          run /usr/bin/time -v -o "$WORK/split.time" target/release/wayfarer split \
+            "$WORK/extract.osm.pbf" --map "$WORK/map.json" -o "$WORK/inputs" --roads "$WORK/roads" \
+            > "$WORK/split.json" 2> >(tee "$WORK/split.err" >&2)
+          tail -n 25 "$WORK/split.time"
+          rm -r "$WORK/roads"
+          du -sh "$WORK/inputs"
+          df -h /mnt
+      - name: Split again, reading the extract
+        run: |
+          source "$WORK/run.sh"
+          bash scripts/peak-sample.sh "$WORK/split-read.peak" wayfarer &
+          trap "kill $!" EXIT
+          run /usr/bin/time -v -o "$WORK/split-read.time" target/release/wayfarer split \
+            "$WORK/extract.osm.pbf" --map "$WORK/map.json" -o "$HOME/inputs-read" $(passes) \
+            > "$WORK/split-read.json" 2> >(tee "$WORK/split-read.err" >&2)
+          tail -n 25 "$WORK/split-read.time"
+          rm "$WORK/extract.osm.pbf"
+          df -h / /mnt
+          differ=0
+          for f in "$HOME"/inputs-read/*.osm.pbf; do
+            cmp -s "$f" "$WORK/inputs/$(basename "$f")" || { echo "differs: $(basename "$f")"; differ=$((differ + 1)); }
+          done
+          echo "inputs=$(ls "$HOME"/inputs-read/*.osm.pbf | wc -l) inputs_differing=$differ" | tee -a "$WORK/steps.env"
+          [ "$differ" -eq 0 ]
+      - name: Summary
+        if: always()
+        run: python3 scripts/continent-summary.py "$WORK" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: continent-bundle-${{ matrix.variant }}
+          retention-days: 90
+          path: |
+            /mnt/work/*.json
+            /mnt/work/*.time
+            /mnt/work/*.peak
+            /mnt/work/*.series
+            /mnt/work/*.err
+            /mnt/work/steps.env
