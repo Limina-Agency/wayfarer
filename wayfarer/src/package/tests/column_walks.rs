@@ -792,7 +792,11 @@ fn matrices_bounded_by_cch_potentials_equal_matrices_bounded_by_the_straight_lin
                     test_mode::set(Some(mode));
                     let expected = straight.matrix(request());
                     let node = potentials.matrix(request());
+                    // Pairwise: the turn CCH's many-to-many for every cell
+                    // it stands for, the rest searched.
+                    test_mode::set_turns(Some(mode == MatrixMode::Pairwise));
                     let turn = turn_potentials.matrix(request());
+                    test_mode::set_turns(None);
                     test_mode::set(None);
                     for (bound, actual) in [("node", node), ("turn", turn)] {
                     let context = format!("{bound}: {name} {variant} {profile:?} {mode:?}");

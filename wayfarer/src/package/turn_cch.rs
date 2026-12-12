@@ -47,6 +47,7 @@ use wayfarer_package::cch::{CchArcs, CchGraph, CustomizationArrays};
 use wayfarer_package::turn_cch::{DerivedOrder, TurnGraph, derived_ranks};
 
 use super::cch::{CchTopology, CompactMetric, StoredMetric};
+use super::turn_matrix::Unpacking;
 use super::{SearchGraph, Sections};
 
 /// What [`TurnPotentials::build`] built, and how long it took.
@@ -74,11 +75,13 @@ pub struct TurnPotentialStats {
     pub finite_arcs: [usize; 3],
 }
 
-/// The metrics' identity: a stored column under a profile's restrictions.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// The metrics' identity: a stored column under a profile's restrictions
+/// and transition costs (barriers; a SAR request's left out).
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct TurnMetricKey {
     pub column: usize,
     pub profile_bit: u16,
+    pub transitions: Option<crate::transitions::Transitions>,
 }
 
 /// The turn graph's order and elimination tree, and its metrics, customized
@@ -91,12 +94,14 @@ pub(crate) struct TurnPotentials {
     first_turn: Vec<u32>,
     /// Package edge → rank.
     rank: Arc<Vec<u32>>,
+    /// Rank → package edge.
+    node: Arc<Vec<u32>>,
     /// By rank, the elimination-tree parent.
     parent: Arc<Vec<u32>>,
     topology: Mutex<Option<Arc<CchTopology>>>,
     keep_topology: bool,
     stats: TurnPotentialStats,
-    metrics: Mutex<Vec<(TurnMetricKey, Arc<StoredMetric<CompactMetric>>)>>,
+    metrics: Mutex<Vec<(TurnMetricKey, Arc<StoredMetric<TurnMetricData>>)>>,
 }
 
 impl TurnPotentials {
@@ -112,11 +117,16 @@ impl TurnPotentials {
             .map(|e| topology.order.rank(e))
             .collect::<Vec<_>>();
         let parent = (0..n).into_par_iter().map(|x| topology.parent(x)).collect();
+        let mut node = vec![0u32; n];
+        for (e, r) in rank.iter().enumerate() {
+            node[*r as usize] = e as u32;
+        }
         let first_turn = wayfarer_package::turn_cch::turn_offsets(&node_graph(g))?;
         stats.vertex_count = n;
         Some(Self {
             first_turn,
             rank: Arc::new(rank),
+            node: Arc::new(node),
             parent: Arc::new(parent),
             topology: Mutex::new(Some(Arc::new(topology))),
             keep_topology,
@@ -206,20 +216,35 @@ impl TurnPotentials {
         if slot.built().is_none() {
             let topology = self.topology(g)?;
             slot.get_or_build(|| {
-                let weights = self.turn_weights(g, cost, key.profile_bit);
+                let weights = self.turn_weights(g, cost, key.profile_bit, key.transitions);
                 let metric = topology.customize(g, &weights);
                 drop(weights);
-                CompactMetric::new(&topology, &metric, self.rank.clone(), self.parent.clone())
+                TurnMetricData {
+                    compact: CompactMetric::new(
+                        &topology,
+                        &metric,
+                        self.rank.clone(),
+                        self.node.clone(),
+                        self.parent.clone(),
+                    ),
+                    unpacking: OnceLock::new(),
+                }
             });
             drop(topology);
             self.release_topology();
         }
-        Some(TurnMetric { slot })
+        Some(TurnMetric { slot, key })
     }
 
     /// Per turn, its weight: `turn(e, f) + cost(f)` rounded down to f32,
     /// infinite for a banned turn or onto an unusable edge.
-    pub(crate) fn turn_weights(&self, g: &SearchGraph<'_>, cost: &[f32], profile_bit: u16) -> Vec<f32> {
+    pub(crate) fn turn_weights(
+        &self,
+        g: &SearchGraph<'_>,
+        cost: &[f32],
+        profile_bit: u16,
+        transitions: Option<crate::transitions::Transitions>,
+    ) -> Vec<f32> {
         let mut weights = vec![f32::INFINITY; *self.first_turn.last().unwrap_or(&0) as usize];
         const CHUNK: usize = 1 << 13;
         let m = g.edge_count;
@@ -239,12 +264,7 @@ impl TurnPotentials {
             for e in start..end {
                 let head = g.edge_target[e] as usize;
                 for f in g.first_out[head]..g.first_out[head + 1] {
-                    let c = cost[f as usize];
-                    chunk[at] = if !c.is_finite() || g.simple_restricted(e as u32, f, profile_bit) {
-                        f32::INFINITY
-                    } else {
-                        round_down(g.legacy_turn_cost(e as u32, f) + f64::from(c))
-                    };
+                    chunk[at] = turn_weight(g, cost, profile_bit, transitions, e as u32, f);
                     at += 1;
                 }
             }
@@ -255,7 +275,7 @@ impl TurnPotentials {
     /// Statistics: the topology's, and the metrics customized so far.
     pub(crate) fn stats(&self) -> TurnPotentialStats {
         let mut stats = self.stats.clone();
-        stats.heap_bytes = (self.first_turn.len() + self.rank.len() + self.parent.len()) * 4
+        stats.heap_bytes = (self.first_turn.len() + self.rank.len() + self.node.len() + self.parent.len()) * 4
             + self
                 .topology
                 .lock()
@@ -264,7 +284,9 @@ impl TurnPotentials {
                 .unwrap_or(0);
         if let Ok(metrics) = self.metrics.lock() {
             for (_, slot) in metrics.iter() {
-                if let Some((metric, ms)) = slot.built() {
+                if let Some((data, ms)) = slot.built() {
+                    let metric = &data.compact;
+                    stats.heap_bytes += data.unpacking.get().map_or(0, Unpacking::heap_bytes);
                     if stats.metric_count == 0 {
                         stats.finite_arcs = [
                             metric.up.head.len(),
@@ -282,6 +304,39 @@ impl TurnPotentials {
     }
 }
 
+/// The weight of turn `e → f` (see [`TurnPotentials::turn_weights`]).
+#[inline]
+pub(crate) fn turn_weight(
+    g: &SearchGraph<'_>,
+    cost: &[f32],
+    profile_bit: u16,
+    transitions: Option<crate::transitions::Transitions>,
+    e: u32,
+    f: u32,
+) -> f32 {
+    let c = cost[f as usize];
+    if !c.is_finite() || g.simple_restricted(e, f, profile_bit) {
+        return f32::INFINITY;
+    }
+    round_down(turn_cost(g, transitions, e, f) + f64::from(c))
+}
+
+/// The cost of turn `e → f` the metric counts: the legacy turn cost plus
+/// `transitions`.
+#[inline]
+pub(crate) fn turn_cost(
+    g: &SearchGraph<'_>,
+    transitions: Option<crate::transitions::Transitions>,
+    e: u32,
+    f: u32,
+) -> f64 {
+    let turn = g.legacy_turn_cost(e, f);
+    match transitions {
+        Some(transitions) => turn + transitions.cost(g, e, f),
+        None => turn,
+    }
+}
+
 /// `g`'s node graph.
 fn node_graph<'g>(g: &Sections<'g>) -> CchGraph<'g> {
     CchGraph {
@@ -292,15 +347,44 @@ fn node_graph<'g>(g: &Sections<'g>) -> CchGraph<'g> {
     }
 }
 
+/// A turn metric's compact arcs, and their unpacking once a matrix needs it.
+pub(crate) struct TurnMetricData {
+    compact: CompactMetric,
+    unpacking: OnceLock<Unpacking>,
+}
+
 /// A customized turn metric, kept alive while a search uses it.
 #[derive(Clone)]
 pub(crate) struct TurnMetric {
-    slot: Arc<StoredMetric<CompactMetric>>,
+    slot: Arc<StoredMetric<TurnMetricData>>,
+    key: TurnMetricKey,
 }
 
 impl TurnMetric {
-    pub(crate) fn metric(&self) -> &CompactMetric {
+    fn data(&self) -> &TurnMetricData {
         self.slot.built().expect("customized before it is handed out").0
+    }
+
+    pub(crate) fn metric(&self) -> &CompactMetric {
+        &self.data().compact
+    }
+
+    /// The metric's key.
+    pub(crate) fn key(&self) -> TurnMetricKey {
+        self.key
+    }
+
+    /// The triangles of the metric's arcs, found on first use (call it
+    /// outside parallel work on the metric: it runs on rayon itself).
+    pub(crate) fn unpacking(&self, g: &SearchGraph<'_>) -> &Unpacking {
+        let data = self.data();
+        data.unpacking.get_or_init(|| {
+            let key = self.key;
+            let cost = &g.edge_cost[key.column * g.edge_count..(key.column + 1) * g.edge_count];
+            Unpacking::build(g, &data.compact, |e, f| {
+                turn_weight(g, cost, key.profile_bit, key.transitions, e, f)
+            })
+        })
     }
 }
 

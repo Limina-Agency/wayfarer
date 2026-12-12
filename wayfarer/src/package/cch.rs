@@ -2130,6 +2130,8 @@ impl DirectedArcs {
 pub(crate) struct CompactMetric {
     /// Node (package edge, for a turn graph) → rank.
     pub rank: Arc<Vec<u32>>,
+    /// Rank → node.
+    pub node: Arc<Vec<u32>>,
     /// By rank: the elimination-tree parent, or [`NO_NODE`].
     pub parent: Arc<Vec<u32>>,
     /// Finite weights lower → higher rank.
@@ -2147,6 +2149,7 @@ impl CompactMetric {
         topology: &CchArcs,
         metric: &CchMetric,
         rank: Arc<Vec<u32>>,
+        node: Arc<Vec<u32>>,
         parent: Arc<Vec<u32>>,
     ) -> Self {
         let (up, down) = rayon::join(
@@ -2155,6 +2158,7 @@ impl CompactMetric {
         );
         Self {
             rank,
+            node,
             parent,
             up,
             down,
