@@ -7,8 +7,10 @@ terrain in format 4, `docs/design/format-4.md`), and on 2026-11-27 for
 0.6.0: there was no 0.5, and 0.6 ships Tranche 1, format 3 by default, the
 search-and-rescue planning crate (3.2) and the experimental terrain crates;
 Tranche 2 moves to 0.7; and on 2026-12-01 for 0.7.0, which ships terrain
-portals (FEAT-X11) and moves Tranche 2 to 0.8. Section
-2.1 says what 0.2.0 shipped, 2.2 what 0.3.0, 0.4.0, 0.6.0 and 0.7.0 shipped; items
+portals (FEAT-X11) and moves Tranche 2 to 0.8; and on 2026-12-10 for
+0.8.0, which ships most of Tranche 2, the stored CCH potentials and the
+paged package, and the first host packages (Python, QGIS, WebAssembly). Section
+2.1 says what 0.2.0 shipped, 2.2 what 0.3.0, 0.4.0, 0.6.0, 0.7.0 and 0.8.0 shipped; items
 in section 7 that are done say so and name their
 pull requests. The API-0 decisions (`docs/design/api-0-decisions.md`) and
 the format-3 decisions (`docs/design/format-3.md`, section 13) are folded
@@ -106,7 +108,7 @@ leg building (turning a found path into geometry, maneuvers and attributes)
 is the next speed win (PERF-13). The tail-latency and landmark-size
 weaknesses above are resolved.
 
-### 2.2 Shipped in 0.3.0 (2026-11-22), 0.4.0 (2026-11-23), 0.6.0 (2026-11-27) and 0.7.0 (2026-12-01)
+### 2.2 Shipped in 0.3.0 (2026-11-22), 0.4.0 (2026-11-23), 0.6.0 (2026-11-27), 0.7.0 (2026-12-01) and 0.8.0 (2026-12-10)
 
 Measured on a 4-core cloud machine with 15 GiB (`CHANGELOG.md` has the
 details and the migration notes).
@@ -178,6 +180,21 @@ with exit rules per profile and a switch cost, through the new
 confidence and truncation. Exact against the reference oracle on the E14
 Tatra surface with the Małopolskie extract. Packages, costing and the C ABI
 are unchanged.
+
+Shipped in 0.8.0 (2026-12-10): the stored CCH topology and drive metric
+(#130 to #132) and the paged package (cell directory, trusted open, a
+memory budget; #139), so the first drive on Poland takes about 40 ms; reverse
+and area isochrones (FEAT-A3, A8), trip optimisation (FEAT-A5), access legs
+kept off motorways (FEAT-X2a), conditional restrictions in the package's
+local time (FEAT-W0), bicycle and truck profiles with grades (FEAT-P1, P2),
+guidance in eleven languages (FEAT-G1), time-of-day traffic speeds, matrix
+cut-offs and streamed matrices, hazard scenarios and criticality scans,
+travel-time rasters, network export, GIS files in the CLI, the JSON
+envelope and builders (API-0b), continent bundles in bounded memory
+(experimental, REG-1), iOS and Android builds, and the first host packages:
+Python (`wayfarer-routing`), a QGIS plugin and a WebAssembly build, with an
+experimental HTTP server. Package format 3 and costing model 1 as before,
+C ABI 1 (additive), wire `apiVersion` 1.
 
 ## 3. Gap analysis
 
@@ -925,7 +942,7 @@ Sub-lanes run independently of each other.
 |---|---|---|---|
 | FEAT-X1 | Costed access legs (M): endpoint `offNetwork` option on the existing candidate seeds, a cost factor on top of time, access costs as potential offsets, the stretch counted in totals; walkers too; matrix and isochrone origins | P1 | approach offsets (QW-3), two-phase snapping (QW-2) |
 | FEAT-X1b | Automatic choice between a direct and a routed leg | P1 | FEAT-X1 |
-| FEAT-X2a | X2-lite: access legs don't cross motorways and trunk motorroads, derived from package edges (no format change) | P1 | FEAT-X1 |
+| FEAT-X2a | X2-lite: access legs don't cross motorways and trunk motorroads, derived from package edges (no format change). **Done in 0.8** (#139) | P1 | FEAT-X1 |
 | FEAT-X2 | Access legs don't cross water, rail or fences, from a linear-features section in format 4 (M–L) | P1 | format 4 |
 | FEAT-X3a | Land cover: WorldCover with OSM on top (the terrain lane's E3), rasterized onto the global lattice, in format 4 (L) | P1 | format 4, REG-11 |
 | FEAT-X3 | Terrain-aware access pace: Tobler on the coarse DEM grid, land cover (M) | P1 | FEAT-T4, FEAT-X3a |
@@ -954,8 +971,8 @@ Format 4 freezes the layouts X14 writes.
 | FEAT-P0b | Bug: conditional keys bind the wrong profiles (`bicycle:conditional` closes walkers); `destination`/`private` treated as closures. **Done in 0.3** (#28) | P0 | — |
 | FEAT-P0c | Bug: mode-specific turn restrictions (`restriction:hgv`, `except=motorcar`, …) ban the turn for every profile. **Done in 0.3** (#27) | P0 | — |
 | FEAT-P0d | Bug: busways open to cars | P0 | — |
-| FEAT-P1 | Bicycle preset: needs a profile slot (u16 access with a slot table) | P1 | format 3, API-7 (wire shape) |
-| FEAT-P2 | Truck preset: a Wheeled-derived column from the format-2 data (height, width, weight, axle load, `maxspeed:hgv`, HGV access); `restriction:hgv`, `maxlength`, hazmat in format 3 | P1 | API-7 (wire shape only) |
+| FEAT-P1 | Bicycle preset: needs a profile slot (u16 access with a slot table). **Done in 0.8** (#148, #149): profile slot 6 with the `bicycle` attribute group, grades from elevation | P1 | format 3, API-7 (wire shape) |
+| FEAT-P2 | Truck preset: a Wheeled-derived column from the format-2 data (height, width, weight, axle load, `maxspeed:hgv`, HGV access); `restriction:hgv`, `maxlength`, hazmat in format 3. **Done in 0.8** (#148, #149): profile slot 7 with the `truck` attribute group, grades from elevation | P1 | API-7 (wire shape only) |
 | FEAT-P3 | Motorcycle preset | P2 | FEAT-P2 |
 | FEAT-P4 | Baked profiles as a compile option. **Done in 0.4** (#76) | P1 | — |
 
@@ -975,12 +992,12 @@ Format 4 freezes the layouts X14 writes.
 |---|---|---|---|
 | FEAT-A1 | Isochrone polygons as GeoJSON (marching squares on a scalar grid); after A2 so multi-origin polygons ship once | P1 | — |
 | FEAT-A2 | Multi-origin isochrones (team coverage): core S, offsets and attribution M. Core on `main` (#85) | P1 | — |
-| FEAT-A3 | Reverse isochrones (arrive-at). Built on `feat/reverse-isochrones`: `direction: reverse` on isochrone requests, package and overlay searches, polygons, CLI `--reverse` | P1 | — |
+| FEAT-A3 | Reverse isochrones (arrive-at). Built on `feat/reverse-isochrones`: `direction: reverse` on isochrone requests, package and overlay searches, polygons, CLI `--reverse`. **Done in 0.8** (#139) | P1 | — |
 | FEAT-A4 | Nearest-k targets by travel time. **Done in 0.4** (#74); CLI command on `main` (#84) | P1 | — |
-| FEAT-A5 | Trip optimization, exact for small N (Held-Karp to 13 stops) | P1 | — |
+| FEAT-A5 | Trip optimization, exact for small N (Held-Karp to 13 stops). **Done in 0.8** (#139): `optimize_trip`, 2 to 12 stops, C ABI `wayfarer_optimize_trip` | P1 | — |
 | FEAT-A6 | Trip optimization, heuristic for larger N | P2 | FEAT-A5, PERF-15 |
 | FEAT-A7 | Map matching attributes per sample. **Done in 0.4** (#73) | P2 | — |
-| FEAT-A8 | Polygon reachability (time to reach an area, coverage of an area). Time to reach an area built on `feat/reverse-isochrones`: `area_isochrone` (C ABI `wayfarer_area_isochrone`, CLI `--area`), forward and reverse; coverage of an area open | P1 | FEAT-A2, FEAT-A4 |
+| FEAT-A8 | Polygon reachability (time to reach an area, coverage of an area). Time to reach an area built on `feat/reverse-isochrones`: `area_isochrone` (C ABI `wayfarer_area_isochrone`, CLI `--area`), forward and reverse; coverage of an area open. **Time to reach an area done in 0.8** (#139) | P1 | FEAT-A2, FEAT-A4 |
 | FEAT-A9 | Distance contours. **Done in 0.4** (#77); CLI flag on `main` (#84) | P1 | — |
 | FEAT-A10 | Fastest-time (duration-ordered) isochrones as an option. On `main` (#91) | P1 | FEAT-A2 |
 | FEAT-A11 | Overlays on matrix and isochrone requests. **Done in 0.4** (#77) | P1 | — |
@@ -991,7 +1008,7 @@ Format 4 freezes the layouts X14 writes.
 | Id | Item | Pri | Depends on |
 |---|---|---|---|
 | FEAT-G0 | Structured instruction parameters (`modifier`, `exit_number`, `toward`, `via`). On `main` (#87) | P1 | — |
-| FEAT-G1 | Localization layer: catalogs keyed by `instruction_key`; English moved into a catalog; host catalogs | P1 | FEAT-G0 |
+| FEAT-G1 | Localization layer: catalogs keyed by `instruction_key`; English moved into a catalog; host catalogs. **Done in 0.8** (#151): eleven languages in `wayfarer/locales/` | P1 | FEAT-G0 |
 | FEAT-G2 | First languages (proposal: Polish, German, French, Spanish, Ukrainian) | P1 | FEAT-G1 |
 | FEAT-G3 | Lanes from `turn:lanes`, read from the approach edge (a bug fix today). **Done in 0.3** (#42) | P0 | — |
 | FEAT-G4a | Exit numbers from `motorway_junction` nodes (no format change). On `main` (#87) | P1 | — |
@@ -1130,7 +1147,8 @@ A sketch to show how releases pull from lanes, not a commitment:
 | 0.5 | Not released: its Tranche 1 work shipped in 0.6 |
 | 0.6 | Released 2026-11-27: Tranche 1 (first route: parallel CCH topology #98, parallel checks #102, background warm-up #105; FEAT-X1 and X6 #108; FEAT-A1, A2 core, A10; FEAT-P0a and P0d; FEAT-G0 and G4a; the walking pace model #99); package format 3 written by default (#110, from Tranche 3), format 2 still read; `wayfarer-sar` (#111); terrain: `wayfarer-layer` and `wayfarer-terrain` on crates.io (FEAT-X7 to X10, experimental, contracts v1) and the terrain compile path for apps (`wayfarer-terrain-compiler` and `wayfarer terrain compile`, FEAT-X14, #116), no prebuilt terrain file |
 | 0.7 | Released 2026-12-01: terrain portals (FEAT-X11, #122, #123, #124, #128): off-network endpoints priced by a least-cost search over an incident surface behind the engine's `terrain` feature, stretch pricing and truncation in route results; packages, costing and C ABI unchanged |
-| 0.8 | Tranche 2, moved from 0.6 and 0.7: FEAT-X1b, X2a, A3, A8, A5; FEAT-G1 with Polish and G5a; FEAT-W0 and W0b (decision D3); FEAT-P2 compiler side; FEAT-D2 (clip) and D3 (several extracts); lean leg records; API-0b (builders, `apiVersion` and `warnings`, one release tag). Tranche 3's rest: stored CCH topology and metrics as optional format-3 sections (the first route costs about one search); format 2 still read through 0.8 |
+| 0.8 | Released 2026-12-10: FEAT-X2a, A3, A8, A5; FEAT-G1 (eleven languages); FEAT-W0's package time zone; FEAT-P1 and P2 (bicycle and truck profiles, grades); API-0b (builders, `apiVersion` and `warnings`, one release tag); stored CCH topology and metric and the paged package (#130 to #132, #139); continent bundles (experimental); time-of-day speeds, hazard scenarios, rasters, network export; the Python package, QGIS plugin and WebAssembly build; format 2 still read |
+| 0.9 | Tranche 2's rest, moved from 0.8: FEAT-X1b; FEAT-G5a; FEAT-W0's request offset and per-leg departure, and W0b (decision D3); FEAT-D2 (clip) and D3 (several extracts); lean leg records |
 | 0.8 – 0.9 | Format-3 optional sections as each is ready (FEAT-P1, P2 extras, G4b, W4); QA-2 and QA-3 scheduled; QA-4 |
 | 0.10 – 0.11 | API-1 (modules and names), API-2 (internal crates), FFI-3 (release artifacts), EXP-5b step 2 (real seam) |
 | 0.12 – 0.2x | API-3, API-4, API-5; FEAT-X6 default flip (≈0.13); API-7a time object (≈0.17), with the default isochrone order (cost or fastest time), then FEAT-W1/W2 and API-7b presets; REG-4 with FFI-4 |

@@ -19,7 +19,7 @@ published to crates.io.
 ```sh
 cargo build --release -p wayfarer-server
 target/release/wayfarer-server --package routing.mrt
-# wayfarer-server 0.7.0 (experimental): serving routing on http://127.0.0.1:5000 with 8 workers
+# wayfarer-server 0.8.0 (experimental): serving routing on http://127.0.0.1:5000 with 8 workers
 curl 'http://127.0.0.1:5000/route/v1/driving/7.4275,43.7397;7.4160,43.7290?steps=true'
 ```
 
