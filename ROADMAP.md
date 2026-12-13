@@ -7,7 +7,7 @@ terrain in format 4, `docs/design/format-4.md`), and on 2026-11-27 for
 0.6.0: there was no 0.5, and 0.6 ships Tranche 1, format 3 by default, the
 search-and-rescue planning crate (3.2) and the experimental terrain crates;
 Tranche 2 moves to 0.7; and on 2026-12-01 for 0.7.0, which ships terrain
-portals (FEAT-X11) and moves Tranche 2 to 0.8; and on 2026-12-10 for
+portals (FEAT-X11) and moves Tranche 2 to 0.8; and on 2026-12-13 for
 0.8.0, which ships most of Tranche 2, the stored CCH potentials and the
 paged package, and the first host packages (Python, QGIS, WebAssembly). Section
 2.1 says what 0.2.0 shipped, 2.2 what 0.3.0, 0.4.0, 0.6.0, 0.7.0 and 0.8.0 shipped; items
@@ -108,7 +108,7 @@ leg building (turning a found path into geometry, maneuvers and attributes)
 is the next speed win (PERF-13). The tail-latency and landmark-size
 weaknesses above are resolved.
 
-### 2.2 Shipped in 0.3.0 (2026-11-22), 0.4.0 (2026-11-23), 0.6.0 (2026-11-27), 0.7.0 (2026-12-01) and 0.8.0 (2026-12-10)
+### 2.2 Shipped in 0.3.0 (2026-11-22), 0.4.0 (2026-11-23), 0.6.0 (2026-11-27), 0.7.0 (2026-12-01) and 0.8.0 (2026-12-13)
 
 Measured on a 4-core cloud machine with 15 GiB (`CHANGELOG.md` has the
 details and the migration notes).
@@ -181,7 +181,7 @@ confidence and truncation. Exact against the reference oracle on the E14
 Tatra surface with the Małopolskie extract. Packages, costing and the C ABI
 are unchanged.
 
-Shipped in 0.8.0 (2026-12-10): the stored CCH topology and drive metric
+Shipped in 0.8.0 (2026-12-13): the stored CCH topology and drive metric
 (#130 to #132) and the paged package (cell directory, trusted open, a
 memory budget; #139), so the first drive on Poland takes about 40 ms; reverse
 and area isochrones (FEAT-A3, A8), trip optimisation (FEAT-A5), access legs
@@ -1147,7 +1147,7 @@ A sketch to show how releases pull from lanes, not a commitment:
 | 0.5 | Not released: its Tranche 1 work shipped in 0.6 |
 | 0.6 | Released 2026-11-27: Tranche 1 (first route: parallel CCH topology #98, parallel checks #102, background warm-up #105; FEAT-X1 and X6 #108; FEAT-A1, A2 core, A10; FEAT-P0a and P0d; FEAT-G0 and G4a; the walking pace model #99); package format 3 written by default (#110, from Tranche 3), format 2 still read; `wayfarer-sar` (#111); terrain: `wayfarer-layer` and `wayfarer-terrain` on crates.io (FEAT-X7 to X10, experimental, contracts v1) and the terrain compile path for apps (`wayfarer-terrain-compiler` and `wayfarer terrain compile`, FEAT-X14, #116), no prebuilt terrain file |
 | 0.7 | Released 2026-12-01: terrain portals (FEAT-X11, #122, #123, #124, #128): off-network endpoints priced by a least-cost search over an incident surface behind the engine's `terrain` feature, stretch pricing and truncation in route results; packages, costing and C ABI unchanged |
-| 0.8 | Released 2026-12-10: FEAT-X2a, A3, A8, A5; FEAT-G1 (eleven languages); FEAT-W0's package time zone; FEAT-P1 and P2 (bicycle and truck profiles, grades); API-0b (builders, `apiVersion` and `warnings`, one release tag); stored CCH topology and metric and the paged package (#130 to #132, #139); continent bundles (experimental); time-of-day speeds, hazard scenarios, rasters, network export; the Python package, QGIS plugin and WebAssembly build; format 2 still read |
+| 0.8 | Released 2026-12-13: FEAT-X2a, A3, A8, A5; FEAT-G1 (eleven languages); FEAT-W0's package time zone; FEAT-P1 and P2 (bicycle and truck profiles, grades); API-0b (builders, `apiVersion` and `warnings`, one release tag); stored CCH topology and metric and the paged package (#130 to #132, #139); continent bundles (experimental); time-of-day speeds, hazard scenarios, rasters, network export; the Python package, QGIS plugin and WebAssembly build; format 2 still read |
 | 0.9 | Tranche 2's rest, moved from 0.8: FEAT-X1b; FEAT-G5a; FEAT-W0's request offset and per-leg departure, and W0b (decision D3); FEAT-D2 (clip) and D3 (several extracts); lean leg records |
 | 0.8 – 0.9 | Format-3 optional sections as each is ready (FEAT-P1, P2 extras, G4b, W4); QA-2 and QA-3 scheduled; QA-4 |
 | 0.10 – 0.11 | API-1 (modules and names), API-2 (internal crates), FFI-3 (release artifacts), EXP-5b step 2 (real seam) |

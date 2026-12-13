@@ -9,7 +9,7 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
-## 0.8.0 (2026-12-10)
+## 0.8.0 (2026-12-13)
 
 Package format 3 written (reads 2 and 3), costing model 1, C ABI version 1
 (additive), wire `apiVersion` 1. The first release on one tag (`v0.8.0`)
