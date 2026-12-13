@@ -45,7 +45,8 @@ use rustc_hash::FxHashMap;
 
 pub use bounds::OverlayStats;
 pub use bundle::{
-    Bundle, BundleError, BundleLocation, BundlePath, BundleQueryStats, BundleRegionSummary,
+    Bundle, BundleError, BundleLocation, BundleMemory, BundlePath, BundleQueryStats,
+    BundleRegionSummary, BundleValidation, BundleVerification, DEFAULT_KEPT_STATE_BYTES,
     package_route,
 };
 pub use seam::SeamSummary;
@@ -86,7 +87,7 @@ pub enum SeamError {
 /// among the region's edges (an edge belongs to its source node's region).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RegionEdge {
-    pub region: u8,
+    pub region: u16,
     pub edge: u32,
 }
 

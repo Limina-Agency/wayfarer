@@ -203,6 +203,8 @@ pub(super) struct RegionState {
     forward: PagedSlots<u32>,
     backward: PagedSlots<u32>,
     bounds: PagedSlots<[f64; 2]>,
+    /// Whether a search wrote here since the flag was last taken.
+    used: bool,
 }
 
 impl RegionState {
@@ -211,7 +213,32 @@ impl RegionState {
             forward: PagedSlots::new(edge_count, NO_LABEL),
             backward: PagedSlots::new(edge_count, NO_LABEL),
             bounds: PagedSlots::new(node_count, [f64::NAN; 2]),
+            used: false,
         }
+    }
+
+    /// Bytes held whatever the searches wrote: the page directories and
+    /// the shared empty pages.
+    pub(super) fn fixed_bytes(&self) -> usize {
+        self.forward.fixed_bytes() + self.backward.fixed_bytes() + self.bounds.fixed_bytes()
+    }
+
+    /// Bytes of the pages searches wrote (and kept).
+    pub(super) fn page_bytes(&self) -> usize {
+        self.forward.page_bytes() + self.backward.page_bytes() + self.bounds.page_bytes()
+    }
+
+    /// Frees every page: the next search allocates the pages it writes
+    /// again. Only between searches (every slot reads empty then).
+    pub(super) fn release(&mut self) {
+        self.forward.release();
+        self.backward.release();
+        self.bounds.release();
+    }
+
+    /// Whether a search wrote here since the last call.
+    pub(super) fn take_used(&mut self) -> bool {
+        std::mem::take(&mut self.used)
     }
 }
 
@@ -261,13 +288,19 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
     /// Leaves the dense state as it was found.
     fn clear(&mut self) {
         for (region, edge) in self.touched[0].drain(..) {
-            self.state[usize::from(region)].forward.clear(edge);
+            let state = &mut self.state[usize::from(region)];
+            state.forward.clear(edge);
+            state.used = true;
         }
         for (region, edge) in self.touched[1].drain(..) {
-            self.state[usize::from(region)].backward.clear(edge);
+            let state = &mut self.state[usize::from(region)];
+            state.backward.clear(edge);
+            state.used = true;
         }
         for (region, node) in self.touched[2].drain(..) {
-            self.state[usize::from(region)].bounds.clear(node);
+            let state = &mut self.state[usize::from(region)];
+            state.bounds.clear(node);
+            state.used = true;
         }
     }
 
@@ -438,7 +471,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
         let own_destination = {
             let destination = &self.destinations[usize::from(label.destination)];
             RegionEdge {
-                region: destination.region as u8,
+                region: destination.region as u16,
                 edge: destination.edge,
             }
         };
@@ -500,7 +533,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
     ) {
         let q = self.q;
         let owner = RegionEdge {
-            region: region as u8,
+            region: region as u16,
             edge,
         };
         let g = q.sides[region].g;
@@ -573,7 +606,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
     ) {
         let q = self.q;
         let at_target = RegionEdge {
-            region: region as u8,
+            region: region as u16,
             edge,
         };
         let g = q.sides[region].g;
@@ -597,7 +630,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
         };
         if skip
             == Some(RegionEdge {
-                region: region as u8,
+                region: region as u16,
                 edge,
             })
         {
@@ -734,7 +767,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
             steps.push((
                 label.owner,
                 RegionEdge {
-                    region: label.region as u8,
+                    region: label.region,
                     edge: label.edge,
                 },
             ));
@@ -746,7 +779,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
             let label = self.b_labels[chain as usize];
             steps.push((
                 RegionEdge {
-                    region: label.region as u8,
+                    region: label.region,
                     edge: label.edge,
                 },
                 label.at_target,
@@ -850,7 +883,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
     }
 
     /// The tie-break key: (edge count, (container, edge id) of each edge).
-    fn path_key(&self, edges: &[RegionEdge]) -> (usize, Vec<(u8, u64)>) {
+    fn path_key(&self, edges: &[RegionEdge]) -> (usize, Vec<(u16, u64)>) {
         (
             edges.len(),
             edges

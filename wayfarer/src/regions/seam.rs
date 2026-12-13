@@ -272,7 +272,7 @@ impl VirtualSeam {
     /// The region-qualified id of package edge `edge`.
     pub(crate) fn region_edge(&self, edge: u32) -> RegionEdge {
         RegionEdge {
-            region: self.owner(self.source(edge)),
+            region: u16::from(self.owner(self.source(edge))),
             edge: self.local[edge as usize],
         }
     }

@@ -12,7 +12,7 @@ use wayfarer_package::CancelToken;
 use wayfarer_package::container_map::ContainerMap;
 use wayfarer_package::format::PackageFile;
 
-use crate::split::{SplitReport, split_by_map};
+use crate::split::{SplitReport, split_by_map, split_by_map_from_roads};
 use crate::{CompileError, CompileRequest, ContainerSpec, compile};
 
 /// Predicted peak bytes per byte of a container's input
@@ -54,6 +54,11 @@ pub struct BundleCompile {
     /// (`c{index}.osm.pbf`): compiled as they are and kept, `input` unread.
     /// A continent's extract can then be removed before the compiles.
     pub split_inputs: Option<PathBuf>,
+    /// The road extract a partition of `input` kept
+    /// (`PbfPartitionOptions::keep_roads`): the split reads it instead of
+    /// the ways and the node locations ([`split_by_map_from_roads`]). Its
+    /// files stay.
+    pub roads: Option<PathBuf>,
 }
 
 /// What [`compile_bundle`] made.
@@ -162,8 +167,19 @@ pub fn compile_bundle(
         None => {
             on_event("splitting the input");
             let inputs = job.out_dir.join("inputs");
-            let split =
-                split_by_map(&job.input, &map, job.halo_m, &inputs, job.threads).map_err(failed)?;
+            let split = match &job.roads {
+                Some(roads) => split_by_map_from_roads(
+                    &job.input,
+                    &map,
+                    job.halo_m,
+                    &inputs,
+                    job.threads,
+                    roads,
+                    &|_| {},
+                ),
+                None => split_by_map(&job.input, &map, job.halo_m, &inputs, job.threads),
+            }
+            .map_err(failed)?;
             (inputs, split, !job.keep_inputs)
         }
     };

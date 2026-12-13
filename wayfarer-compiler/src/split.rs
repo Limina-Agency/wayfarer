@@ -20,6 +20,13 @@
 //! its containers' blocks of another temporary file, from which each
 //! container's input is then written, so that no location is looked up by
 //! node and no tag is held in memory.
+//!
+//! The partition of the same extract reads the same ways and locates the
+//! same road nodes ([`crate::partition_pbf`]), which is most of either
+//! stage's time on a continent. It can keep them
+//! (`PbfPartitionOptions::keep_roads`), with the ways' tags and the
+//! relations, for [`split_by_map_from_roads`], which then reads the extract
+//! only for its tagged road nodes and writes the same inputs.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -32,9 +39,10 @@ use wayfarer_package::container_map::ContainerMap;
 
 use crate::is_kept_node;
 use crate::road_extract::{
-    NodeIds, PackedRelations, PackedWays, Relation, Spill, TaggedNodes, deflate, get_varint,
-    inflate, locate_way_refs, put_varint, read_road_ways, read_tagged_road_nodes, read_tags,
-    road_node_ids, slot_location, tags_end, unzigzag, zigzag,
+    KeptRoads, NodeIds, PackedRelations, PackedWays, Relation, Spill, TaggedNodes, deflate,
+    get_varint, inflate, is_kept_relation, locate_way_refs, open_kept_roads, put_varint,
+    read_road_ways, read_tagged_road_nodes, read_tags, road_node_ids, slot_location, tags_end,
+    unzigzag, zigzag,
 };
 
 /// Blocks of ways whose containers are found at once, their nodes then
@@ -220,22 +228,69 @@ pub fn split_by_map_with(
     nodes_per_pass: Option<usize>,
     on_event: &(dyn Fn(&str) + Sync),
 ) -> Result<SplitReport, String> {
+    split_with_pool(
+        input,
+        map,
+        halo_m,
+        out_dir,
+        threads,
+        Ways::Read { nodes_per_pass },
+        on_event,
+    )
+}
+
+/// [`split_by_map`] from the road extract that a partition of `input`
+/// kept in `roads` (`PbfPartitionOptions::keep_roads`): the ways, their
+/// tags, the relations, the road node ids and the refs' locations are read
+/// from there instead of found again, so `input` is read once, for its
+/// tagged road nodes. The inputs written are the same. Fails when `roads`
+/// was kept from another extract than `map`'s (by its hash) or `input` (by
+/// its length), or is incomplete. The files in `roads` stay.
+pub fn split_by_map_from_roads(
+    input: &Path,
+    map: &ContainerMap,
+    halo_m: u32,
+    out_dir: &Path,
+    threads: usize,
+    roads: &Path,
+    on_event: &(dyn Fn(&str) + Sync),
+) -> Result<SplitReport, String> {
+    split_with_pool(
+        input,
+        map,
+        halo_m,
+        out_dir,
+        threads,
+        Ways::Kept(roads),
+        on_event,
+    )
+}
+
+/// Where [`split_in_pool`] takes the road ways from.
+#[derive(Clone, Copy)]
+enum Ways<'a> {
+    /// Read from the extract, locating at most `nodes_per_pass` road nodes
+    /// per read of its nodes.
+    Read { nodes_per_pass: Option<usize> },
+    /// A partition's kept road extract.
+    Kept(&'a Path),
+}
+
+fn split_with_pool(
+    input: &Path,
+    map: &ContainerMap,
+    halo_m: u32,
+    out_dir: &Path,
+    threads: usize,
+    from: Ways<'_>,
+    on_event: &(dyn Fn(&str) + Sync),
+) -> Result<SplitReport, String> {
     let threads = threads.max(1);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
         .map_err(|error| error.to_string())?;
-    pool.install(|| {
-        split_in_pool(
-            input,
-            map,
-            halo_m,
-            out_dir,
-            threads,
-            nodes_per_pass,
-            on_event,
-        )
-    })
+    pool.install(|| split_in_pool(input, map, halo_m, out_dir, threads, from, on_event))
 }
 
 fn split_in_pool(
@@ -244,52 +299,74 @@ fn split_in_pool(
     halo_m: u32,
     out_dir: &Path,
     threads: usize,
-    nodes_per_pass: Option<usize>,
+    from: Ways<'_>,
     on_event: &(dyn Fn(&str) + Sync),
 ) -> Result<SplitReport, String> {
     let started = Instant::now();
-    on_event("reading the road ways");
     std::fs::create_dir_all(out_dir).map_err(|error| format!("{}: {error}", out_dir.display()))?;
-    let mut ways = PackedWays::with_tags(out_dir)?;
-    let mut relations = PackedRelations::default();
-    let mut on_relations = |batch: RelationBatch| {
-        // The relations a compile reads: turn restrictions and routes.
-        for relation in &batch.relations {
-            if matches!(relation.tags.get("type"), Some("restriction" | "route"))
-                && relation
-                    .members
-                    .iter()
-                    .any(|member| member.member_type == RelationMemberType::Way)
-            {
-                relations.push(relation);
-            }
+    let nodes_per_pass = match from {
+        Ways::Read { nodes_per_pass } => nodes_per_pass,
+        Ways::Kept(_) => None,
+    };
+    let (ways, ids, shared, relations, kept_coords) = match from {
+        Ways::Read { .. } => {
+            on_event("reading the road ways");
+            let mut ways = PackedWays::with_tags(out_dir)?;
+            let mut relations = PackedRelations::default();
+            let mut on_relations = |batch: RelationBatch| {
+                // The relations a compile reads: turn restrictions and routes.
+                for relation in &batch.relations {
+                    if is_kept_relation(relation) {
+                        relations.push(relation);
+                    }
+                }
+            };
+            read_road_ways(input, threads, &mut ways, Some(&mut on_relations), &|| {
+                false
+            })?;
+            relations.finish();
+            let (ids, shared) = road_node_ids(&ways);
+            (ways, ids, shared, relations, None)
+        }
+        Ways::Kept(roads) => {
+            on_event("reading the road extract the partition kept");
+            let KeptRoads {
+                ways,
+                ids,
+                shared,
+                relations,
+                coords,
+            } = open_kept_roads(roads, input, &map.dataset_hash)?;
+            (ways, ids, shared, relations, Some(coords))
         }
     };
-    read_road_ways(input, threads, &mut ways, Some(&mut on_relations), &|| {
-        false
-    })?;
-    relations.finish();
     if !ways.ascending {
         return Err(format!(
             "{}: the ways are not sorted by id",
             input.display()
         ));
     }
-    let (ids, shared) = road_node_ids(&ways);
     let collect_ms = started.elapsed().as_millis();
 
     let located_at = Instant::now();
-    on_event("locating the road nodes");
+    on_event(if kept_coords.is_some() {
+        "reading the tagged road nodes"
+    } else {
+        "locating the road nodes"
+    });
     let tagged = read_tagged_road_nodes(input, &ids, threads, is_kept_node, &|| false)?;
-    let coords = locate_way_refs(
-        input,
-        &ids,
-        &ways,
-        threads,
-        out_dir,
-        nodes_per_pass,
-        &|| false,
-    )?;
+    let coords = match kept_coords {
+        Some(coords) => coords,
+        None => locate_way_refs(
+            input,
+            &ids,
+            &ways,
+            threads,
+            out_dir,
+            nodes_per_pass,
+            &|| false,
+        )?,
+    };
     let locate_ms = located_at.elapsed().as_millis();
 
     let written_at = Instant::now();
@@ -988,4 +1065,108 @@ pub fn split_paths(out_dir: &Path, count: usize) -> Vec<PathBuf> {
     (0..count)
         .map(|container| out_dir.join(format!("c{container}.osm.pbf")))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::partition_pbf::{PbfPartitionOptions, partition_pbf};
+    use wayfarer_package::CancelToken;
+
+    fn read_all(dir: &Path, count: usize) -> Vec<Vec<u8>> {
+        split_paths(dir, count)
+            .iter()
+            .map(|path| std::fs::read(path).unwrap())
+            .collect()
+    }
+
+    fn without_times(report: &SplitReport, dir: &Path, other: &Path) -> SplitReport {
+        let mut report = report.clone();
+        (report.collect_ms, report.locate_ms, report.write_ms) = (0, 0, 0);
+        for container in &mut report.containers {
+            container.path = other.join(container.path.strip_prefix(dir).unwrap());
+        }
+        report
+    }
+
+    /// The road extract a partition keeps gives the split the same inputs
+    /// as reading the extract again, the partition's map is the same, and
+    /// a kept extract of another dataset or an incomplete one is refused.
+    #[test]
+    fn a_split_from_the_partitions_kept_roads_writes_the_same_inputs() {
+        let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = PbfPartitionOptions::new(u64::MAX);
+        options.threads = 2;
+        options.temp_dir = dir.path().to_path_buf();
+        let (_, skeleton) = partition_pbf(&input, &options, &CancelToken::new(), &|_| {}).unwrap();
+        options.container_edges = 2 * skeleton.skeleton_pair_count as u64 / 6;
+        let (map, _) = partition_pbf(&input, &options, &CancelToken::new(), &|_| {}).unwrap();
+        assert!(map.containers.len() >= 3, "{}", map.containers.len());
+
+        let roads = dir.path().join("roads");
+        options.keep_roads = Some(roads.clone());
+        // Located in several passes, as a continent is.
+        options.nodes_per_pass = Some(500);
+        let (kept_map, _) = partition_pbf(&input, &options, &CancelToken::new(), &|_| {}).unwrap();
+        assert_eq!(kept_map, map);
+        let mut kept: Vec<String> = std::fs::read_dir(&roads)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                "node-ids.bin",
+                "refs.bin",
+                "relations.bin",
+                "roads.json",
+                "way-tags.bin",
+                "ways.bin"
+            ]
+        );
+        // Nothing left behind in the temporary directory.
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+
+        let count = map.containers.len();
+        let (read, from_roads) = (dir.path().join("read"), dir.path().join("kept"));
+        let plain = split_by_map(&input, &map, 300, &read, 2).unwrap();
+        let reused =
+            split_by_map_from_roads(&input, &map, 300, &from_roads, 2, &roads, &|_| {}).unwrap();
+        assert!(plain.relation_count > 0);
+        assert_eq!(
+            without_times(&reused, &from_roads, &read),
+            without_times(&plain, &read, &read)
+        );
+        assert_eq!(read_all(&from_roads, count), read_all(&read, count));
+        // The kept files stay, and serve again.
+        let again = dir.path().join("again");
+        split_by_map_from_roads(&input, &map, 300, &again, 2, &roads, &|_| {}).unwrap();
+        assert_eq!(read_all(&again, count), read_all(&read, count));
+
+        let mut other = map.clone();
+        other.dataset_hash = "0".repeat(64);
+        let error = split_by_map_from_roads(&input, &other, 300, &again, 2, &roads, &|_| {})
+            .err()
+            .unwrap();
+        assert!(error.contains("another extract"), "{error}");
+        let krakow =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/krakow-centre.osm.pbf");
+        let error = split_by_map_from_roads(&krakow, &map, 300, &again, 2, &roads, &|_| {})
+            .err()
+            .unwrap();
+        assert!(error.contains("bytes"), "{error}");
+        std::fs::remove_file(roads.join("roads.json")).unwrap();
+        let error = split_by_map_from_roads(&input, &map, 300, &again, 2, &roads, &|_| {})
+            .err()
+            .unwrap();
+        assert!(error.contains("roads.json"), "{error}");
+    }
 }

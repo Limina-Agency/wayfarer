@@ -382,6 +382,55 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   1,460 s; vehicle matrices below 1,500 targets cost what they did.
   `benchmarks/matrix/matrix.sh` and
   `examples/matrix_scale` time them (not part of the checks).
+- **Faster routes across a bundle** (`experimental-regions`). The portal
+  overlay no longer sweeps every container on every route: it runs from
+  both ends until they meet, then only over an ellipse around the route
+  (1.25 times the overlay's cost), capping the other states' bounds so the
+  potentials stay admissible and consistent. The forward overlay reads a
+  transposed copy of the portal bounds, and its labels are flat and pooled.
+  On Poland as 246 containers (1,000 routes) the overlay takes 16.5 ms a
+  route instead of 45.9 (3.6 instead of 37.9 on the shortest quarter of
+  drives) and a route 132 ms instead of 166; every route still equals the
+  single package's, and the searches settle the same edges.
+- **Bounded memory for routes across a bundle, and trusted bundle opens**
+  (`experimental-regions`). A bundle's pooled route state kept, for every
+  container a route had reached, a dense CCH potential scratch pair (4
+  bytes per node each) and the search's label pages, and never freed them:
+  on Europe as 297 containers memory grew to 3.4 GiB over 600 routes and
+  kept rising. The scratch is now paged, and after each route the state
+  frees the containers used least recently until it holds at most
+  `Bundle::kept_state_bytes` (64 MiB by default,
+  `Bundle::set_kept_state_bytes`); `Bundle::memory` reports what is held.
+  With the binaries' allocator (mimalloc) the same 600 routes end at 0.40
+  GiB instead of 3.8, flat after the first hundred, and routes take 253 ms
+  at the median instead of 276; every route is the same. `Bundle::verify`
+  checks every package once and gives trust tokens, and
+  `Bundle::open_with(manifest, &BundleValidation::Trusted(tokens))` opens
+  each package with the trusted checks (O(cells)) instead of reading most
+  of each file: Europe opens in 4 to 10 s, reading 6.2 GB, instead of 66
+  to 130 s and 41.5 GB cold. Packages open side by side.
+  `BundleRegionSummary::validation` says which checks ran.
+  `Bundle::snap_in` snaps in the given containers only.
+- **Fixed: bundles of more than 256 containers** (`experimental-regions`).
+  `RegionEdge::region` is a `u16` instead of a `u8`, and `Bundle::new` takes
+  up to 65,536 packages instead of refusing more than 256, so Europe's
+  297-container bundle opens and routes.
+- **Added: an edge-based (turn) CCH, opt-in.**
+  `RoutingPackage::prepare_turn_potentials(&profiles)` builds a CCH over the
+  package's directed edges with turns as arcs, in an order derived from the
+  stored node order (no package format change), and returns
+  `TurnPotentialStats`. Routes then bound their search with its per-edge
+  potentials (turn costs and simple restrictions included) wherever the
+  query allows, and vehicle matrices of 500 cells and more (no overlay,
+  cut-off, stop, budget, edge ids or SAR penalty) are answered by bucket
+  searches over it; a cell it can't stand for (a complex restriction on the
+  path, an overridden edge, a shared edge, ...) goes to the per-cell search.
+  Results equal the per-cell search's: on Małopolskie a 1,000 x 1,000 car
+  matrix takes 9 s instead of 335 s (28 s of CPU instead of 1,314), every
+  cell equal. Preparing takes about 3 s and 370 MiB per car profile (each
+  foot metric about 350 MiB more), and about 580 MiB more at its peak.
+  Without the call nothing changes. `examples/matrix_scale` takes
+  `MATRIX_TURNS=1`.
 - **Faster walking matrices with many origins and few targets.** A walking
   or cycling matrix with more origins than targets (and more origins than it
   would search pairwise, 64 on a package with potentials) searches backwards
@@ -398,6 +447,19 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   or destination-only pockets, search as before.
   `WAYFARER_MATRIX_MODE=columns` forces the backward search where it
   applies.
+- **Faster continent splits: the split reuses the partition's work.**
+  `wayfarer partition <input.osm.pbf> --keep-roads DIR` keeps the extract's
+  road ways (with their tags and relations), road node ids and refs'
+  locations in `DIR`, and `wayfarer split --roads DIR` (or `compile-bundle
+  --roads DIR`) reads them instead of reading the ways and locating the road
+  nodes again, which was most of the split's time. The inputs are byte for
+  byte the same. Poland and Italy with five locate passes, as Europe takes
+  under 8 GiB: the split in 22–24 s instead of 69–85 s, the partition
+  unchanged. Europe under 8 GiB on one runner: the split in 17:40 instead
+  of 91:54, all 297 inputs the same. `DIR` takes about 15 bytes per way ref
+  (Europe about 15 GB).
+- **Compiler API (breaking):** `PbfPartitionOptions` gains `keep_roads` and
+  `BundleCompile` gains `roads`; `split::split_by_map_from_roads` is new.
 - **Rust API (breaking):** `RouteMatrixRequest` gains `max_duration_s` and
   `max_distance_m` (struct literals need them; `::new` sets both to
   `None`).
