@@ -115,6 +115,27 @@ pub(crate) fn cch_row_targets() -> Option<usize> {
     *VALUE.get_or_init(|| parsed("WAYFARER_CCH_ROW_TARGETS"))
 }
 
+/// `WAYFARER_TURN_ORDER` (`head` or `tail`): how the turn CCH's order
+/// derives from the node order (benchmarking).
+pub(crate) fn turn_order() -> Option<String> {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VALUE
+        .get_or_init(|| env_value("WAYFARER_TURN_ORDER"))
+        .clone()
+}
+
+/// `WAYFARER_TURN_POTENTIALS` (`on` or `off`): build the turn CCH on first
+/// use and bound searches with it (`on`), or never use it (`off`), whatever
+/// the package's setting (benchmarking).
+pub(crate) fn turn_potentials() -> Option<bool> {
+    static VALUE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| match env_value("WAYFARER_TURN_POTENTIALS")?.as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    })
+}
+
 fn parsed(name: &str) -> Option<usize> {
     env_value(name).and_then(|value| value.parse().ok())
 }

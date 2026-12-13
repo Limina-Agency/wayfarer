@@ -317,7 +317,7 @@ impl<P: Fn(usize, u32) -> f64> Run<'_, '_, '_, P> {
     ) {
         let q = self.q;
         let owner = RegionEdge {
-            region: region as u8,
+            region: region as u16,
             edge,
         };
         let g = q.sides[region].g;
@@ -408,7 +408,7 @@ impl<P: Fn(usize, u32) -> f64> Run<'_, '_, '_, P> {
     /// `label` repeats an edge already on the path.
     fn finish_repeats(&self, label: u32, destination: &Destination) -> bool {
         let target = RegionEdge {
-            region: destination.region as u8,
+            region: destination.region as u16,
             edge: destination.edge,
         };
         let mut current = label;
@@ -441,7 +441,7 @@ impl<P: Fn(usize, u32) -> f64> Run<'_, '_, '_, P> {
     }
 
     /// The tie-break key: (edge count, (container, edge id) of each edge).
-    fn path_key(&self, label: u32, destination: &Destination) -> (usize, Vec<(u8, u64)>) {
+    fn path_key(&self, label: u32, destination: &Destination) -> (usize, Vec<(u16, u64)>) {
         let id = |edge: RegionEdge| {
             (
                 edge.region,
@@ -456,7 +456,7 @@ impl<P: Fn(usize, u32) -> f64> Run<'_, '_, '_, P> {
             .map(id)
             .collect::<Vec<_>>();
         ids.push(id(RegionEdge {
-            region: destination.region as u8,
+            region: destination.region as u16,
             edge: destination.edge,
         }));
         (ids.len(), ids)
@@ -479,7 +479,7 @@ impl<P: Fn(usize, u32) -> f64> Run<'_, '_, '_, P> {
                 // predecessor's and this edge's source copies are there.
                 let pred = self.labels[entry.pred as usize];
                 let junction = &sides[usize::from(entry.owner.region)];
-                debug_assert_eq!(pred.region, u16::from(entry.owner.region));
+                debug_assert_eq!(pred.region, entry.owner.region);
                 duration_s +=
                     junction
                         .g
@@ -506,7 +506,7 @@ impl<P: Fn(usize, u32) -> f64> Run<'_, '_, '_, P> {
         }
         let mut edges = self.traversed_edges(finish.label);
         edges.push(RegionEdge {
-            region: destination.region as u8,
+            region: destination.region as u16,
             edge: destination.edge,
         });
         Path {

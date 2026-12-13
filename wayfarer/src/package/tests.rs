@@ -1420,6 +1420,8 @@ fn destination_only_pockets_match_the_reference() {
     let graph = grid_with_private_block();
     let reader = persist(&graph, &dir.path().join("grid.mrt"));
     let (oracle, compact) = engines(&reader);
+    // Matrices answered from the turn CCH: pockets searched locally.
+    let turns = column_walks::turn_potential_engine(&reader, &dir.path().join("grid.mrt"));
     for profile in [
         MobilityProfile::Wheeled,
         MobilityProfile::Tracked,
@@ -1429,6 +1431,17 @@ fn destination_only_pockets_match_the_reference() {
             for destination in grid_points() {
                 let context = format!("{profile:?} {origin:?} -> {destination:?}");
                 let expected = route(&oracle, origin, destination, profile, |_| {});
+                let turned = route(&turns, origin, destination, profile, |_| {});
+                if let (Some(expected), Some(turned)) = (&expected, &turned) {
+                    assert!(
+                        (expected.cost - turned.cost).abs() <= 1e-3 * expected.cost.max(1.0),
+                        "{context} turns: {} vs {}",
+                        expected.cost,
+                        turned.cost
+                    );
+                } else {
+                    assert_eq!(expected.is_some(), turned.is_some(), "{context} turns");
+                }
                 for walks_off in [false, true] {
                     crate::package::search::walks::set_off(walks_off);
                     let actual = route(&compact, origin, destination, profile, |_| {});
@@ -1457,6 +1470,14 @@ fn destination_only_pockets_match_the_reference() {
             test_mode::set(None);
             assert_matrix_parity(&expected, &actual);
         }
+        // Without edge ids, which the turn matrix does not report.
+        let mut request = crate::RouteMatrixRequest::new(grid_points(), grid_points(), profile);
+        request.options.max_correlation_distance_m = 60;
+        request.include_edge_ids = false;
+        test_mode::set_turns(Some(true));
+        let actual = turns.matrix(request);
+        test_mode::set_turns(None);
+        assert_matrix_parity(&expected, &actual);
         for origin in [
             GeoPoint::new(0.0023, 0.0035),
             GeoPoint::new(0.00005, 0.0008),

@@ -86,7 +86,7 @@ pub enum SeamError {
 /// among the region's edges (an edge belongs to its source node's region).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RegionEdge {
-    pub region: u8,
+    pub region: u16,
     pub edge: u32,
 }
 

@@ -49,6 +49,13 @@ impl Transitions {
         }
     }
 
+    /// These transitions without a SAR request's (whose barrier costs can be
+    /// below a normal barrier's effect): what every request of the profile
+    /// adds to turn costs.
+    pub(crate) fn without_sar(self) -> Self {
+        Self { sar: None, ..self }
+    }
+
     /// The cost added moving from compact edge `previous` onto `next`
     /// (infinite: a barrier closes the transition).
     #[inline]

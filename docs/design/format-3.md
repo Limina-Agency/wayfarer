@@ -823,7 +823,21 @@ its compile however long the edge, as on a motorway), and every
 restriction or route relation with one of those ways as a member. It holds
 the ways, their tags, the relations and the tagged nodes packed and the
 locations in a temporary file, as the partition does: Poland's inputs are
-byte for byte the earlier split's at 1.8 GiB instead of 3.8.
+byte for byte the earlier split's at 1.8 GiB instead of 3.8. The partition
+and the split read the same ways and locate the same road nodes, which on
+Europe under 8 GiB is 71 of their 106 minutes. `wayfarer partition
+--keep-roads DIR` keeps the ways (their tags and the relations read in the
+same pass), the node ids and the refs' locations file in `DIR` (about 15
+bytes per way ref; `roads.json`, written last, names the extract by its
+hash and length), and `wayfarer split --roads DIR` reads them back, so it
+reads the extract only for its tagged road nodes. The inputs are byte for
+byte the same: Poland's split 22 s instead of 69 s with five locate passes
+(22 s instead of 39 s with one), Italy's 24 s instead of 85 s (28 s instead
+of 45 s), on 4 cores; the partition takes the same time. Europe under 8
+GiB (the same extract and map as before): the split from the kept roads
+took 17:40 and the split reading the extract 91:54 on the same runner, a
+slow one (europe-6's split took 53:37), with all 297 inputs byte-identical;
+keeping the roads took the partition 16 s and about 15 GB of disk.
 `wayfarer compile-bundle`
 (`wayfarer_compiler::bundle_compile`) splits, compiles the containers by
 their inputs biggest first, as many at once as their predicted peaks (256
@@ -889,6 +903,17 @@ the origins, and in each container a reversed CCH potential from its own
 origins and its entering portals' sources. The two sides use average
 potentials, so the package search's stopping test holds, and a join is
 checked against complex restrictions on the whole joined path.
+
+The two overlay Dijkstras don't sweep the whole bundle. They run from both
+ends until they meet, which gives the route's cost over the overlay; then
+each goes on as an A* (the other side's labels as its heuristic) only until
+its key passes 1.25 times that cost plus a small slack, so only the states
+in an ellipse around the route are settled. Every other label `E` becomes
+`max(0, min(E, R - h))` for radius `R` and heuristic `h`: still a lower
+bound, since the A* proves `E + h > R` there, and still consistent, so the
+search stays exact and only nodes off routes costing more than `R` get
+weaker potentials. The forward side walks a column of the bounds per state;
+it reads a transposed copy of each container's bounds, made on first use.
 
 `CchFirstUp` is u64 because arc counts reach 2^31 between Europe and the
 planet (section 10); the engine's in-memory `UP_BIT` packing is its own business.

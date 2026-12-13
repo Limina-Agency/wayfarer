@@ -3654,6 +3654,7 @@ fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
         country: Some("MC".into()),
         keep_inputs: true,
         split_inputs: None,
+        roads: None,
     };
     let report = compile_bundle(&job, &CancelToken::new(), &|_| {}).unwrap();
     assert_eq!(report.containers.len(), map.containers.len());
@@ -3724,6 +3725,7 @@ fn a_cancelled_or_failed_bundle_rebuild_leaves_the_old_bundle_whole() {
         country: Some("MC".into()),
         keep_inputs: true,
         split_inputs: None,
+        roads: None,
     };
     let first = compile_bundle(&job, &CancelToken::new(), &|_| {}).unwrap();
     let packages = |report: &wayfarer_compiler::bundle_compile::BundleCompileReport| {
@@ -3841,6 +3843,7 @@ fn a_bundle_compiles_from_an_extract_cut_into_parts_and_routes_as_the_package() 
         country: Some("MC".into()),
         keep_inputs: false,
         split_inputs: None,
+        roads: None,
     };
     let built = compile_bundle(&job, &CancelToken::new(), &|_| {}).unwrap();
     assert_eq!(built.containers.len(), map.containers.len());

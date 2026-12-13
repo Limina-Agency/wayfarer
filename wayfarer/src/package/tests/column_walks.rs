@@ -127,6 +127,24 @@ fn derived_column_walks_match_where_the_column_opens_an_edge_at_a_marked_node() 
     );
 }
 
+/// An engine over the fixture's graph with a CCH order and the turn
+/// potentials prepared for every profile (see `package::turn_cch`).
+pub(super) fn turn_potential_engine(fixture: &Fixture, path: &Path) -> RoutingEngine {
+    let file = path.with_file_name("turn-potentials.mrt");
+    let options = PackageBuildOptions {
+        cch_order: true,
+        ..crate::test_support::test_options()
+    };
+    wayfarer_compiler::package_build::write_package(&fixture.graph, None, &file, &options).unwrap();
+    let package = RoutingPackage::open(&file).unwrap();
+    let stats = package
+        .prepare_turn_potentials(&ALL_TEST_PROFILES)
+        .expect("turn potentials");
+    assert_eq!(stats.vertex_count, package.counts().edge_count);
+    assert!(stats.metric_count > 0);
+    RoutingEngine::from_package(Arc::new(package))
+}
+
 /// Engines over the fixture's graph: one package without a CCH order (bounded
 /// by the straight line alone), one with it (what the compiler writes by
 /// default), its potentials prepared.
@@ -585,7 +603,8 @@ fn routes_bounded_by_cch_potentials_equal_routes_bounded_by_the_straight_line() 
     let path = dir.path().join("costing.mrt");
     let graph = costing_grid_graph();
     let fixture = persist(&graph, &path);
-    let (straight, potentials) = straight_line_and_potential_engines(&fixture, &path);
+    let (straight, node_potentials) = straight_line_and_potential_engines(&fixture, &path);
+    let turn_potentials = turn_potential_engine(&fixture, &path);
     let points = grid_points()
         .into_iter()
         .chain(many_grid_targets().into_iter().step_by(30))
@@ -632,42 +651,47 @@ fn routes_bounded_by_cch_potentials_equal_routes_bounded_by_the_straight_line() 
                             }
                             request
                         };
-                        let context =
-                            format!("{name} {variant} {profile:?} {origin:?} -> {destination:?}");
-                        let expected = straight.route_leg(request());
-                        let actual = potentials.route_leg(request());
-                        match (expected, actual) {
-                            (Ok(expected), Ok(actual)) => {
-                                compared += 1;
-                                straight_visited += expected.diagnostics.visited_edge_count;
-                                potential_visited += actual.diagnostics.visited_edge_count;
-                                assert!(
-                                    (expected.cost - actual.cost).abs()
-                                        <= 1e-9 * expected.cost.max(1.0),
-                                    "{context}: straight line {} vs potentials {}",
-                                    expected.cost,
-                                    actual.cost
-                                );
-                                assert_eq!(expected.edge_ids, actual.edge_ids, "{context}");
-                                // Alternatives differ by design: with potentials
-                                // they go through via edges (see
-                                // `via_alternatives_are_valid_routes_within_the_policy`).
+                        for (bound, potentials) in
+                            [("node", &node_potentials), ("turn", &turn_potentials)]
+                        {
+                            let context = format!(
+                                "{bound}: {name} {variant} {profile:?} {origin:?} -> {destination:?}"
+                            );
+                            let expected = straight.route_leg(request());
+                            let actual = potentials.route_leg(request());
+                            match (expected, actual) {
+                                (Ok(expected), Ok(actual)) => {
+                                    compared += 1;
+                                    straight_visited += expected.diagnostics.visited_edge_count;
+                                    potential_visited += actual.diagnostics.visited_edge_count;
+                                    assert!(
+                                        (expected.cost - actual.cost).abs()
+                                            <= 1e-9 * expected.cost.max(1.0),
+                                        "{context}: straight line {} vs potentials {}",
+                                        expected.cost,
+                                        actual.cost
+                                    );
+                                    assert_eq!(expected.edge_ids, actual.edge_ids, "{context}");
+                                    // Alternatives differ by design: with potentials
+                                    // they go through via edges (see
+                                    // `via_alternatives_are_valid_routes_within_the_policy`).
+                                }
+                                (Err(expected), Err(actual)) => {
+                                    // Visited counts differ by design.
+                                    assert_eq!(
+                                        std::mem::discriminant(&expected.error),
+                                        std::mem::discriminant(&actual.error),
+                                        "{context}: {:?} vs {:?}",
+                                        expected.error,
+                                        actual.error
+                                    );
+                                }
+                                (expected, actual) => panic!(
+                                    "{context}: straight line {:?} vs potentials {:?}",
+                                    expected.map(|result| result.cost).map_err(|f| f.error),
+                                    actual.map(|result| result.cost).map_err(|f| f.error)
+                                ),
                             }
-                            (Err(expected), Err(actual)) => {
-                                // Visited counts differ by design.
-                                assert_eq!(
-                                    std::mem::discriminant(&expected.error),
-                                    std::mem::discriminant(&actual.error),
-                                    "{context}: {:?} vs {:?}",
-                                    expected.error,
-                                    actual.error
-                                );
-                            }
-                            (expected, actual) => panic!(
-                                "{context}: straight line {:?} vs potentials {:?}",
-                                expected.map(|result| result.cost).map_err(|f| f.error),
-                                actual.map(|result| result.cost).map_err(|f| f.error)
-                            ),
                         }
                     }
                 }
@@ -694,8 +718,14 @@ fn routes_under_random_complex_restrictions_are_unchanged_by_cch_potentials() {
     for seed in 1..=4 {
         let path = dir.path().join(format!("restricted-{seed}.mrt"));
         let fixture = persist(&randomly_restricted_grid(seed), &path);
-        let (straight, potentials) = straight_line_and_potential_engines(&fixture, &path);
-        for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+        let (straight, node_potentials) = straight_line_and_potential_engines(&fixture, &path);
+        let turn_potentials = turn_potential_engine(&fixture, &path);
+        for (potentials, profile) in [
+            (&node_potentials, MobilityProfile::Wheeled),
+            (&node_potentials, MobilityProfile::OnFoot),
+            (&turn_potentials, MobilityProfile::Wheeled),
+            (&turn_potentials, MobilityProfile::OnFoot),
+        ] {
             for origin in &points {
                 for destination in &points {
                     if origin == destination {
@@ -703,7 +733,7 @@ fn routes_under_random_complex_restrictions_are_unchanged_by_cch_potentials() {
                     }
                     let context = format!("seed {seed} {profile:?} {origin:?} -> {destination:?}");
                     let expected = route(&straight, *origin, *destination, profile, |_| {});
-                    let actual = route(&potentials, *origin, *destination, profile, |_| {});
+                    let actual = route(potentials, *origin, *destination, profile, |_| {});
                     assert_eq!(expected.is_some(), actual.is_some(), "{context}");
                     let (Some(expected), Some(actual)) = (expected, actual) else {
                         continue;
@@ -718,6 +748,32 @@ fn routes_under_random_complex_restrictions_are_unchanged_by_cch_potentials() {
                 }
             }
         }
+        // The turn matrix checks its paths against the complex restrictions.
+        for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+            let request = || {
+                let mut request =
+                    crate::RouteMatrixRequest::new(points.clone(), points.clone(), profile);
+                request.include_edge_ids = false;
+                request
+            };
+            let expected = straight.matrix(request());
+            crate::matrix::test_mode::set_turns(Some(true));
+            let actual = turn_potentials.matrix(request());
+            crate::matrix::test_mode::set_turns(None);
+            for (expected, actual) in expected.cells.iter().zip(&actual.cells) {
+                let context = format!(
+                    "seed {seed} {profile:?} matrix cell {} -> {}",
+                    expected.source_index, expected.target_index
+                );
+                assert_eq!(expected.status, actual.status, "{context}");
+                if let (Some(expected), Some(actual)) = (expected.cost, actual.cost) {
+                    assert!(
+                        (expected - actual).abs() <= 1e-9 * expected.max(1.0),
+                        "{context}: straight line {expected} vs turn matrix {actual}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -729,6 +785,7 @@ fn matrices_bounded_by_cch_potentials_equal_matrices_bounded_by_the_straight_lin
     let graph = costing_grid_graph();
     let fixture = persist(&graph, &path);
     let (straight, potentials) = straight_line_and_potential_engines(&fixture, &path);
+    let turn_potentials = turn_potential_engine(&fixture, &path);
     let sources = grid_points();
     let targets = many_grid_targets()
         .into_iter()
@@ -760,28 +817,35 @@ fn matrices_bounded_by_cch_potentials_equal_matrices_bounded_by_the_straight_lin
                     };
                     test_mode::set(Some(mode));
                     let expected = straight.matrix(request());
-                    let actual = potentials.matrix(request());
+                    let node = potentials.matrix(request());
+                    // Pairwise: the turn CCH's many-to-many for every cell
+                    // it stands for, the rest searched.
+                    test_mode::set_turns(Some(mode == MatrixMode::Pairwise));
+                    let turn = turn_potentials.matrix(request());
+                    test_mode::set_turns(None);
                     test_mode::set(None);
-                    let context = format!("{name} {variant} {profile:?} {mode:?}");
-                    assert_eq!(expected.cells.len(), actual.cells.len(), "{context}");
-                    for (expected, actual) in expected.cells.iter().zip(&actual.cells) {
-                        let cell = format!(
-                            "{context} cell {} -> {}",
-                            expected.source_index, expected.target_index
-                        );
-                        assert_eq!(expected.status, actual.status, "{cell}");
-                        assert_eq!(expected.failure_reason, actual.failure_reason, "{cell}");
-                        if let (Some(a), Some(b)) = (expected.cost, actual.cost) {
-                            assert!((a - b).abs() <= 1e-9 * a.max(1.0), "{cell}: {a} vs {b}");
-                            cells += 1;
+                    for (bound, actual) in [("node", node), ("turn", turn)] {
+                        let context = format!("{bound}: {name} {variant} {profile:?} {mode:?}");
+                        assert_eq!(expected.cells.len(), actual.cells.len(), "{context}");
+                        for (expected, actual) in expected.cells.iter().zip(&actual.cells) {
+                            let cell = format!(
+                                "{context} cell {} -> {}",
+                                expected.source_index, expected.target_index
+                            );
+                            assert_eq!(expected.status, actual.status, "{cell}");
+                            assert_eq!(expected.failure_reason, actual.failure_reason, "{cell}");
+                            if let (Some(a), Some(b)) = (expected.cost, actual.cost) {
+                                assert!((a - b).abs() <= 1e-9 * a.max(1.0), "{cell}: {a} vs {b}");
+                                cells += 1;
+                            }
+                            // An overlay path may list an edge once per fragment
+                            // it runs along: equal paths, other stops.
+                            let mut expected_edges = expected.edge_ids.clone();
+                            let mut actual_edges = actual.edge_ids.clone();
+                            expected_edges.dedup();
+                            actual_edges.dedup();
+                            assert_eq!(expected_edges, actual_edges, "{cell}");
                         }
-                        // An overlay path may list an edge once per fragment
-                        // it runs along: equal paths, other stops.
-                        let mut expected_edges = expected.edge_ids.clone();
-                        let mut actual_edges = actual.edge_ids.clone();
-                        expected_edges.dedup();
-                        actual_edges.dedup();
-                        assert_eq!(expected_edges, actual_edges, "{cell}");
                     }
                 }
             }

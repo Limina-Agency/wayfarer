@@ -15,6 +15,10 @@ use osm_pbf_ingest::{
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+mod kept;
+
+pub(crate) use kept::{KeepRoads, KeptRoads, open_kept_roads};
+
 /// Road nodes located per pass when the memory available is unknown.
 pub(crate) const DEFAULT_NODES_PER_PASS: usize = 128 << 20;
 
@@ -397,6 +401,16 @@ impl Pass2Sink for WaySink<'_, '_> {
     }
 }
 
+/// Whether a compile reads `relation`: a turn restriction or a route with a
+/// way among its members.
+pub(crate) fn is_kept_relation(relation: &NormalizedRelation) -> bool {
+    matches!(relation.tags.get("type"), Some("restriction" | "route"))
+        && relation
+            .members
+            .iter()
+            .any(|member| member.member_type == RelationMemberType::Way)
+}
+
 /// Reads the road ways of `input` (the compile's own filter) into `ways`,
 /// relations to `on_relations` when given.
 pub(crate) fn read_road_ways(
@@ -552,6 +566,8 @@ struct TempSlots {
     map: memmap2::MmapMut,
     path: PathBuf,
     _file: File,
+    /// Whether the file goes when dropped.
+    remove: bool,
 }
 
 impl TempSlots {
@@ -583,13 +599,52 @@ impl TempSlots {
             map,
             path,
             _file: file,
+            remove: true,
         })
+    }
+
+    /// The `len` slots a kept file at `path` holds ([`TempSlots::keep_as`]),
+    /// memory-mapped; the file stays when dropped.
+    fn open(path: &Path, len: usize) -> Result<Self, String> {
+        let failed = |error: std::io::Error| format!("{}: {error}", path.display());
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(failed)?;
+        let file_len = file.metadata().map_err(failed)?.len();
+        if file_len != (len.max(1) * 8) as u64 {
+            return Err(format!(
+                "{}: {file_len} bytes, not the {} of {len} refs",
+                path.display(),
+                len.max(1) * 8
+            ));
+        }
+        // SAFETY: a file the partition left for this process, which nothing
+        // else maps or resizes meanwhile.
+        let map = unsafe { memmap2::MmapMut::map_mut(&file) }.map_err(failed)?;
+        Ok(Self {
+            map,
+            path: path.to_path_buf(),
+            _file: file,
+            remove: false,
+        })
+    }
+
+    /// Keeps the file, unmapped and closed, as `to`.
+    fn keep_as(mut self, to: &Path) -> Result<(), String> {
+        self.remove = false;
+        let from = std::mem::take(&mut self.path);
+        drop(self);
+        std::fs::rename(&from, to).map_err(|error| format!("{}: {error}", to.display()))
     }
 }
 
 impl Drop for TempSlots {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.remove {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -633,6 +688,19 @@ pub(crate) struct WayCoords {
 }
 
 impl WayCoords {
+    /// Keeps the refs' locations as the file `to`, for [`WayCoords::open`].
+    pub(crate) fn keep_as(self, to: &Path) -> Result<(), String> {
+        self.slots.keep_as(to)
+    }
+
+    /// The refs' locations of `ways` that [`WayCoords::keep_as`] kept at
+    /// `path`; the file stays.
+    pub(crate) fn open(path: &Path, ways: &PackedWays) -> Result<Self, String> {
+        Ok(Self {
+            slots: TempSlots::open(path, ways.ref_count() as usize)?,
+        })
+    }
+
     /// The slots of block `block` of `ways`, one per ref
     /// ([`slot_location`]).
     pub(crate) fn block<'s>(&'s self, ways: &PackedWays, block: usize) -> &'s [u8] {
@@ -806,6 +874,8 @@ pub(crate) struct Spill {
     path: PathBuf,
     starts: Vec<u64>,
     len: u64,
+    /// Whether the file goes when dropped.
+    remove: bool,
 }
 
 impl Spill {
@@ -828,7 +898,39 @@ impl Spill {
             path,
             starts: Vec::new(),
             len: 0,
+            remove: true,
         })
+    }
+
+    /// The blocks a kept file at `path` holds ([`Spill::keep_as`]), starting
+    /// at `starts`; read only, and the file stays when dropped.
+    fn open(path: &Path, starts: Vec<u64>, len: u64) -> Result<Self, String> {
+        let failed = |error: std::io::Error| format!("{}: {error}", path.display());
+        let file = File::open(path).map_err(failed)?;
+        let file_len = file.metadata().map_err(failed)?.len();
+        if file_len != len || starts.last().is_some_and(|start| *start > len) {
+            return Err(format!(
+                "{}: {file_len} bytes, not the {len} written",
+                path.display()
+            ));
+        }
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            starts,
+            len,
+            remove: false,
+        })
+    }
+
+    /// Keeps the file, closed, as `to`: its blocks' starts and its length.
+    fn keep_as(mut self, to: &Path) -> Result<(Vec<u64>, u64), String> {
+        self.remove = false;
+        let from = std::mem::take(&mut self.path);
+        let kept = (std::mem::take(&mut self.starts), self.len);
+        drop(self);
+        std::fs::rename(&from, to).map_err(|error| format!("{}: {error}", to.display()))?;
+        Ok(kept)
     }
 
     /// Appends the next block.
@@ -885,7 +987,9 @@ fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
 
 impl Drop for Spill {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.remove {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
