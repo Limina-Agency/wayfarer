@@ -51,13 +51,17 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use wayfarer_package::bundle::Manifest;
-use wayfarer_package::format::{PortalRef, RoutingPackageError};
+use wayfarer_package::format::{
+    PackageValidation, PortalRef, RoutingPackageError, RoutingPackageVerification, ValidationMode,
+};
 
 use super::bounds::Ordered;
 use super::{RegionEdge, SeamError, bundle_bidir, bundle_search, with_plain_query};
@@ -71,7 +75,7 @@ use crate::package::search::{
     SearchCounters, SearchOutcome, SearchPath, SearchQuery, approach_costs, run as run_package,
 };
 use crate::types::{CompactEdgeHint, CorrelatedLocation, MobilityProfile, RouteCostingOptions};
-use crate::{RoutingEngine, RoutingPackage, SnapRequest};
+use crate::{RoutePackageMemoryProfile, RoutingEngine, RoutingPackage, SnapRequest};
 
 /// Offsets are lowered by this share against rounding, as the seam
 /// prototype's.
@@ -88,6 +92,12 @@ const RADIUS_SLACK: f64 = 600.0;
 
 /// No entering state (a leaving edge no neighbour lists).
 const NO_STATE: u32 = u32::MAX;
+
+/// Bytes of per-container route memory (potential scratch and label pages)
+/// a pooled route state keeps between routes by default; see
+/// [`Bundle::set_kept_state_bytes`]. The same as a desktop package keeps
+/// per pooled search state.
+pub const DEFAULT_KEPT_STATE_BYTES: usize = 64 << 20;
 
 /// Why a bundle could not be opened or a bundle route could not run.
 #[derive(Debug, thiserror::Error)]
@@ -186,6 +196,144 @@ pub struct BundleRegionSummary {
     pub matched_leaving: usize,
     /// The columns whose portal bounds the package stores.
     pub portal_bound_columns: Vec<usize>,
+    /// The checks the package's open ran (see [`BundleValidation`]).
+    pub validation: ValidationMode,
+}
+
+/// The checks [`Bundle::open_with`] runs on each package.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BundleValidation {
+    /// Every check of [`RoutingPackage::open`] on every package. Those read
+    /// most of each file: on Europe's 297 containers (50.5 GB) about 50 s
+    /// and 30 to 40 GB read on every open.
+    #[default]
+    Full,
+    /// Trust tokens from [`Bundle::verify`], by package path as the
+    /// manifest names it. A package whose token still matches its file
+    /// opens with [`PackageValidation::Trusted`]'s checks, O(cells) rather
+    /// than O(file); one without a token, or whose token no longer matches,
+    /// opens with every check.
+    Trusted(BTreeMap<String, String>),
+}
+
+/// What [`Bundle::verify`] checked: each package, by path as the manifest
+/// names it, in manifest order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BundleVerification {
+    pub regions: Vec<(String, RoutingPackageVerification)>,
+}
+
+impl BundleVerification {
+    /// The trust tokens for [`BundleValidation::Trusted`] (packages whose
+    /// verify gave one).
+    pub fn trust_tokens(&self) -> BTreeMap<String, String> {
+        self.regions
+            .iter()
+            .filter_map(|(path, verified)| Some((path.clone(), verified.trust_token.clone()?)))
+            .collect()
+    }
+}
+
+/// What a bundle holds for routes besides its packages' mappings
+/// ([`Bundle::memory`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BundleMemory {
+    /// Route states pooled between routes (one per route run at once, up
+    /// to a few).
+    pub pooled_states: usize,
+    /// Bytes the pooled states keep for containers between routes:
+    /// potential scratch and the search's label pages, at most
+    /// [`Bundle::kept_state_bytes`] each after a route.
+    pub state_bytes: usize,
+    /// Containers some pooled state keeps memory for.
+    pub containers_held: usize,
+    /// Bytes each pooled state holds whatever routes ran: per container,
+    /// the label pages' directories and the shared empty pages.
+    pub state_fixed_bytes: usize,
+    /// Portal bounds transposed for the forward overlay, per container
+    /// and column on first use (at most the size of the stored bounds).
+    pub transposed_bytes: usize,
+}
+
+/// Per-container memory of one route, pooled between routes: built as a
+/// route reaches each container, and kept for the containers the latest
+/// routes used, up to a byte budget.
+struct RouteState {
+    /// Potential scratch (forward, backward), paged by rank.
+    scratch: Vec<[PotentialScratch; 2]>,
+    /// The two-directional search's label slots and bound caches.
+    search: Vec<bundle_bidir::RegionState>,
+    /// By container: the route (counting `routes`) that last used it.
+    last_used: Vec<u64>,
+    routes: u64,
+}
+
+impl RouteState {
+    fn new(views: &[SearchGraph<'_>]) -> Self {
+        Self {
+            scratch: views
+                .iter()
+                .map(|_| [PotentialScratch::paged(), PotentialScratch::paged()])
+                .collect(),
+            search: views
+                .iter()
+                .map(|view| bundle_bidir::RegionState::new(view.edge_count, view.node_count))
+                .collect(),
+            last_used: vec![0; views.len()],
+            routes: 0,
+        }
+    }
+
+    /// Bytes kept for container `at`.
+    fn held(&self, at: usize) -> usize {
+        self.scratch[at]
+            .iter()
+            .map(PotentialScratch::held_bytes)
+            .sum::<usize>()
+            + self.search[at].page_bytes()
+    }
+
+    fn free(&mut self, at: usize) {
+        self.scratch[at].iter_mut().for_each(PotentialScratch::free);
+        self.search[at].release();
+    }
+
+    /// After a route that used the containers `used` marks (and those
+    /// whose search state was written): frees the containers used least
+    /// recently, largest first among equals, until at most `keep` bytes
+    /// are held.
+    fn trim(&mut self, mut used: Vec<bool>, keep: usize) {
+        self.routes += 1;
+        for (at, search) in self.search.iter_mut().enumerate() {
+            used[at] |= search.take_used();
+        }
+        let mut held = Vec::new();
+        let mut total = 0;
+        for (at, used) in used.into_iter().enumerate() {
+            if used {
+                self.last_used[at] = self.routes;
+            }
+            let bytes = self.held(at);
+            if bytes > 0 {
+                total += bytes;
+                held.push((self.last_used[at], Reverse(bytes), at));
+            }
+        }
+        if total <= keep {
+            return;
+        }
+        held.sort_unstable();
+        for (_, Reverse(bytes), at) in held {
+            if total <= keep {
+                break;
+            }
+            self.free(at);
+            total -= bytes;
+        }
+    }
 }
 
 pub(super) struct Region {
@@ -215,13 +363,11 @@ pub(super) struct Region {
 /// Containers of one bundle, opened together (see the module docs).
 pub struct Bundle {
     pub(super) regions: Vec<Region>,
-    /// Potential scratch per container (forward, backward), pooled: a
-    /// scratch's slots take 4 bytes per node of its container, set on first
-    /// use.
-    scratch: Mutex<Vec<Vec<[PotentialScratch; 2]>>>,
-    /// Dense label slots and bound caches of the two-directional search per
-    /// container, pooled the same way.
-    search_state: Mutex<Vec<Vec<bundle_bidir::RegionState>>>,
+    /// Per-container route memory, pooled ([`RouteState`]).
+    states: Mutex<Vec<RouteState>>,
+    /// What each pooled state keeps after a route
+    /// ([`Self::set_kept_state_bytes`]).
+    kept_state_bytes: AtomicUsize,
     /// The overlay's states (entering portal edges) numbered across the
     /// containers: container `r`'s rows from `first_state[r]`; one more
     /// entry holds the count.
@@ -230,6 +376,24 @@ pub struct Bundle {
     state_region: Vec<u32>,
     /// The overlay's labels and heaps, pooled.
     overlay: Mutex<Vec<OverlayLabels>>,
+}
+
+/// Route states a bundle pools at most (more routes at once allocate their
+/// own and drop them).
+const POOLED_STATES: usize = 8;
+
+fn read_manifest(manifest: &Path) -> Result<Manifest, BundleError> {
+    let text = std::fs::read_to_string(manifest)
+        .map_err(|error| BundleError::Manifest(format!("{}: {error}", manifest.display())))?;
+    let parsed: Manifest =
+        serde_json::from_str(&text).map_err(|error| BundleError::Manifest(error.to_string()))?;
+    if parsed.manifest_version != 1 {
+        return Err(BundleError::Manifest(format!(
+            "manifest version {} (this build reads 1)",
+            parsed.manifest_version
+        )));
+    }
+    Ok(parsed)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -288,6 +452,7 @@ impl Bundle {
                 portal_bound_columns: (0..32)
                     .filter(|column| view.portal_bound_columns & (1 << column) != 0)
                     .collect(),
+                validation: package.validation(),
             };
             regions.push(Region {
                 region_id: info.region_id,
@@ -350,8 +515,8 @@ impl Bundle {
         }
         Ok(Self {
             regions,
-            scratch: Mutex::new(Vec::new()),
-            search_state: Mutex::new(Vec::new()),
+            states: Mutex::new(Vec::new()),
+            kept_state_bytes: AtomicUsize::new(DEFAULT_KEPT_STATE_BYTES),
             first_state,
             state_region,
             overlay: Mutex::new(Vec::new()),
@@ -360,32 +525,45 @@ impl Bundle {
 
     /// The bundle a manifest (`wayfarer bundle`) names: its packages,
     /// opened from paths relative to the manifest, must have the dataset and
-    /// content hashes it records.
+    /// content hashes it records. Every package is checked in full
+    /// ([`BundleValidation::Full`]); see [`Self::open_with`].
     pub fn open(manifest: &Path) -> Result<Self, BundleError> {
-        let text = std::fs::read_to_string(manifest)
-            .map_err(|error| BundleError::Manifest(format!("{}: {error}", manifest.display())))?;
-        let parsed: Manifest = serde_json::from_str(&text)
-            .map_err(|error| BundleError::Manifest(error.to_string()))?;
-        if parsed.manifest_version != 1 {
-            return Err(BundleError::Manifest(format!(
-                "manifest version {} (this build reads 1)",
-                parsed.manifest_version
-            )));
-        }
+        Self::open_with(manifest, &BundleValidation::Full)
+    }
+
+    /// [`Self::open`] with the checks `validation` names. The packages open
+    /// side by side.
+    pub fn open_with(manifest: &Path, validation: &BundleValidation) -> Result<Self, BundleError> {
+        let parsed = read_manifest(manifest)?;
         let base = manifest.parent().unwrap_or(Path::new("."));
-        let mut packages = Vec::with_capacity(parsed.regions.len());
-        for region in &parsed.regions {
-            let package = RoutingPackage::open(&base.join(&region.path))?;
-            if package.dataset_hash() != region.dataset_hash
-                || package.content_hash() != region.content_hash
-            {
-                return Err(BundleError::Manifest(format!(
-                    "{} changed since the manifest was written",
-                    region.path
-                )));
-            }
-            packages.push(Arc::new(package));
-        }
+        let packages = parsed
+            .regions
+            .par_iter()
+            .map(|region| {
+                let checks = match validation {
+                    BundleValidation::Trusted(tokens) => tokens
+                        .get(&region.path)
+                        .map_or(PackageValidation::Full, |token| {
+                            PackageValidation::Trusted(token.clone())
+                        }),
+                    BundleValidation::Full => PackageValidation::Full,
+                };
+                let package = RoutingPackage::open_with(
+                    &base.join(&region.path),
+                    RoutePackageMemoryProfile::Desktop,
+                    &checks,
+                )?;
+                if package.dataset_hash() != region.dataset_hash
+                    || package.content_hash() != region.content_hash
+                {
+                    return Err(BundleError::Manifest(format!(
+                        "{} changed since the manifest was written",
+                        region.path
+                    )));
+                }
+                Ok(Arc::new(package))
+            })
+            .collect::<Result<Vec<_>, BundleError>>()?;
         let bundle = Self::new(packages)?;
         for (region, entry) in bundle.regions.iter().zip(&parsed.regions) {
             if hex(&region.region_id) != entry.region_id {
@@ -400,8 +578,80 @@ impl Bundle {
         Ok(bundle)
     }
 
+    /// Checks every package of a manifest end to end
+    /// ([`RoutingPackage::verify`]: reads each file once, side by side) and
+    /// that each still has the hashes the manifest records. Its
+    /// [`BundleVerification::trust_tokens`] let later opens skip the checks
+    /// ([`BundleValidation::Trusted`]).
+    pub fn verify(manifest: &Path) -> Result<BundleVerification, BundleError> {
+        let parsed = read_manifest(manifest)?;
+        let base = manifest.parent().unwrap_or(Path::new("."));
+        let regions = parsed
+            .regions
+            .par_iter()
+            .map(|region| {
+                let verified = RoutingPackage::verify(&base.join(&region.path))?;
+                if verified.dataset_hash != region.dataset_hash
+                    || verified.content_hash != region.content_hash
+                {
+                    return Err(BundleError::Manifest(format!(
+                        "{} changed since the manifest was written",
+                        region.path
+                    )));
+                }
+                Ok((region.path.clone(), verified))
+            })
+            .collect::<Result<Vec<_>, BundleError>>()?;
+        Ok(BundleVerification { regions })
+    }
+
     pub fn region_count(&self) -> usize {
         self.regions.len()
+    }
+
+    /// Bytes of per-container route memory each pooled route state keeps
+    /// after a route ([`DEFAULT_KEPT_STATE_BYTES`] unless set).
+    pub fn kept_state_bytes(&self) -> usize {
+        self.kept_state_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Sets [`Self::kept_state_bytes`]. A route builds what it needs in each
+    /// container it reaches whatever this is; after it, each pooled state
+    /// frees the containers used least recently until it holds at most
+    /// `bytes`. More keeps repeated routes in the same containers from
+    /// building their memory again; 0 frees it all after each route.
+    pub fn set_kept_state_bytes(&self, bytes: usize) {
+        self.kept_state_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// What the bundle holds for routes besides the packages' mappings.
+    pub fn memory(&self) -> BundleMemory {
+        let mut memory = BundleMemory::default();
+        if let Ok(states) = self.states.lock() {
+            let mut held = vec![false; self.regions.len()];
+            memory.pooled_states = states.len();
+            for state in states.iter() {
+                for (at, held) in held.iter_mut().enumerate() {
+                    let bytes = state.held(at);
+                    memory.state_bytes += bytes;
+                    *held |= bytes > 0;
+                }
+                memory.state_fixed_bytes += state
+                    .search
+                    .iter()
+                    .map(bundle_bidir::RegionState::fixed_bytes)
+                    .sum::<usize>();
+            }
+            memory.containers_held = held.iter().filter(|held| **held).count();
+        }
+        memory.transposed_bytes = self
+            .regions
+            .iter()
+            .flat_map(|region| region.transposed.iter())
+            .filter_map(OnceLock::get)
+            .map(|bounds| bounds.len() * size_of::<f32>())
+            .sum();
+        memory
     }
 
     /// Container `region`'s package.
@@ -463,8 +713,22 @@ impl Bundle {
     /// Snaps a point in every container, keeping the candidates on edges
     /// whose source the container owns, nearest first.
     pub fn snap(&self, request: &SnapRequest) -> Vec<BundleLocation> {
+        self.snap_in(0..self.regions.len(), request)
+    }
+
+    /// [`Self::snap`] in the containers `regions` only (for instance the
+    /// point's container in the map and its neighbours): the others'
+    /// spatial indexes are not read. Regions out of range are skipped.
+    pub fn snap_in(
+        &self,
+        regions: impl IntoIterator<Item = usize>,
+        request: &SnapRequest,
+    ) -> Vec<BundleLocation> {
         let mut found = Vec::new();
-        for (at, region) in self.regions.iter().enumerate() {
+        for at in regions {
+            let Some(region) = self.regions.get(at) else {
+                continue;
+            };
             let view = region.package.view();
             for candidate in region.engine.snap(request.clone()).candidates {
                 let Some(edge) = resolve_location(view, &candidate) else {
@@ -687,17 +951,13 @@ impl Bundle {
                 ));
             }
         }
-        let pooled = self
-            .scratch
+        let mut state = self
+            .states
             .lock()
             .ok()
             .and_then(|mut pool| pool.pop())
-            .unwrap_or_else(|| {
-                (0..self.regions.len())
-                    .map(|_| Default::default())
-                    .collect()
-            });
-        let scratch: Vec<[RefCell<PotentialScratch>; 2]> = pooled
+            .unwrap_or_else(|| RouteState::new(&views));
+        let scratch: Vec<[RefCell<PotentialScratch>; 2]> = std::mem::take(&mut state.scratch)
             .into_iter()
             .map(|pair| pair.map(RefCell::new))
             .collect();
@@ -734,23 +994,7 @@ impl Bundle {
                         .map_or(f64::INFINITY, |from| from.get(region, node))
                 },
             };
-            let mut state = self
-                .search_state
-                .lock()
-                .ok()
-                .and_then(|mut pool| pool.pop())
-                .unwrap_or_else(|| {
-                    views
-                        .iter()
-                        .map(|view| {
-                            bundle_bidir::RegionState::new(view.edge_count, view.node_count)
-                        })
-                        .collect()
-                });
-            let (path, counters) = search.run(&mut state);
-            if let Ok(mut pool) = self.search_state.lock() {
-                pool.push(state);
-            }
+            let (path, counters) = search.run(&mut state.search);
             stats.forward_settled_count = Some(counters.settled_forward);
             (
                 path,
@@ -781,18 +1025,29 @@ impl Bundle {
         stats.replayed_count = counters.replayed;
         stats.unresolved_replay_count = counters.unresolved_replays;
         stats.unmatched_crossing_count = counters.unmatched;
+        // The containers this route used: those holding an end, and those
+        // whose potential the search built (the search state marks its own).
+        let mut used = targets
+            .iter()
+            .zip(&sources)
+            .map(|(targets, sources)| !targets.is_empty() || !sources.is_empty())
+            .collect::<Vec<_>>();
+        to_targets.mark_built(&mut used);
         self.give_back(to_targets.labels);
         if let Some(from_sources) = from_sources {
+            from_sources.mark_built(&mut used);
             self.give_back(from_sources.labels);
         }
         drop((forward_scratch, backward_scratch));
-        if let Ok(mut pool) = self.scratch.lock() {
-            pool.push(
-                scratch
-                    .into_iter()
-                    .map(|pair| pair.map(RefCell::into_inner))
-                    .collect(),
-            );
+        state.scratch = scratch
+            .into_iter()
+            .map(|pair| pair.map(RefCell::into_inner))
+            .collect();
+        state.trim(used, self.kept_state_bytes());
+        if let Ok(mut pool) = self.states.lock()
+            && pool.len() < POOLED_STATES
+        {
+            pool.push(state);
         }
         Ok(path.map(|path| {
             let refs = path
@@ -1141,7 +1396,9 @@ impl Bundle {
     }
 
     fn give_back(&self, labels: OverlayLabels) {
-        if let Ok(mut pool) = self.overlay.lock() {
+        if let Ok(mut pool) = self.overlay.lock()
+            && pool.len() < 2 * POOLED_STATES
+        {
             pool.push(labels);
         }
     }
@@ -1294,6 +1551,13 @@ struct Guided<'s, 'a> {
 }
 
 impl<'a> Guided<'_, 'a> {
+    /// Marks in `used` the containers whose potential was built.
+    fn mark_built(&self, used: &mut [bool]) {
+        for (used, built) in used.iter_mut().zip(&self.built) {
+            *used |= built.get().is_some();
+        }
+    }
+
     fn get(&self, region: usize, node: u32) -> f64 {
         self.built[region]
             .get_or_init(|| self.build(region))

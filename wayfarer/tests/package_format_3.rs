@@ -3521,6 +3521,13 @@ fn bundle_route_parity(
             }
             _ => panic!("case {case}: {expected:?} in the package, {found:?} in the bundle"),
         }
+        // Between routes each pooled state keeps at most its budget.
+        let memory = bundle.memory();
+        assert!(memory.pooled_states >= 1);
+        assert!(
+            memory.state_bytes <= memory.pooled_states * bundle.kept_state_bytes(),
+            "case {case}: {memory:?}"
+        );
     }
     (routed, crossing, same_edges)
 }
@@ -3633,7 +3640,8 @@ fn a_container_map_cuts_a_package_into_containers_that_route_as_it() {
 #[cfg(feature = "experimental-regions")]
 #[test]
 fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
-    use wayfarer::regions::Bundle;
+    use wayfarer::ValidationMode;
+    use wayfarer::regions::{Bundle, BundleValidation};
     use wayfarer_compiler::bundle_compile::{BundleCompile, compile_bundle, predicted_peak_bytes};
     use wayfarer_package::container_map::partition;
 
@@ -3685,6 +3693,7 @@ fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
     let bundle = Bundle::open(&report.manifest).unwrap();
     for summary in bundle.summary() {
         assert_eq!(summary.matched_leaving, summary.portal_edges_leaving);
+        assert_eq!(summary.validation, ValidationMode::Full);
     }
     let plain = Arc::new(RoutingPackage::from_bytes(&monaco().1).unwrap());
     let (routed, crossing, same_edges) = bundle_route_parity(&bundle, &plain, 80);
@@ -3694,6 +3703,42 @@ fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
         same_edges * 10 >= routed * 8,
         "{same_edges} of {routed} took the same edges"
     );
+    // Monaco's containers fit the default budget: the route memory stays.
+    assert!(bundle.memory().state_bytes > 0);
+    drop(bundle);
+
+    // Verified once, the bundle opens trusted; a token that doesn't match
+    // its file opens that package with every check.
+    let verified = Bundle::verify(&report.manifest).unwrap();
+    assert_eq!(verified.regions.len(), map.containers.len());
+    let mut tokens = verified.trust_tokens();
+    assert_eq!(tokens.len(), map.containers.len());
+    let trusted =
+        Bundle::open_with(&report.manifest, &BundleValidation::Trusted(tokens.clone())).unwrap();
+    assert!(
+        trusted
+            .summary()
+            .iter()
+            .all(|summary| summary.validation == ValidationMode::Trusted)
+    );
+    drop(trusted);
+    let first = tokens.keys().next().unwrap().clone();
+    tokens.insert(first, "wft1:not-a-token".into());
+    let mixed = Bundle::open_with(&report.manifest, &BundleValidation::Trusted(tokens)).unwrap();
+    let summary = mixed.summary();
+    assert_eq!(summary[0].validation, ValidationMode::Full);
+    assert!(
+        summary[1..]
+            .iter()
+            .all(|summary| summary.validation == ValidationMode::Trusted)
+    );
+    // With no memory kept between routes, routes don't change and nothing
+    // stays behind.
+    mixed.set_kept_state_bytes(0);
+    let (again, _, _) = bundle_route_parity(&mixed, &plain, 80);
+    assert_eq!(again, routed);
+    let memory = mixed.memory();
+    assert_eq!((memory.state_bytes, memory.containers_held), (0, 0));
 }
 
 /// Rebuilding a bundle in place: a cancel after some containers compiled,
@@ -3905,6 +3950,17 @@ fn a_bundle_routes_across_containers_as_the_plain_package() {
     let snapped = |point: GeoPoint| bundle.snap(&SnapRequest::new(point, MobilityProfile::Wheeled));
     let (origins, destinations) = (snapped(points.0), snapped(points.1));
     assert!(!origins.is_empty() && !destinations.is_empty());
+    // Snapping in some containers keeps theirs.
+    let request = SnapRequest::new(points.0, MobilityProfile::Wheeled);
+    for region in [0, 1] {
+        let some = bundle.snap_in([region, 7], &request);
+        let want = origins
+            .iter()
+            .filter(|found| found.region == region)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(some, want);
+    }
     assert!(
         bundle
             .route(MobilityProfile::Wheeled, &origins, &destinations)

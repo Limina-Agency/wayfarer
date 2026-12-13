@@ -392,6 +392,25 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   route instead of 45.9 (3.6 instead of 37.9 on the shortest quarter of
   drives) and a route 132 ms instead of 166; every route still equals the
   single package's, and the searches settle the same edges.
+- **Bounded memory for routes across a bundle, and trusted bundle opens**
+  (`experimental-regions`). A bundle's pooled route state kept, for every
+  container a route had reached, a dense CCH potential scratch pair (4
+  bytes per node each) and the search's label pages, and never freed them:
+  on Europe as 297 containers memory grew to 3.4 GiB over 600 routes and
+  kept rising. The scratch is now paged, and after each route the state
+  frees the containers used least recently until it holds at most
+  `Bundle::kept_state_bytes` (64 MiB by default,
+  `Bundle::set_kept_state_bytes`); `Bundle::memory` reports what is held.
+  With the binaries' allocator (mimalloc) the same 600 routes end at 0.40
+  GiB instead of 3.8, flat after the first hundred, and routes take 253 ms
+  at the median instead of 276; every route is the same. `Bundle::verify`
+  checks every package once and gives trust tokens, and
+  `Bundle::open_with(manifest, &BundleValidation::Trusted(tokens))` opens
+  each package with the trusted checks (O(cells)) instead of reading most
+  of each file: Europe opens in 4 to 10 s, reading 6.2 GB, instead of 66
+  to 130 s and 41.5 GB cold. Packages open side by side.
+  `BundleRegionSummary::validation` says which checks ran.
+  `Bundle::snap_in` snaps in the given containers only.
 - **Fixed: bundles of more than 256 containers** (`experimental-regions`).
   `RegionEdge::region` is a `u16` instead of a `u8`, and `Bundle::new` takes
   up to 65,536 packages instead of refusing more than 256, so Europe's

@@ -45,7 +45,8 @@ use rustc_hash::FxHashMap;
 
 pub use bounds::OverlayStats;
 pub use bundle::{
-    Bundle, BundleError, BundleLocation, BundlePath, BundleQueryStats, BundleRegionSummary,
+    Bundle, BundleError, BundleLocation, BundleMemory, BundlePath, BundleQueryStats,
+    BundleRegionSummary, BundleValidation, BundleVerification, DEFAULT_KEPT_STATE_BYTES,
     package_route,
 };
 pub use seam::SeamSummary;
