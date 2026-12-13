@@ -36,8 +36,8 @@ connectivity, on roads that change by the hour.
   them, and the compiler library prints nothing, reads no environment and
   installs no allocator. Typical requests take a few
   milliseconds: on Małopolskie on a 4-core cloud machine, over the gate's
-  corpus, drives p95 about 7 ms, walks p95 about 6 ms, and two alternatives
-  with endpoint hints p95 34–36 ms driving and 26 ms walking
+  corpus, drives p95 6–8 ms, walks p95 5–6 ms, and two alternatives with
+  endpoint hints p95 33–37 ms driving and 26–27 ms walking
   (`benchmarks/README.md`, "Numbers for 1.0"). Over random
   points of the whole region on 4 cores, a 1,000×1,000 vehicle matrix takes
   about 6 minutes and a 2,000×300 walking catchment cut off at 30 minutes
@@ -46,7 +46,7 @@ connectivity, on roads that change by the hour.
   topology and the drive metric, so the first drive reads them in place
   instead of building them. A first request reads only the pages it needs: on Małopolskie with a
   cold page cache, the first drive reads 0.8 MiB of the package and takes
-  12–18 ms (17 MiB and 214 ms before the paged package). A package that
+  14–25 ms (17 MiB and 214 ms before the paged package). A package that
   `verify` has checked opens with its trust token without checking again (2
   ms instead of 40 ms on Małopolskie), and a memory budget bounds what a
   package keeps between requests (64 MiB by default on the Mobile profile).
@@ -101,7 +101,9 @@ overlap 0.97.
   (`benchmarks/README.md`). Routing across a bundle is an
   experimental Rust prototype (`wayfarer::regions::Bundle`, feature
   `experimental-regions`): plain requests on a stored column, without
-  overlays or SAR options, and not in the C ABI yet.
+  overlays or SAR options, and not in the C ABI yet. On Europe a verified
+  bundle opens in 4–7 s cold, and warm car routes across the continent take
+  about 160–210 ms at the median.
 - **First use of a profile.** A country package opens in under a second with
   a warm page cache (about 1.5 s cold on Poland, and 24 ms with a trust
   token). Its first drive reads the stored potentials in place: about 45 ms

@@ -118,8 +118,8 @@ the token of `PackageFile::verify`, warm, 3 to 5 runs.
 
 | | Małopolskie | Poland | Germany |
 |---|---|---|---|
-| verify | 0.44 s | 4.8–4.9 s | 11.8 s |
-| full open | 39–45 ms | 365–383 ms | 893–918 ms |
+| verify | 0.38–0.44 s | 4.8–4.9 s | 11.8 s |
+| full open | 36–45 ms | 365–383 ms | 893–918 ms |
 | trusted open | 1.5–2.2 ms | 24–28 ms | 95–102 ms |
 | engine open (`open_memory`) | | 398–414 ms | 846–869 ms |
 | first drive | | 42–45 ms (813 km), +20 MiB heap | 46–50 ms (774 km), +24 MiB |
@@ -133,21 +133,21 @@ On the Mobile profile Poland's first drive keeps 10.5 MiB and its first walk
 
 `nightly.sh` with `REGION=malopolskie`: the gate passes (324 cases, every
 cost and visited count as in the baseline). Per corpus case the median of 5
-to 7 runs, then p50 and p95 over the cases of a class, in three runs; "two
+to 7 runs, then p50 and p95 over the cases of a class, in four to six runs; "two
 alternatives" is the corpus again with endpoint hints and two alternatives
-(the phase bench with the hinted cases):
+(route_response_dump's phase bench run over the hinted cases):
 
 | Class | Cases | p50 ms | p95 ms |
 |---|---:|---:|---:|
-| drive | 47 | 2.4–2.5 | 6.8–7.7 |
-| walk | 15 | 1.3 | 5.2–6.3 |
-| drive, two alternatives | 47 | 19–20 | 34–36 |
-| walk, two alternatives | 15 | 14–16 | 26 |
+| drive | 47 | 2.4–2.5 | 5.9–7.7 |
+| walk | 15 | 1.2–1.3 | 5.2–6.4 |
+| drive, two alternatives | 47 | 19–20 | 33–37 |
+| walk, two alternatives | 15 | 14–16 | 26–27 |
 
-Cold first request (`paged_probe --cold --mobile`): the open reads 171.9 MiB
-of file pages in 122 ms, and the first drive (krakow-local-core) reads 0.80
-MiB more, grows the heap by 2.27 MiB and takes 16–18 ms, during a download
-on the same disk.
+Cold first request (`paged_probe --cold --mobile`, five runs): the open
+reads 171.8–171.9 MiB of file pages in 122–247 ms, and the first drive
+(krakow-local-core) reads 0.80–0.83 MiB more, grows the heap by 2.25–2.27
+MiB and takes 14–25 ms; cold reads on this machine's disk vary run to run.
 
 ### Matrices on Małopolskie
 
@@ -197,9 +197,10 @@ wayfarer compile-bundle --inputs inputs --map map.json -o bundle --memory-gib 6
 
 The map, the inputs and the packages match the earlier runs on this extract
 (bundle id `a4a3aa27…`, 445,851 map exceptions, and per container the same
-input bytes, package bytes and edges). The last measured Europe build, europe-6 (2026-12-07, a
-4-core GitHub runner under `MemoryMax=8G`, before the split reused the
-partition's roads), took 2:17 h: partition 52:23, split 53:37, compile 30:57.
+input bytes, package bytes and edges). The last measured Europe build,
+europe-6 (2026-12-07, a 4-core GitHub runner under `MemoryMax=8G`, before
+the split reused the partition's roads), took 2:17 h: partition 52:23, split
+53:37, compile 30:57.
 
 Routing across it (`experimental-regions`), car profile, single-threaded,
 with a harness over `Bundle::open_with`, `Bundle::snap_in` and
@@ -218,14 +219,40 @@ settled edges.
 | full open, cold | 39.7 s, reading 41.5 GB |
 | landmarks (`prepare_overlay`, car) | 1.2–1.4 s, 18.3 MB |
 
-@@AB@@
+| | Routed | Route ms p50 / p95 | Overlay ms p50 | Search ms p50 |
+|---|---|---|---|---|
+| named, cold (first pass after dropping the page cache) | 18/18 | 843 / 1,780 | 106 | 633 |
+| named, warm | 18/18 | 199–208 / 297–353 | 62–71 | 117–131 |
+| random | 241/250 | 157–161 / 439–498 | 29–30 | 118–122 |
+| random, first pass after a cold open | 241/250 | 246 / 682 | 38 | 190 |
+| local, first pass | 48/50 | 47 / 107 | 10 | 26 |
+| local, warm | 48/50 | 18 / 54 | 6 | 11 |
+
+The 9 random pairs and 2 local pairs that fail are the same as in earlier
+runs: an endpoint on a small one-way pocket, on an island without a ferry,
+or with no car road within 1 km. The production endpoint policy, which
+`Bundle::snap_in` plus `Bundle::route` don't apply, routes most of them.
+Over the 250 random routes the process's anonymous memory ends at 0.8 GiB
+with glibc's allocator, and the bundle keeps 63 MiB of route state (its 64
+MiB budget).
+
+The bundle was then built a second time from the extract with the same map
+(`wayfarer split` reading the extract: 36:42 instead of 11:30 from the kept
+roads; compile-bundle 26:21), and all 297 packages came out byte-identical
+to the landmark pull request's. On that bundle main and the pull request's
+branch (c6d4fd4) ran alternately, three rounds each, on warm caches: the
+same routes, and the same times within the run-to-run spread (warm named
+routes 182–199 ms on average against 173–193 ms, random pairs 157–161 ms at
+the median against 149–155 ms, overlay 29–30 ms against 27–30 ms). The pull
+request's own figures (160 ms for the named routes, 197 ms for the random
+median) came from another machine.
 
 On Poland as 247 containers (`wayfarer partition pl.mrt --container-edges
 170000`, compile-bundle 3:10 at a 5.2 GiB peak), 1,000 random pairs, car and
-on foot alternating, against the single package: every routed pair (979)
-has the single package's cost (978 also its edges), the overlay takes 6.2 ms a route on average
-(5.0 at the median) and a route 121 ms (31 at the median); the single
-package's search takes 86 ms on average.
+on foot alternating, against the single package: every routed pair (979) has
+the single package's cost (978 also its edges), the overlay takes 6.2 ms a
+route on average (5.0 at the median) and a route 121 ms (31 at the median);
+the single package's search takes 86 ms on average.
 
 ## Gate and fuzz workflow
 
