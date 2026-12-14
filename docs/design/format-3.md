@@ -782,9 +782,15 @@ extract's BLAKE3. The ways are held packed (varint refs, 2 bytes per road
 node id under a directory of 65,536-id buckets), and the locations of
 their refs in a temporary file in way order (`--temp-dir`, 8 bytes per
 ref), filled in passes of `--nodes-per-pass` (by default as many nodes as
-six tenths of the memory available holds, about 20 bytes a node while a
-pass reads), each pass located and then swept into the file in way order,
-so that the file is never read at random. One more sweep leaves the
+six tenths of the memory available holds), each swept into the file in way
+order, so that the file is never read at random. Road nodes that fit in one
+pass (about 20 bytes a node) are located by one read of the extract's nodes
+into memory (`locate_nodes`); more are located by one streamed read
+(`osm-pbf-ingest`'s `stream_node_locations`) into a second temporary file,
+8 bytes a road node at its position among the node ids, from which each
+pass (about 10 bytes a node) fills the refs of a range of them, so a
+continent's node blobs are decoded once rather than once per pass:
+Germany forced into 8 passes locates in 34 s instead of 134 s. One more sweep leaves the
 skeleton nodes' locations and pairs, and every other road node's location
 and skeleton node before it (varint deltas in a second temporary file);
 the ways, the node ids and the locations file are then dropped before the
@@ -831,11 +837,12 @@ same pass), the node ids, the refs' locations file and the tagged road
 nodes in `DIR` (about 15 bytes per way ref; `roads.json`, written last,
 names the extract by its hash and length), and `wayfarer split --roads DIR`
 reads them back, so it doesn't read the extract at all. The tagged road
-nodes come from the last locate pass when the tags it holds meanwhile (all
-the extract's nodes the compile keeps, about 3 bytes per road node: 2.3 GiB
-on Europe) fit beside its nodes, as on a country located in one pass, and
-otherwise from a read of their own after the passes; the split reading the
-extract finds them the same way. Poland's split from the kept roads takes
+nodes come from the same read of the nodes as the locations: the one locate
+read when its nodes and the tags it holds meanwhile (all the extract's
+nodes the compile keeps, about 3 bytes per road node: 2.3 GiB on Europe)
+fit, as on a country, and otherwise the streamed read, which keeps only
+the road nodes' tags; the split reading the extract finds them the same
+way. Poland's split from the kept roads takes
 12.6 s instead of 17.7 s, and its split reading the extract 27.2 s instead
 of 31.4 s, on 4 cores; the partition's locate pass takes 1.4 s longer. The inputs are byte for
 byte the same: Poland's split 22 s instead of 69 s with five locate passes

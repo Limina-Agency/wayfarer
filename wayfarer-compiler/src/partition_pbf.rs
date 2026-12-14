@@ -30,7 +30,7 @@
 //! With [`PbfPartitionOptions::keep_roads`], the ways (with their tags and
 //! the restriction and route relations, read in the same pass), the node
 //! ids, the refs' locations and the tagged road nodes (with their tags,
-//! found by the same reads of the nodes when they fit) are kept in a
+//! found by the same read of the nodes as the locations) are kept in a
 //! directory instead, for the split of the same extract
 //! ([`crate::split::split_by_map_from_roads`]), which then reads none of
 //! the extract.
@@ -76,9 +76,11 @@ pub struct PbfPartitionOptions {
     /// A skeleton of more edges (twice its node pairs) is first cut into
     /// parts of at most about this many (see the module docs).
     pub part_edges: u64,
-    /// Road nodes located per read of the extract's nodes (each takes
-    /// about 17 bytes while it is read); `None`: as many as six tenths of
-    /// the memory available holds.
+    /// Road nodes located per pass over the ways; `None`: as many as six
+    /// tenths of the memory available holds. All in one pass, they are read
+    /// into memory (about 17 bytes each); in more, the extract's nodes are
+    /// read once into a file of the road nodes' locations (8 bytes each),
+    /// which each pass reads a range of (see `locate_way_refs`).
     pub nodes_per_pass: Option<usize>,
     /// Where the refs' locations (8 bytes a ref), the skeleton pairs and the
     /// other road nodes are kept while the extract is cut.

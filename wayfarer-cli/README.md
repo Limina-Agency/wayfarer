@@ -151,9 +151,11 @@ size, as JSON. Given an extract instead (`wayfarer partition
 <input.osm.pbf> -o map.json`), it cuts the extract's road skeleton without
 compiling it, for a country or a continent: `--threads N`, `--temp-dir DIR`
 for the road nodes' locations (8 bytes a node, default the map's
-directory), `--nodes-per-pass N` road nodes located per read of the
-extract (default: as many as six tenths of the available memory holds, about
-20 bytes a node), and `--part-edges N` (default 40,000,000): a bigger skeleton is
+directory), `--nodes-per-pass N` road nodes located per pass over the
+ways (default: as many as six tenths of the available memory holds; about
+20 bytes a node when all fit in one pass, which reads the extract's nodes
+into memory, otherwise about 10, the extract's nodes read once into a file
+of the road nodes' locations), and `--part-edges N` (default 40,000,000): a bigger skeleton is
 first cut into parts of about that size, each dissected on its own.
 `--keep-roads DIR` keeps the extract's road ways (with their tags and
 relations), road node ids, refs' locations and tagged road nodes in `DIR`,

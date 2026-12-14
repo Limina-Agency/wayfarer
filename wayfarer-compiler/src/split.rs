@@ -218,8 +218,8 @@ pub fn split_by_map(
     split_by_map_with(input, map, halo_m, out_dir, threads, None, &|_| {})
 }
 
-/// [`split_by_map`], locating at most `nodes_per_pass` road nodes per read
-/// of the extract (`None`: as many as the memory available holds), and
+/// [`split_by_map`], locating at most `nodes_per_pass` road nodes per pass
+/// over the ways (`None`: as many as the memory available holds), and
 /// naming each step to `on_event` as it starts.
 pub fn split_by_map_with(
     input: &Path,

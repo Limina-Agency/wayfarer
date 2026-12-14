@@ -9,14 +9,30 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **A continent's road nodes are located in one read of its nodes.** When
+  they don't fit in one locate pass (Europe under 8 GiB: 8 passes of 100 M),
+  `wayfarer partition` and `wayfarer split` no longer decode every node blob
+  of the extract once per pass, and once more for the tagged road nodes.
+  `osm-pbf-ingest` 0.8.1's `stream_node_locations` reads the nodes once;
+  each road node's location goes to a temporary file at its position (8
+  bytes a node, next to the refs' locations), and each pass over the ways
+  fills the refs of a range of road nodes from it, about 10 bytes a node
+  instead of 20, so there are fewer passes too. An extract whose road nodes
+  fit in one pass is read as before. Maps and inputs are byte-identical. On
+  4 cores, Germany forced into 8 passes: the partition (`--keep-roads`)
+  locates in 34 s instead of 134 s (160 s with the tagged road nodes read
+  after the passes) and takes 3:43 instead of 5:20; the split reading the
+  extract locates in 24 s instead of 143 s and takes 1:43 instead of 3:44.
+  Poland in 4 passes: 11 s instead of 37 s. Europe's partition spent 23.5 of
+  its 42.5 minutes locating in 8 passes.
+
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from
   the kept roads reads nothing but `DIR`, and the extract can go once the
-  partition is done. The partition takes them from its last locate pass
-  when their tags fit beside that pass's nodes, as on any extract located in
-  one pass, and otherwise reads them once after the passes; the split
-  reading the extract does the same instead of reading the nodes once more.
+  partition is done. The partition takes them from the same read of the
+  extract's nodes as the road nodes' locations; the split reading the
+  extract does the same instead of reading the nodes once more.
   Kept road directories of earlier versions are refused (layout 2). The
   inputs are byte-identical: on Poland, 4 cores, the split from the kept
   roads takes 12.6 s instead of 17.7 s and the split reading the extract

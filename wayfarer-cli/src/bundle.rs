@@ -34,9 +34,11 @@ pub(crate) struct SplitArgs {
     /// Worker threads (default: every core).
     #[arg(long, value_name = "N")]
     threads: Option<NonZeroUsize>,
-    /// Road nodes located per read of the extract's nodes (about 20 bytes
-    /// each while read; default: as many as six tenths of the memory
-    /// available holds).
+    /// Road nodes located per pass over the ways (default: as many as six
+    /// tenths of the memory available holds). When they all fit in one
+    /// pass, one read of the extract's nodes holds them in memory, about 20
+    /// bytes each; otherwise the nodes are read once into a file of the road
+    /// nodes' locations and each pass takes about 10 bytes a node.
     #[arg(long, value_name = "N", conflicts_with = "roads")]
     nodes_per_pass: Option<usize>,
     /// The road extract `wayfarer partition --keep-roads DIR` kept from the

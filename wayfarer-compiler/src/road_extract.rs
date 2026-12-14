@@ -4,6 +4,11 @@
 //! varints, each road node's id in two bytes under a directory of 65,536-id
 //! buckets, and its location in a memory-mapped temporary file that the
 //! system pages out while other passes need the memory.
+//!
+//! The road nodes are located in one read of the extract's nodes: held in
+//! memory when they fit ([`locate_nodes`]), streamed into a file of their
+//! own otherwise ([`stream_node_locations`]), from which passes over the
+//! ways fill the refs' locations a range of nodes at a time.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -469,6 +474,24 @@ impl NodeIds {
             .map(|at| start + at)
     }
 
+    /// The id at position `at`.
+    pub(crate) fn id_at(&self, at: usize) -> i64 {
+        let bucket = self.starts.partition_point(|start| *start as usize <= at) - 1;
+        ((self.first_bucket + bucket as i64) << 16) | i64::from(self.low[at])
+    }
+
+    /// A reader for ascending ids, such as a sorted block's nodes: it
+    /// answers as [`NodeIds::index_of`] does, stepping on from the last id
+    /// instead of searching while the ids stay in one bucket.
+    pub(crate) fn cursor(&self) -> NodeIdsCursor<'_> {
+        NodeIdsCursor {
+            ids: self,
+            bucket: usize::MAX,
+            at: 0,
+            end: 0,
+        }
+    }
+
     /// The ids at positions `range`, in order.
     pub(crate) fn ids(&self, range: std::ops::Range<usize>) -> Vec<i64> {
         let mut out = Vec::with_capacity(range.len());
@@ -486,6 +509,40 @@ impl NodeIds {
             out.push(((self.first_bucket + bucket as i64) << 16) | i64::from(self.low[at]));
         }
         out
+    }
+}
+
+/// See [`NodeIds::cursor`].
+pub(crate) struct NodeIdsCursor<'a> {
+    ids: &'a NodeIds,
+    /// The bucket of the last id sought (`usize::MAX`: none yet), and the
+    /// positions of its ids still ahead.
+    bucket: usize,
+    at: usize,
+    end: usize,
+}
+
+impl NodeIdsCursor<'_> {
+    /// The position of `id`, when it is one of the ids. Ids sought must not
+    /// decrease.
+    pub(crate) fn seek(&mut self, id: i64) -> Option<usize> {
+        let ids = self.ids;
+        let bucket = usize::try_from((id >> 16) - ids.first_bucket).ok()?;
+        let low = id as u16;
+        if bucket != self.bucket {
+            let (start, end) = (
+                *ids.starts.get(bucket)? as usize,
+                *ids.starts.get(bucket + 1)? as usize,
+            );
+            self.bucket = bucket;
+            self.at = start + ids.low[start..end].partition_point(|&other| other < low);
+            self.end = end;
+        } else {
+            while self.at < self.end && ids.low[self.at] < low {
+                self.at += 1;
+            }
+        }
+        (self.at < self.end && ids.low[self.at] == low).then_some(self.at)
     }
 }
 
@@ -561,8 +618,8 @@ const MISSING_BYTES: [u8; 8] = {
     ]
 };
 
-/// A temporary file of `len` eight-byte location slots in `dir`, every
-/// one missing, memory-mapped; removed when its [`TempSlots`] is dropped.
+/// A temporary file of `len` eight-byte location slots in `dir`,
+/// memory-mapped; removed when its [`TempSlots`] is dropped.
 struct TempSlots {
     map: memmap2::MmapMut,
     path: PathBuf,
@@ -572,7 +629,20 @@ struct TempSlots {
 }
 
 impl TempSlots {
+    /// Every slot missing ([`slot_location`]).
     fn new(len: usize, dir: &Path, name: &str) -> Result<Self, String> {
+        let mut slots = Self::sparse(len, dir, name)?;
+        slots.map.par_chunks_mut(1 << 20).for_each(|chunk| {
+            for slot in chunk.chunks_mut(8) {
+                slot.copy_from_slice(&MISSING_BYTES);
+            }
+        });
+        Ok(slots)
+    }
+
+    /// Every slot zero, and no page of the file written until a slot is:
+    /// for a caller that tracks which slots it set.
+    fn sparse(len: usize, dir: &Path, name: &str) -> Result<Self, String> {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
@@ -590,12 +660,7 @@ impl TempSlots {
         file.set_len((len.max(1) * 8) as u64).map_err(failed)?;
         // SAFETY: the file is this process's own, created above, and nothing
         // else maps or resizes it.
-        let mut map = unsafe { memmap2::MmapMut::map_mut(&file) }.map_err(failed)?;
-        map.par_chunks_mut(1 << 20).for_each(|chunk| {
-            for slot in chunk.chunks_mut(8) {
-                slot.copy_from_slice(&MISSING_BYTES);
-            }
-        });
+        let map = unsafe { memmap2::MmapMut::map_mut(&file) }.map_err(failed)?;
         Ok(Self {
             map,
             path,
@@ -669,15 +734,20 @@ fn set_slot(slot: &mut [u8], lat: i32, lng: i32) {
 /// location and the lookup's share), with a margin: Europe's partition
 /// measured 17.
 const LOCATE_BYTES_PER_NODE: u64 = 20;
+/// Bytes a road node takes while a pass fills its refs from the streamed
+/// locations ([`stream_node_locations`]), about: its slot of the mapped
+/// locations file, with a margin. The ids are in memory already.
+const FILL_BYTES_PER_NODE: u64 = 10;
 /// Road nodes a pass sized by the memory available locates at least.
 const MIN_NODES_PER_PASS: usize = 16 << 20;
 
 /// The road nodes a pass can locate in the memory this process can still
 /// take ([`crate::memory::memory_available`], which counts the page cache
-/// the system can reclaim, such as the locations file's): six tenths of it.
-fn nodes_per_pass_available() -> Option<usize> {
+/// the system can reclaim, such as the locations file's): six tenths of it,
+/// at `bytes_per_node` each.
+fn nodes_per_pass_available(bytes_per_node: u64) -> Option<usize> {
     let bytes = crate::memory::memory_available()?;
-    let nodes = bytes / 10 * 6 / LOCATE_BYTES_PER_NODE;
+    let nodes = bytes / 10 * 6 / bytes_per_node;
     Some((nodes as usize).max(MIN_NODES_PER_PASS))
 }
 
@@ -745,13 +815,9 @@ impl WayCoords {
     }
 }
 
-/// The test of the tagged nodes a pass keeps, over a locate pass's borrowed
-/// tags and a streamed read's owned ones alike.
-#[derive(Clone, Copy)]
-pub(crate) struct NodeFilter {
-    pub borrowed: fn(&TagsRef<'_>) -> bool,
-    pub owned: fn(&osm_pbf_ingest::Tags) -> bool,
-}
+/// The test of the tagged nodes a read of the nodes keeps, over the tags
+/// borrowed from the block.
+pub(crate) type NodeFilter = fn(&TagsRef<'_>) -> bool;
 
 /// What the tagged nodes a locate pass keeps hold until it ends, per road
 /// node of the extract (not of the pass): the pass keeps every tagged node
@@ -760,16 +826,19 @@ pub(crate) struct NodeFilter {
 const LOCATE_TAGS_BYTES_PER_ROAD_NODE: u64 = 4;
 
 /// Locates the refs of `ways` (whose distinct nodes are `ids`) in `input`
-/// into a [`WayCoords`] in `dir`. Each pass reads the extract's node blocks
-/// for at most `nodes_per_pass` nodes (`None`: as many as the memory
-/// available then holds), then fills those nodes' refs in one pass over the
-/// ways, which writes the file in order.
+/// into a [`WayCoords`] in `dir`, and with `keep` also returns the tagged
+/// road nodes it accepts, from the same read of the nodes.
 ///
-/// With `keep`, the tagged road nodes it accepts too, as
-/// [`read_tagged_road_nodes`] reads them: kept by the last pass when the
-/// tags it then holds fit beside its nodes (always, on an extract that one
-/// pass locates, such as a country's), so that the extract's nodes are read
-/// no more often; otherwise by a read of their own after the passes.
+/// When every road node fits in one pass (at most `nodes_per_pass`, or
+/// `None`: as many as the memory available holds), with the tagged nodes
+/// the read then holds when they are kept (always, on an extract the size of
+/// a country), one [`locate_nodes`] read holds their locations in memory and
+/// one pass over the ways fills the refs. Otherwise the extract's nodes are
+/// read once, streamed ([`stream_node_locations`]), into a mapped file of
+/// the road nodes' locations, and each pass fills the refs of a range of
+/// those nodes from it: a continent no longer decodes its node blobs once
+/// per pass, nor once more for its tagged nodes. Either way each pass over
+/// the ways writes the refs' file in order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn locate_way_refs(
     input: &Path,
@@ -781,31 +850,33 @@ pub(crate) fn locate_way_refs(
     keep: Option<NodeFilter>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(WayCoords, Option<TaggedNodes>), String> {
+    let per_pass = |bytes_per_node| {
+        nodes_per_pass
+            .or_else(|| nodes_per_pass_available(bytes_per_node))
+            .unwrap_or(DEFAULT_NODES_PER_PASS)
+            .max(1)
+    };
     let mut coords = WayCoords {
         slots: TempSlots::new(ways.ref_count() as usize, dir, "refs")?,
     };
-    let mut tagged = None;
-    // The pass nodes the tags the last pass would keep take the place of.
-    let tags_nodes = (ids.len() as u64 * LOCATE_TAGS_BYTES_PER_ROAD_NODE)
-        .div_ceil(LOCATE_BYTES_PER_NODE) as usize;
-    let mut start = 0;
-    while start < ids.len() {
-        let per_pass = nodes_per_pass
-            .or_else(nodes_per_pass_available)
-            .unwrap_or(DEFAULT_NODES_PER_PASS)
-            .max(1);
-        let end = (start + per_pass).min(ids.len());
-        let keep_tags = keep.filter(|_| end - start + tags_nodes <= per_pass);
-        let pass_ids = ids.ids(start..end);
-        let (low, high) = (pass_ids[0], pass_ids[pass_ids.len() - 1]);
+    if ids.len() == 0 {
+        return Ok((coords, keep.map(|_| TaggedNodes::default())));
+    }
+    // The pass nodes the tagged nodes a locate read keeps take the place of.
+    let tags_nodes = match keep {
+        Some(_) => (ids.len() as u64 * LOCATE_TAGS_BYTES_PER_ROAD_NODE)
+            .div_ceil(LOCATE_BYTES_PER_NODE) as usize,
+        None => 0,
+    };
+    if ids.len() + tags_nodes <= per_pass(LOCATE_BYTES_PER_NODE) {
         let mut options = LocateOptions::new().worker_threads(threads);
-        if let Some(keep) = keep_tags {
-            options = options.keep_nodes(keep.borrowed);
+        if let Some(keep) = keep {
+            options = options.keep_nodes(keep);
         }
         let mut located = locate_nodes(
             input,
             IngestBuildProfile::DesktopFull,
-            pass_ids,
+            ids.ids(0..ids.len()),
             options,
             |_| {},
             cancelled,
@@ -813,102 +884,148 @@ pub(crate) fn locate_way_refs(
         if cancelled() {
             return Err("cancelled".into());
         }
-        if keep_tags.is_some() {
-            tagged = Some(TaggedNodes::of_road_nodes(
-                ids,
-                std::mem::take(&mut located.tagged_nodes),
-            ));
-        }
+        let tagged = keep
+            .map(|_| TaggedNodes::of_road_nodes(ids, std::mem::take(&mut located.tagged_nodes)));
         let locations = &located.locations;
-        let mut rest: &mut [u8] = &mut coords.slots.map;
-        let mut blocks = Vec::with_capacity(ways.block_count());
-        for block in 0..ways.block_count() {
-            let (head, tail) =
-                std::mem::take(&mut rest).split_at_mut(ways.block_refs(block).len() * 8);
-            blocks.push(head);
-            rest = tail;
+        fill_way_refs(&mut coords, ways, i64::MIN, i64::MAX, |id| {
+            locations.get_decimicro(id)
+        });
+        return Ok((coords, tagged));
+    }
+    let (nodes, tagged) = stream_node_locations(input, ids, threads, dir, keep, cancelled)?;
+    let mut start = 0;
+    while start < ids.len() {
+        if cancelled() {
+            return Err("cancelled".into());
         }
-        blocks
-            .into_par_iter()
-            .enumerate()
-            .for_each(|(block, slots)| {
-                let mut at = 0;
-                ways.each_in_block(block, &mut |_, way| {
-                    for id in way.refs {
-                        if (low..=high).contains(id)
-                            && let Some((lat, lng)) = locations.get_decimicro(*id)
-                        {
-                            set_slot(&mut slots[at..at + 8], lat, lng);
-                        }
-                        at += 8;
-                    }
-                });
-            });
+        let end = (start + per_pass(FILL_BYTES_PER_NODE)).min(ids.len());
+        let (low, high) = (ids.id_at(start), ids.id_at(end - 1));
+        fill_way_refs(&mut coords, ways, low, high, |id| {
+            nodes.get(ids.index_of(id)?)
+        });
         start = end;
     }
-    if let Some(keep) = keep
-        && tagged.is_none()
-    {
-        tagged = Some(read_tagged_road_nodes(
-            input, ids, threads, keep, cancelled,
-        )?);
-    }
-    Ok((coords, tagged))
+    Ok((coords, keep.map(|_| tagged)))
 }
 
-/// The tagged road nodes (among `ids`) that `keep` accepts, in one read of
-/// `input`'s nodes, streamed: a node pass keeping tagged nodes would hold
-/// every one the extract has (2.3 GiB for Europe) until it ends.
-pub(crate) fn read_tagged_road_nodes(
+/// Writes the location `locate` gives each ref of `ways` whose node id is
+/// in `low..=high` into its slot of `coords`, in one pass over the ways,
+/// in parallel by block.
+fn fill_way_refs(
+    coords: &mut WayCoords,
+    ways: &PackedWays,
+    low: i64,
+    high: i64,
+    locate: impl Fn(i64) -> Option<(i32, i32)> + Sync,
+) {
+    let mut rest: &mut [u8] = &mut coords.slots.map;
+    let mut blocks = Vec::with_capacity(ways.block_count());
+    for block in 0..ways.block_count() {
+        let (head, tail) = std::mem::take(&mut rest).split_at_mut(ways.block_refs(block).len() * 8);
+        blocks.push(head);
+        rest = tail;
+    }
+    blocks
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(block, slots)| {
+            let mut at = 0;
+            ways.each_in_block(block, &mut |_, way| {
+                for id in way.refs {
+                    if (low..=high).contains(id)
+                        && let Some((lat, lng)) = locate(*id)
+                    {
+                        set_slot(&mut slots[at..at + 8], lat, lng);
+                    }
+                    at += 8;
+                }
+            });
+        });
+}
+
+/// The road nodes' locations by position in [`NodeIds`], in a sparse
+/// memory-mapped temporary file (8 bytes a node), with a bit per node for
+/// those the extract holds.
+pub(crate) struct NodeLocations {
+    slots: TempSlots,
+    found: Vec<u64>,
+}
+
+impl NodeLocations {
+    /// The location of the road node at position `at`, when located.
+    pub(crate) fn get(&self, at: usize) -> Option<(i32, i32)> {
+        if self.found.get(at / 64)? & (1 << (at % 64)) == 0 {
+            return None;
+        }
+        let slot = &self.slots.map[at * 8..at * 8 + 8];
+        Some((
+            i32::from_le_bytes(slot[0..4].try_into().expect("four bytes")),
+            i32::from_le_bytes(slot[4..8].try_into().expect("four bytes")),
+        ))
+    }
+
+    /// Records the location at `at` unless one is there already: a file
+    /// that repeats a node keeps its first in file order, as
+    /// [`locate_nodes`] does.
+    fn set_first(&mut self, at: usize, lat: i32, lng: i32) {
+        let (word, bit) = (at / 64, 1u64 << (at % 64));
+        if self.found[word] & bit == 0 {
+            self.found[word] |= bit;
+            set_slot(&mut self.slots.map[at * 8..at * 8 + 8], lat, lng);
+        }
+    }
+}
+
+/// The locations of the road nodes `ids` in `input`, in one streamed read of
+/// its nodes ([`osm_pbf_ingest::stream_node_locations`]), into a
+/// [`NodeLocations`] in `dir`; and the tagged road nodes `keep` accepts
+/// (empty without it).
+/// Each block's nodes are merged against the ids as the read hands them
+/// over, so nothing but the road nodes' slots is kept: where
+/// [`locate_nodes`] holds 16 bytes a node in memory for the pass (and the
+/// ids again, 8 bytes each), this holds 8 in a file the system can page out,
+/// and a continent needs one read of its nodes instead of one per pass.
+pub(crate) fn stream_node_locations(
     input: &Path,
     ids: &NodeIds,
     threads: usize,
-    keep: NodeFilter,
+    dir: &Path,
+    keep: Option<NodeFilter>,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<TaggedNodes, String> {
-    struct Sink<'a> {
-        ids: &'a NodeIds,
-        keep: fn(&osm_pbf_ingest::Tags) -> bool,
-        tagged: TaggedNodes,
+) -> Result<(NodeLocations, TaggedNodes), String> {
+    let mut nodes = NodeLocations {
+        slots: TempSlots::sparse(ids.len(), dir, "nodes")?,
+        found: vec![0; ids.len().div_ceil(64)],
+    };
+    let mut tagged = TaggedNodes::default();
+    let mut options = LocateOptions::new().worker_threads(threads);
+    if let Some(keep) = keep {
+        options = options.keep_nodes(keep);
     }
-    impl Pass2Sink for Sink<'_> {
-        fn on_relation_batch(&mut self, _batch: RelationBatch) -> Result<(), String> {
-            Ok(())
-        }
-        fn on_way_batch(&mut self, _batch: WayBatch) -> Result<(), String> {
-            Ok(())
-        }
-        fn on_node_batch(&mut self, batch: NodeBatch) -> Result<(), String> {
-            for node in &batch.nodes {
-                if !node.tags.is_empty()
-                    && (self.keep)(&node.tags)
-                    && let Some(at) = self.ids.index_of(node.node_id)
-                {
-                    self.tagged.push(at, node.tags.iter());
+    osm_pbf_ingest::stream_node_locations(
+        input,
+        IngestBuildProfile::DesktopFull,
+        options,
+        |block| {
+            // A block's nodes come sorted by id: merged against the ids.
+            let mut cursor = ids.cursor();
+            for &(id, lat, lng) in &block.nodes {
+                if let Some(at) = cursor.seek(id) {
+                    nodes.set_first(at, lat, lng);
+                }
+            }
+            for node in &block.tagged_nodes {
+                if let Some(at) = ids.index_of(node.node_id) {
+                    tagged.push(at, node.tags.iter());
                 }
             }
             Ok(())
-        }
-    }
-    let mut sink = Sink {
-        ids,
-        keep: keep.owned,
-        tagged: TaggedNodes::default(),
-    };
-    run_pass2_with_options(
-        input,
-        IngestBuildProfile::DesktopFull,
-        Pass2Options::new()
-            .worker_threads(threads)
-            .skip_relations()
-            .keep_ways(|_| false),
-        &mut sink,
+        },
         |_| {},
         cancelled,
     )?;
-    let mut tagged = sink.tagged;
     tagged.finish();
-    Ok(tagged)
+    Ok((nodes, tagged))
 }
 
 /// Blocks of bytes written in order to a temporary file in a directory and
@@ -1285,5 +1402,105 @@ mod tests {
             assert_eq!(shared[at / 64] >> (at % 64) & 1 != 0, repeated);
         }
         assert_eq!(ids.index_of(4), None);
+        // The cursor answers as the lookup does for ascending ids, present
+        // or not, across buckets.
+        let mut cursor = ids.cursor();
+        let mut sought = 0;
+        for id in (0..distinct.last().unwrap() + 3).step_by(7) {
+            assert_eq!(cursor.seek(id), ids.index_of(id), "id {id}");
+            sought += 1;
+        }
+        assert!(sought > 1000);
+        for (at, id) in distinct.iter().enumerate().step_by(97) {
+            assert_eq!(ids.id_at(at), *id);
+        }
+    }
+
+    /// The streamed read of the nodes finds the locations `locate_nodes`
+    /// finds and the tagged road nodes a read of its own finds, and refs
+    /// filled from it in several passes match one in-memory pass.
+    #[test]
+    fn streamed_node_locations_match_a_locate_nodes_read() {
+        let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+        let dir = tempfile::tempdir().unwrap();
+        let mut ways = PackedWays::new();
+        read_road_ways(&input, 2, &mut ways, None, &|| false).unwrap();
+        let (ids, _) = road_node_ids(&ways);
+        assert!(ids.len() > 1000, "{}", ids.len());
+
+        let (nodes, tagged) = stream_node_locations(
+            &input,
+            &ids,
+            2,
+            dir.path(),
+            Some(crate::KEPT_NODES),
+            &|| false,
+        )
+        .unwrap();
+        let mut located = locate_nodes(
+            &input,
+            IngestBuildProfile::DesktopFull,
+            ids.ids(0..ids.len()),
+            LocateOptions::new()
+                .worker_threads(2)
+                .keep_nodes(crate::KEPT_NODES),
+            |_| {},
+            || false,
+        )
+        .unwrap();
+        let mut found = 0;
+        for (at, id) in ids.ids(0..ids.len()).into_iter().enumerate() {
+            assert_eq!(
+                nodes.get(at),
+                located.locations.get_decimicro(id),
+                "node {id}"
+            );
+            found += usize::from(nodes.get(at).is_some());
+        }
+        assert_eq!(found, located.locations.located_count());
+
+        // The tagged road nodes, as the locate read keeps them.
+        let alone = TaggedNodes::of_road_nodes(&ids, std::mem::take(&mut located.tagged_nodes));
+        let same_tags = |a: &TaggedNodes, b: &TaggedNodes| {
+            let (mut got, mut want) = (Vec::new(), Vec::new());
+            let mut kept = 0;
+            for at in 0..ids.len() {
+                assert_eq!(a.tags(at, &mut got), b.tags(at, &mut want), "node {at}");
+                assert_eq!(got, want);
+                kept += usize::from(!got.is_empty());
+            }
+            kept
+        };
+        let kept = same_tags(&tagged, &alone);
+        assert!(kept > 10, "{kept}");
+
+        // One locate read, or the streamed read and several passes.
+        let refs_of = |nodes_per_pass, keep| {
+            let (coords, tagged) = locate_way_refs(
+                &input,
+                &ids,
+                &ways,
+                2,
+                dir.path(),
+                Some(nodes_per_pass),
+                keep,
+                &|| false,
+            )
+            .unwrap();
+            (coords.slots.map.to_vec(), tagged)
+        };
+        let (once, no_tags) = refs_of(usize::MAX, None);
+        assert!(no_tags.is_none());
+        assert!(once.chunks(8).any(|slot| slot_location(slot).is_some()));
+        let (passes, no_tags) = refs_of(500, None);
+        assert!(passes == once && no_tags.is_none());
+        for nodes_per_pass in [usize::MAX, 500] {
+            let (refs, tags) = refs_of(nodes_per_pass, Some(crate::KEPT_NODES));
+            assert!(refs == once);
+            assert_eq!(same_tags(&tags.unwrap(), &alone), kept);
+        }
+        // Nothing left behind.
+        drop(nodes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
