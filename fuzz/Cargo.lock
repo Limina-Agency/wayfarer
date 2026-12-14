@@ -529,8 +529,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "osm-pbf-ingest"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07eb4e08d710ca8d19b8843ad9193e5258845c74422705a7318f28767eea3850"
+source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?branch=feat%2Fstream-node-locations#a20a3376b50f12c9be15557945756e63c3cea9c3"
 dependencies = [
  "buffa",
  "compact_str",
