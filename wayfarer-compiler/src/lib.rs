@@ -2848,7 +2848,7 @@ mod tests {
             |role: &str, member_type, member_id| osm_pbf_ingest::NormalizedRelationMember {
                 member_type,
                 member_id,
-                role: role.to_string(),
+                role: role.into(),
             };
         let rows = turn_restrictions_from_relation(&NormalizedRelation {
             relation_id: 7,
