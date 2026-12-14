@@ -9,6 +9,16 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **The compiler reads PBF with `osm-pbf-ingest` 0.8.0** (from 0.5.0), which
+  adds `changes::split_pbf`, `extract::extract_pbf`, batched node lookups
+  (`NodeLocationStore::get_many`), `PrepareOptions::keep_relations` and
+  libdeflate inflation of PBF blobs. A relation member's role is now an
+  interned `Role` rather than a `String`; the compiler reads it as a `&str`,
+  so nothing else changes. The workspace's `roaring` goes to 0.12 with it.
+  Packages are byte-identical: Monaco, Małopolskie and Poland compile to the
+  same bytes as with 0.5.0, in the same time and peak memory (Poland about
+  3:40 and 4.9 GiB on 4 cores, both versions).
+
 ## 0.8.0 (2026-12-13)
 
 Package format 3 written (reads 2 and 3), costing model 1, C ABI version 1

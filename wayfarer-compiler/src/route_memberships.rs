@@ -250,7 +250,7 @@ mod tests {
                         RelationMemberType::Way
                     },
                     member_id: *member_id,
-                    role: role.to_string(),
+                    role: (*role).into(),
                 })
                 .collect(),
         }

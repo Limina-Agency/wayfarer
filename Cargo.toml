@@ -29,10 +29,10 @@ libm = "0.2.16"
 libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
 mimalloc = { version = "0.1", default-features = false }
 # OSM PBF passes, published from its own repository (Limina-Agency/osm-pbf-ingest).
-osm-pbf-ingest = "0.5.0"
+osm-pbf-ingest = "0.8.0"
 petgraph = "0.8"
 rayon = "1.10"
-roaring = "0.11"
+roaring = "0.12"
 rstar = "0.13"
 # JSON Schema of the request and result types (the `schema` features).
 schemars = "1.2"
