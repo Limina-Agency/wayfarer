@@ -87,6 +87,14 @@ impl SnapRequest {
             options: RouteEndpointOptions::default(),
         }
     }
+
+    /// The radius [`RoutingEngine::snap`] searches: `max_distance_m` or the
+    /// default, clamped to [`MAX_CORRELATION_DISTANCE_M`].
+    pub(crate) fn radius_m(&self) -> u32 {
+        self.max_distance_m
+            .unwrap_or(CorrelationPolicy::default().max_distance_m)
+            .min(MAX_CORRELATION_DISTANCE_M)
+    }
 }
 
 /// Where a point snaps, best candidate first.
@@ -245,10 +253,7 @@ impl RoutingEngine {
     pub fn snap(&self, request: SnapRequest) -> SnapResult {
         let defaults = CorrelationPolicy::default();
         let policy = CorrelationPolicy {
-            max_distance_m: request
-                .max_distance_m
-                .unwrap_or(defaults.max_distance_m)
-                .min(MAX_CORRELATION_DISTANCE_M),
+            max_distance_m: request.radius_m(),
             candidate_limit: request
                 .candidate_limit
                 .unwrap_or(defaults.candidate_limit)

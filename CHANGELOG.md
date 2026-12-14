@@ -18,6 +18,20 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   Packages are byte-identical: Monaco, Małopolskie and Poland compile to the
   same bytes as with 0.5.0, in the same time and peak memory (Poland about
   3:40 and 4.9 GiB on 4 cores, both versions).
+- **A bundle chooses the containers a snap reads** (`experimental-regions`).
+  `Bundle::snap` used to snap in every container and keep the candidates
+  on edges each owns; it now reads only the containers
+  `Bundle::containers_near` finds: those whose request grid lists, in a
+  cell the snap's window meets, an edge with an end they own. The first
+  snap indexes which grid blocks each container covers (Poland: 3,546
+  blocks over 255 containers, 57 KB). The candidates are the same as
+  before. On a 255-container Poland bundle a snap reads 1.03 containers
+  at 75 m and 1.29 at 1 km, against 6.4 for the container map's owner and
+  neighbours (what the Europe benchmark passed to `snap_in`) and 255 for
+  the old `snap`; warm 1 km snaps take 4.3 ms on average (6.0 with the
+  map's neighbours, 6.3 with every container). Callers no longer need the
+  container map to snap. `RequestView::grid_entries_in` lists the grid
+  entries under a box.
 
 ## 0.8.0 (2026-12-13)
 

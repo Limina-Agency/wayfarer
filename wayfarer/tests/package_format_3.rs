@@ -3426,6 +3426,62 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
 /// container. Returns the routes found, those that crossed containers and
 /// those that took the same edges.
 #[cfg(feature = "experimental-regions")]
+/// `bundle.snap` reads only the containers `containers_near` finds and
+/// gives what snapping in every container gives, at points near and between
+/// `plain`'s nodes (offset up to about 3 km), for several radii and both
+/// profiles. Returns the containers read and the containers there were,
+/// summed over the snaps at the default radius.
+#[cfg(feature = "experimental-regions")]
+fn bundle_snap_selection(
+    bundle: &wayfarer::regions::Bundle,
+    plain: &RoutingPackage,
+) -> (usize, usize) {
+    use wayfarer::SnapRequest;
+    let view = plain.file().view();
+    let mut seed = 5u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as u32
+    };
+    let (mut read, mut total) = (0, 0);
+    for case in 0..120 {
+        let (lat, lng) = view.node_lat_lng(next() % view.node_count as u32);
+        let offset = |value: u32| (f64::from(value % 2001) - 1000.0) * 3e-5;
+        let point = GeoPoint::new(lat + offset(next()), lng + offset(next()));
+        let profile = if case % 2 == 0 {
+            MobilityProfile::Wheeled
+        } else {
+            MobilityProfile::OnFoot
+        };
+        for radius in [None, Some(10), Some(400), Some(2_500), Some(50_000)] {
+            let mut request = SnapRequest::new(point, profile);
+            request.max_distance_m = radius;
+            let everywhere = bundle.snap_in(0..bundle.region_count(), &request);
+            assert_eq!(bundle.snap(&request), everywhere, "{point:?} {radius:?}");
+            let near = bundle.containers_near(point, radius.unwrap_or(75));
+            assert!(near.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(
+                everywhere.iter().all(|found| near.contains(&found.region)),
+                "{point:?} {radius:?}: {near:?}"
+            );
+            if radius.is_none() {
+                read += near.len();
+                total += bundle.region_count();
+            }
+        }
+    }
+    // Far from every container, none is read.
+    let (lat, lng) = view.node_lat_lng(0);
+    assert!(
+        bundle
+            .containers_near(GeoPoint::new(lat + 1.0, lng), 10_000)
+            .is_empty()
+    );
+    (read, total)
+}
+
 fn bundle_route_parity(
     bundle: &wayfarer::regions::Bundle,
     plain: &Arc<RoutingPackage>,
@@ -3909,6 +3965,9 @@ fn a_bundle_compiles_from_an_extract_cut_into_parts_and_routes_as_the_package() 
     let (routed, crossing, _) = bundle_route_parity(&bundle, &plain, 80);
     assert!(routed >= 40, "{routed} routes");
     assert!(crossing >= 10, "{crossing} routes crossed containers");
+    // Containers clipped to their halos: a snap skips most of them.
+    let (read, total) = bundle_snap_selection(&bundle, &plain);
+    assert!(read * 2 < total, "read {read} of {total} containers");
 }
 
 /// Monaco's container pair opened as a bundle routes as the plain package:
@@ -3952,6 +4011,9 @@ fn a_bundle_routes_across_containers_as_the_plain_package() {
         same_edges * 10 >= routed * 8,
         "{same_edges} of {routed} took the same edges"
     );
+
+    // Both containers hold the whole extract, so a snap reads both.
+    bundle_snap_selection(&bundle, &plain);
 
     // Snapping in the bundle keeps owned edges only, and routes.
     let points = (point(0), point(view.node_count as u32 / 2));
