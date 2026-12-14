@@ -156,17 +156,18 @@ extract (default: as many as six tenths of the available memory holds, about
 20 bytes a node), and `--part-edges N` (default 40,000,000): a bigger skeleton is
 first cut into parts of about that size, each dissected on its own.
 `--keep-roads DIR` keeps the extract's road ways (with their tags and
-relations), road node ids and refs' locations in `DIR`, about 15 bytes per
-way ref (Poland 0.75 GB), for `wayfarer split --roads DIR` or
-`compile-bundle --roads DIR`.
+relations), road node ids, refs' locations and tagged road nodes in `DIR`,
+about 15 bytes per way ref (Poland 0.75 GB), for `wayfarer split --roads
+DIR` or `compile-bundle --roads DIR`.
 
 `wayfarer split <input.osm.pbf> --map map.json -o DIR [--halo-m M]` writes
 one input per container of the map (`DIR/c{index}.osm.pbf`): every road way
 with a node within `M` metres (default 2000) of the container's cells,
 whole, with its nodes and relations. With `--roads DIR`, the road extract
-`wayfarer partition --keep-roads DIR` kept from the same extract, it reads
-neither the ways nor the node locations again (most of its time on a
-continent) and writes the same inputs; remove `DIR` afterwards.
+`wayfarer partition --keep-roads DIR` kept from the same extract, it doesn't
+read the extract again (most of its time on a continent; only the
+extract's length is checked) and writes the same inputs; remove `DIR`
+afterwards.
 `wayfarer compile-bundle <input.osm.pbf>
 --map map.json -o DIR [--halo-m M] [--threads N] [--memory-gib G]
 [--country CC] [--keep-inputs] [--inputs DIR] [--roads DIR]` splits the

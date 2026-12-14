@@ -40,9 +40,10 @@ pub(crate) struct SplitArgs {
     #[arg(long, value_name = "N", conflicts_with = "roads")]
     nodes_per_pass: Option<usize>,
     /// The road extract `wayfarer partition --keep-roads DIR` kept from the
-    /// same extract: its ways, relations and node locations are read from
-    /// DIR instead of found again, which skips most of the split's time.
-    /// The inputs are the same. DIR is left as it is.
+    /// same extract: its ways, relations, node locations and tagged nodes
+    /// are read from DIR instead of found again, so the extract itself is
+    /// not read (only its length is checked), which skips most of the
+    /// split's time. The inputs are the same. DIR is left as it is.
     #[arg(long, value_name = "DIR")]
     roads: Option<PathBuf>,
 }

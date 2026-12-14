@@ -1691,6 +1691,13 @@ pub(crate) fn is_kept_node(tags: &(impl PbfTagLookup + ?Sized)) -> bool {
         || junction_exit_from_tags(tags).is_some()
 }
 
+/// [`is_kept_node`] as the filter of the passes that read an extract's
+/// nodes for its tagged road nodes.
+pub(crate) const KEPT_NODES: road_extract::NodeFilter = road_extract::NodeFilter {
+    borrowed: |tags| is_kept_node(tags),
+    owned: |tags| is_kept_node(tags),
+};
+
 /// The traffic control an OSM node's tags describe: `highway=traffic_signals`
 /// (signals of a pedestrian crossing when it also carries `crossing=*` or
 /// `traffic_signals=crossing`), `highway=crossing` with

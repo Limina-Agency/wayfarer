@@ -1,9 +1,10 @@
 //! A partition's road extract kept for the split of the same extract
 //! (`wayfarer partition --keep-roads DIR`, then `wayfarer split --roads DIR`
 //! or `wayfarer compile-bundle --roads DIR`): the ways with their tags, the
-//! restriction and route relations, the road node ids and the refs'
-//! locations, so that the split neither reads the ways again nor locates
-//! the road nodes again (two thirds of both stages' time on a continent).
+//! restriction and route relations, the road node ids, the refs' locations
+//! and the tagged road nodes, so that the split neither reads the ways
+//! again nor reads the extract's nodes at all (two thirds of both stages'
+//! time on a continent).
 //!
 //! The directory holds one file per part and `roads.json`, written last,
 //! which names the extract (its blake3 hash, as the container map does, and
@@ -16,10 +17,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{NodeIds, PackedRelations, PackedWays, Spill, Strings, WayCoords, WayTags};
+use super::{
+    NodeIds, PackedRelations, PackedWays, Spill, Strings, TaggedNodes, WayCoords, WayTags,
+};
 
 /// The files' layout version: a directory of another is not read.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Starts every binary file.
 const MAGIC: &[u8; 8] = b"WFROADS1";
 
@@ -29,6 +32,7 @@ const WAY_TAGS: &str = "way-tags.bin";
 const NODE_IDS: &str = "node-ids.bin";
 const RELATIONS: &str = "relations.bin";
 const REFS: &str = "refs.bin";
+const TAGGED_NODES: &str = "tagged-nodes.bin";
 
 /// `roads.json`: which extract the files are of.
 #[derive(Debug, Serialize, Deserialize)]
@@ -76,10 +80,7 @@ impl KeepRoads {
         let mut out = Out::create(&self.dir.join(RELATIONS))?;
         out.u64s(&relations.starts)?;
         out.bytes(&relations.bytes)?;
-        out.u64(relations.strings.by_id.len() as u64)?;
-        for text in &relations.strings.by_id {
-            out.bytes(text.as_bytes())?;
-        }
+        out.strings(&relations.strings)?;
         out.finish()
     }
 
@@ -89,6 +90,15 @@ impl KeepRoads {
         out.u32s(&ids.starts)?;
         out.u16s(&ids.low)?;
         out.u64s(shared)?;
+        out.finish()
+    }
+
+    pub(crate) fn save_tagged_nodes(&self, tagged: &TaggedNodes) -> Result<(), String> {
+        let mut out = Out::create(&self.dir.join(TAGGED_NODES))?;
+        out.u32s(&tagged.at)?;
+        out.u32s(&tagged.starts)?;
+        out.bytes(&tagged.bytes)?;
+        out.strings(&tagged.strings)?;
         out.finish()
     }
 
@@ -162,6 +172,7 @@ pub(crate) struct KeptRoads {
     pub shared: Vec<u64>,
     pub relations: PackedRelations,
     pub coords: WayCoords,
+    pub tagged: TaggedNodes,
 }
 
 /// The road extract a partition of `input` kept in `dir`, checked against
@@ -270,21 +281,39 @@ pub(crate) fn open_kept_roads(
     let mut read = In::open(&dir.join(RELATIONS))?;
     let starts = read.u64s()?;
     let bytes = read.bytes()?;
-    let string_count = read.u64()?;
-    let mut by_id = Vec::new();
-    for _ in 0..string_count {
-        let text = String::from_utf8(read.bytes()?)
-            .map_err(|_| format!("{}: inconsistent", dir.join(RELATIONS).display()))?;
-        by_id.push(text.into_boxed_str());
-    }
+    let strings = read.strings()?;
     read.end()?;
     let relations = PackedRelations {
         starts,
         bytes,
-        strings: Strings {
-            ids: Default::default(),
-            by_id,
-        },
+        strings,
+    };
+
+    let mut read = In::open(&dir.join(TAGGED_NODES))?;
+    let at = read.u32s()?;
+    let starts = read.u32s()?;
+    let bytes = read.bytes()?;
+    let strings = read.strings()?;
+    read.end()?;
+    if at.len() != starts.len()
+        || !at.is_sorted_by(|a, b| a < b)
+        || at
+            .last()
+            .is_some_and(|last| *last as usize >= header.node_count)
+        || starts
+            .last()
+            .is_some_and(|last| *last as usize >= bytes.len())
+    {
+        return Err(format!(
+            "{}: inconsistent",
+            dir.join(TAGGED_NODES).display()
+        ));
+    }
+    let tagged = TaggedNodes {
+        at,
+        starts,
+        bytes,
+        strings,
     };
 
     let coords = WayCoords::open(&dir.join(REFS), &ways)?;
@@ -294,6 +323,7 @@ pub(crate) fn open_kept_roads(
         shared,
         relations,
         coords,
+        tagged,
     })
 }
 
@@ -366,6 +396,15 @@ impl Out {
 
     fn u16s(&mut self, values: &[u16]) -> Result<(), String> {
         self.array(values, u16::to_le_bytes)
+    }
+
+    /// Interned strings, by id.
+    fn strings(&mut self, strings: &Strings) -> Result<(), String> {
+        self.u64(strings.by_id.len() as u64)?;
+        for text in &strings.by_id {
+            self.bytes(text.as_bytes())?;
+        }
+        Ok(())
     }
 
     fn finish(mut self) -> Result<(), String> {
@@ -469,6 +508,21 @@ impl In {
 
     fn u16s(&mut self) -> Result<Vec<u16>, String> {
         self.array(u16::from_le_bytes)
+    }
+
+    /// Interned strings, by id ([`Out::strings`]).
+    fn strings(&mut self) -> Result<Strings, String> {
+        let count = self.len(8)?;
+        let mut by_id = Vec::with_capacity(count);
+        for _ in 0..count {
+            let text = String::from_utf8(self.bytes()?)
+                .map_err(|_| format!("{}: inconsistent", self.path.display()))?;
+            by_id.push(text.into_boxed_str());
+        }
+        Ok(Strings {
+            ids: Default::default(),
+            by_id,
+        })
     }
 
     /// Nothing is left to read.
