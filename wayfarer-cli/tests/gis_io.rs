@@ -1,7 +1,8 @@
 //! The query commands' GIS layers end to end, on the Monaco fixture.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 
 use serde_json::Value;
@@ -78,6 +79,70 @@ fn features(text: &str) -> Vec<Value> {
     let value: Value = serde_json::from_str(text).unwrap();
     assert_eq!(value["type"], "FeatureCollection");
     value["features"].as_array().unwrap().clone()
+}
+
+fn matrix_from_stdin(request: &Value) -> Output {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/routing/short_road.mrt");
+    let mut child = wayfarer()
+        .arg("matrix")
+        .arg(package)
+        .args(["--request", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.to_string().as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn matrix_reports_the_request_size_error_on_stderr() {
+    let request = serde_json::json!({
+        "profile": "wheeled",
+        "sources": vec![serde_json::json!({"lat": 52, "lng": 21.0002}); 1001],
+        "targets": vec![serde_json::json!({"lat": 52, "lng": 21.0018}); 1001],
+    });
+    let output = matrix_from_stdin(&request);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        message.contains("matrix cells") && message.contains("1000000"),
+        "{message}"
+    );
+}
+
+#[test]
+fn matrix_preserves_reachable_and_unreachable_cells() {
+    let mut request = serde_json::json!({
+        "profile": "wheeled",
+        "sources": [{"lat": 52, "lng": 21.0002}],
+        "targets": [{"lat": 52, "lng": 21.0018}],
+    });
+    for status in ["reachable", "unreachable"] {
+        let output = matrix_from_stdin(&request);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let cells = result["cells"].as_array().unwrap();
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0]["status"], status);
+        if status == "reachable" {
+            assert!((cells[0]["distanceM"].as_f64().unwrap() - 109.53).abs() < 0.1);
+        } else {
+            assert_eq!(cells[0]["failureReason"], "beyond_limit");
+        }
+        request["maxDistanceM"] = 1.into();
+    }
 }
 
 #[test]
