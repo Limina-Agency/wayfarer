@@ -29,8 +29,11 @@
 //!
 //! With [`PbfPartitionOptions::keep_roads`], the ways (with their tags and
 //! the restriction and route relations, read in the same pass), the node
-//! ids and the refs' locations are kept in a directory instead, for the
-//! split of the same extract ([`crate::split::split_by_map_from_roads`]).
+//! ids, the refs' locations and the tagged road nodes (with their tags,
+//! found by the same reads of the nodes when they fit) are kept in a
+//! directory instead, for the split of the same extract
+//! ([`crate::split::split_by_map_from_roads`]), which then reads none of
+//! the extract.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -48,6 +51,7 @@ use wayfarer_package::container_map::{
 };
 use wayfarer_package::format::{fixed_xyz, unit_xyz};
 
+use crate::KEPT_NODES;
 use crate::road_extract::{
     KeepRoads, NodeIds, PackedRelations, PackedWays, Spill, get_varint, is_kept_relation,
     locate_way_refs, put_varint, read_road_ways, road_node_ids, slot_location, unzigzag, zigzag,
@@ -82,9 +86,9 @@ pub struct PbfPartitionOptions {
     /// The coarse grid's side for the cut into parts, in 1e-7 degrees.
     pub coarse_cell_e7: i32,
     /// Where to keep the extract's road ways (with their tags and the
-    /// restriction and route relations), road node ids and refs' locations
-    /// for [`crate::split::split_by_map_from_roads`], which then reads
-    /// neither the ways nor the node locations again. About 15 bytes per
+    /// restriction and route relations), road node ids, refs' locations and
+    /// tagged road nodes for [`crate::split::split_by_map_from_roads`],
+    /// which then reads none of the extract again. About 15 bytes per
     /// way ref in all (Poland: 0.75 GB); the refs' locations are written
     /// there instead of in `temp_dir`. `None`: nothing is kept.
     pub keep_roads: Option<PathBuf>,
@@ -264,7 +268,7 @@ fn partition_in_pool(
 
     let located_at = Instant::now();
     on_event("locating the road nodes");
-    let coords = locate_way_refs(
+    let (coords, tagged) = locate_way_refs(
         input,
         &ids,
         &ways,
@@ -272,8 +276,12 @@ fn partition_in_pool(
         keep.as_ref()
             .map_or(&options.temp_dir as &Path, KeepRoads::dir),
         options.nodes_per_pass,
+        keep.is_some().then_some(KEPT_NODES),
         &is_cancelled,
     )?;
+    if let (Some(keep), Some(tagged)) = (&keep, tagged) {
+        keep.save_tagged_nodes(&tagged)?;
+    }
     let node_count = ids.len();
     report.node_count = node_count;
     if cancel.is_cancelled() {

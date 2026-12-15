@@ -827,10 +827,17 @@ byte for byte the earlier split's at 1.8 GiB instead of 3.8. The partition
 and the split read the same ways and locate the same road nodes, which on
 Europe under 8 GiB is 71 of their 106 minutes. `wayfarer partition
 --keep-roads DIR` keeps the ways (their tags and the relations read in the
-same pass), the node ids and the refs' locations file in `DIR` (about 15
-bytes per way ref; `roads.json`, written last, names the extract by its
-hash and length), and `wayfarer split --roads DIR` reads them back, so it
-reads the extract only for its tagged road nodes. The inputs are byte for
+same pass), the node ids, the refs' locations file and the tagged road
+nodes in `DIR` (about 15 bytes per way ref; `roads.json`, written last,
+names the extract by its hash and length), and `wayfarer split --roads DIR`
+reads them back, so it doesn't read the extract at all. The tagged road
+nodes come from the last locate pass when the tags it holds meanwhile (all
+the extract's nodes the compile keeps, about 3 bytes per road node: 2.3 GiB
+on Europe) fit beside its nodes, as on a country located in one pass, and
+otherwise from a read of their own after the passes; the split reading the
+extract finds them the same way. Poland's split from the kept roads takes
+12.6 s instead of 17.7 s, and its split reading the extract 27.2 s instead
+of 31.4 s, on 4 cores; the partition's locate pass takes 1.4 s longer. The inputs are byte for
 byte the same: Poland's split 22 s instead of 69 s with five locate passes
 (22 s instead of 39 s with one), Italy's 24 s instead of 85 s (28 s instead
 of 45 s), on 4 cores; the partition takes the same time. Europe under 8

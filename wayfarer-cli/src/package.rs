@@ -106,9 +106,9 @@ pub(crate) struct PartitionArgs {
     #[arg(long, value_name = "E7", default_value_t = wayfarer_compiler::partition_pbf::COARSE_CELL_E7)]
     coarse_cell_e7: i32,
     /// For an extract: keep its road ways (with their tags and relations),
-    /// road node ids and refs' locations in DIR for `wayfarer split --roads
-    /// DIR` or `compile-bundle --roads DIR`, which then neither read the
-    /// ways nor locate the nodes again. About 15 bytes per way ref (Poland:
+    /// road node ids, refs' locations and tagged road nodes in DIR for
+    /// `wayfarer split --roads DIR` or `compile-bundle --roads DIR`, which
+    /// then don't read the extract again. About 15 bytes per way ref (Poland:
     /// 0.75 GB, Europe: about 15 GB); the refs' locations are written there
     /// instead of in the temporary directory. Remove DIR once split.
     #[arg(long, value_name = "DIR")]

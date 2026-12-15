@@ -9,8 +9,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use osm_pbf_ingest::{
-    IngestBuildProfile, LocateOptions, NodeBatch, NormalizedRelation, Pass2Options, Pass2Sink,
-    RelationBatch, RelationMemberType, WayBatch, locate_nodes, run_pass2_with_options,
+    IngestBuildProfile, LocateOptions, NodeBatch, NormalizedNode, NormalizedRelation, Pass2Options,
+    Pass2Sink, RelationBatch, RelationMemberType, TagsRef, WayBatch, locate_nodes,
+    run_pass2_with_options,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -744,11 +745,32 @@ impl WayCoords {
     }
 }
 
+/// The test of the tagged nodes a pass keeps, over a locate pass's borrowed
+/// tags and a streamed read's owned ones alike.
+#[derive(Clone, Copy)]
+pub(crate) struct NodeFilter {
+    pub borrowed: fn(&TagsRef<'_>) -> bool,
+    pub owned: fn(&osm_pbf_ingest::Tags) -> bool,
+}
+
+/// What the tagged nodes a locate pass keeps hold until it ends, per road
+/// node of the extract (not of the pass): the pass keeps every tagged node
+/// the filter accepts, road node or not, with all its tags (Europe: about
+/// 2.3 GiB for 809 M road nodes, so 3 bytes), with a margin.
+const LOCATE_TAGS_BYTES_PER_ROAD_NODE: u64 = 4;
+
 /// Locates the refs of `ways` (whose distinct nodes are `ids`) in `input`
 /// into a [`WayCoords`] in `dir`. Each pass reads the extract's node blocks
 /// for at most `nodes_per_pass` nodes (`None`: as many as the memory
 /// available then holds), then fills those nodes' refs in one pass over the
 /// ways, which writes the file in order.
+///
+/// With `keep`, the tagged road nodes it accepts too, as
+/// [`read_tagged_road_nodes`] reads them: kept by the last pass when the
+/// tags it then holds fit beside its nodes (always, on an extract that one
+/// pass locates, such as a country's), so that the extract's nodes are read
+/// no more often; otherwise by a read of their own after the passes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn locate_way_refs(
     input: &Path,
     ids: &NodeIds,
@@ -756,11 +778,16 @@ pub(crate) fn locate_way_refs(
     threads: usize,
     dir: &Path,
     nodes_per_pass: Option<usize>,
+    keep: Option<NodeFilter>,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<WayCoords, String> {
+) -> Result<(WayCoords, Option<TaggedNodes>), String> {
     let mut coords = WayCoords {
         slots: TempSlots::new(ways.ref_count() as usize, dir, "refs")?,
     };
+    let mut tagged = None;
+    // The pass nodes the tags the last pass would keep take the place of.
+    let tags_nodes = (ids.len() as u64 * LOCATE_TAGS_BYTES_PER_ROAD_NODE)
+        .div_ceil(LOCATE_BYTES_PER_NODE) as usize;
     let mut start = 0;
     while start < ids.len() {
         let per_pass = nodes_per_pass
@@ -768,18 +795,29 @@ pub(crate) fn locate_way_refs(
             .unwrap_or(DEFAULT_NODES_PER_PASS)
             .max(1);
         let end = (start + per_pass).min(ids.len());
+        let keep_tags = keep.filter(|_| end - start + tags_nodes <= per_pass);
         let pass_ids = ids.ids(start..end);
         let (low, high) = (pass_ids[0], pass_ids[pass_ids.len() - 1]);
-        let located = locate_nodes(
+        let mut options = LocateOptions::new().worker_threads(threads);
+        if let Some(keep) = keep_tags {
+            options = options.keep_nodes(keep.borrowed);
+        }
+        let mut located = locate_nodes(
             input,
             IngestBuildProfile::DesktopFull,
             pass_ids,
-            LocateOptions::new().worker_threads(threads),
+            options,
             |_| {},
             cancelled,
         )?;
         if cancelled() {
             return Err("cancelled".into());
+        }
+        if keep_tags.is_some() {
+            tagged = Some(TaggedNodes::of_road_nodes(
+                ids,
+                std::mem::take(&mut located.tagged_nodes),
+            ));
         }
         let locations = &located.locations;
         let mut rest: &mut [u8] = &mut coords.slots.map;
@@ -808,7 +846,14 @@ pub(crate) fn locate_way_refs(
             });
         start = end;
     }
-    Ok(coords)
+    if let Some(keep) = keep
+        && tagged.is_none()
+    {
+        tagged = Some(read_tagged_road_nodes(
+            input, ids, threads, keep, cancelled,
+        )?);
+    }
+    Ok((coords, tagged))
 }
 
 /// The tagged road nodes (among `ids`) that `keep` accepts, in one read of
@@ -818,7 +863,7 @@ pub(crate) fn read_tagged_road_nodes(
     input: &Path,
     ids: &NodeIds,
     threads: usize,
-    keep: fn(&osm_pbf_ingest::Tags) -> bool,
+    keep: NodeFilter,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<TaggedNodes, String> {
     struct Sink<'a> {
@@ -847,7 +892,7 @@ pub(crate) fn read_tagged_road_nodes(
     }
     let mut sink = Sink {
         ids,
-        keep,
+        keep: keep.owned,
         tagged: TaggedNodes::default(),
     };
     run_pass2_with_options(
@@ -1015,6 +1060,19 @@ impl TaggedNodes {
             put_varint(&mut self.bytes, u64::from(key));
             put_varint(&mut self.bytes, u64::from(value));
         }
+    }
+
+    /// The road nodes (among `ids`) of the tagged nodes a locate pass kept,
+    /// in file order, the first of a repeated one kept.
+    fn of_road_nodes(ids: &NodeIds, nodes: Vec<NormalizedNode>) -> Self {
+        let mut tagged = Self::default();
+        for node in nodes {
+            if let Some(at) = ids.index_of(node.node_id) {
+                tagged.push(at, node.tags.iter());
+            }
+        }
+        tagged.finish();
+        tagged
     }
 
     /// Done pushing: the nodes by position, the first of a repeated one

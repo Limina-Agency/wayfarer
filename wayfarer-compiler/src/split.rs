@@ -21,12 +21,15 @@
 //! container's input is then written, so that no location is looked up by
 //! node and no tag is held in memory.
 //!
+//! The tagged road nodes come from the same reads of the extract's nodes
+//! as the locations when they fit beside them (`road_extract`).
+//!
 //! The partition of the same extract reads the same ways and locates the
 //! same road nodes ([`crate::partition_pbf`]), which is most of either
 //! stage's time on a continent. It can keep them
-//! (`PbfPartitionOptions::keep_roads`), with the ways' tags and the
-//! relations, for [`split_by_map_from_roads`], which then reads the extract
-//! only for its tagged road nodes and writes the same inputs.
+//! (`PbfPartitionOptions::keep_roads`), with the ways' tags, the relations
+//! and the tagged road nodes, for [`split_by_map_from_roads`], which then
+//! writes the same inputs without reading the extract.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -37,12 +40,11 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use wayfarer_package::container_map::ContainerMap;
 
-use crate::is_kept_node;
+use crate::KEPT_NODES;
 use crate::road_extract::{
     KeptRoads, NodeIds, PackedRelations, PackedWays, Relation, Spill, TaggedNodes, deflate,
     get_varint, inflate, is_kept_relation, locate_way_refs, open_kept_roads, put_varint,
-    read_road_ways, read_tagged_road_nodes, read_tags, road_node_ids, slot_location, tags_end,
-    unzigzag, zigzag,
+    read_road_ways, read_tags, road_node_ids, slot_location, tags_end, unzigzag, zigzag,
 };
 
 /// Blocks of ways whose containers are found at once, their nodes then
@@ -241,9 +243,9 @@ pub fn split_by_map_with(
 
 /// [`split_by_map`] from the road extract that a partition of `input`
 /// kept in `roads` (`PbfPartitionOptions::keep_roads`): the ways, their
-/// tags, the relations, the road node ids and the refs' locations are read
-/// from there instead of found again, so `input` is read once, for its
-/// tagged road nodes. The inputs written are the same. Fails when `roads`
+/// tags, the relations, the road node ids, the refs' locations and the
+/// tagged road nodes are read from there instead of found again, so
+/// `input` itself is not read. The inputs written are the same. Fails when `roads`
 /// was kept from another extract than `map`'s (by its hash) or `input` (by
 /// its length), or is incomplete. The files in `roads` stay.
 pub fn split_by_map_from_roads(
@@ -308,7 +310,7 @@ fn split_in_pool(
         Ways::Read { nodes_per_pass } => nodes_per_pass,
         Ways::Kept(_) => None,
     };
-    let (ways, ids, shared, relations, kept_coords) = match from {
+    let (ways, ids, shared, relations, kept) = match from {
         Ways::Read { .. } => {
             on_event("reading the road ways");
             let mut ways = PackedWays::with_tags(out_dir)?;
@@ -336,8 +338,9 @@ fn split_in_pool(
                 shared,
                 relations,
                 coords,
+                tagged,
             } = open_kept_roads(roads, input, &map.dataset_hash)?;
-            (ways, ids, shared, relations, Some(coords))
+            (ways, ids, shared, relations, Some((coords, tagged)))
         }
     };
     if !ways.ascending {
@@ -349,23 +352,22 @@ fn split_in_pool(
     let collect_ms = started.elapsed().as_millis();
 
     let located_at = Instant::now();
-    on_event(if kept_coords.is_some() {
-        "reading the tagged road nodes"
-    } else {
-        "locating the road nodes"
-    });
-    let tagged = read_tagged_road_nodes(input, &ids, threads, is_kept_node, &|| false)?;
-    let coords = match kept_coords {
-        Some(coords) => coords,
-        None => locate_way_refs(
-            input,
-            &ids,
-            &ways,
-            threads,
-            out_dir,
-            nodes_per_pass,
-            &|| false,
-        )?,
+    let (coords, tagged) = match kept {
+        Some(kept) => kept,
+        None => {
+            on_event("locating the road nodes");
+            let (coords, tagged) = locate_way_refs(
+                input,
+                &ids,
+                &ways,
+                threads,
+                out_dir,
+                nodes_per_pass,
+                Some(KEPT_NODES),
+                &|| false,
+            )?;
+            (coords, tagged.expect("the tagged road nodes kept"))
+        }
     };
     let locate_ms = located_at.elapsed().as_millis();
 
@@ -1090,8 +1092,10 @@ mod tests {
     }
 
     /// The road extract a partition keeps gives the split the same inputs
-    /// as reading the extract again, the partition's map is the same, and
-    /// a kept extract of another dataset or an incomplete one is refused.
+    /// as reading the extract again (in one pass or several, the tagged
+    /// nodes kept by the last or read on their own), the partition's map is
+    /// the same, and a kept extract of another dataset or an incomplete one
+    /// is refused.
     #[test]
     fn a_split_from_the_partitions_kept_roads_writes_the_same_inputs() {
         let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
@@ -1122,6 +1126,7 @@ mod tests {
                 "refs.bin",
                 "relations.bin",
                 "roads.json",
+                "tagged-nodes.bin",
                 "way-tags.bin",
                 "ways.bin"
             ]
@@ -1146,10 +1151,24 @@ mod tests {
             without_times(&plain, &read, &read)
         );
         assert_eq!(read_all(&from_roads, count), read_all(&read, count));
-        // The kept files stay, and serve again.
+        // The kept files stay, and serve again, without reading the
+        // extract: a file of its length will do.
         let again = dir.path().join("again");
-        split_by_map_from_roads(&input, &map, 300, &again, 2, &roads, &|_| {}).unwrap();
+        let blank = dir.path().join("blank.osm.pbf");
+        std::fs::write(
+            &blank,
+            vec![0u8; std::fs::metadata(&input).unwrap().len() as usize],
+        )
+        .unwrap();
+        split_by_map_from_roads(&blank, &map, 300, &again, 2, &roads, &|_| {}).unwrap();
         assert_eq!(read_all(&again, count), read_all(&read, count));
+        // Several passes, the last keeping the tagged nodes (two passes, the
+        // last of two fifths of the nodes, beside the tags' fifth), give the
+        // same inputs as one.
+        let passes = dir.path().join("passes");
+        let nodes_per_pass = Some(skeleton.node_count * 3 / 5 + 1);
+        split_by_map_with(&input, &map, 300, &passes, 2, nodes_per_pass, &|_| {}).unwrap();
+        assert_eq!(read_all(&passes, count), read_all(&read, count));
 
         let mut other = map.clone();
         other.dataset_hash = "0".repeat(64);

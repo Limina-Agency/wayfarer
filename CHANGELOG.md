@@ -9,6 +9,20 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
+  partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
+  traffic controls and motorway exits, with their tags), so the split from
+  the kept roads reads nothing but `DIR`, and the extract can go once the
+  partition is done. The partition takes them from its last locate pass
+  when their tags fit beside that pass's nodes, as on any extract located in
+  one pass, and otherwise reads them once after the passes; the split
+  reading the extract does the same instead of reading the nodes once more.
+  Kept road directories of earlier versions are refused (layout 2). The
+  inputs are byte-identical: on Poland, 4 cores, the split from the kept
+  roads takes 12.6 s instead of 17.7 s and the split reading the extract
+  27.2 s instead of 31.4 s, for 1.4 s more in the partition's locate pass
+  and 8 MB more in `DIR`.
+
 - **The compiler reads PBF with `osm-pbf-ingest` 0.8.0** (from 0.5.0), which
   adds `changes::split_pbf`, `extract::extract_pbf`, batched node lookups
   (`NodeLocationStore::get_many`), `PrepareOptions::keep_relations` and
