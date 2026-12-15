@@ -126,7 +126,8 @@ cell directory to compare them, and prints the sections (name, byte length,
 BLAKE3) as JSON with a `trustToken`. An app that keeps the token can open
 the unchanged file without checking it again (the C ABI's
 `"validation": {"trusted": "<token>"}`, `PackageFile::open_with` in Rust):
-2 ms instead of 40 ms on Małopolskie, 24 ms instead of 380 ms on Poland.
+2 ms instead of 40 ms on Małopolskie, 24–28 ms instead of about 375 ms on
+Poland and about 100 ms instead of 900 ms on Germany.
 
 `wayfarer virtual-seam <routing.mrt> -o <region.mrt> [--side 0|1]` writes the
 package as one region of a virtual seam along the top cut of its own
