@@ -1670,6 +1670,33 @@ impl RequestView<'_> {
         self.correlation_edges_within(min_lat, min_lng, max_lat, max_lng, profile, None)
     }
 
+    /// The grid entries of every cell that meets the box (degrees), sorted,
+    /// without repeats: one edge per shared info whose shape meets one of
+    /// those cells, before any shape is read. Every edge
+    /// [`Self::edges_in_envelope`] or the correlation window selects for the
+    /// box runs over an entry's shared info and starts at one of the entry's
+    /// two end nodes.
+    pub fn grid_entries_in(
+        &self,
+        min_lat: f64,
+        min_lng: f64,
+        max_lat: f64,
+        max_lng: f64,
+    ) -> Vec<u32> {
+        let mut entries = Vec::new();
+        self.grid.entries_in(
+            min_lat,
+            min_lng,
+            max_lat,
+            max_lng,
+            self.entries,
+            &mut entries,
+        );
+        entries.sort_unstable();
+        entries.dedup();
+        entries
+    }
+
     /// The compact edges, in edge order, whose shape has a segment that
     /// meets the box (degrees, edges included): every directed edge over a
     /// shared info that does, found through the request grid without
@@ -1682,17 +1709,7 @@ impl RequestView<'_> {
         max_lng: f64,
     ) -> Vec<u32> {
         let g = &self.graph;
-        let mut entries = Vec::new();
-        self.grid.entries_in(
-            min_lat,
-            min_lng,
-            max_lat,
-            max_lng,
-            self.entries,
-            &mut entries,
-        );
-        entries.sort_unstable();
-        entries.dedup();
+        let entries = self.grid_entries_in(min_lat, min_lng, max_lat, max_lng);
         let meets = |a: GeoPoint, b: GeoPoint| {
             segment_meets_box(a, b, (min_lat, min_lng, max_lat, max_lng))
         };
@@ -1734,17 +1751,7 @@ impl RequestView<'_> {
     ) -> Vec<CorrelationEdge> {
         let g = &self.graph;
         let envelope = Envelope::new(min_lat, min_lng, max_lat, max_lng);
-        let mut entries = Vec::new();
-        self.grid.entries_in(
-            min_lat,
-            min_lng,
-            max_lat,
-            max_lng,
-            self.entries,
-            &mut entries,
-        );
-        entries.sort_unstable();
-        entries.dedup();
+        let entries = self.grid_entries_in(min_lat, min_lng, max_lat, max_lng);
         // Every directed edge over each entry's shared info, tested on the
         // shared shape decoded once (in its stored direction). A directed
         // edge's windows are the shape's, swapped when it runs against it.

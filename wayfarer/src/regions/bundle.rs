@@ -62,11 +62,15 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use wayfarer_package::bundle::Manifest;
 use wayfarer_package::format::{
-    PackageValidation, PortalRef, RoutingPackageError, RoutingPackageVerification, ValidationMode,
+    GRID_BLOCK_CELLS, PackageValidation, PortalRef, RoutingPackageError,
+    RoutingPackageVerification, ValidationMode, grid_block_key, lattice_cell,
 };
+use wayfarer_package::lat_lng_envelope_for_radius;
+use wayfarer_package::request::RequestGrid;
 
 use super::bounds::Ordered;
 use super::{RegionEdge, SeamError, bundle_bidir, bundle_search, with_plain_query};
+use crate::limits::MAX_CORRELATION_DISTANCE_M;
 use crate::package::SearchGraph;
 use crate::package::cch::{
     CchMetric, CchPotential, CchTopology, POTENTIAL_MARGIN, PotentialScratch,
@@ -77,7 +81,7 @@ use crate::package::search::{
     SearchCounters, SearchOutcome, SearchPath, SearchQuery, approach_costs, run as run_package,
 };
 use crate::types::{CompactEdgeHint, CorrelatedLocation, MobilityProfile, RouteCostingOptions};
-use crate::{RoutePackageMemoryProfile, RoutingEngine, RoutingPackage, SnapRequest};
+use crate::{GeoPoint, RoutePackageMemoryProfile, RoutingEngine, RoutingPackage, SnapRequest};
 
 /// Offsets are lowered by this share against rounding, as the seam
 /// prototype's.
@@ -400,6 +404,114 @@ pub struct Bundle {
     overlay: Mutex<Vec<OverlayLabels>>,
     /// By column: the overlay's landmarks, chosen on first use.
     landmarks: Box<[OnceLock<Landmarks>]>,
+    /// Which containers' request grids cover each grid block, made on the
+    /// first snap ([`Self::containers_near`]).
+    snap_index: OnceLock<SnapIndex>,
+}
+
+/// The request grid blocks ([`GRID_BLOCK_CELLS`]² lattice cells, about 24 by
+/// 15 km at 50° N) each container's grid covers, for finding the containers
+/// near a point without reading every container's grid
+/// ([`Bundle::containers_near`]).
+struct SnapIndex {
+    /// By grid spacing (one in practice).
+    lattices: Vec<SnapLattice>,
+    /// Containers without a lattice grid (format 2's dense grid), checked
+    /// for every point.
+    unindexed: Vec<u32>,
+}
+
+/// The containers whose request grids have one spacing ([`SnapIndex`]).
+struct SnapLattice {
+    /// Cell spacing in lattice ticks, (latitude, longitude).
+    spacing: [u32; 2],
+    /// `(block key, container)` per block a container's grid covers,
+    /// sorted.
+    blocks: Vec<(u64, u32)>,
+}
+
+impl SnapIndex {
+    fn new(regions: &[Region]) -> Self {
+        let covered = regions
+            .par_iter()
+            .map(|region| match region.package.file().request_grid() {
+                Some(RequestGrid::Lattice {
+                    spacing, blocks, ..
+                }) => Some((
+                    spacing,
+                    blocks
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|block| block[0])
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<Option<([u32; 2], Vec<u64>)>>>();
+        let mut lattices = Vec::<SnapLattice>::new();
+        let mut unindexed = Vec::new();
+        for (at, covered) in covered.into_iter().enumerate() {
+            let Some((spacing, keys)) = covered else {
+                unindexed.push(at as u32);
+                continue;
+            };
+            let at_spacing = match lattices.iter().position(|other| other.spacing == spacing) {
+                Some(found) => found,
+                None => {
+                    lattices.push(SnapLattice {
+                        spacing,
+                        blocks: Vec::new(),
+                    });
+                    lattices.len() - 1
+                }
+            };
+            lattices[at_spacing]
+                .blocks
+                .extend(keys.into_iter().map(|key| (key, at as u32)));
+        }
+        for lattice in &mut lattices {
+            lattice.blocks.sort_unstable();
+        }
+        Self {
+            lattices,
+            unindexed,
+        }
+    }
+
+    /// The containers whose grid covers a block that meets the box, or that
+    /// have no lattice grid, ascending: the only ones whose grid lists an
+    /// entry in a cell meeting the box (`RequestGrid::entries_in` reads the
+    /// same blocks).
+    fn covering(&self, min_lat: f64, min_lng: f64, max_lat: f64, max_lng: f64) -> Vec<usize> {
+        let side = GRID_BLOCK_CELLS as i32;
+        let mut found = self
+            .unindexed
+            .iter()
+            .map(|at| *at as usize)
+            .collect::<Vec<_>>();
+        for SnapLattice { spacing, blocks } in &self.lattices {
+            let rows = lattice_cell(min_lat, spacing[0]).div_euclid(side)
+                ..=lattice_cell(max_lat, spacing[0]).div_euclid(side);
+            let cols = lattice_cell(min_lng, spacing[1]).div_euclid(side)
+                ..=lattice_cell(max_lng, spacing[1]).div_euclid(side);
+            for row in rows {
+                for col in cols.clone() {
+                    let key = grid_block_key(row, col);
+                    let first = blocks.partition_point(|(other, _)| *other < key);
+                    found.extend(
+                        blocks[first..]
+                            .iter()
+                            .take_while(|(other, _)| *other == key)
+                            .map(|(_, at)| *at as usize),
+                    );
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
 }
 
 /// Route states a bundle pools at most (more routes at once allocate their
@@ -545,6 +657,7 @@ impl Bundle {
             state_region,
             overlay: Mutex::new(Vec::new()),
             landmarks: (0..32).map(|_| OnceLock::new()).collect(),
+            snap_index: OnceLock::new(),
         })
     }
 
@@ -789,13 +902,54 @@ impl Bundle {
     }
 
     /// Snaps a point in every container, keeping the candidates on edges
-    /// whose source the container owns, nearest first.
+    /// whose source the container owns, nearest first. Only the containers
+    /// [`Self::containers_near`] finds for the request's radius are read:
+    /// the others hold no such candidate, so the result is
+    /// [`Self::snap_in`] over every container.
     pub fn snap(&self, request: &SnapRequest) -> Vec<BundleLocation> {
-        self.snap_in(0..self.regions.len(), request)
+        self.snap_in(
+            self.containers_near(request.point, request.radius_m()),
+            request,
+        )
     }
 
-    /// [`Self::snap`] in the containers `regions` only (for instance the
-    /// point's container in the map and its neighbours): the others'
+    /// The containers, ascending, that may hold an edge whose source they
+    /// own within `radius_m` of `point` (clamped as a snap clamps it): those
+    /// whose request grid lists, in a cell the snap's window meets, an edge
+    /// with an end they own. Every edge a snap there considers runs over
+    /// such an entry's shared info and starts at one of its ends, so no
+    /// other container has a candidate [`Self::snap`] keeps.
+    ///
+    /// The first call lists the grid blocks each container covers (16 bytes
+    /// a block; 57 KB for Poland's 255 containers). After that a point
+    /// reads the grid cells under its window, the entries' end nodes and
+    /// their owner bits in the containers whose blocks it meets, and keeps
+    /// one or two (on Poland 1.03 a snap at 75 m, 1.29 at 1 km).
+    pub fn containers_near(&self, point: GeoPoint, radius_m: u32) -> Vec<usize> {
+        let radius_m = radius_m.min(MAX_CORRELATION_DISTANCE_M);
+        let (min_lat, min_lng, max_lat, max_lng) = lat_lng_envelope_for_radius(point, radius_m);
+        let index = self
+            .snap_index
+            .get_or_init(|| SnapIndex::new(&self.regions));
+        let mut found = index.covering(min_lat, min_lng, max_lat, max_lng);
+        found.retain(|at| {
+            let file = self.regions[*at].package.file();
+            let view = file.view();
+            let Some(request) = file.request_view() else {
+                return true;
+            };
+            request
+                .grid_entries_in(min_lat, min_lng, max_lat, max_lng)
+                .into_iter()
+                .any(|entry| {
+                    let entry = entry as usize;
+                    !view.is_stub(view.edge_source(entry)) || !view.is_stub(view.edge_target[entry])
+                })
+        });
+        found
+    }
+
+    /// [`Self::snap`] in the containers `regions` only: the others'
     /// spatial indexes are not read. Regions out of range are skipped.
     pub fn snap_in(
         &self,
