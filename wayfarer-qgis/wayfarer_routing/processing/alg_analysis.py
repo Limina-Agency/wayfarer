@@ -304,15 +304,16 @@ class NearestFacilities(WayfarerAlgorithm):
             request = dict(request_base)
             request["source"] = ipoint
             result, error = self.try_call(feedback, package.nearest, request)
-            if error is not None:
+            hits = result["hits"] if error is None else []
+            if not hits:
                 missing += 1
-                feedback.pushWarning(self.tr("Incident {}: {}").format(iid, error))
-                failed = QgsFeature(fields)
-                failed["sourceId"] = iid
-                failed["error"] = error.code
-                self.add_feature(sink, failed)
-                continue
-            for rank, hit in enumerate(result["hits"], start=1):
+                if error is not None:
+                    feedback.pushWarning(self.tr("Incident {}: {}").format(iid, error))
+                unmatched = QgsFeature(fields)
+                unmatched["sourceId"] = iid
+                unmatched["error"] = error.code if error is not None else "unreachable"
+                self.add_feature(sink, unmatched)
+            for rank, hit in enumerate(hits, start=1):
                 fid, fpoint, _ = facilities[hit["targetIndex"]]
                 feature = QgsFeature(fields)
                 feature["sourceId"] = iid

@@ -118,8 +118,10 @@ output, so a layer means the same to both:
 - **Failures are rows, not errors.** A pair with no route keeps its row with
   the reason in `status` (`no_path`, `no_candidate`, `disconnected`,
   `unreachable`); an origin of nearest facilities or service areas that
-  fails is a feature without geometry, its reason in `error`. A matrix line
-  from a point to itself has no geometry.
+  fails is a feature without geometry, its reason in `error`. Nearest
+  facilities also keeps a valid incident with no reachable facility: one
+  row with `error=unreachable`, its source ID, and null target ID, rank,
+  and route costs. A matrix line from a point to itself has no geometry.
 
 ### Routing on roads you edited
 
