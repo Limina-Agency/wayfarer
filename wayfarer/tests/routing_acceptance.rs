@@ -2860,6 +2860,24 @@ fn guidance_includes_turn_lane_hints_from_road_facts() {
         .find(|maneuver| maneuver.kind == RouteManeuverKind::Turn)
         .expect("expected a turn maneuver");
     assert_eq!(turn.road_name.as_deref(), Some("Lane Ramp"));
+    let anchor = result.legs[0].lane_approach(turn).unwrap();
+    assert_eq!(anchor.edge.edge_id, result.legs[0].edges[0].edge_id);
+    assert_eq!(anchor.edge.osm_way_id, Some(1));
+    assert_eq!(anchor.source_tag, Some("turn:lanes:forward"));
+    assert_eq!(anchor.marked_lane_indexes, [1]);
+    let mut wire = serde_json::to_value(turn).unwrap();
+    assert_eq!(wire["instructionParameters"]["lane_marked_indexes"], "1");
+    assert_eq!(
+        wire["instructionParameters"]["lane_approach_edge_index"],
+        "0"
+    );
+    wire["instructionParameters"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lane_approach_edge_id");
+    let legacy = serde_json::from_value(wire).unwrap();
+    assert!(result.legs[0].lane_approach(&legacy).is_none());
+
     assert_eq!(turn.lane_count, Some(3));
     assert_eq!(
         turn.instruction_parameters
@@ -2895,6 +2913,48 @@ fn guidance_includes_turn_lane_hints_from_road_facts() {
         turn.lanes.iter().map(|lane| lane.valid).collect::<Vec<_>>(),
         [true, false, false]
     );
+}
+
+#[test]
+fn successive_turns_anchor_each_lane_group_to_its_own_approach() {
+    let mut graph = graph_from_ways(
+        "successive-lanes",
+        vec![
+            way(1, vec![(52., 21.), (52., 21.001)], RoadType::Primary),
+            way(2, vec![(52.001, 21.001), (52., 21.001)], RoadType::Primary),
+            way(
+                3,
+                vec![(52.001, 21.001), (52.001, 21.002)],
+                RoadType::Primary,
+            ),
+        ],
+    );
+    let mut first = road_way_facts(1, RoadType::Primary);
+    first.turn_lanes_forward = Some("left|left;through|right".into());
+    let mut second = road_way_facts(2, RoadType::Primary);
+    second.turn_lanes_forward = Some("left|right".into());
+    second.turn_lanes_backward = Some("through|through|right".into());
+    graph.set_way_facts(vec![first, second]);
+    graph.refresh_shared_edge_metadata();
+    let result = engine(&graph)
+        .route_leg(tight_request(
+            (52., 21.00002).into(),
+            (52.001, 21.00198).into(),
+        ))
+        .unwrap();
+    let leg = &result.legs[0];
+    let turns: Vec<_> = result
+        .maneuvers
+        .iter()
+        .filter(|m| m.kind == RouteManeuverKind::Turn)
+        .map(|m| leg.lane_approach(m).unwrap())
+        .collect();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].edge.osm_way_id, Some(1));
+    assert_eq!(turns[0].marked_lane_indexes, [1, 2]);
+    assert_eq!(turns[1].edge.osm_way_id, Some(2));
+    assert_eq!(turns[1].source_tag, Some("turn:lanes:backward"));
+    assert_eq!(turns[1].marked_lane_indexes, [3]);
 }
 
 #[test]
