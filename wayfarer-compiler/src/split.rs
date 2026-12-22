@@ -6,7 +6,7 @@
 //! with a node in the container's cells (the map's runs and exceptions,
 //! [`ContainerMap::container_cells`]) buffered by the halo, whole, with its
 //! nodes (the tagged ones the compile keeps with their tags) and every
-//! restriction or route relation with one of those ways as a member, and
+//! restriction, route or lane connectivity relation with one of those ways as a member, and
 //! every way through a shared node of a way one of whose nodes the
 //! container owns (so that the next junction past an owned node is one in
 //! the container's compile, however long the edge to it). The
@@ -316,7 +316,6 @@ fn split_in_pool(
             let mut ways = PackedWays::with_tags(out_dir)?;
             let mut relations = PackedRelations::default();
             let mut on_relations = |batch: RelationBatch| {
-                // The relations a compile reads: turn restrictions and routes.
                 for relation in &batch.relations {
                     if is_kept_relation(relation) {
                         relations.push(relation);

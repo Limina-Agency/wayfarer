@@ -402,14 +402,15 @@ impl Pass2Sink for WaySink<'_, '_> {
     }
 }
 
-/// Whether a compile reads `relation`: a turn restriction or a route with a
-/// way among its members.
+/// Whether a relation can supply restrictions, routes or lane connectivity to a road way.
 pub(crate) fn is_kept_relation(relation: &NormalizedRelation) -> bool {
-    matches!(relation.tags.get("type"), Some("restriction" | "route"))
-        && relation
-            .members
-            .iter()
-            .any(|member| member.member_type == RelationMemberType::Way)
+    matches!(
+        relation.tags.get("type"),
+        Some("restriction" | "route" | "connectivity")
+    ) && relation
+        .members
+        .iter()
+        .any(|member| member.member_type == RelationMemberType::Way)
 }
 
 /// Reads the road ways of `input` (the compile's own filter) into `ways`,

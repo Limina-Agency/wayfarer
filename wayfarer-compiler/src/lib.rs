@@ -3684,6 +3684,182 @@ mod tests {
     }
 
     #[test]
+    fn split_packages_retain_the_direct_compilers_lane_connectivity() {
+        use crate::partition_pbf::{PbfPartitionOptions, partition_pbf};
+        use crate::split::{split_by_map, split_by_map_from_roads, split_paths};
+        use wayfarer_package::{AttributeGroups, LaneConnectivity};
+
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("lanes.osm.pbf");
+        let tags = &[("highway", "primary")];
+        let ways = [
+            FixtureWay {
+                id: 10,
+                nodes: &[1, 2],
+                tags,
+            },
+            FixtureWay {
+                id: 20,
+                nodes: &[2, 3],
+                tags: &[("highway", "secondary")],
+            },
+            FixtureWay {
+                id: 25,
+                nodes: &[3, 4],
+                tags: &[("highway", "tertiary")],
+            },
+            FixtureWay {
+                id: 30,
+                nodes: &[4, 5],
+                tags,
+            },
+        ];
+        let members = &[
+            ("from", WAY, 10),
+            ("via", WAY, 20),
+            ("via", WAY, 25),
+            ("to", WAY, 30),
+        ];
+        write_osm_pbf(
+            &input,
+            &[
+                (1, 52., 21.),
+                (2, 52., 21.02),
+                (3, 52., 21.04),
+                (4, 52., 21.06),
+                (5, 52., 21.08),
+            ],
+            &ways,
+            &[
+                FixtureRelation {
+                    id: 100,
+                    tags: &[("type", "connectivity"), ("connectivity", "1:1|2:2,(3)")],
+                    members,
+                },
+                // A missing connectivity value yields no rows.
+                FixtureRelation {
+                    id: 101,
+                    tags: &[("type", "connectivity")],
+                    members,
+                },
+                // Preserve the direct collector's existing multiple-member expansion.
+                FixtureRelation {
+                    id: 102,
+                    tags: &[("type", "connectivity"), ("connectivity", "2:1")],
+                    members: &[
+                        ("from", WAY, 10),
+                        ("from", WAY, 30),
+                        ("via", NODE, 2),
+                        ("to", WAY, 20),
+                        ("to", WAY, 30),
+                    ],
+                },
+            ],
+        );
+
+        let rows = |pbf: &Path, groups| {
+            let archive = dir.path().join("check.mrt");
+            compile(
+                &CompileRequest::new(pbf.to_owned(), archive.clone())
+                    .threads(1)
+                    .attribute_groups(groups),
+                &CancelToken::new(),
+                |_| {},
+            )
+            .unwrap();
+            let engine = package_engine(&archive);
+            let view = engine.route_graph_view();
+            let mut rows = std::collections::BTreeMap::new();
+            for i in 0..view.raw_edge_count() {
+                let info = view.edge_record_by_raw_edge_index(i).unwrap().shared_info;
+                if let Some(previous) = rows.insert(info.osm_way_id, info.lane_connectivity.clone())
+                {
+                    assert_eq!(previous, info.lane_connectivity);
+                }
+            }
+            rows
+        };
+        let groups = AttributeGroups::LANE_CONNECTIVITY;
+        let direct = rows(&input, groups);
+        let expanded = |to_way_id| LaneConnectivity {
+            to_way_id,
+            via_node_id: Some(2),
+            via_way_ids: vec![],
+            connectivity: "2:1".into(),
+        };
+        let exact = LaneConnectivity {
+            to_way_id: 30,
+            via_node_id: None,
+            via_way_ids: vec![20, 25],
+            connectivity: "1:1|2:2,(3)".into(),
+        };
+        assert_eq!(direct[&10], [expanded(20), exact, expanded(30)]);
+        assert!(direct[&20].is_empty());
+        assert_eq!(direct[&30], [expanded(20), expanded(30)]);
+        assert!(
+            rows(&input, AttributeGroups::NONE)
+                .values()
+                .all(Vec::is_empty)
+        );
+
+        let kept = dir.path().join("roads");
+        let mut options = PbfPartitionOptions::new(1);
+        options.keep_roads = Some(kept.clone());
+        options.temp_dir = dir.path().into();
+        options.threads = 1;
+        let (map, _) = partition_pbf(&input, &options, &CancelToken::new(), &|_| {}).unwrap();
+        // Prescribe the cut for this tiny graph: the outer ways live in
+        // different containers and the via way spans their common boundary.
+        use wayfarer_package::container_map::{MapNodes, PartitionReport, build_map};
+        struct FixtureNodes;
+        impl MapNodes for FixtureNodes {
+            fn visit(&self, each: &mut dyn FnMut(i32, i32, u32, Option<u64>)) {
+                for (lng, owner) in [
+                    (210_000_000, 0),
+                    (210_200_000, 0),
+                    (210_400_000, 1),
+                    (210_600_000, 1),
+                    (210_800_000, 1),
+                ] {
+                    each(520_000_000, lng, owner, Some(1));
+                }
+            }
+        }
+        let map = build_map(
+            &FixtureNodes,
+            2,
+            vec![vec![1], vec![0]],
+            &map.dataset_hash,
+            2,
+            map.cell_e7,
+            &mut PartitionReport::default(),
+        );
+        let read = dir.path().join("read");
+        let reused = dir.path().join("reused");
+        split_by_map(&input, &map, 0, &read, 1).unwrap();
+        split_by_map_from_roads(&input, &map, 0, &reused, 1, &kept, &|_| {}).unwrap();
+        for split in [read, reused] {
+            let mut union = std::collections::BTreeMap::new();
+            let mut cross_partition = false;
+            for path in split_paths(&split, map.containers.len()) {
+                let part = rows(&path, groups);
+                cross_partition |= part.contains_key(&10) && !part.contains_key(&30);
+                for (way, values) in &part {
+                    assert_eq!(values, &direct[way], "{path:?}, way {way}");
+                }
+                union.extend(part);
+                assert!(
+                    rows(&path, AttributeGroups::NONE)
+                        .values()
+                        .all(Vec::is_empty)
+                );
+            }
+            assert_eq!(union, direct);
+            assert!(cross_partition, "expected the from way without the to way");
+        }
+    }
+
+    #[test]
     fn conditional_tags_reach_the_package_and_gate_access_by_time() {
         let dir = tempfile::tempdir().unwrap();
         let pbf = dir.path().join("conditional.osm.pbf");
