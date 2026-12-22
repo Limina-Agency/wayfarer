@@ -215,6 +215,15 @@ impl Correspondence {
                         "edgeId" | "opposingEdgeId" | "sourceEdgeId" | "targetEdgeId" => {
                             map_number(item, &edge_id)
                         }
+                        "lane_approach_edge_id" => {
+                            // Instruction parameters carry package-local IDs as decimal strings.
+                            let id = item.as_str().unwrap().parse::<u64>().unwrap();
+                            let edge = b.edge_for_id(id).expect("approach edge in format 3");
+                            *item = a
+                                .edge_id(self.edge[edge as usize] as usize)
+                                .to_string()
+                                .into();
+                        }
                         "edgeIds" => {
                             for id in item.as_array_mut().into_iter().flatten() {
                                 map_number(id, &edge_id);
