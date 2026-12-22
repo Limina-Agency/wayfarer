@@ -28,7 +28,7 @@
 //! the locations are dropped before the dissection.
 //!
 //! With [`PbfPartitionOptions::keep_roads`], the ways (with their tags and
-//! the restriction and route relations, read in the same pass), the node
+//! the restriction, route and lane connectivity relations, read in the same pass), the node
 //! ids, the refs' locations and the tagged road nodes (with their tags,
 //! found by the same reads of the nodes when they fit) are kept in a
 //! directory instead, for the split of the same extract
@@ -86,7 +86,7 @@ pub struct PbfPartitionOptions {
     /// The coarse grid's side for the cut into parts, in 1e-7 degrees.
     pub coarse_cell_e7: i32,
     /// Where to keep the extract's road ways (with their tags and the
-    /// restriction and route relations), road node ids, refs' locations and
+    /// restriction, route and lane connectivity relations), road node ids, refs' locations and
     /// tagged road nodes for [`crate::split::split_by_map_from_roads`],
     /// which then reads none of the extract again. About 15 bytes per
     /// way ref in all (Poland: 0.75 GB); the refs' locations are written

@@ -1,7 +1,7 @@
 //! A partition's road extract kept for the split of the same extract
 //! (`wayfarer partition --keep-roads DIR`, then `wayfarer split --roads DIR`
 //! or `wayfarer compile-bundle --roads DIR`): the ways with their tags, the
-//! restriction and route relations, the road node ids, the refs' locations
+//! restriction, route and lane connectivity relations, the road node ids, the refs' locations
 //! and the tagged road nodes, so that the split neither reads the ways
 //! again nor reads the extract's nodes at all (two thirds of both stages'
 //! time on a continent).
@@ -21,8 +21,8 @@ use super::{
     NodeIds, PackedRelations, PackedWays, Spill, Strings, TaggedNodes, WayCoords, WayTags,
 };
 
-/// The files' layout version: a directory of another is not read.
-const VERSION: u32 = 2;
+/// Version 3 also retains lane connectivity relations. Older caches can omit them.
+const VERSION: u32 = 3;
 /// Starts every binary file.
 const MAGIC: &[u8; 8] = b"WFROADS1";
 
