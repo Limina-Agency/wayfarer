@@ -197,6 +197,65 @@ fn cch_potentials_are_exact_node_distances() {
     }
 }
 
+/// The package of `graph` in format 3, with every column's search arcs.
+fn persist_with_search_arcs(graph: &RoadGraph, path: &Path) -> Fixture {
+    let options = PackageBuildOptions {
+        package_format: wayfarer_package::format::PackageFormat::V3,
+        stored_potentials: Some(wayfarer_compiler::StoredPotentials::all()),
+        ..crate::test_support::test_options()
+    };
+    let fixture = persist_with(graph, path, &options);
+    let view = fixture.package.file.view();
+    let potentials = fixture.package.cch.prepare(&view).expect("potentials");
+    for column in 0..potentials.stored_column_count() {
+        assert!(
+            potentials
+                .stored_metric(&view, column)
+                .unwrap()
+                .on_search_arcs()
+        );
+    }
+    fixture
+}
+
+#[test]
+fn stored_search_arcs_give_exact_node_distances() {
+    let dir = tempdir().unwrap();
+    let graphs = [
+        ("grid", grid_graph()),
+        ("costing", costing_grid_graph()),
+        ("junction", junction_graph()),
+        ("one-way", one_way_grid(5, 9)),
+        ("restricted", randomly_restricted_grid(7)),
+    ];
+    for (name, graph) in graphs {
+        let fixture = persist_with_search_arcs(&graph, &dir.path().join(format!("{name}.mrt")));
+        let package = &fixture.package;
+        let view = package.file.view();
+        let potentials = package.cch.prepare(&view).expect("potentials").clone();
+        let (pairs, mismatches) = cch::exactness_mismatches(&view, &potentials);
+        assert!(pairs > 0, "{name}");
+        assert_eq!(mismatches, 0, "{name}: {mismatches} of {pairs} pairs");
+        // Distances between any two nodes, as gates and overlays ask for
+        // them, are those of the metric customized on the whole topology.
+        let nodes = (0..view.node_count as u32).collect::<Vec<_>>();
+        for column in 0..potentials.stored_column_count() {
+            let metric = potentials.stored_metric(&view, column).unwrap();
+            let cost = &view.edge_cost[column * view.edge_count..(column + 1) * view.edge_count];
+            let whole = potentials.topology(&view).unwrap().customize(&view, cost);
+            for reversed in [false, true] {
+                let [pruned, whole] = [metric, &whole]
+                    .map(|metric| cch::GateDistances::new(metric, reversed, &nodes));
+                for node in &nodes {
+                    for (a, b) in pruned.from(*node).into_iter().zip(whole.from(*node)) {
+                        assert!(a == b || (a - b).abs() <= 1e-9 * b, "{name}: {a} != {b}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A `side` x `side` grid of two-node ways, each one-way either way or
 /// two-way at random (half the one-ways motorways), some doubled by a second
 /// way, plus a small separate
@@ -330,6 +389,7 @@ fn cch_customization_matches_the_sequential_one() {
         let fixture = persist(&graph, &dir.path().join(format!("{name}.mrt")));
         let view = fixture.package.file.view();
         let (topology, _) = cch::CchTopology::build(&view).expect("topology");
+        let topology = Arc::new(topology);
         let columns = view.edge_cost.len() / view.edge_count;
         assert!(columns > 0, "{name}");
         for column in 0..columns {
@@ -409,12 +469,25 @@ fn mobile_potentials_drop_customization_arrays() {
     let desktop_cch = desktop_view.cch.expect("potentials");
     let mobile_cch = mobile_view.cch.expect("potentials");
     // Built with the topology, they stay until the first customization ends.
-    assert!(mobile_cch.topology.held_arrays().is_some());
+    assert!(
+        mobile_cch
+            .topology(&mobile_view)
+            .unwrap()
+            .held_arrays()
+            .is_some()
+    );
     let bits = |weights: &[f32]| weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>();
     for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
         let column = desktop.file().column_for(profile).unwrap();
         let ours = mobile_cch.stored_metric(&mobile_view, column).unwrap();
-        assert!(mobile_cch.topology.held_arrays().is_none(), "{profile:?}");
+        assert!(
+            mobile_cch
+                .topology(&mobile_view)
+                .unwrap()
+                .held_arrays()
+                .is_none(),
+            "{profile:?}"
+        );
         let theirs = desktop_cch.stored_metric(&desktop_view, column).unwrap();
         assert_eq!(
             bits(ours.weights().0),
@@ -427,7 +500,13 @@ fn mobile_potentials_drop_customization_arrays() {
             "{profile:?}"
         );
     }
-    assert!(desktop_cch.topology.held_arrays().is_some());
+    assert!(
+        desktop_cch
+            .topology(&desktop_view)
+            .unwrap()
+            .held_arrays()
+            .is_some()
+    );
     let (mobile_stats, desktop_stats) = (
         mobile.prepare_potentials().unwrap(),
         desktop.prepare_potentials().unwrap(),
@@ -489,7 +568,6 @@ fn cch_potentials_reuse_a_memo_only_for_the_same_query() {
     let package = &fixture.package;
     let view = package.file.view();
     let potentials = package.cch.prepare(&view).expect("potentials").clone();
-    let topology = &potentials.topology;
     assert!(potentials.stored_column_count() >= 2);
     let (a, b) = (0u32, view.node_count as u32 - 1);
     let queries = [
@@ -506,8 +584,8 @@ fn cch_potentials_reuse_a_memo_only_for_the_same_query() {
     for (metric, reversed, targets) in &queries {
         let metric = potentials.stored_metric(&view, *metric).unwrap();
         let fresh = RefCell::new(cch::PotentialScratch::default());
-        let expected = cch::CchPotential::new(topology, metric, targets, *reversed, 0.5, &fresh);
-        let actual = cch::CchPotential::new(topology, metric, targets, *reversed, 0.5, &shared);
+        let expected = cch::CchPotential::new(metric, targets, *reversed, 0.5, &fresh);
+        let actual = cch::CchPotential::new(metric, targets, *reversed, 0.5, &shared);
         for node in 0..view.node_count as u32 {
             assert_eq!(
                 actual.get(node).to_bits(),
@@ -529,7 +607,6 @@ fn cch_paged_potential_slots_match_dense_and_forget_on_release() {
     let package = &fixture.package;
     let view = package.file.view();
     let potentials = package.cch.prepare(&view).expect("potentials").clone();
-    let topology = &potentials.topology;
     let metric = potentials.stored_metric(&view, 0).unwrap();
     let targets = vec![(0u32, 0.0)];
     let paged = RefCell::new(cch::PotentialScratch::paged());
@@ -539,8 +616,8 @@ fn cch_paged_potential_slots_match_dense_and_forget_on_release() {
             assert_eq!(paged.borrow().page_bytes(), 0);
         }
         let dense = RefCell::new(cch::PotentialScratch::default());
-        let expected = cch::CchPotential::new(topology, metric, &targets, false, 0.5, &dense);
-        let actual = cch::CchPotential::new(topology, metric, &targets, false, 0.5, &paged);
+        let expected = cch::CchPotential::new(metric, &targets, false, 0.5, &dense);
+        let actual = cch::CchPotential::new(metric, &targets, false, 0.5, &paged);
         for node in 0..view.node_count as u32 {
             assert_eq!(
                 actual.get(node).to_bits(),
@@ -562,21 +639,26 @@ fn via_candidates_match_the_reference_listing() {
         ("restricted", randomly_restricted_grid(7)),
     ];
     let mut listed = 0usize;
-    for (name, graph) in graphs {
-        let fixture = persist(&graph, &dir.path().join(format!("{name}.mrt")));
+    let fixtures = graphs.iter().flat_map(|(name, graph)| {
+        let path = |kind| dir.path().join(format!("{name}-{kind}.mrt"));
+        [
+            (name, persist(graph, &path("built"))),
+            (name, persist_with_search_arcs(graph, &path("stored"))),
+        ]
+    });
+    for (name, fixture) in fixtures {
         let package = &fixture.package;
         let view = package.file.view();
         let potentials = package.cch.prepare(&view).expect("potentials").clone();
-        let topology = &potentials.topology;
         for column in 0..potentials.stored_column_count() {
             let metric = potentials.stored_metric(&view, column).unwrap();
             let costs = &view.edge_cost[column * view.edge_count..(column + 1) * view.edge_count];
             for source in 0..view.node_count as u32 {
                 for target in 0..view.node_count as u32 {
                     // Both trees in one sweep: the two sweeps' values, bit for bit.
-                    let both = topology.both_to_all(metric, source, target);
-                    let from = topology.one_to_all(metric, source, false);
-                    let to = topology.one_to_all(metric, target, true);
+                    let both = metric.both_to_all(source, target);
+                    let from = metric.one_to_all(source, false);
+                    let to = metric.one_to_all(target, true);
                     assert!(
                         both.iter()
                             .zip(from.iter().zip(&to))
@@ -592,7 +674,6 @@ fn via_candidates_match_the_reference_listing() {
                         for (max_ratio, min_plateau) in [(1.6, 0.15), (3.0, 0.0)] {
                             let expected = cch::via_candidates_reference(
                                 &view,
-                                topology,
                                 metric,
                                 costs,
                                 source,
@@ -603,7 +684,6 @@ fn via_candidates_match_the_reference_listing() {
                             );
                             let (mut candidates, trees) = cch::via_plateaus(
                                 &view,
-                                topology,
                                 metric,
                                 costs,
                                 source,
@@ -614,7 +694,7 @@ fn via_candidates_match_the_reference_listing() {
                             );
                             if let Some(trees) = trees {
                                 candidates.extend(cch::via_singles(
-                                    &view, topology, costs, &trees, excluded,
+                                    &view, metric, costs, &trees, excluded,
                                 ));
                             }
                             assert_eq!(candidates, expected, "{name}: {source} -> {target}");

@@ -73,9 +73,7 @@ use super::bounds::Ordered;
 use super::{RegionEdge, SeamError, bundle_bidir, bundle_search, with_plain_query};
 use crate::limits::MAX_CORRELATION_DISTANCE_M;
 use crate::package::SearchGraph;
-use crate::package::cch::{
-    CchMetric, CchPotential, CchTopology, POTENTIAL_MARGIN, PotentialScratch,
-};
+use crate::package::cch::{CchMetric, CchPotential, POTENTIAL_MARGIN, PotentialScratch};
 use crate::package::search::analysis::resolve_location;
 use crate::package::search::{
     SearchCounters, SearchOutcome, SearchPath, SearchQuery, approach_costs, run as run_package,
@@ -1195,7 +1193,6 @@ impl Bundle {
             )
             .ok_or(SeamError::UnsupportedProfile)?;
             guides.push(Guide {
-                topology: &potentials.topology,
                 metric,
                 factor: plan.factor,
             });
@@ -1491,14 +1488,7 @@ impl Bundle {
         for (at, region) in self.regions.iter().enumerate() {
             let guide = &guides[at];
             if !to[at].is_empty() {
-                let plain = CchPotential::new(
-                    guide.topology,
-                    guide.metric,
-                    &to[at],
-                    false,
-                    1.0,
-                    scratch[0][at],
-                );
+                let plain = CchPotential::new(guide.metric, &to[at], false, 1.0, scratch[0][at]);
                 let first = self.first_state[at];
                 for (row, source) in region.sources().entering.iter().enumerate() {
                     let value = plain.get(*source);
@@ -1515,14 +1505,7 @@ impl Bundle {
             if !from[at].is_empty() {
                 // From the sources to each leaving source: the state its
                 // edge crosses into.
-                let plain = CchPotential::new(
-                    guide.topology,
-                    guide.metric,
-                    &from[at],
-                    true,
-                    1.0,
-                    scratch[1][at],
-                );
+                let plain = CchPotential::new(guide.metric, &from[at], true, 1.0, scratch[1][at]);
                 for (source, into) in region
                     .sources()
                     .leaving
@@ -2286,11 +2269,10 @@ fn find_edge(
         .or_else(|| found.first().copied())
 }
 
-/// What guides the search in one container: its CCH and the column's
+/// What guides the search in one container: the column's CCH
 /// metric, scaled to the query's costs by `factor`.
 #[derive(Clone, Copy)]
 struct Guide<'a> {
-    topology: &'a CchTopology,
     metric: &'a CchMetric,
     factor: f64,
 }
@@ -2362,7 +2344,6 @@ impl<'a> Guided<'_, 'a> {
         }
         let guide = self.guides[at];
         Some(CchPotential::new(
-            guide.topology,
             guide.metric,
             &seeds,
             self.reversed,

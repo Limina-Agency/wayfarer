@@ -37,7 +37,6 @@ struct ViaCandidates {
 /// primary's first and last nodes, and its edges (which no candidate uses).
 struct ViaPlan<'g> {
     graph: crate::package::SearchGraph<'g>,
-    topology: &'g crate::package::cch::CchTopology,
     metric: &'g crate::package::cch::CchMetric,
     costs: &'g [f32],
     source: u32,
@@ -726,7 +725,6 @@ impl RoutingEngine {
         } = listed.unwrap_or_else(|| {
             let (listed, trees) = crate::package::cch::via_plateaus(
                 &plan.graph,
-                plan.topology,
                 plan.metric,
                 plan.costs,
                 plan.source,
@@ -773,7 +771,7 @@ impl RoutingEngine {
                 };
                 candidates = crate::package::cch::via_singles(
                     &plan.graph,
-                    plan.topology,
+                    plan.metric,
                     plan.costs,
                     &trees,
                     &plan.excluded,
@@ -979,7 +977,6 @@ impl RoutingEngine {
         self.with_via_plan(request, primary_compact, |plan| {
             let (listed, trees) = crate::package::cch::via_plateaus(
                 &plan.graph,
-                plan.topology,
                 plan.metric,
                 plan.costs,
                 plan.source,
@@ -1009,7 +1006,7 @@ impl RoutingEngine {
         }
         let package = self.route_view().routing_package();
         let graph = package.view();
-        let potentials = graph.cch?;
+        graph.cch?;
         let handle =
             package.request_column_sar(request.profile, &request.options.costing, true, None);
         let column = handle.column(&graph);
@@ -1026,7 +1023,6 @@ impl RoutingEngine {
         }
         Some(work(&ViaPlan {
             graph,
-            topology: &potentials.topology,
             metric: plan.metric.metric(),
             costs: plan.metric.costs(),
             source,

@@ -56,10 +56,11 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
   saves computing and holding it on first use. The order doesn't matter.
 - `--stored-potentials WHICH,...`: the CCH potentials the package stores,
   which the engine reads in place instead of building them on a profile's
-  first route: `none`, or any of `topology`, `all` (every stored profile's
-  metric) and profile names (the metric of the column that profile routes
-  on), comma-separated; each comes with the topology (default `wheeled`).
-  On Poland the topology adds about 263 MiB and each metric about 365 MiB.
+  first route: `none`, or any of `all` (every stored profile's search arcs),
+  profile names (the search arcs of the column that profile routes on) and
+  `topology` (what a profile with costs of its own customizes on),
+  comma-separated (default `wheeled,on_foot`). On Poland the car's search
+  arcs add 165 MiB, the walking ones 236 MiB and the topology 264 MiB.
 - `--stored-turn-metrics P,...`: the turn metrics the package stores, read
   in place: `none` (the default), or profiles with a stored column. A
   vehicle profile's answers its large matrices (from 100 cells) about ten

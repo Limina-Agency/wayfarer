@@ -18,7 +18,7 @@ use wayfarer_compiler::{
 };
 use wayfarer_package::cch_order::{CELL_TREE_ENTRY_BYTES, CellTreeEntry, NO_PARENT};
 use wayfarer_package::cell_directory::{
-    CELL_ENTRY_BYTES, CELL_FLAG_SUBTREE, CELL_HASH_BYTES, CellEntry, NO_TREE_NODE,
+    CELL_ENTRY_BYTES, CELL_FLAG_SUBTREE, CELL_HASH_BYTES, CELL_LEVEL_NODES, CellEntry, NO_TREE_NODE,
 };
 use wayfarer_package::format::{
     HEADER_V3_LAYOUT_FLAGS, LAYOUT_NODES_BY_RANK, LEG_ATTRS_REVISION, NO_SLOT_COLUMN,
@@ -459,6 +459,7 @@ fn format_3_drops_stored_ids_and_reserved_sections_and_states_its_params() {
                     "CchFirstUp",
                     "CchUpHead",
                     "CchMetric",
+                    "CchSearchArcs",
                 ]
                 .contains(name)
             })
@@ -1915,56 +1916,157 @@ fn monaco_without_potentials() -> &'static [u8] {
     })
 }
 
-const STORED_POTENTIALS: [Section; 3] =
+/// The whole topology and a metric's every weight, which packages stored
+/// before the search arcs (`Section::CchSearchArcs`).
+const TOPOLOGY_POTENTIALS: [Section; 3] =
     [Section::CchFirstUp, Section::CchUpHead, Section::CchMetric];
 
+/// Format-3 Monaco as versions before the search arcs wrote it: the
+/// topology and the drive column's metric.
+fn format_3_with_topology_potentials() -> RawPackage {
+    static PACKAGE: OnceLock<RawPackage> = OnceLock::new();
+    PACKAGE
+        .get_or_init(|| {
+            use wayfarer_package::cch::{CchArcs, CchGraph, CustomizationArrays, customize};
+            fn bytes<const N: usize>(values: impl Iterator<Item = [u8; N]>) -> Vec<u8> {
+                values.flatten().collect()
+            }
+            let bare = monaco_without_potentials();
+            let package = open(bare).unwrap();
+            let view = package.view();
+            let graph = CchGraph {
+                first_out: view.first_out,
+                edge_target: view.edge_target,
+                lone_in_edge: view.lone_in_edge,
+                lone_in_present: view.lone_in_present,
+            };
+            let arcs = CchArcs::build(&graph, None).unwrap();
+            let arrays = CustomizationArrays::build(&graph, &arcs).unwrap();
+            let (up, down) = customize(&arcs, &arrays, &view.edge_cost[..view.edge_count]);
+            let mut raw = RawPackage::parse(bare).unwrap();
+            let mut add = |section: Section, param, bytes| {
+                raw.sections.retain(|old| old.id != section.id());
+                raw.sections.push(RawSection {
+                    id: section.id(),
+                    param,
+                    flags: section.format_3_flags(),
+                    element_bytes: section.element_bytes() as u32,
+                    bytes,
+                });
+                raw.sections.sort_by_key(|section| section.id);
+                raw.encode()
+            };
+            add(
+                Section::CchFirstUp,
+                0,
+                bytes(arcs.first_up.iter().map(|value| value.to_le_bytes())),
+            );
+            add(
+                Section::CchUpHead,
+                0,
+                bytes(arcs.up_head.iter().map(|value| value.to_le_bytes())),
+            );
+            let encoded = add(
+                Section::CchMetric,
+                1,
+                bytes(up.iter().chain(&down).map(|value| value.to_le_bytes())),
+            );
+            // The directory hashes the arcs of each cell too.
+            let directory = open(&encoded)
+                .unwrap()
+                .build_cell_directory(&CELL_LEVEL_NODES)
+                .unwrap()
+                .unwrap();
+            add(Section::CellDirectory, 0, directory.to_bytes());
+            raw
+        })
+        .clone()
+}
+
 #[test]
-fn format_3_stores_the_wheeled_potentials_outside_the_identity() {
+fn format_3_stores_search_arcs_outside_the_identity() {
     let (_, v3) = monaco();
     let bare = monaco_without_potentials();
     let (stored, built) = (open(v3).unwrap(), open(bare).unwrap());
     // Derived data: the same identity, other bytes.
     assert_eq!(stored.dataset_hash(), built.dataset_hash());
     assert_ne!(stored.content_hash(), built.content_hash());
-    for section in STORED_POTENTIALS {
-        assert!(stored.has_section(section), "{section:?}");
-        assert!(!built.has_section(section), "{section:?}");
+    assert!(stored.has_section(Section::CchSearchArcs));
+    assert!(!built.has_section(Section::CchSearchArcs));
+    // The topology is the engine's to build when it needs it.
+    for section in TOPOLOGY_POTENTIALS {
+        assert!(!stored.has_section(section), "{section:?}");
     }
-    // Neither required nor in the identity; the metric names the column
-    // wheeled routes on (column 0).
+    // Neither required nor in the identity; its parameter names the columns
+    // wheeled and foot routes run on.
     let raw = format_3();
-    for section in STORED_POTENTIALS {
-        let entry = &raw.sections[raw.position(section.id()).unwrap()];
-        assert_eq!(entry.flags, 0, "{section:?}");
-        assert_eq!(entry.element_bytes as usize, section.element_bytes());
-    }
-    let metric = &raw.sections[raw.position(Section::CchMetric.id()).unwrap()];
-    assert_eq!(metric.param, 1);
-    // Every other section is the same bytes, and the stored ones come last.
-    // (The cell directory, which hashes the stored arcs too, aside.)
-    let bare_raw = RawPackage::parse(bare).unwrap();
-    let directory = Section::CellDirectory.id();
-    let without_directory = |raw: &RawPackage| {
+    let entry = &raw.sections[raw.position(Section::CchSearchArcs.id()).unwrap()];
+    assert_eq!((entry.flags, entry.param), (0, 0b11));
+    assert_eq!(entry.element_bytes, 4);
+    // Every other section is the same bytes.
+    let without_arcs = |raw: &RawPackage| {
         raw.sections
             .iter()
-            .filter(|section| section.id != directory)
-            .cloned()
+            .filter(|section| section.id != Section::CchSearchArcs.id())
+            .map(|section| (section.id, section.param, section.bytes.clone()))
             .collect::<Vec<_>>()
     };
-    let (bare_sections, sections) = (without_directory(&bare_raw), without_directory(&raw));
-    assert_eq!(bare_sections.len() + 3, sections.len());
-    for (a, b) in bare_sections.iter().zip(&sections) {
-        assert_eq!((a.id, a.param, &a.bytes), (b.id, b.param, &b.bytes));
+    let bare_raw = RawPackage::parse(bare).unwrap();
+    assert_eq!(bare_raw.sections.len() + 1, raw.sections.len());
+    assert!(without_arcs(&bare_raw) == without_arcs(&raw));
+    // Fewer arcs than the topology has, and `verify` finds them the ones the
+    // graph gives.
+    let old = open(&format_3_with_topology_potentials().encode()).unwrap();
+    assert_eq!(old.dataset_hash(), stored.dataset_hash());
+    let topology_arcs = old.view().cch_up_head.len();
+    for column in 0..2 {
+        let arcs = stored.view().stored_search_arcs(column).unwrap();
+        assert!((1..topology_arcs).contains(&arcs.arc_count()));
     }
-    // Two weights per arc, and `verify` finds them the ones the graph gives.
-    let arcs = stored.view().cch_up_head.len();
-    assert_eq!(stored.view().cch_metric.len(), 2 * arcs);
-    assert!(stored.view().stored_cch_metric(0).is_some());
-    assert!(stored.view().stored_cch_metric(1).is_none());
+    assert!(stored.view().stored_search_arcs(2).is_none());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("routing.mrt");
     std::fs::write(&path, v3).unwrap();
     PackageFile::verify(&path).unwrap();
+}
+
+#[test]
+fn stored_search_arcs_are_checked() {
+    let id = Section::CchSearchArcs.id();
+    let invalid = |raw: &RawPackage| {
+        let error = open_error(raw);
+        assert!(error.contains("stored CCH search arcs"), "{error}");
+    };
+    // A part's end past the section, a block that starts elsewhere, a
+    // section cut short, a column the package doesn't have.
+    invalid(&with_stored(id, |bytes| bytes[3] = 0x7f));
+    invalid(&with_stored(id, |bytes| bytes[16] ^= 1));
+    invalid(&with_stored(id, |bytes| bytes.truncate(bytes.len() - 4)));
+    let mut raw = format_3();
+    let at = raw.position(id).unwrap();
+    raw.sections[at].param = 0b10001;
+    invalid(&raw);
+    // Without the rank layout there are no search arcs.
+    let mut raw = format_3();
+    raw.sections
+        .retain(|section| section.id != Section::CchCellTree.id());
+    raw.header[HEADER_V3_LAYOUT_FLAGS] &= !(LAYOUT_NODES_BY_RANK as u8);
+    invalid(&raw);
+    // A weight that is not the metric's passes open, not verify. The last
+    // word is a weight of the last node with arcs.
+    let raw = with_stored(id, |bytes| {
+        let last = bytes.len() / 4 - 1;
+        set_f32(bytes, last, 1.25e6);
+    });
+    let bytes = raw.encode();
+    open(&bytes).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("changed.mrt");
+    std::fs::write(&path, &bytes).unwrap();
+    let Err(error) = PackageFile::verify(&path) else {
+        panic!("verify passed");
+    };
+    assert!(error.to_string().contains("not the one"), "{error}");
 }
 
 #[allow(deprecated)]
@@ -1972,7 +2074,10 @@ fn format_3_stores_the_wheeled_potentials_outside_the_identity() {
 fn stored_potentials_route_as_built_ones_do() {
     let (_, v3) = monaco();
     let bare = monaco_without_potentials();
-    let packages = [v3, bare].map(|bytes| Arc::new(RoutingPackage::from_bytes(bytes).unwrap()));
+    // Search arcs; none; the topology and a metric, as before them.
+    let old = format_3_with_topology_potentials().encode();
+    let packages =
+        [v3, bare, &old].map(|bytes| Arc::new(RoutingPackage::from_bytes(bytes).unwrap()));
     let engines = packages.clone().map(RoutingEngine::from_package);
     let points = points();
     let as_json = |result: &dyn erased::Json| {
@@ -1980,8 +2085,8 @@ fn stored_potentials_route_as_built_ones_do() {
         zero_timings(&mut value);
         value
     };
-    // Wheeled reads the stored metric; on foot customizes its column, and
-    // tracked an own metric, on the stored topology.
+    // Wheeled and on foot read their search arcs, tracked customizes an own
+    // metric; on the stored topology only wheeled finds its metric.
     for profile in [
         MobilityProfile::Default,
         MobilityProfile::Wheeled,
@@ -1990,7 +2095,7 @@ fn stored_potentials_route_as_built_ones_do() {
     ] {
         for from in &points {
             for to in &points {
-                let [a, b] = [0, 1].map(|at| {
+                let [a, b, c] = [0, 1, 2].map(|at| {
                     match engines[at].route(RouteRequest::new(*from, *to, profile)) {
                         Ok(route) => as_json(&route),
                         Err(failure) => {
@@ -2001,11 +2106,12 @@ fn stored_potentials_route_as_built_ones_do() {
                     }
                 });
                 assert_same(&a, &b, &format!("{profile:?} {from:?} -> {to:?}"));
+                assert_same(&c, &b, &format!("{profile:?} {from:?} -> {to:?}, topology"));
             }
         }
     }
     for profile in ["wheeled", "on_foot"] {
-        let [a, b] = [0, 1].map(|at| {
+        let [a, b, c] = [0, 1, 2].map(|at| {
             let request: RouteMatrixRequest = serde_json::from_value(serde_json::json!({
                 "sources": points.iter().map(|p| serde_json::json!({"lat": p.lat, "lng": p.lng})).collect::<Vec<_>>(),
                 "targets": points.iter().map(|p| serde_json::json!({"lat": p.lat, "lng": p.lng})).collect::<Vec<_>>(),
@@ -2015,18 +2121,29 @@ fn stored_potentials_route_as_built_ones_do() {
             as_json(&engines[at].matrix(request))
         });
         assert_same(&a, &b, &format!("the {profile} matrix"));
+        assert_same(&c, &b, &format!("the {profile} matrix, topology"));
     }
-    // The stored topology and metric hold no heap.
-    let [stored, built] = packages.map(|package| package.prepare_potentials().unwrap());
+    // The stored topology and metric hold no heap. Tracked routes built the
+    // topology beside the search arcs, whose columns hold none.
+    let [arcs, built, stored] = packages.map(|package| package.prepare_potentials().unwrap());
+    for stats in [&arcs, &stored] {
+        assert_eq!(
+            (stats.node_count, stats.arc_count, stats.column_count),
+            (built.node_count, built.arc_count, built.column_count)
+        );
+        assert!(
+            stats.heap_bytes < built.heap_bytes,
+            "{} >= {}",
+            stats.heap_bytes,
+            built.heap_bytes
+        );
+    }
+    // Without a request for other costs, search arcs need no topology.
+    let package = RoutingPackage::from_bytes(v3).unwrap();
+    let stats = package.prepare_potentials().unwrap();
     assert_eq!(
-        (stored.node_count, stored.arc_count, stored.column_count),
-        (built.node_count, built.arc_count, built.column_count)
-    );
-    assert!(
-        stored.heap_bytes < built.heap_bytes,
-        "{} >= {}",
-        stored.heap_bytes,
-        built.heap_bytes
+        (stats.arc_count, stats.column_count, stats.heap_bytes),
+        (0, 2, 0)
     );
 }
 
@@ -2038,30 +2155,42 @@ fn with_stored(id: u32, edit: impl FnOnce(&mut Vec<u8>)) -> RawPackage {
     raw
 }
 
+/// [`with_stored`] on [`format_3_with_topology_potentials`].
+fn with_topology(id: u32, edit: impl FnOnce(&mut Vec<u8>)) -> RawPackage {
+    let mut raw = format_3_with_topology_potentials();
+    let at = raw.position(id).unwrap();
+    edit(&mut raw.sections[at].bytes);
+    raw
+}
+
 fn set_f32(bytes: &mut [u8], index: usize, value: f32) {
     bytes[4 * index..4 * index + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 #[test]
-fn stored_potentials_are_checked() {
+fn stored_topologies_and_metrics_are_checked() {
     let metric = Section::CchMetric.id();
     let first_up = Section::CchFirstUp.id();
     let up_head = Section::CchUpHead.id();
     // Weights are not negative or NaN (infinity is an unusable arc).
     for weight in [-1.0, f32::NAN] {
-        let raw = with_stored(metric, |bytes| set_f32(bytes, 3, weight));
+        let raw = with_topology(metric, |bytes| set_f32(bytes, 3, weight));
         assert!(
             open_error(&raw).contains("stored CCH metric"),
             "{}",
             open_error(&raw)
         );
     }
-    let weights = open(&monaco().1).unwrap().view().cch_metric.to_vec();
+    let weights = open(&format_3_with_topology_potentials().encode())
+        .unwrap()
+        .view()
+        .cch_metric
+        .to_vec();
     let finite = weights
         .iter()
         .position(|weight| weight.is_finite())
         .unwrap();
-    let raw = with_stored(metric, |bytes| set_f32(bytes, finite, f32::INFINITY));
+    let raw = with_topology(metric, |bytes| set_f32(bytes, finite, f32::INFINITY));
     let bytes = raw.encode();
     open(&bytes).unwrap();
     // A weight that is not the customized one passes open, not verify.
@@ -2074,13 +2203,13 @@ fn stored_potentials_are_checked() {
     let error = error.to_string();
     assert!(error.contains("not the one"), "{error}");
     // Two weights per arc and column, of columns the package has.
-    let raw = with_stored(metric, |bytes| bytes.truncate(bytes.len() - 4));
+    let raw = with_topology(metric, |bytes| bytes.truncate(bytes.len() - 4));
     assert!(
         open_error(&raw).contains("stored CCH metric"),
         "{}",
         open_error(&raw)
     );
-    let mut raw = format_3();
+    let mut raw = format_3_with_topology_potentials();
     let at = raw.position(metric).unwrap();
     raw.sections[at].param = 1 << 5;
     assert!(
@@ -2089,7 +2218,7 @@ fn stored_potentials_are_checked() {
         open_error(&raw)
     );
     // A metric needs its topology; the topology goes without a metric.
-    let mut raw = format_3();
+    let mut raw = format_3_with_topology_potentials();
     raw.sections
         .retain(|section| section.id != first_up && section.id != up_head);
     assert!(
@@ -2097,7 +2226,7 @@ fn stored_potentials_are_checked() {
         "{}",
         open_error(&raw)
     );
-    let mut raw = format_3();
+    let mut raw = format_3_with_topology_potentials();
     raw.sections.retain(|section| section.id != metric);
     let engine =
         RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(&raw.encode()).unwrap()));
@@ -2111,13 +2240,13 @@ fn stored_potentials_are_checked() {
         .unwrap();
     // Topology: one entry per node and one more; heads strictly ascend,
     // above their node; a node's heads but its parent are its parent's.
-    let raw = with_stored(first_up, |bytes| bytes.truncate(bytes.len() - 8));
+    let raw = with_topology(first_up, |bytes| bytes.truncate(bytes.len() - 8));
     assert!(
         open_error(&raw).contains("stored CCH topology"),
         "{}",
         open_error(&raw)
     );
-    let package = open(&monaco().1).unwrap();
+    let package = open(&format_3_with_topology_potentials().encode()).unwrap();
     let view = package.view();
     let node = (0..view.node_count)
         .find(|x| view.cch_first_up[x + 1] - view.cch_first_up[*x] >= 2)
@@ -2133,7 +2262,7 @@ fn stored_potentials_are_checked() {
         (start + 1, heads[0]),
         (start + 1, view.node_count as u32),
     ] {
-        let raw = with_stored(up_head, |bytes| set_u32(bytes, index, value));
+        let raw = with_topology(up_head, |bytes| set_u32(bytes, index, value));
         assert!(
             open_error(&raw).contains("stored CCH topology"),
             "{index} {value}: {}",
@@ -2149,7 +2278,7 @@ fn stored_potentials_are_checked() {
     let missing = (view.cch_up_head[last] + 1..view.node_count as u32)
         .find(|head| parent_heads.binary_search(head).is_err());
     if let Some(missing) = missing {
-        let raw = with_stored(up_head, |bytes| set_u32(bytes, last, missing));
+        let raw = with_topology(up_head, |bytes| set_u32(bytes, last, missing));
         assert!(
             open_error(&raw).contains("stored CCH topology"),
             "{}",
@@ -2157,7 +2286,7 @@ fn stored_potentials_are_checked() {
         );
     }
     // Without the rank layout there is no stored topology.
-    let mut raw = format_3();
+    let mut raw = format_3_with_topology_potentials();
     raw.sections
         .retain(|section| section.id != Section::CchCellTree.id());
     raw.header[HEADER_V3_LAYOUT_FLAGS] &= !(LAYOUT_NODES_BY_RANK as u8);
@@ -2198,7 +2327,7 @@ fn format_3_writes_a_cell_directory_outside_the_identity() {
     assert_eq!(entry.element_bytes as usize, CELL_ENTRY_BYTES);
     // Written after the cell tree, before the stored potentials (by id).
     assert!(raw.position(Section::CchCellTree.id()).unwrap() < at);
-    assert!(raw.position(Section::CchFirstUp.id()).unwrap() > at);
+    assert!(raw.position(Section::CchSearchArcs.id()).unwrap() > at);
     // Two levels, each tiling the ranks: Monaco is one cell after the chain
     // nodes no cell owns.
     let package = open(&monaco().1).unwrap();
@@ -2291,13 +2420,8 @@ fn the_cell_directory_is_checked() {
     raw.sections
         .retain(|section| section.id != Section::CchCellTree.id());
     raw.header[HEADER_V3_LAYOUT_FLAGS] &= !(LAYOUT_NODES_BY_RANK as u8);
-    for id in [
-        Section::CchFirstUp.id(),
-        Section::CchUpHead.id(),
-        Section::CchMetric.id(),
-    ] {
-        raw.sections.retain(|section| section.id != id);
-    }
+    raw.sections
+        .retain(|section| section.id != Section::CchSearchArcs.id());
     invalid(&raw);
     // A hash that is not the cell's bytes' passes open, not verify.
     let raw = with_directory(|entries| entries[first_cell].hash = [7; CELL_HASH_BYTES]);
@@ -3304,7 +3428,7 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
     // Every stored column has bounds, entering × leaving each.
     for side in [0, 1] {
         let view = &views[side];
-        assert_eq!(view.portal_bound_columns, view.cch_metric_columns);
+        assert_eq!(view.portal_bound_columns, view.cch_search_columns);
         assert_eq!(
             view.portal_bound_columns.count_ones(),
             2,
@@ -3330,7 +3454,7 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
     // distances are the plain package's (both containers hold the whole
     // extract), never more.
     let column = 0;
-    assert!(plain.view().stored_cch_metric(column).is_some());
+    assert!(plain.view().stored_search_arcs(column).is_some());
     let (overlay, found) = Overlay::new(&views, column).unwrap();
     let leaving: usize = views.iter().map(|view| view.portal_sides().1.len()).sum();
     assert_eq!((found.matched, found.unmatched), (leaving, 0));

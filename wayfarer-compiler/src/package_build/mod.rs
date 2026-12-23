@@ -72,6 +72,7 @@ use wayfarer_package::format::{
 use wayfarer_package::format::{junction, road_type_rank};
 use wayfarer_package::request::derived_opposing;
 use wayfarer_package::sar::{SarPackageInfo, edge_sar_bits};
+use wayfarer_package::search_arcs;
 
 #[derive(Debug, Clone)]
 pub struct PackageBuildOptions {
@@ -86,8 +87,8 @@ pub struct PackageBuildOptions {
     /// `docs/design/format-3.md`), or format 2 for engines older than 0.6.
     pub package_format: PackageFormat,
     /// The CCH potentials the package stores (format 3 with `cch_order`).
-    /// `None`: the default, the topology and `wheeled`'s metric, or the
-    /// topology alone when `wheeled` has no column.
+    /// `None`: the default, the search arcs of `wheeled` and `on_foot`, of
+    /// those that have a column.
     pub stored_potentials: Option<StoredPotentials>,
     /// The turn metrics the package stores (format 3 with `cch_order`),
     /// appended to the written package. Default: none.
@@ -203,12 +204,14 @@ pub struct ContainerReport {
 }
 
 /// The CCH potentials a package stores (`docs/design/stored-potentials.md`),
-/// a set: the topology, with the metrics of the cost columns its items name.
-/// The engine reads them in place instead of building them on a profile's
-/// first route; a profile whose metric is not stored customizes it then,
-/// from the stored topology. They are derived data, outside the dataset
-/// hash: a package routes the same with or without them. Empty: none, and
-/// the engine builds the topology too. Default: `[wheeled]`.
+/// a set: the search arcs of the cost columns its items name, and the
+/// topology. The engine reads a column's search arcs in place instead of
+/// building them on a profile's first route. A profile without them, or a
+/// request with costs of its own, customizes a metric on the topology, which
+/// the engine builds then unless it is stored. They are derived data,
+/// outside the dataset hash: a package routes the same with or without
+/// them. Empty: none. Default: `[wheeled, on_foot]`, of those the package
+/// has a column for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
@@ -216,7 +219,7 @@ pub struct StoredPotentials(pub Vec<StoredPotential>);
 
 impl Default for StoredPotentials {
     fn default() -> Self {
-        Self(vec![StoredPotential::Profile(MobilityProfile::Wheeled)])
+        Self::profiles([MobilityProfile::Wheeled, MobilityProfile::OnFoot])
     }
 }
 
@@ -226,30 +229,40 @@ impl StoredPotentials {
         Self(Vec::new())
     }
 
-    /// The topology and every column's metric.
+    /// Every column's search arcs.
     pub fn all() -> Self {
         Self(vec![StoredPotential::Set(StoredPotentialSet::All)])
     }
 
-    /// The topology and the metrics of the columns `profiles` route on.
+    /// The search arcs of the columns `profiles` route on.
     pub fn profiles(profiles: impl IntoIterator<Item = MobilityProfile>) -> Self {
         Self(profiles.into_iter().map(StoredPotential::Profile).collect())
     }
 
-    /// The columns whose metrics are stored, as a bitmask; `None` for no
-    /// stored potentials. A named profile must have a column.
+    /// The default for a package with these columns: a profile without one
+    /// is left out.
+    fn default_for(profile_columns: &[u8; PROFILE_SLOTS]) -> Self {
+        let mut stored = Self::default();
+        stored.0.retain(|item| match item {
+            StoredPotential::Profile(profile) => {
+                profile_columns[profile_slot(*profile)] != NO_COLUMN
+            }
+            StoredPotential::Set(_) => true,
+        });
+        stored
+    }
+
+    /// The columns whose search arcs are stored, as a bitmask, and whether
+    /// the topology is. A named profile must have a column.
     fn columns(
         &self,
         profile_columns: &[u8; PROFILE_SLOTS],
         column_count: usize,
-    ) -> Result<Option<u32>, RoutingPackageError> {
-        if self.0.is_empty() {
-            return Ok(None);
-        }
-        let mut columns = 0u32;
+    ) -> Result<(u32, bool), RoutingPackageError> {
+        let (mut columns, mut topology) = (0u32, false);
         for item in &self.0 {
             match item {
-                StoredPotential::Set(StoredPotentialSet::Topology) => {}
+                StoredPotential::Set(StoredPotentialSet::Topology) => topology = true,
                 StoredPotential::Set(StoredPotentialSet::All) => {
                     columns |= (1u32 << column_count) - 1;
                 }
@@ -267,7 +280,7 @@ impl StoredPotentials {
                 }
             }
         }
-        Ok(Some(columns))
+        Ok((columns, topology))
     }
 }
 
@@ -276,10 +289,10 @@ impl StoredPotentials {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum StoredPotential {
-    /// `"topology"`: the topology alone; `"all"`: every column's metric.
+    /// `"topology"`: the topology; `"all"`: every column's search arcs.
     Set(StoredPotentialSet),
-    /// A profile (`"wheeled"`, `"on_foot"`, …): the metric of the column it
-    /// routes on (`default` is `wheeled`'s).
+    /// A profile (`"wheeled"`, `"on_foot"`, …): the search arcs of the column
+    /// it routes on (`default` is `wheeled`'s).
     Profile(MobilityProfile),
 }
 
@@ -1912,26 +1925,29 @@ fn build_package_from(
     // Stored potentials, from the adjacency, the lone in-edges and the costs.
     if nodes_by_rank {
         let potentials_started = Instant::now();
-        let wheeled = profile_columns[profile_slot(MobilityProfile::Wheeled)] != NO_COLUMN;
-        let columns = match &options.stored_potentials {
-            Some(stored) => stored.columns(&profile_columns, column_count)?,
-            None if wheeled => {
-                StoredPotentials::default().columns(&profile_columns, column_count)?
+        let default;
+        let stored = match &options.stored_potentials {
+            Some(stored) => stored,
+            None => {
+                default = StoredPotentials::default_for(&profile_columns);
+                &default
             }
-            None => Some(0),
         };
-        if let Some(columns) = columns {
+        let (columns, topology) = stored.columns(&profile_columns, column_count)?;
+        if columns != 0 || topology {
             let graph = CchGraph {
                 first_out: &first_out,
                 edge_target: &edge_target,
                 lone_in_edge: &lone_in_edge,
                 lone_in_present: &lone_in_present,
             };
-            let (first_up, up_head, weights) = stored_potentials(&graph, &edge_cost, columns)?;
-            report.stored_potentials_byte_len =
-                8 * first_up.len() + 4 * up_head.len() + 4 * weights.len();
-            writer.put_cch_topology(first_up, up_head);
-            writer.put_cch_metric(columns, weights);
+            let stored = stored_potentials(&graph, &edge_cost, columns, topology)?;
+            report.stored_potentials_byte_len = stored.byte_len();
+            writer.put_cch_search_arcs(stored.columns, stored.search_arcs);
+            if let Some((first_up, up_head)) = stored.topology {
+                writer.put_cch_topology(first_up, up_head);
+                writer.put_cch_metric(stored.metric_columns, stored.metrics);
+            }
             report.stored_potentials_ms = potentials_started.elapsed().as_millis();
             clock.lap("stored potentials")?;
         }
@@ -2118,37 +2134,76 @@ fn build_package_from(
     Ok((writer, report))
 }
 
-/// `first_up`, `up_head` and the metrics' weights of [`stored_potentials`].
-type StoredCch = (Vec<u64>, Vec<u32>, Vec<f32>);
+/// The CCH sections of a package ([`stored_potentials`]).
+#[derive(Default)]
+struct StoredCch {
+    /// The columns with search arcs (a bitmask), and those.
+    columns: u32,
+    search_arcs: Vec<u32>,
+    /// `first_up` and `up_head`.
+    topology: Option<(Vec<u64>, Vec<u32>)>,
+    /// The columns whose arcs outgrow the search arcs' layout, stored as
+    /// metrics on the topology instead: per column in column order the up
+    /// then the down weights of every arc.
+    metric_columns: u32,
+    metrics: Vec<f32>,
+}
 
-/// The CCH topology of `graph` (nodes numbered by rank) and the metrics of
-/// the cost columns in `columns` (a bitmask): `first_up`, `up_head`, and per
-/// column in column order the up then the down weights of every arc. The
-/// engine's own build and customization, so the same bits.
+impl StoredCch {
+    fn byte_len(&self) -> usize {
+        let topology = self.topology.as_ref().map_or(0, |(first_up, up_head)| {
+            8 * first_up.len() + 4 * up_head.len()
+        });
+        topology + 4 * (self.search_arcs.len() + self.metrics.len())
+    }
+}
+
+/// What the engine reads of the CCH of `graph` (nodes numbered by rank):
+/// the search arcs of the cost columns in `columns` (a bitmask), and the
+/// topology when `topology` says so. The metrics are the ones the engine's
+/// own build and customization give, bit for bit, less the arcs no shortest
+/// path takes ([`search_arcs::prune`]).
 fn stored_potentials(
     graph: &CchGraph<'_>,
     edge_cost: &[f32],
     columns: u32,
+    topology: bool,
 ) -> Result<StoredCch, RoutingPackageError> {
     let arcs = CchArcs::build(graph, None).ok_or_else(|| {
         RoutingPackageError::Unsupported("the CCH topology exceeds 2^31 arcs".into())
     })?;
     let edges = graph.edge_count();
-    let mut weights = Vec::with_capacity(2 * arcs.arc_count() * columns.count_ones() as usize);
+    let mut stored = StoredCch::default();
     if columns != 0 {
         let arrays = CustomizationArrays::build(graph, &arcs)
             .expect("a built topology has an arc for every edge");
+        let mut parts = Vec::new();
         for column in (0..32).filter(|column| columns & (1 << column) != 0) {
             let cost = &edge_cost[column * edges..(column + 1) * edges];
-            let (up, down) = wayfarer_package::cch::customize(&arcs, &arrays, cost);
-            weights.extend_from_slice(&up);
-            weights.extend_from_slice(&down);
+            let customize = || wayfarer_package::cch::customize(&arcs, &arrays, cost);
+            let (mut up, mut down) = customize();
+            search_arcs::prune(&arcs, &mut up, &mut down);
+            if let Some(part) = search_arcs::encode(&arcs, &up, &down) {
+                stored.columns |= 1 << column;
+                parts.push(part);
+            } else {
+                (up, down) = customize();
+                stored.metric_columns |= 1 << column;
+                stored.metrics.extend_from_slice(&up);
+                stored.metrics.extend_from_slice(&down);
+            }
+        }
+        if stored.columns != 0 {
+            stored.search_arcs = search_arcs::section(&parts);
         }
     }
-    let CchArcs {
-        first_up, up_head, ..
-    } = arcs;
-    Ok((first_up.into_vec(), up_head.into_vec(), weights))
+    if topology || stored.metric_columns != 0 {
+        let CchArcs {
+            first_up, up_head, ..
+        } = arcs;
+        stored.topology = Some((first_up.into_vec(), up_head.into_vec()));
+    }
+    Ok(stored)
 }
 
 /// Each edge's twin ([`Section::EdgeTwin`]): the edge the adjacency rule
@@ -2708,19 +2763,27 @@ mod tests {
             slots[profile_slot(profile)] = column;
         }
         let columns = |stored: StoredPotentials| stored.columns(&slots, 2);
-        assert_eq!(columns(StoredPotentials::default()).unwrap(), Some(0b01));
-        assert_eq!(columns(StoredPotentials::none()).unwrap(), None);
-        assert_eq!(columns(StoredPotentials::all()).unwrap(), Some(0b11));
+        assert_eq!(columns(StoredPotentials::default()).unwrap(), (0b11, false));
+        assert_eq!(columns(StoredPotentials::none()).unwrap(), (0, false));
+        assert_eq!(columns(StoredPotentials::all()).unwrap(), (0b11, false));
+        // The default leaves out a profile without a column.
+        let mut drive_only = slots;
+        drive_only[profile_slot(OnFoot)] = NO_COLUMN;
+        assert_eq!(
+            StoredPotentials::default_for(&drive_only),
+            StoredPotentials::profiles([Wheeled])
+        );
+        assert!(StoredPotentials::default().columns(&drive_only, 1).is_err());
         assert_eq!(
             columns(StoredPotentials::profiles([OnFoot])).unwrap(),
-            Some(0b10)
+            (0b10, false)
         );
         assert_eq!(
             columns(StoredPotentials::profiles([Default, OnFoot])).unwrap(),
-            Some(0b11)
+            (0b11, false)
         );
         let topology = StoredPotentials(vec![StoredPotential::Set(StoredPotentialSet::Topology)]);
-        assert_eq!(columns(topology).unwrap(), Some(0));
+        assert_eq!(columns(topology).unwrap(), (0, true));
         assert!(columns(StoredPotentials::profiles([Tracked])).is_err());
         // JSON: a list of items, `[]` for none.
         let parsed: StoredPotentials =
@@ -2736,7 +2799,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&StoredPotentials::default()).unwrap(),
-            r#"["wheeled"]"#
+            r#"["wheeled","on_foot"]"#
         );
         assert!(serde_json::from_str::<StoredPotentials>(r#"["bogus"]"#).is_err());
     }

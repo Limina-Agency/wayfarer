@@ -9,6 +9,32 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Packages store what searches read of the CCH, not the whole of it, and
+  for walking too.** A package stored the CCH topology and the drive
+  metric. It now stores each column's search arcs (`CchSearchArcs`,
+  `docs/design/stored-potentials.md` section 11): the arcs some shortest
+  path takes, 40 % of a car's and 71 % of a walker's on Poland, packed by
+  node. The default is now `--stored-potentials wheeled,on_foot`. Poland is
+  2.30 GB instead of 2.54 (Małopolskie 214 MB instead of 231), and the two
+  columns take 401 MiB there instead of the 997 that the topology and both
+  metrics did, which is what a bundle's containers store. On Poland, 4
+  cores:
+  - the first walk takes 25 ms and 15 MiB of heap instead of 3.1 s and
+    977 MiB;
+  - `open` takes 0.44 s instead of 0.71 s with the file in the page cache;
+  - a drive of 320 km on average on a cold cache needs 14.2 MiB of the
+    file instead of 19.8 (92 MiB read instead of 113 with the system's
+    read-ahead);
+  - warm drives take 4 to 11 % less time, warm walks 2 to 13 %.
+
+  Routes are the same. A profile whose costs aren't stored (`Tracked`,
+  `Emergency`, SAR) builds the topology on its first route, unless the
+  package stores it (add `topology` to `--stored-potentials`, 264 MiB on
+  Poland). Compiling Poland takes about 10 s longer. Packages of earlier
+  versions open and route as before, and earlier engines read new packages,
+  building the potentials on first use. New in `wayfarer-package`:
+  `search_arcs`, with `prune` for any customized metric.
+
 - **A bundle's landmarks can be stored** (`experimental-regions`).
   `Bundle::store_landmarks(profile)` writes the overlay's landmarks for the
   profile's column to a file beside the manifest

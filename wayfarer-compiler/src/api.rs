@@ -100,13 +100,15 @@ pub struct CompileRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profiles: Option<Vec<MobilityProfile>>,
     /// The CCH potentials the package stores, read in place by the engine
-    /// instead of built on a profile's first route: a set of `"topology"`,
-    /// `"all"` (every stored profile's metric) and profiles (`"wheeled"`,
-    /// `"on_foot"`, …: the metric of the column the profile routes on, which
-    /// it must have). `[]` stores none. Each metric adds about 8 bytes an
-    /// arc (365 MiB on Poland) and saves its profile's first route about
-    /// 0.9 GB of heap; the topology adds 263 MiB on Poland. Default:
-    /// `["wheeled"]`, or the topology alone when `wheeled` is not stored.
+    /// instead of built on a profile's first route: a set of `"all"` (every
+    /// stored profile's search arcs), profiles (`"wheeled"`, `"on_foot"`, …:
+    /// the search arcs of the column the profile routes on, which it must
+    /// have) and `"topology"` (what a profile with costs of its own, such as
+    /// `"tracked"`, customizes on; built then unless stored). `[]` stores
+    /// none. On Poland the car's search arcs add 165 MiB, the walking ones
+    /// 236 MiB (and save the first walk 3 s and 1 GB of heap), the topology
+    /// 264 MiB. Default: `["wheeled", "on_foot"]`, of those that are
+    /// stored profiles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_potentials: Option<StoredPotentials>,
     /// The turn metrics the package stores: a set of profiles (`"wheeled"`,
@@ -278,7 +280,7 @@ impl CompileRequest {
             .map(|(_, rule)| rule);
         options.attribute_groups = self.attribute_groups;
         options.terrain = self.terrain.clone();
-        // A container's portal bounds come from its stored metrics: store
+        // A container's portal bounds come from its search arcs: store
         // every column's unless the request says otherwise.
         if self.container.is_some() && options.stored_potentials.is_none() {
             options.stored_potentials = Some(StoredPotentials::all());

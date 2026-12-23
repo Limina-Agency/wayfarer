@@ -19,8 +19,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use wayfarer_package::format::{ColumnPieceKinds, PieceKind};
 
 use super::cch::{
-    CchMetric, CchPotentials, CompactPotential, GatedPotential, OwnMetric, POTENTIAL_MARGIN,
-    PotentialGate, PotentialScratch,
+    CchMetric, CompactPotential, GatedPotential, OwnMetric, POTENTIAL_MARGIN, PotentialGate,
+    PotentialScratch,
 };
 use super::columns::{CostColumn, PotentialBase, metric_costs};
 use super::paged::PagedSlots;
@@ -100,7 +100,6 @@ impl<'g> PotentialPlan<'g> {
             Vec::new()
         };
         GatedPotential::new(
-            &self.potentials.topology,
             self.metric.metric(),
             targets,
             reversed,
@@ -159,7 +158,7 @@ pub(crate) fn potential_plan<'g>(
                 .get(column * g.edge_count..(column + 1) * g.edge_count)?,
         ),
         PotentialBase::Metric(key) => {
-            PlanMetric::Own(potentials.own_metric(&g, key, || metric_costs(&g, key)))
+            PlanMetric::Own(potentials.own_metric(&g, key, || metric_costs(&g, key))?)
         }
     };
     let stored = metric.costs();
@@ -190,7 +189,6 @@ pub(crate) fn potential_plan<'g>(
         return None;
     };
     Some(PotentialPlan {
-        potentials,
         metric,
         factor,
         gated,
@@ -205,8 +203,8 @@ pub(crate) fn request_plan<'g>(
     g: SearchGraph<'g>,
     metric: &std::sync::Arc<OwnMetric>,
 ) -> Option<PotentialPlan<'g>> {
+    g.cch?;
     Some(PotentialPlan {
-        potentials: g.cch?,
         metric: PlanMetric::Own(metric.clone()),
         factor: 1.0,
         gated: false,
@@ -240,10 +238,7 @@ pub(crate) fn request_metric(
             }
         })
         .collect::<Vec<_>>();
-    Some(std::sync::Arc::new(OwnMetric {
-        metric: potentials.topology.customize(&g, &costs),
-        costs,
-    }))
+    potentials.customize(&g, costs).map(std::sync::Arc::new)
 }
 
 /// How the turn potentials bound a query (see [`turn_plan`]).
@@ -322,7 +317,6 @@ pub(crate) fn metric_transitions(g: &SearchGraph<'_>) -> Option<crate::transitio
 
 /// How the CCH potentials bound a query (see [`potential_plan`]).
 pub(crate) struct PotentialPlan<'g> {
-    pub potentials: &'g CchPotentials,
     pub metric: PlanMetric<'g>,
     /// Scales the stored column's metric to the query's costs.
     pub factor: f64,

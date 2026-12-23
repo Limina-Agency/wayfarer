@@ -1,5 +1,11 @@
 # Stored potentials: the CCH topology and metrics in the package
 
+**Packages now store search arcs instead** (section 11): the arcs of the
+customized hierarchy that some shortest path takes, without the topology.
+Sections 1 to 10 are the design it replaced, whose sections (322 to 324)
+the engine still reads in older packages, and which a compile falls back to
+for a column whose arcs outgrow the new layout.
+
 Status: built (POT 5 and POT 6 in one branch, `perf/stored-cch-potentials`).
 Where the build differs from this design:
 
@@ -252,3 +258,60 @@ checks then cover the new sections like any other package bytes.
   `CompileRequest.storedPotentials`; customization arrays on demand.
 - Format-3 release (0.7): stored potentials on by default; Poland and Mobile
   measurement (first route, heap, package size).
+
+## 11. Search arcs
+
+`CchSearchArcs` (326, `wayfarer_package::search_arcs`) replaces the topology
+and `CchMetric` for searches.
+
+**Why.** The topology and one metric are a quarter of a package (631 MiB of
+Poland's 2.36 GiB), and a potential reads all the arcs of every ancestor of
+a node. Most of those arcs are there for the topology's sake: a CCH keeps
+every arc some costs could need. On one column's costs, about 60 % of
+Poland's arcs for a car and 30 % on foot have a detour through higher nodes
+that costs no more, in each direction they can be used.
+
+**Pruning** (`search_arcs::prune`). From the top rank down, each arc's least
+cost over paths through nodes above its lower end is the least of its weight
+and, over the lower end's other upward arcs, that arc's weight plus the
+least cost between the two higher ends, known by then. A weight goes when
+such a path starts with a strictly cheaper arc and costs no more. The
+strictness orders the arcs, so a chain of detours always ends in arcs that
+stay; least costs are rounded up to f32, so rounding keeps an arc too many
+at worst. Every distance the hierarchy gives stays the same (this is
+"perfect customization" in Dibbelt, Strasser and Wagner's *Customizable
+Contraction Hierarchies*). Weights that stay keep their bits.
+
+**Searching.** With arcs missing, the lowest upward neighbour of a node is
+no longer its elimination-tree parent, so a search can't walk the tree. It
+follows the arcs that stay instead, which reach fewer nodes: on Poland an
+average node's search visits 423 nodes over 19,500 arcs for a car instead of
+734 over 112,200, and on foot 648 over 43,300.
+
+**Layout.** Per column, blocks of 32 nodes: which nodes have equal weights
+both ways (stored once: 80 % of the car's arcs, all of the walking ones) and
+which have their heads as 16-bit distances, where each node's arcs end, then
+the arcs, each node's heads and weights together. An index of one u32 per
+block finds them. That is 2.4 bytes a node and, for most arcs, 6 bytes an arc
+instead of 4 bytes for the head and 8 for the two weights. A node's arcs are
+in one or two cache lines. The module's docs give the exact layout.
+
+**What is stored.** `--stored-potentials` keeps its set. Profile names and
+`all` name the columns with search arcs, `topology` adds sections 322 and
+323. Default: `wheeled,on_foot`, of those the package has a column for. Two
+columns of search arcs take less space than the topology and one metric
+did.
+
+**What still needs the topology.** Customizing: a column without search arcs,
+the own costs of `Tracked`, `Emergency` and SAR routes, and a request metric
+of a large matrix. The engine then builds it, once per package, unless the
+package stores it (`--stored-potentials wheeled,on_foot,topology`).
+
+**Checks.** `open` checks each block: it starts where the last one ended, its
+nodes' ends ascend and make whole arcs, heads strictly ascend above their
+node and below the node count, so that every search ends, and weights are
+not negative or NaN. `verify` builds the hierarchy, customizes and prunes
+each column, and compares the bytes. The arcs are derived data as before,
+neither REQUIRED nor IDENTITY: an older engine skips the section and builds
+its potentials on first use. Their section hash covers them, not the cell
+directory's cell hashes.

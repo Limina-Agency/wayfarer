@@ -129,6 +129,25 @@ the token of `PackageFile::verify`, warm, 3 to 5 runs.
 On the Mobile profile Poland's first drive keeps 10.5 MiB and its first walk
 369 MiB (918 MiB at its peak).
 
+The tables above are of packages with the topology and the drive metric
+(0.8.0). With the CCH search arcs of both profiles instead (the default
+since; `docs/design/stored-potentials.md` section 11), both sides built and
+run one after the other on one 4-core machine, warm page cache:
+
+| | Małopolskie, before | after | Poland, before | after |
+|---|---:|---:|---:|---:|
+| package | 220.1 MiB | 203.8 MiB | 2,418.8 MiB | 2,188.9 MiB |
+| engine open | 71 ms | 54 ms | 707 ms | 437 ms |
+| first drive | | | 24 ms | 24 ms |
+| first walk | 243 ms, +96 MiB | 17 ms, +17 MiB | 3,058 ms, +977 MiB | 25 ms, +15 MiB |
+| first `tracked` route | 597 ms | 799 ms | 6.4 s | 6.6 s |
+
+Cold, 25 drives of 322 km on average on Poland, the file dropped from the
+page cache before each: with the system's read-ahead a drive reads 92.5 MiB
+instead of 113.0 in 791 major faults instead of 967, and without it
+(`MADV_RANDOM`, what it needs) 14.2 MiB instead of 19.8, 265 ms instead of
+315.
+
 ### Requests on Małopolskie
 
 `nightly.sh` with `REGION=malopolskie`: the gate passes (324 cases, every

@@ -36,6 +36,7 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 
 use wayfarer_package::format::Sections;
 
@@ -93,7 +94,7 @@ impl RegionBounds {
     /// The bounds of the metric customized from `costs` (one per package
     /// edge, infinite = unusable).
     pub(crate) fn build(
-        topology: &CchTopology,
+        topology: &Arc<CchTopology>,
         g: &Sections<'_>,
         seam: &VirtualSeam,
         costs: &[f32],
@@ -148,7 +149,7 @@ impl RegionBounds {
                 .filter(|node| usize::from(seam.owner(*node)) == region)
                 .collect::<Vec<_>>();
             if !exits.is_empty() {
-                let distances = GateDistances::new(topology, &metric, false, &exits);
+                let distances = GateDistances::new(&metric, false, &exits);
                 for member in &member_nodes {
                     for (exit, distance) in exits.iter().zip(distances.from(*member)) {
                         if distance.is_finite() && exit != member {
@@ -186,7 +187,6 @@ impl RegionBounds {
     /// `factor` (see `search::potential_plan`).
     pub(crate) fn potential<'a>(
         &'a self,
-        topology: &'a CchTopology,
         seam: &'a VirtualSeam,
         targets: &[u32],
         factor: f64,
@@ -203,7 +203,7 @@ impl RegionBounds {
             if targets.is_empty() || region.member_nodes.is_empty() {
                 continue;
             }
-            let distances = GateDistances::new(topology, &region.metric, false, targets);
+            let distances = GateDistances::new(&region.metric, false, targets);
             for (vertex, node) in region.members.iter().zip(&region.member_nodes) {
                 offset[*vertex as usize] = distances
                     .from(*node)
@@ -244,7 +244,6 @@ impl RegionBounds {
                 .collect::<Vec<_>>();
             seeded_exit_count += seeds.len();
             CchPotential::with_offsets(
-                topology,
                 &r.metric,
                 &by_region[region],
                 &seeds,
