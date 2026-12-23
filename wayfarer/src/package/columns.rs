@@ -190,6 +190,22 @@ impl<'c> CostColumn<'c> {
         self.duration[edge as usize]
     }
 
+    /// The [`Self::cost`] and [`Self::duration`] of `edge`.
+    #[inline]
+    pub(crate) fn values(&self, edge: u32) -> (f32, f32) {
+        if self.duration_overrides.is_some() {
+            return (self.cost(edge), self.duration(edge));
+        }
+        if let Some(paged) = self.paged {
+            let [cost, duration] = paged.pages.page(paged.view, edge)[edge as usize % PAGE_EDGES];
+            return (cost, duration);
+        }
+        if self.is_blocked(edge) {
+            return (f32::INFINITY, f32::INFINITY);
+        }
+        (self.cost[edge as usize], self.duration[edge as usize])
+    }
+
     /// This column with `overrides` replacing its durations.
     pub(crate) fn with_durations(self, overrides: &'c FxHashMap<u32, f32>) -> Self {
         Self {
@@ -482,7 +498,8 @@ impl ColumnHandle {
         column
     }
 
-    fn column_only<'a>(&'a self, view: &'a SearchGraph<'a>) -> CostColumn<'a> {
+    /// The column for a search that bounds with no potentials.
+    pub(crate) fn column_only<'a>(&'a self, view: &'a SearchGraph<'a>) -> CostColumn<'a> {
         match self {
             Self::Stored {
                 column,

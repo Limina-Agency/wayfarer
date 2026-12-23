@@ -27,17 +27,20 @@ use super::paged::PagedSlots;
 use super::restrictions::{ComplexAutomata, ROOT};
 use super::turn_cch::{TurnMetric, TurnMetricKey};
 use super::{
-    EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_SHAPE_REVERSED, EDGE_FLAG_SIMPLE_RESTRICTION_FROM,
-    NO_HEADING, SearchGraph, chord_m, junction, unit_xyz,
+    EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_SIMPLE_RESTRICTION_FROM, SearchGraph, chord_m,
+    junction, unit_xyz,
 };
+use crate::costing::turns::{Turn, TurnFrom};
 use crate::costing::{
-    JunctionTransition, TURN_COST_SECONDS_PER_METRE_EQUIVALENT, U_TURN_COST_METRE_EQUIVALENTS,
-    edge_speed_mps, heading_delta,
+    JunctionDelay, JunctionTransition, TURN_COST_SECONDS_PER_METRE_EQUIVALENT,
+    U_TURN_COST_METRE_EQUIVALENTS, edge_speed_mps,
 };
 use crate::types::CorrelatedLocation;
 
 pub(crate) mod analysis;
 pub(crate) mod gates;
+pub(crate) mod isochrone;
+mod label_queue;
 pub(crate) mod patch;
 
 /// Per-node (forward, backward) potential bounds, NaN until computed, and the
@@ -631,14 +634,14 @@ pub(crate) struct SearchState {
     /// a node is reached through several edges but bounded once.
     node_bounds: PagedSlots<(f64, f64)>,
     node_bounds_touched: Vec<u32>,
-    /// Matrix/isochrone labels; those queries index `edge_label` into these.
+    /// Matrix labels; those queries index `edge_label` into these.
     analysis_labels: Vec<analysis::AnalysisLabel>,
     /// Restriction states of the matrix/isochrone labels not in the root
     /// state, by label (those labels stay as small as before).
     analysis_label_states: FxHashMap<u32, u32>,
-    /// Per-edge isochrone reach slot, reset through `touched` (every reached
-    /// edge is labelled).
-    edge_aux: PagedSlots<u32>,
+    /// An isochrone's labels and reached edges; those queries index
+    /// `edge_label` into its edge records.
+    isochrone: isochrone::IsochroneBuffers,
     /// CCH potential scratch (forward, backward, and each side's gated
     /// potential).
     pub(crate) cch_scratch: [PotentialScratch; 4],
@@ -686,7 +689,7 @@ impl SearchState {
             node_bounds_touched: Vec::new(),
             analysis_labels: Vec::new(),
             analysis_label_states: FxHashMap::default(),
-            edge_aux: PagedSlots::new(edge_count, NO_LABEL),
+            isochrone: isochrone::IsochroneBuffers::default(),
             cch_scratch: if paged_ranks {
                 std::array::from_fn(|_| PotentialScratch::paged())
             } else {
@@ -698,12 +701,12 @@ impl SearchState {
     pub(crate) fn reset(&mut self) {
         for edge in self.touched.drain(..) {
             self.edge_label.clear(edge);
-            self.edge_aux.clear(edge);
         }
         self.edge_extra.clear();
         self.labels.clear();
         self.analysis_labels.clear();
         self.analysis_label_states.clear();
+        self.isochrone.clear();
         self.heap.clear();
         for edge in self.b_touched.drain(..) {
             self.b_edge_label.clear(edge);
@@ -776,7 +779,6 @@ impl SearchState {
         self.edge_label.page_bytes()
             + self.b_edge_label.page_bytes()
             + self.node_bounds.page_bytes()
-            + self.edge_aux.page_bytes()
             + self
                 .cch_scratch
                 .iter()
@@ -798,6 +800,7 @@ impl SearchState {
         self.node_bounds_touched.shrink_to(KEEP);
         self.analysis_labels.shrink_to(KEEP);
         self.analysis_label_states.shrink_to(KEEP);
+        self.isochrone.trim();
         self.edge_extra = StateSlots::default();
         self.b_edge_extra = StateSlots::default();
     }
@@ -809,7 +812,6 @@ impl SearchState {
             self.edge_label.release();
             self.b_edge_label.release();
             self.node_bounds.release();
-            self.edge_aux.release();
             self.cch_scratch
                 .iter_mut()
                 .for_each(PotentialScratch::release);
@@ -2815,13 +2817,79 @@ struct Meeting {
     path_hash: u64,
 }
 
+/// What the junction delays out of one edge read of it (see
+/// [`SearchGraph::junction_delay`]): a search that looks at each of an
+/// edge's successors reads it once.
+#[derive(Clone, Copy)]
+pub(crate) struct JunctionFrom {
+    model: Option<JunctionDelay>,
+    junction: u8,
+    length_m: f64,
+    speed_mps: f64,
+}
+
+impl JunctionFrom {
+    #[inline]
+    pub(crate) fn edge(g: &SearchGraph<'_>, column: &CostColumn<'_>, previous: u32) -> Self {
+        let edge = previous as usize;
+        let length_m = f64::from(g.edge_length[edge]);
+        Self {
+            model: column.junction,
+            junction: g.junction(edge),
+            length_m,
+            speed_mps: match column.junction {
+                Some(_) => edge_speed_mps(length_m, f64::from(column.duration(previous))),
+                None => 0.0,
+            },
+        }
+    }
+
+    /// The seconds lost turning by `turn` onto an edge of `next_length_m`
+    /// metres and `next_duration_s` seconds.
+    #[inline]
+    pub(crate) fn delay_s(
+        &self,
+        turn: Turn,
+        next_length_m: f64,
+        next_duration_s: impl FnOnce() -> f64,
+    ) -> f64 {
+        let Some(model) = self.model else {
+            return 0.0;
+        };
+        let turn_deg = match turn {
+            Turn::Along => return 0.0,
+            Turn::Back => Some(180),
+            Turn::Onto(deg) => deg,
+        };
+        // Straight on, uncontrolled and not yielding: nothing lost.
+        if self.junction == 0 && turn_deg.is_none_or(|deg| deg < 35) {
+            return 0.0;
+        }
+        model.delay_s(&JunctionTransition {
+            turn_deg,
+            previous_speed_mps: self.speed_mps,
+            previous_length_m: self.length_m,
+            next_speed_mps: edge_speed_mps(next_length_m, next_duration_s()),
+            next_length_m,
+            control: junction::control(self.junction),
+            minor_approach: junction::minor_approach(self.junction),
+        })
+    }
+}
+
 impl SearchGraph<'_> {
     /// Legacy `transition_cost_with_shared_info` over compact attributes,
     /// plus the request's transition costs (barriers, SAR R2; infinite: a
     /// barrier closes the transition).
     #[inline]
     pub(crate) fn turn_cost(&self, previous: u32, next: u32) -> f64 {
-        let turn = self.legacy_turn_cost(previous, next);
+        self.transition_cost(previous, next, self.legacy_turn_cost(previous, next))
+    }
+
+    /// `turn` (the turn's own cost) with the request's transition costs from
+    /// `previous` onto `next` ([`Self::turn_cost`]).
+    #[inline]
+    pub(crate) fn transition_cost(&self, previous: u32, next: u32, turn: f64) -> f64 {
         match &self.transitions {
             None => turn,
             Some(transitions) => turn + transitions.cost(self, previous, next),
@@ -2839,41 +2907,15 @@ impl SearchGraph<'_> {
     /// is added to costs. Mirrors `CostModel::junction_delay_for_records`.
     #[inline]
     pub(crate) fn junction_delay(&self, column: &CostColumn<'_>, previous: u32, next: u32) -> f64 {
-        let Some(model) = column.junction else {
-            return 0.0;
-        };
-        let (p, n) = (previous as usize, next as usize);
-        let turn_deg = if self.edge_shared_info[p] == self.edge_shared_info[n] {
-            if (self.edge_flags[p] ^ self.edge_flags[n]) & EDGE_FLAG_SHAPE_REVERSED == 0 {
-                return 0.0;
-            }
-            Some(180)
-        } else {
-            let (heading_out, heading_in) = (self.heading_end(p), self.heading_start[n]);
-            (heading_out != NO_HEADING && heading_in != NO_HEADING)
-                .then(|| heading_delta(heading_out, heading_in))
-        };
-        let junction = self.junction(p);
-        // Straight on, uncontrolled and not yielding: nothing lost.
-        if junction == 0 && turn_deg.is_none_or(|deg| deg < 35) {
+        if column.junction.is_none() {
             return 0.0;
         }
-        let (previous_length, next_length) = (
-            f64::from(self.edge_length[p]),
-            f64::from(self.edge_length[n]),
-        );
-        model.delay_s(&JunctionTransition {
-            turn_deg,
-            previous_speed_mps: edge_speed_mps(
-                previous_length,
-                f64::from(column.duration(previous)),
-            ),
-            previous_length_m: previous_length,
-            next_speed_mps: edge_speed_mps(next_length, f64::from(column.duration(next))),
-            next_length_m: next_length,
-            control: junction::control(junction),
-            minor_approach: junction::minor_approach(junction),
-        })
+        let turn = TurnFrom::edge(self, previous).turn(self, next);
+        JunctionFrom::edge(self, column, previous).delay_s(
+            turn,
+            f64::from(self.edge_length[next as usize]),
+            || f64::from(column.duration(next)),
+        )
     }
 
     /// Every restriction the traversed edge sequence `edges` breaks for the

@@ -55,32 +55,91 @@ pub fn gate_s(profile: MobilityProfile) -> f64 {
 /// less along one road and more onto a lower class.
 #[inline]
 pub fn turn_cost(g: &Sections<'_>, previous: u32, next: u32) -> f64 {
-    let (previous, next) = (previous as usize, next as usize);
-    let (si_previous, si_next) = (g.edge_shared_info[previous], g.edge_shared_info[next]);
-    // One segment: straight on along it (a closed loop), or a U-turn onto
-    // its opposing edge.
-    if si_previous == si_next {
-        let reversed = (g.edge_flags[previous] ^ g.edge_flags[next]) & EDGE_FLAG_SHAPE_REVERSED;
-        if reversed == 0 {
+    let from = TurnFrom::edge(g, previous);
+    from.cost(g, next, from.turn(g, next))
+}
+
+/// How a path turns from one edge onto the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// Straight on along one segment (a closed loop).
+    Along,
+    /// A U-turn onto the segment's opposing edge.
+    Back,
+    /// Onto another segment, by this many degrees where both headings are
+    /// known.
+    Onto(Option<u16>),
+}
+
+/// What the turns out of one edge read of it: a search that looks at each
+/// of an edge's successors reads it once.
+#[derive(Debug, Clone, Copy)]
+pub struct TurnFrom {
+    shared_info: u32,
+    flags: u8,
+    heading_end: u16,
+    road_rank: u8,
+}
+
+impl TurnFrom {
+    #[inline]
+    pub fn edge(g: &Sections<'_>, previous: u32) -> Self {
+        let previous = previous as usize;
+        Self {
+            shared_info: g.edge_shared_info[previous],
+            flags: g.edge_flags[previous],
+            heading_end: g.heading_end(previous),
+            road_rank: g.road_rank[previous],
+        }
+    }
+
+    /// The turn onto `next`.
+    #[inline]
+    pub fn turn(&self, g: &Sections<'_>, next: u32) -> Turn {
+        let next = next as usize;
+        if self.shared_info == g.edge_shared_info[next] {
+            let reversed = (self.flags ^ g.edge_flags[next]) & EDGE_FLAG_SHAPE_REVERSED;
+            return if reversed == 0 {
+                Turn::Along
+            } else {
+                Turn::Back
+            };
+        }
+        let (heading_out, heading_in) = (self.heading_end, g.heading_start[next]);
+        Turn::Onto(
+            (heading_out != NO_HEADING && heading_in != NO_HEADING)
+                .then(|| heading_delta(heading_out, heading_in)),
+        )
+    }
+
+    /// The cost of `turn`, the one onto `next` ([`turn_cost`]).
+    #[inline]
+    pub fn cost(&self, g: &Sections<'_>, next: u32, turn: Turn) -> f64 {
+        let delta = match turn {
+            Turn::Along | Turn::Onto(None) => return 0.0,
+            Turn::Back => {
+                return U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
+            }
+            Turn::Onto(Some(delta)) => delta,
+        };
+        if delta < 35 {
             return 0.0;
         }
-        return U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
+        let next = next as usize;
+        turn_cost_of(
+            delta,
+            (self.flags | g.edge_flags[next]) & EDGE_FLAG_LINK != 0,
+            || {
+                same_corridor(
+                    g,
+                    self.shared_info as usize,
+                    g.edge_shared_info[next] as usize,
+                )
+            },
+            self.road_rank,
+            g.road_rank[next],
+        )
     }
-    let (heading_out, heading_in) = (g.heading_end(previous), g.heading_start[next]);
-    if heading_out == NO_HEADING || heading_in == NO_HEADING {
-        return 0.0;
-    }
-    let delta = heading_delta(heading_out, heading_in);
-    if delta < 35 {
-        return 0.0;
-    }
-    turn_cost_of(
-        delta,
-        (g.edge_flags[previous] | g.edge_flags[next]) & EDGE_FLAG_LINK != 0,
-        || same_corridor(g, si_previous as usize, si_next as usize),
-        g.road_rank[previous],
-        g.road_rank[next],
-    )
 }
 
 /// The cost of a turn by `delta` degrees between two segments: `link` when
