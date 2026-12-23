@@ -47,7 +47,7 @@ use std::sync::Arc;
 use wayfarer_package::math;
 
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use wayfarer_package::sar::{
     LegalReason, SarBarrierClass, path_physically_drivable, vehicle_drivable_class,
 };

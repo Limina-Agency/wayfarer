@@ -1594,20 +1594,22 @@ fn graph_way_ids(graph: &RoadGraph) -> Vec<i64> {
             legal_info[index] = true;
         }
     }
-    let mut way_ids = graph
-        .shared_edge_infos
-        .iter()
-        .filter(|info| info.attrs.osm_forward_mode_mask | info.attrs.osm_reverse_mode_mask != 0)
-        .map(|info| info.osm_way_id)
-        .chain(
-            graph
-                .shared_edge_infos
-                .iter()
-                .zip(legal_info)
-                .filter(|(_, legal)| *legal)
-                .flat_map(|(info, _)| info.source_lineage_ids.iter().copied()),
-        )
-        .collect::<Vec<_>>();
+    // Most infos' lineage is their way itself, and a way's infos often follow
+    // each other.
+    let mut way_ids = Vec::new();
+    let mut add = |way_id: i64| {
+        if way_ids.last() != Some(&way_id) {
+            way_ids.push(way_id);
+        }
+    };
+    for (info, legal) in graph.shared_edge_infos.iter().zip(legal_info) {
+        if info.attrs.osm_forward_mode_mask | info.attrs.osm_reverse_mode_mask != 0 {
+            add(info.osm_way_id);
+        }
+        if legal {
+            info.source_lineage_ids.iter().copied().for_each(&mut add);
+        }
+    }
     way_ids.par_sort_unstable();
     way_ids.dedup();
     way_ids

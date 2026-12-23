@@ -2,7 +2,6 @@
 //! [`RoadGraph`].
 
 use super::*;
-use rustc_hash::FxHashSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 

@@ -255,7 +255,7 @@ impl RoadGraph {
     pub fn refresh_route_membership_metadata_with(&mut self, relations: &WayRelationAttributes) {
         // Only road routes name the corridor a way belongs to: bus, hiking or
         // cycle routes would earn their ways the same-corridor turn discount.
-        let mut route_refs_by_way = HashMap::<i64, BTreeSet<String>>::new();
+        let mut route_refs_by_way = FxHashMap::<i64, BTreeSet<String>>::default();
         for membership in self
             .route_memberships
             .iter()
@@ -282,22 +282,53 @@ impl RoadGraph {
         // With one info per id, an info's lineage is its own, so the table of
         // every info's lineage (about 16 bytes a lineage way, sorted) is only
         // built for any other numbering.
-        let info_ids = SharedInfoIndex::new(&self.shared_edge_infos);
-        let (used, lineage) = if info_ids.is_dense() {
-            (used_infos(self, &info_ids, |_| true), None)
-        } else {
-            (Vec::new(), Some(SharedInfoLineage::new(self, |_| true)))
-        };
-        drop(info_ids);
+        let lineage = (!SharedInfoIndex::new(&self.shared_edge_infos).is_dense())
+            .then(|| SharedInfoLineage::new(self, |_| true));
+        // The infos some edge uses, for the first info with other ways in its
+        // lineage: few have any.
+        let mut used = None;
+        // An info of a class without such attributes whose ways are in no
+        // relation has nothing to change: most are.
+        let related_ways = relations
+            .way_ids()
+            .chain(route_refs_by_way.keys().copied())
+            .collect::<FxHashSet<_>>();
+        let classes = self.shared_edge_infos.classes();
+        let unrelated_classes = (0..classes.len() as u32)
+            .map(|class| {
+                let attrs = classes.get(class);
+                attrs.route_refs.is_empty()
+                    && attrs.bicycle_network == 0
+                    && attrs.lane_connectivity.is_empty()
+            })
+            .collect::<Vec<_>>();
         // A class gets each distinct set of relation attributes once.
         let mut changed = FxHashMap::<(u32, RelationDerived), u32>::default();
         for info_index in 0..self.shared_edge_infos.len() {
             let info = self.shared_edge_infos.at(info_index);
             let lineage_ids = match &lineage {
                 Some(lineage) => lineage.way_ids(info.shared_edge_info_id),
-                None if used.get(info_index) == Some(&true) => info.source_lineage_ids,
-                None => &[],
+                None if info.source_lineage_ids == [info.osm_way_id] => &[],
+                None => {
+                    let used = used.get_or_insert_with(|| {
+                        let info_ids = SharedInfoIndex::new(&self.shared_edge_infos);
+                        used_infos(self, &info_ids, |_| true)
+                    });
+                    if used[info_index] {
+                        info.source_lineage_ids
+                    } else {
+                        &[]
+                    }
+                }
             };
+            if unrelated_classes[info.class as usize]
+                && !related_ways.contains(&info.osm_way_id)
+                && !lineage_ids
+                    .iter()
+                    .any(|way_id| related_ways.contains(way_id))
+            {
+                continue;
+            }
             let mut route_refs = BTreeSet::new();
             let mut bicycle_network = 0;
             let mut lane_connectivity = Vec::new();
@@ -354,23 +385,29 @@ impl RoadGraph {
 
     fn refresh_edge_access_masks(&mut self) {
         let info_index = SharedInfoIndex::new(&self.shared_edge_infos);
-        let infos = self.shared_edge_infos.iter().collect::<Vec<_>>();
+        // A class gives each edge of a direction the same masks.
+        let classes = self.shared_edge_infos.classes();
+        let class_masks = (0..classes.len() as u32)
+            .map(|class| {
+                let info = classes.get(class);
+                let (forward, reverse) = (info.osm_forward_mode_mask, info.osm_reverse_mode_mask);
+                (
+                    forward,
+                    reverse,
+                    edge_mobility_mode_mask(forward, info, TraversalDirection::Forward),
+                    edge_mobility_mode_mask(reverse, info, TraversalDirection::Backward),
+                )
+            })
+            .collect::<Vec<_>>();
+        let infos = self.shared_edge_infos.edges();
         for edge in 0..self.graph.edge_count() {
-            if let Some(info) = info_index
-                .get(self.graph.edge_shared_info_id(edge))
-                .map(|info_position| &infos[info_position].attrs)
-            {
-                let (forward_mask, reverse_mask) =
-                    (info.osm_forward_mode_mask, info.osm_reverse_mode_mask);
-                let direction = self.graph.edge_traversal_direction(edge);
-                let mobility_mode_mask = edge_mobility_mode_mask(
-                    match direction {
-                        TraversalDirection::Forward => forward_mask,
-                        TraversalDirection::Backward => reverse_mask,
-                    },
-                    info,
-                    direction,
-                );
+            if let Some(info) = info_index.get(self.graph.edge_shared_info_id(edge)) {
+                let (forward_mask, reverse_mask, forward_mobility, reverse_mobility) =
+                    class_masks[infos[info].class as usize];
+                let mobility_mode_mask = match self.graph.edge_traversal_direction(edge) {
+                    TraversalDirection::Forward => forward_mobility,
+                    TraversalDirection::Backward => reverse_mobility,
+                };
                 self.graph.set_edge_mode_masks(
                     edge,
                     forward_mask,
@@ -429,6 +466,12 @@ impl WayRelationAttributes {
             bicycle_networks,
             lane_connectivity,
         }
+    }
+
+    /// Every way with some attribute; one may repeat.
+    fn way_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        let bicycle_networks = self.bicycle_networks.iter().map(|(way_id, _)| *way_id);
+        bicycle_networks.chain(self.lane_connectivity.iter().map(|row| row.from_way_id))
     }
 
     pub fn bicycle_network(&self, way_id: i64) -> u8 {
