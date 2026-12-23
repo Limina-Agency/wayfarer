@@ -1165,7 +1165,7 @@ impl RoutingEngine {
             let turn_query = crate::package::turn_matrix::TurnMatrixQuery {
                 column: query.column.unmasked(),
                 edge_cost: &edge_cost,
-                base: metric.base(),
+                base: metric.base(&view),
                 transitions: metric.key().transitions,
                 pockets: &unblocked_pockets,
                 profile_bit: metric.key().profile_bit,

@@ -18,7 +18,8 @@ use wayfarer_package::container_map::ContainerMap;
 
 use crate::{
     CompileStage, ContainerOptions, ContainerRule, PackageBuildOptions, PackageBuildReport,
-    RoadGraphCompileRequest, RouteArchiveCompileRequest, StoredPotentials, compile_route_archive,
+    RoadGraphCompileRequest, RouteArchiveCompileRequest, StoredPotentials, StoredTurnMetrics,
+    compile_route_archive,
 };
 
 /// What to compile, where to, and how. The JSON form (camelCase, unknown
@@ -108,6 +109,17 @@ pub struct CompileRequest {
     /// `["wheeled"]`, or the topology alone when `wheeled` is not stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_potentials: Option<StoredPotentials>,
+    /// The turn metrics the package stores: a set of profiles (`"wheeled"`,
+    /// `"on_foot"`, …, each with a stored cost column). An engine reads them
+    /// in place: it answers a stored vehicle profile's large matrices from
+    /// its metric (about ten times faster than cell by cell), and bounds a
+    /// stored walking profile's routes with it (long ones take about a third
+    /// less time). A metric about doubles a package (a walking one adds
+    /// more), and building it can be the compile's peak memory (see
+    /// `docs/design/stored-turn-metrics.md`). Not for a container.
+    /// Default: none.
+    #[serde(default, skip_serializing_if = "StoredTurnMetrics::is_empty")]
+    pub stored_turn_metrics: StoredTurnMetrics,
     /// The optional attribute groups the package stores for bicycle, truck
     /// and lane-level features: a set of `"bicycle"` (cycle networks and
     /// lanes, shoulders, sidepath and dismount), `"truck"` (`maxlength`,
@@ -163,6 +175,7 @@ impl CompileRequest {
             threads: None,
             profiles: None,
             stored_potentials: None,
+            stored_turn_metrics: StoredTurnMetrics::default(),
             attribute_groups: AttributeGroups::NONE,
             terrain: None,
             container: None,
@@ -213,6 +226,12 @@ impl CompileRequest {
         self
     }
 
+    /// See [`CompileRequest::stored_turn_metrics`](#structfield.stored_turn_metrics).
+    pub fn stored_turn_metrics(mut self, stored: StoredTurnMetrics) -> Self {
+        self.stored_turn_metrics = stored;
+        self
+    }
+
     /// See [`CompileRequest::stored_potentials`](#structfield.stored_potentials).
     pub fn stored_potentials(mut self, stored: StoredPotentials) -> Self {
         self.stored_potentials = Some(stored);
@@ -251,6 +270,7 @@ impl CompileRequest {
         }
         options.package_format = self.package_format;
         options.stored_potentials = self.stored_potentials.clone();
+        options.stored_turn_metrics = self.stored_turn_metrics.clone();
         options.time_zone = self
             .resolved_time_zone()
             .ok()
@@ -355,6 +375,14 @@ impl CompileRequest {
         }
         if self.container.is_some() && self.package_format != PackageFormat::V3 {
             return invalid("a container compile writes format 3");
+        }
+        if !self.stored_turn_metrics.is_empty() {
+            if self.container.is_some() {
+                return invalid("a container compile stores no turn metrics");
+            }
+            if self.package_format != PackageFormat::V3 {
+                return invalid("stored turn metrics need format 3");
+            }
         }
         Ok(())
     }

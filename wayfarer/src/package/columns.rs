@@ -265,8 +265,7 @@ pub(crate) struct PagedMask {
 /// Whether a masked column (see [`DerivedValues::Masked`]) blocks `edge`:
 /// a destination-only edge.
 pub(crate) fn masks(view: &SearchGraph<'_>, edge: usize) -> bool {
-    let tuple = view.cost_tuple(view.edge_shared_info[edge] as usize);
-    EdgeCostFlags(view.si_cost_flags[tuple]).has(EdgeCostFlags::DESTINATION_ONLY)
+    wayfarer_costing::turns::destination_only(view, edge)
 }
 
 impl PagedMask {

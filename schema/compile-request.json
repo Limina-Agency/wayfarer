@@ -79,6 +79,10 @@
         }
       ]
     },
+    "storedTurnMetrics": {
+      "description": "The turn metrics the package stores: a set of profiles (`\"wheeled\"`,\n`\"on_foot\"`, …, each with a stored cost column). An engine reads them\nin place: it answers a stored vehicle profile's large matrices from\nits metric (about ten times faster than cell by cell), and bounds a\nstored walking profile's routes with it (long ones take about a third\nless time). A metric about doubles a package (a walking one adds\nmore), and building it can be the compile's peak memory (see\n`docs/design/stored-turn-metrics.md`). Not for a container.\nDefault: none.",
+      "$ref": "#/$defs/StoredTurnMetrics"
+    },
     "terrain": {
       "description": "The terrain file (`.wtr`, from `wayfarer terrain compile`) the\n`elevation` group samples heights from; read only with that group,\nwhich needs it. Segments outside the terrain store no elevation.",
       "type": [
@@ -284,6 +288,13 @@
       "type": "array",
       "items": {
         "$ref": "#/$defs/StoredPotential"
+      }
+    },
+    "StoredTurnMetrics": {
+      "description": "The turn metrics a package stores (`docs/design/stored-turn-metrics.md`):\nper profile named, the usable arcs of the customized turn CCH its\nrequests gain from ([`StoredTurnMetric::of`]): a vehicle's large matrices\nare answered from it, and a walker's routes bounded by it. An engine\nreads them in place; without them a host can have it build them\n(`prepare_turn_potentials`), which takes several times their memory.\nDerived data, outside the dataset hash: a package routes the same with or\nwithout them. Default: none.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MobilityProfile"
       }
     }
   }

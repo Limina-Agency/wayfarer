@@ -18,11 +18,13 @@
 //!   smaller, but need a new order in the package).
 //!
 //! The topology itself is [`crate::cch::CchArcs::build`] on the turn graph,
-//! and its customization [`crate::cch::customize`] with one weight per turn.
+//! ([`TurnTopology::build`]), and its customization
+//! [`crate::cch_push::customize_pushing`] with one weight per turn.
 
 use rayon::prelude::*;
 
-use crate::cch::CchGraph;
+use crate::cch::{CchArcs, CchGraph};
+use crate::cch_push::TreeLevels;
 
 /// The turn graph of a node graph (see the module docs), as a
 /// [`CchGraph`]'s arrays: every arc is a "lone" in-arc (turns have no twins).
@@ -101,6 +103,53 @@ impl TurnGraph {
     pub fn heap_bytes(&self) -> usize {
         (self.first_out.len() + self.arc_target.len() + self.lone_in.len()) * 4
             + self.lone_present.len() * 8
+    }
+}
+
+/// The turn graph's arcs and its nodes by elimination-tree level: what a
+/// customization needs.
+pub struct TurnTopology {
+    pub arcs: CchArcs,
+    pub levels: TreeLevels,
+    /// The turn graph's arcs.
+    pub turn_count: usize,
+}
+
+impl TurnTopology {
+    /// The topology of `turns` in the order `ranks` ([`derived_ranks`]);
+    /// `None` past the 31-bit arc ids.
+    pub fn build(turns: TurnGraph, ranks: Vec<u32>) -> Option<Self> {
+        let arcs = CchArcs::build(&turns.graph(), Some(&ranks))?;
+        drop(ranks);
+        let turn_count = turns.arc_target.len();
+        drop(turns);
+        Some(Self {
+            levels: TreeLevels::of(&arcs),
+            arcs,
+            turn_count,
+        })
+    }
+
+    /// Per edge its rank.
+    pub fn ranks(&self) -> Vec<u32> {
+        let order = &self.arcs.order;
+        (0..order.len() as u32)
+            .into_par_iter()
+            .map(|e| order.rank(e))
+            .collect()
+    }
+
+    /// Per rank its elimination-tree parent.
+    pub fn parents(&self) -> Vec<u32> {
+        (0..self.arcs.node_count())
+            .into_par_iter()
+            .map(|x| self.arcs.parent(x))
+            .collect()
+    }
+
+    /// Bytes of heap.
+    pub fn heap_bytes(&self) -> usize {
+        self.arcs.heap_bytes() + self.levels.heap_bytes()
     }
 }
 

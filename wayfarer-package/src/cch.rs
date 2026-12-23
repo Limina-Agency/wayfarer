@@ -109,6 +109,15 @@ impl<T> CchArray<T> {
     }
 }
 
+impl<'a, T> IntoIterator for &'a CchArray<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 impl<T> std::ops::Deref for CchArray<T> {
     type Target = [T];
 
@@ -448,7 +457,7 @@ pub fn use_small_batches() {
 }
 
 #[inline]
-fn small_batches() -> bool {
+pub(crate) fn small_batches() -> bool {
     SMALL_BATCHES.load(Relaxed)
 }
 
@@ -1425,7 +1434,7 @@ impl CustomizationArrays {
 
     /// Ranks in elimination-tree level order, leaves first, and where each
     /// level starts (`level_order`, `level_start`).
-    fn levels(topology: &CchArcs) -> (Vec<u32>, Vec<u32>) {
+    pub(crate) fn levels(topology: &CchArcs) -> (Vec<u32>, Vec<u32>) {
         let n = topology.node_count();
         // Elimination-tree levels, then the ranks by level (in rank order
         // within a level), by chunks of ranks in parallel.
@@ -1612,7 +1621,7 @@ unsafe impl Sync for SyncPtr {}
 
 /// The largest f32 at or below `value`.
 #[inline]
-fn round_down(value: f64) -> f32 {
+pub fn round_down(value: f64) -> f32 {
     let rounded = value as f32;
     if f64::from(rounded) > value {
         rounded.next_down()

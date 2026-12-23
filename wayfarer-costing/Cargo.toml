@@ -17,6 +17,7 @@ workspace = true
 schemars = { workspace = true, optional = true }
 wayfarer-package = { workspace = true }
 chrono = { workspace = true }
+rayon = { workspace = true }
 serde = { workspace = true }
 # Pace calibration files (`pace::PaceModel::from_json`).
 serde_json = { workspace = true }

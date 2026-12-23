@@ -909,7 +909,6 @@ impl Bundle {
                 true,
                 None,
             );
-            let view = region.package.view();
             let stored = handle
                 .bounding_stored_column()
                 .ok_or(SeamError::UnsupportedProfile)?;

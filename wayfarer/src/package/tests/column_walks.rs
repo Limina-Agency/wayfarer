@@ -343,6 +343,7 @@ fn cch_customization_matches_the_sequential_one() {
                 .collect::<Vec<_>>();
             for cost in [cost, skewed.as_slice()] {
                 let (up, down) = topology.customize_sequential(&view, cost);
+                assert_pushing_matches(&view, &topology, cost, (&up, &down), name);
                 for threads in [1, 4] {
                     let pool = rayon::ThreadPoolBuilder::new()
                         .num_threads(threads)
@@ -359,6 +360,36 @@ fn cch_customization_matches_the_sequential_one() {
                 }
             }
         }
+    }
+}
+
+/// Customizing by pushing gives `expected`, the bits of the pulled weights.
+fn assert_pushing_matches(
+    view: &crate::package::Sections<'_>,
+    arcs: &wayfarer_package::cch::CchArcs,
+    cost: &[f32],
+    expected: (&[f32], &[f32]),
+    name: &str,
+) {
+    use wayfarer_package::cch_push::{TreeLevels, customize_pushing};
+    let bits = |weights: &[f32]| weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>();
+    let levels = TreeLevels::of(arcs);
+    for threads in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let (up, down) = pool
+            .install(|| {
+                customize_pushing(arcs, &levels, |v, add| {
+                    for e in view.first_out[v as usize]..view.first_out[v as usize + 1] {
+                        add(view.edge_target[e as usize], cost[e as usize]);
+                    }
+                })
+            })
+            .expect("every edge has an arc");
+        assert_eq!(bits(&up), bits(expected.0), "{name}, {threads}");
+        assert_eq!(bits(&down), bits(expected.1), "{name}, {threads}");
     }
 }
 

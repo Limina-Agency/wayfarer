@@ -23,6 +23,7 @@ wayfarer route routing.mrt --from 43.7397,7.4275 --to 43.7290,7.4160 --geojson >
 wayfarer compile <input.osm.pbf> -o <routing.mrt> [--country CC] [--time-zone ZONE]
                  [--graph-id ID] [--scratch-dir DIR] [--low-memory] [--threads N]
                  [--profiles P,...] [--stored-potentials WHICH,...]
+                 [--stored-turn-metrics P,...]
                  [--attributes GROUP,...] [--terrain FILE] [--container FILE]
 wayfarer compile --request <request.json | ->
 ```
@@ -59,6 +60,14 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
   metric) and profile names (the metric of the column that profile routes
   on), comma-separated; each comes with the topology (default `wheeled`).
   On Poland the topology adds about 263 MiB and each metric about 365 MiB.
+- `--stored-turn-metrics P,...`: the turn metrics the package stores, read
+  in place: `none` (the default), or profiles with a stored column. A
+  vehicle profile's answers its large matrices (from 500 cells) about ten
+  times faster than cell by cell, without the engine building anything
+  (`prepare_turn_potentials` needs 10.5 GiB on Poland); a walking profile's
+  makes its long routes faster. Single car routes don't use them. The car's
+  metric takes a package from 220 to 390 MiB on Małopolskie and from 2.4 to
+  4.6 GiB on Poland, where the compile needs 7.8 GiB to build it.
 - `--attributes GROUP,...`: optional attribute groups for future bicycle,
   truck and lane-level features: `all`, `none`, or any of `bicycle`,
   `truck`, `road-flags` and `lane-connectivity` (all four add about 0.3 %

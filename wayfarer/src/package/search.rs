@@ -27,13 +27,12 @@ use super::paged::PagedSlots;
 use super::restrictions::{ComplexAutomata, ROOT};
 use super::turn_cch::{TurnMetric, TurnMetricKey};
 use super::{
-    EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_LINK, EDGE_FLAG_SHAPE_REVERSED,
-    EDGE_FLAG_SIMPLE_RESTRICTION_FROM, NO_HEADING, NO_TOKEN, SearchGraph, chord_m, junction,
-    unit_xyz,
+    EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_SHAPE_REVERSED, EDGE_FLAG_SIMPLE_RESTRICTION_FROM,
+    NO_HEADING, SearchGraph, chord_m, junction, unit_xyz,
 };
 use crate::costing::{
     JunctionTransition, TURN_COST_SECONDS_PER_METRE_EQUIVALENT, U_TURN_COST_METRE_EQUIVALENTS,
-    edge_speed_mps, heading_delta, sorted_token_sets_intersect,
+    edge_speed_mps, heading_delta,
 };
 use crate::types::CorrelatedLocation;
 
@@ -271,6 +270,16 @@ pub(crate) fn turn_plan<'g>(
     if plan.gated || q.request_metric.is_some() || q.restriction_penalty.is_some() {
         return None;
     }
+    // A vehicle's search settles fewer edges with turn-aware bounds, but not
+    // enough fewer to pay for the two potentials each takes: measured
+    // 2026-12-23 (4 threads, wheeled, median and p95 of the search), 2.0 and
+    // 4.4 ms on the node potentials against 2.4 and 5.0 ms on Małopolskie,
+    // 4.1 and 8.1 against 5.8 and 17 ms on Czechia, 8.2 and 15 against 12
+    // and 33 ms on Poland. Long walks gain: on Czechia the median stays at
+    // about 20 ms and the p95 goes from 154-200 ms to 93-149 ms.
+    if crate::debug::turn_potentials() != Some(true) && is_vehicle_bit(&g, q.profile_bit) {
+        return None;
+    }
     let PlanMetric::Stored(_, costs) = plan.metric else {
         return None;
     };
@@ -293,6 +302,14 @@ pub(crate) fn turn_plan<'g>(
         factor: plan.factor.min(1.0),
         costs,
     })
+}
+
+/// Whether `profile_bit` is a vehicle profile's.
+fn is_vehicle_bit(g: &SearchGraph<'_>, profile_bit: u16) -> bool {
+    use crate::costing::turns::{PROFILES, is_vehicle};
+    PROFILES
+        .into_iter()
+        .any(|profile| is_vehicle(profile) && g.profiles.bit(profile) == profile_bit)
 }
 
 /// The transition costs a turn metric for `g`'s requests counts: the
@@ -2813,47 +2830,7 @@ impl SearchGraph<'_> {
 
     #[inline]
     pub(crate) fn legacy_turn_cost(&self, previous: u32, next: u32) -> f64 {
-        let (previous, next) = (previous as usize, next as usize);
-        let (si_previous, si_next) = (self.edge_shared_info[previous], self.edge_shared_info[next]);
-        // One segment: straight on along it (a closed loop), or a U-turn onto
-        // its opposing edge.
-        if si_previous == si_next {
-            let reversed =
-                (self.edge_flags[previous] ^ self.edge_flags[next]) & EDGE_FLAG_SHAPE_REVERSED;
-            if reversed == 0 {
-                return 0.0;
-            }
-            return U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
-        }
-        let (heading_out, heading_in) = (self.heading_end(previous), self.heading_start[next]);
-        if heading_out == NO_HEADING || heading_in == NO_HEADING {
-            return 0.0;
-        }
-        let delta = heading_delta(heading_out, heading_in);
-        let base = if delta < 35 {
-            return 0.0;
-        } else if delta < 100 {
-            35.0
-        } else if delta < 155 {
-            90.0
-        } else {
-            180.0
-        };
-        let link = (self.edge_flags[previous] | self.edge_flags[next]) & EDGE_FLAG_LINK != 0;
-        let mut cost: f64 = if link && delta < 155 {
-            (base * 0.5f64).max(15.0)
-        } else {
-            base
-        };
-        if delta < 100 && self.same_corridor(si_previous as usize, si_next as usize) {
-            cost *= 0.7;
-        } else if !link {
-            let (rank_previous, rank_next) = (self.road_rank[previous], self.road_rank[next]);
-            if rank_previous > rank_next {
-                cost *= 1.0 + f64::from(rank_previous - rank_next) * 0.2;
-            }
-        }
-        cost * TURN_COST_SECONDS_PER_METRE_EQUIVALENT
+        crate::costing::turns::turn_cost(self, previous, next)
     }
 
     /// Seconds lost at the junction moving from `previous` onto `next` under
@@ -2899,18 +2876,6 @@ impl SearchGraph<'_> {
         })
     }
 
-    fn same_corridor(&self, left: usize, right: usize) -> bool {
-        let token_eq = |a: u32, b: u32| a != NO_TOKEN && a == b;
-        self.si_way.same_way(left, right)
-            || token_eq(self.si_ref[left], self.si_ref[right])
-            || token_eq(self.si_name[left], self.si_name[right])
-            || sorted_token_sets_intersect(self.route_refs(left), self.route_refs(right))
-    }
-
-    fn route_refs(&self, shared_info: usize) -> &[u32] {
-        self.si_route_refs.get(shared_info)
-    }
-
     /// Every restriction the traversed edge sequence `edges` breaks for the
     /// profile: each simple (from, to) restriction and each distinct complex
     /// restriction (required prefix, to) once per occurrence, by the indexes
@@ -2946,21 +2911,13 @@ impl SearchGraph<'_> {
         violations
     }
 
-    /// Whether a simple (from, to) restriction applies to this profile.
     #[inline]
     pub(crate) fn simple_restricted(&self, from_edge: u32, to_edge: u32, profile_bit: u16) -> bool {
-        self.edge_flags[from_edge as usize] & EDGE_FLAG_SIMPLE_RESTRICTION_FROM != 0
-            && self.simple_restricted_rows(from_edge, to_edge, profile_bit)
+        crate::costing::turns::simple_restricted(self, from_edge, to_edge, profile_bit)
     }
 
     fn simple_restricted_rows(&self, from_edge: u32, to_edge: u32, profile_bit: u16) -> bool {
-        let from = self.simple_from;
-        let start = from.partition_point(|edge| *edge < from_edge);
-        (start..from.len())
-            .take_while(|row| from[*row] == from_edge)
-            .any(|row| {
-                self.simple_to[row] == to_edge && self.simple_mask.get(row) & profile_bit != 0
-            })
+        crate::costing::turns::simple_restricted_rows(self, from_edge, to_edge, profile_bit)
     }
 
     /// Required traversed prefixes of the complex restrictions that forbid

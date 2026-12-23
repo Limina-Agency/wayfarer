@@ -36,9 +36,10 @@
 //! like a recompiled one until it is recompiled. A newer model fails to open
 //! as too new. Turn costs and junction delays
 //! ([`junction`]) are not stored: the engine evaluates them at query time from
-//! stored inputs, and the search bounds ignore them, so a change that only
+//! stored inputs ([`turns`]), and the search bounds ignore them, so a change that only
 //! raises them changes routes and durations on existing packages without a
-//! bump.
+//! bump. A package that stores turn metrics counts turn costs in them:
+//! [`turns::TURN_COST_REVISION`] says which.
 
 use wayfarer_package::format::road_type_rank;
 use wayfarer_package::{GraphViewEdge, MobilityProfile, RoadEdge, RoadType, SharedEdgeInfo};
@@ -51,6 +52,7 @@ mod options;
 pub mod pace;
 mod policy;
 mod speed;
+pub mod turns;
 mod vehicles;
 mod walking;
 

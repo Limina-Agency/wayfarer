@@ -667,6 +667,7 @@ meets fewer of them (1,724,113 entries against 1,776,124).
 | 256–319 | Regions: 256 `RegionInfo` (mandatory); 257 `RegionNeighbours`, 258 `NodeOwner`, 259 `PortalEdge`, 260 `PortalRef` (read, written by a virtual seam and a container compile), 262 `PortalBound` (param = columns, written by a container compile); reserved: 261 `PortalClique` (param = column), 263 `ComponentPortal` | optional |
 | 320–383 | Cells and stored potentials: 320 `CchCellTree` (written from format 3 on); 321 `CellDirectory` (written by default from 0.8, `docs/design/paged-package.md`); 322 `CchFirstUp`, 323 `CchUpHead`, 324 `CchMetric` (param = its columns, a bitmask; written by default, `docs/design/stored-potentials.md`); reserved: 325 `InEdgeIndex` (SC-4) | optional |
 | 512–639 | Feature content: 512 `SegmentElevation` (the `elevation` attribute group, section 6.1); reserved 517 `DirectionalDestinations` (G4b), 518 `ConditionalTurnRestrictions` (W4), 519 `SharedInfoLimits` (P2); 513–516 and 520 are terrain, kept out of format 3 (`format-4.md`) | optional |
+| 640–703 | Stored turn metrics (`stored-turn-metrics.md`), the highest ids so that they can be appended to a finished package: 640 `TurnRank` (param = the turn costs' revision), 641 `TurnParent`, 642 `TurnArcFirst`, 643 `TurnArcHead`, 644 `TurnArcWeight` (param of the four = the metrics, a bitmask) | optional |
 | `0x8000_0000`+ | Experimental | never REQUIRED |
 
 Reserved layouts, so that the format-3 spec fixes their shape before anyone
@@ -686,6 +687,9 @@ in the release that first writes it):
 | `CellDirectory` | 64 B | per cell: tree node u32, level u16, flags u16, node, edge, shared-info and shape-byte ranges (start u64 each, the ends are the next cell's starts) [32], blake3 of the cell's bytes truncated to 16 bytes [16], zero [8] |
 | `CchFirstUp` / `CchUpHead` | u64 / u32 | per rank: first up-arc (n + 1 entries); per arc: the higher end's rank |
 | `CchMetric` | f32 | per column of its `param` (a bitmask), in column order: the up weight of every arc, then the down weight of every arc |
+| `TurnRank` / `TurnParent` | u32 | per edge: its rank in the turn CCH; per rank: its elimination-tree parent (`u32::MAX` for a root) |
+| `TurnArcFirst` | u32 | per metric of its `param` (ascending bits: 2 × profile slot, + 1 for strict matrix passes) and direction (up, then down): each rank's first arc among the direction's (edges + 1 entries) |
+| `TurnArcHead` / `TurnArcWeight` | u32 / f32 | per arc of `TurnArcFirst`, in its order: the higher end's rank; the weight |
 
 *As built (region sections).* `RegionNeighbours`, `NodeOwner`, `PortalEdge`
 and `PortalRef` are read and checked, and `wayfarer virtual-seam` (the

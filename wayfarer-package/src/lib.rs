@@ -74,6 +74,7 @@ pub mod bundle_landmarks;
 mod cancel;
 pub mod cch;
 pub mod cch_order;
+pub mod cch_push;
 pub mod cell_directory;
 #[doc(hidden)]
 pub mod codec;
@@ -93,6 +94,7 @@ mod setters;
 pub mod temp_file;
 pub mod time_zone;
 pub mod turn_cch;
+pub mod turn_metric;
 pub mod wire;
 
 pub use cancel::CancelToken;
