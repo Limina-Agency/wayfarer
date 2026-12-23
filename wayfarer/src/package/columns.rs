@@ -149,6 +149,23 @@ impl<'c> CostColumn<'c> {
         self.cost[edge as usize]
     }
 
+    /// Whether the costs and durations are stored column `stored`'s,
+    /// destination-only edges aside.
+    pub(crate) fn is_stored(&self, view: &SearchGraph<'_>, stored: usize) -> bool {
+        let stored = stored_column(view, stored);
+        self.paged.is_none()
+            && std::ptr::eq(self.cost, stored.cost)
+            && std::ptr::eq(self.duration, stored.duration)
+    }
+
+    /// The column with the stored values of the edges it blocks.
+    pub(crate) fn unmasked(self) -> Self {
+        Self {
+            blocked: None,
+            ..self
+        }
+    }
+
     #[inline]
     fn is_blocked(&self, edge: u32) -> bool {
         self.blocked.is_some_and(|blocked| {

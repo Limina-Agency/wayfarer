@@ -3,6 +3,7 @@
 //! matrix without it, and cells handed over block by block
 //! (`RoutingEngine::matrix_for_each`) against one result.
 
+use super::column_walks::turn_potential_engine;
 use super::sar_stage0::randomly_restricted_grid;
 use super::*;
 use crate::matrix::{MatrixMode, test_mode};
@@ -106,6 +107,21 @@ fn in_mode(mode: MatrixMode, run: impl FnOnce() -> RouteMatrixResult) -> RouteMa
     test_mode::set(Some(mode));
     let result = run();
     test_mode::set(None);
+    result
+}
+
+fn edge_ids(graph: &RoadGraph) -> Vec<u64> {
+    let edges = graph.graph.edge_references();
+    edges.map(|edge| edge.weight().edge_id).collect()
+}
+
+/// `request`'s cells from the turn CCH's many-to-many, as far as it stands
+/// for them.
+fn on_turns(engine: &RoutingEngine, mut request: RouteMatrixRequest) -> RouteMatrixResult {
+    request.include_edge_ids = false;
+    test_mode::set_turns(Some(true));
+    let result = engine.matrix(request);
+    test_mode::set_turns(None);
     result
 }
 
@@ -295,13 +311,16 @@ fn backward_rows_equal_forward_rows_on_random_grids() {
 
 /// With a cut-off, every cell within it is the cell without it, and every
 /// other cell is `beyond_limit` (unless across components or unsnapped),
-/// in either mode, for limits in seconds, in metres and both.
+/// in every mode (the turn CCH's many-to-many too), for limits in seconds, in
+/// metres and both.
 #[test]
 fn matrix_cut_off_keeps_the_cells_within_it() {
     for (name, graph, span) in grids() {
         let dir = tempdir().unwrap();
-        let reader = persist(&graph, &dir.path().join("grid.mrt"));
+        let path = dir.path().join("grid.mrt");
+        let reader = persist(&graph, &path);
         let (_, compact) = engines(&reader);
+        let turns = turn_potential_engine(&reader, &path);
         let mut draw = Draw(0x9e37_79b9 ^ name.len() as u64);
         for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
             let sources = random_points(&mut draw, 6, span);
@@ -324,7 +343,11 @@ fn matrix_cut_off_keeps_the_cells_within_it() {
             if durations.is_empty() {
                 continue;
             }
-            let at = |values: &[f64], share: f64| values[(values.len() - 1) * share as usize / 4];
+            // A hair over a cell's own: the ways to search add it up in
+            // different orders.
+            let at = |values: &[f64], share: f64| {
+                values[(values.len() - 1) * share as usize / 4] * (1.0 + 1e-9)
+            };
             let limits = [
                 (Some(at(&durations, 1.0)), None),
                 (Some(at(&durations, 2.0)), None),
@@ -333,17 +356,19 @@ fn matrix_cut_off_keeps_the_cells_within_it() {
                 (Some(0.0), None),
             ];
             for (max_duration_s, max_distance_m) in limits {
-                for mode in [MatrixMode::Pairwise, MatrixMode::Rows] {
+                for mode in [Some(MatrixMode::Pairwise), Some(MatrixMode::Rows), None] {
                     let context = format!(
                         "{name} {profile:?} {mode:?} limit {max_duration_s:?} s {max_distance_m:?} m"
                     );
-                    let limited = in_mode(mode, || {
-                        compact.matrix(
-                            request(&sources, &targets, profile)
-                                .with_max_duration_s(max_duration_s)
-                                .with_max_distance_m(max_distance_m),
-                        )
-                    });
+                    let limited = || {
+                        request(&sources, &targets, profile)
+                            .with_max_duration_s(max_duration_s)
+                            .with_max_distance_m(max_distance_m)
+                    };
+                    let limited = match mode {
+                        Some(mode) => in_mode(mode, || compact.matrix(limited())),
+                        None => on_turns(&turns, limited()),
+                    };
                     let within = |cell: &RouteMatrixCell| {
                         cell.status == RouteMatrixCellStatus::Reachable
                             && max_duration_s.is_none_or(|max| cell.duration_s.unwrap() <= max)
@@ -449,4 +474,106 @@ fn streamed_matrix_cells_are_the_matrix_cells() {
         summary.error,
         Some(crate::RouteError::Cancelled { .. })
     ));
+}
+
+/// A row with a cut-off whose only way out is a road dearer than the row's
+/// cost cap still finds the targets within it.
+#[test]
+fn a_cut_off_row_from_a_penalised_road_reaches_the_targets_within_it() {
+    let dir = tempdir().unwrap();
+    let graph = grid_graph();
+    let reader = persist(&graph, &dir.path().join("grid.mrt"));
+    let (_, compact) = engines(&reader);
+    let targets = many_grid_targets();
+    let edges = (graph.graph.edge_references())
+        .map(|edge| ((edge.source(), edge.target()), edge.weight().edge_id))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut found = 0;
+    for source in &grid_points() {
+        let request = |blocked: &[u64]| {
+            let mut request = request(&[*source], &targets, MobilityProfile::Wheeled);
+            for edge in edges.values() {
+                (request.options.edge_cost_multipliers).insert(*edge, 1_000.0);
+            }
+            request.options.blocked_edge_ids.extend(blocked);
+            request
+        };
+        // One way along the source's road: the row starts with one label.
+        let both = in_mode(MatrixMode::Pairwise, || compact.matrix(request(&[])));
+        let Some(way) = both.cells.iter().find_map(|cell| cell.edge_ids.first()) else {
+            continue;
+        };
+        let (from, to) = (edges.iter())
+            .find_map(|(ends, edge)| (edge == way).then_some(*ends))
+            .unwrap();
+        let blocked = Vec::from_iter(edges.get(&(to, from)).copied());
+        let full = in_mode(MatrixMode::Pairwise, || compact.matrix(request(&blocked)));
+        let longest = (full.cells.iter())
+            .filter_map(|cell| cell.duration_s)
+            .fold(0.0, f64::max);
+        let limited = in_mode(MatrixMode::Rows, || {
+            compact.matrix(request(&blocked).with_max_duration_s(Some(longest * (1.0 + 1e-9))))
+        });
+        assert_same_cells(&full.cells, &limited.cells, &format!("{source:?}"));
+        found += (limited.cells.iter())
+            .filter(|cell| cell.status == RouteMatrixCellStatus::Reachable)
+            .count();
+    }
+    assert!(found > targets.len(), "only {found} cells");
+}
+
+/// Matrices towards targets an earlier one searched give, to the bit, the
+/// cells of an engine that has searched none, whatever else differs, and
+/// other costs do not get the kept targets.
+#[test]
+fn matrices_to_kept_targets_are_unchanged() {
+    for (name, graph, span) in grids() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("grid.mrt");
+        let reader = persist(&graph, &path);
+        let (_, compact) = engines(&reader);
+        let kept = turn_potential_engine(&reader, &path);
+        let mut draw = Draw(0x6b79_2d1f ^ name.len() as u64);
+        let targets = random_points(&mut draw, 15, span);
+        let blocked = edge_ids(&graph);
+        let blocked = blocked[draw.below(blocked.len())];
+        for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+            assert_eq!(kept.package().memory_stats().matrix_target_bytes, 0);
+            // More sources than are merged one by one, and fewer.
+            for (round, count) in [3, 20, 5, 17].into_iter().enumerate() {
+                let context = format!("{name} {profile:?} round {round}");
+                let sources = random_points(&mut draw, count, span);
+                // Some of the targets, in another order, and a new one.
+                let mut towards = targets[round..].to_vec();
+                towards.reverse();
+                towards.extend(random_points(&mut draw, 1, span));
+                let request = || {
+                    let mut request = request(&sources, &towards, profile);
+                    if round == 2 {
+                        request.options.blocked_edge_ids.insert(blocked);
+                    }
+                    request
+                };
+                let fresh = on_turns(&turn_potential_engine(&reader, &path), request());
+                let cells = on_turns(&kept, request()).cells;
+                for (fresh, cell) in fresh.cells.iter().zip(&cells) {
+                    assert_eq!(fresh, cell, "{context}");
+                }
+                let expected = in_mode(MatrixMode::Pairwise, || compact.matrix(request()));
+                for (expected, actual) in expected.cells.iter().zip(&cells) {
+                    assert_eq!(expected.status, actual.status, "{context}");
+                    if let (Some(a), Some(b)) = (expected.cost, actual.cost) {
+                        assert!((a - b).abs() <= 1e-9 * a.max(1.0), "{context}: {a} vs {b}");
+                    }
+                }
+            }
+            let stats = kept.package().memory_stats();
+            assert!(stats.matrix_target_bytes > 0);
+            assert!(stats.budgeted_bytes >= stats.matrix_target_bytes);
+            // Over its memory budget, the package drops them.
+            kept.package().set_memory_budget(Some(0));
+            assert_eq!(kept.package().memory_stats().matrix_target_bytes, 0);
+            kept.package().set_memory_budget(None);
+        }
+    }
 }

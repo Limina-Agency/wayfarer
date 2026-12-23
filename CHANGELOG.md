@@ -99,6 +99,36 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   elevation, `costSummary` and each edge's `costBreakdown` costed a
   bicycle's or truck's edges as flat, so they did not add up to the route's
   `cost`. Routes, times and costs themselves were right.
+- **Vehicle matrices on the turn CCH take less than half the time, and less
+  again towards the same targets.** With
+  `RoutingPackage::prepare_turn_potentials`, a 1,000 x 1,000 car matrix on
+  Małopolskie (4 cores) takes 3 to 5 s instead of 10 to 13 s, and about 2 s
+  once its targets were searched before; 8 x 1,000 takes 0.1 s then. The
+  arcs' triangles are found in about 0.5 s a metric instead of 2 s, only the
+  tree paths the cells use are unpacked, and a cell without a path is no
+  longer searched through pockets it may not use. Each metric keeps up to
+  64 MiB of searched targets, the least recently used dropped first
+  (`RoutePackageMemoryStats::matrix_target_bytes`, `matrixTargetBytes` in
+  the package info's `memory`); they count towards the memory budget and
+  are the first to go when it is passed. The turn CCH answers matrices from
+  100 cells (500 before). The first one on a metric also finds the
+  triangles, so a first 10 x 10 takes 0.5 s instead of 0.05 s and the next
+  ones less than before. Every cell of the measured matrices is the same,
+  to the bit where the turn CCH answered it before.
+- **Matrices with a cut-off are searched the way their spread, the roads
+  around them and the cut-off make cheapest**, instead of by the number of
+  targets alone: cell by cell, by rows, or, new with a cut-off (on foot
+  too), on the turn CCH. On Małopolskie with the turn CCH, 100 x 500 drives
+  within 30 minutes take 1.5 s instead of 15 to 18 s (0.3 to 0.5 s after the
+  first), and 200 x 200 drives across Kraków within 10 minutes 1.8 s instead
+  of 7.9 s. Without it, 20 x 400 drives within 30 minutes take 1.8 s instead
+  of 4.7 s.
+- **Fixed: a matrix with a cut-off could report a reachable cell as
+  `beyond_limit`.** A row whose only way on was a penalised road (a track, a
+  destination-only street) stopped there and took every target left for
+  beyond the cut-off. It affected matrices with a cut-off and more than 300
+  targets by vehicle, or 16 on foot: 4 of 80,000 cells in a 200 x 400 matrix
+  within 10 km on Małopolskie.
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from

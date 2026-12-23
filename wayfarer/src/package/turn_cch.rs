@@ -47,7 +47,7 @@ use wayfarer_package::cch::{CchArcs, CchGraph, CustomizationArrays};
 use wayfarer_package::turn_cch::{DerivedOrder, TurnGraph, derived_ranks};
 
 use super::cch::{CchTopology, CompactMetric, StoredMetric};
-use super::turn_matrix::Unpacking;
+use super::turn_matrix::{TargetCache, Unpacking};
 use super::{SearchGraph, Sections};
 use crate::query_pool::build_shared;
 
@@ -235,6 +235,7 @@ impl TurnPotentials {
                             self.parent.clone(),
                         ),
                         unpacking: OnceLock::new(),
+                        targets: TargetCache::new(MATRIX_TARGET_BYTES),
                     }
                 })
             });
@@ -278,6 +279,25 @@ impl TurnPotentials {
             }
         });
         weights
+    }
+
+    /// Bytes of the targets kept for later matrices (see [`TargetCache`]).
+    pub(crate) fn matrix_target_bytes(&self) -> usize {
+        self.metrics.lock().map_or(0, |metrics| {
+            (metrics.iter())
+                .filter_map(|(_, slot)| slot.built())
+                .map(|(data, _)| data.targets.heap_bytes())
+                .sum()
+        })
+    }
+
+    /// Drops the targets kept for later matrices.
+    pub(crate) fn forget_matrix_targets(&self) {
+        if let Ok(metrics) = self.metrics.lock() {
+            for (data, _) in metrics.iter().filter_map(|(_, slot)| slot.built()) {
+                data.targets.clear();
+            }
+        }
     }
 
     /// Statistics: the topology's, and the metrics customized so far.
@@ -353,12 +373,18 @@ fn node_graph<'g>(g: &Sections<'g>) -> CchGraph<'g> {
     }
 }
 
+/// The bytes of searched targets each metric keeps for later matrices: about
+/// 1,500 targets of a regional package (some 42 KB each on Małopolskie).
+const MATRIX_TARGET_BYTES: usize = 64 << 20;
+
 /// A turn metric's compact arcs, and their unpacking once a matrix needs it.
 pub(crate) struct TurnMetricData {
     /// The edge costs it was customized from (see [`base_costs`]).
     base: Vec<f32>,
     compact: CompactMetric,
     unpacking: OnceLock<Unpacking>,
+    /// The targets matrices on it searched.
+    targets: TargetCache,
 }
 
 /// A customized turn metric, kept alive while a search uses it.
@@ -395,6 +421,11 @@ impl TurnMetric {
                 turn_weight(g, &data.base, key.profile_bit, key.transitions, e, f)
             })
         })
+    }
+
+    /// The targets of earlier matrices on it.
+    pub(crate) fn targets(&self) -> &TargetCache {
+        &self.data().targets
     }
 
     /// The edge costs the metric was customized from.

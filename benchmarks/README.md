@@ -171,7 +171,8 @@ same disk:
 | 1000x1000-wheeled-10km | 1,000,000 | 6.8 | 24.2 | 859 | 6,921 | 988,085 |
 
 Without `prepare_turn_potentials` (the opt-in turn CCH answers a
-1,000 x 1,000 car matrix in about 9 s, `CHANGELOG.md`).
+1,000 x 1,000 car matrix in 3 to 5 s, `CHANGELOG.md`; `MATRIX_TURNS=1`, and
+`MATRIX_REPEAT=<n>` for `n` more from other sources to the same targets).
 
 ### Europe as a bundle
 
@@ -350,7 +351,9 @@ together, about three times what stays. Persisted compact metrics would
 skip both: Poland would serve car routes in about 6 GiB (13 GiB at a large
 matrix's peak) and Germany in about 13.5 GiB (30 GiB). One accounting gap remains:
 `RoutingPackage::memory_stats` does not count the turn CCH (its
-`potential_bytes` are the node potentials' alone).
+`potential_bytes` are the node potentials' alone), only the targets its
+matrices keep (`matrix_target_bytes`, up to 64 MiB a metric; added after
+the measurements above).
 `TurnPotentialStats::heap_bytes` includes the matrix's unpacking once built.
 
 Times (quiet, 4 threads): preparing the car profile takes 3.9 s on

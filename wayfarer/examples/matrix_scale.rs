@@ -25,6 +25,9 @@
 //! - `MATRIX_TURNS=1`: prepare the edge-based (turn) CCH for the profile
 //!   in the warm-up (`RoutingPackage::prepare_turn_potentials`), so that
 //!   large vehicle matrices are answered from it;
+//! - `MATRIX_REPEAT=<n>`: `n` more matrices after it, each from new sources
+//!   to the same targets, as a service with fixed destinations asks them;
+//!   `repeatS` lists their engine times;
 //! - `MATRIX_REQUEST=<file>`: write the request as JSON and stop, to time
 //!   the same matrix with `wayfarer matrix --request <file>`.
 
@@ -198,6 +201,14 @@ fn main() {
         return;
     }
 
+    let repeats = env_f64("MATRIX_REPEAT").unwrap_or(0.0) as u64;
+    let repeated = (1..=repeats)
+        .map(|repeat| RouteMatrixRequest {
+            sources: sampled_points(&engine, area, sources_n, profile, seed ^ (repeat << 32)),
+            ..request.clone()
+        })
+        .collect::<Vec<_>>();
+
     let rss_before_mib = status_mib("VmRSS");
     reset_peak_rss();
     let cpu = process_cpu_s();
@@ -212,6 +223,7 @@ fn main() {
             RouteMatrixCellStatus::Failed => 3,
         }] += 1;
     };
+    let mut engine_s = 0.0;
     let output_bytes = if stream {
         let mut sink = std::io::BufWriter::new(Counter::default());
         let summary = engine.matrix_for_each(request, |cell| {
@@ -229,6 +241,7 @@ fn main() {
         sink.into_inner().map_or(0, |counter| counter.0)
     } else {
         let result = engine.matrix(request);
+        engine_s = started.elapsed().as_secs_f64();
         for cell in &result.cells {
             count(cell.status, cell.beyond_limit());
         }
@@ -243,6 +256,15 @@ fn main() {
     let wall_s = started.elapsed().as_secs_f64();
     let cpu_s = process_cpu_s() - cpu;
     let peak_rss_mib = status_mib("VmHWM");
+
+    let repeat_s = repeated
+        .into_iter()
+        .map(|request| {
+            let started = Instant::now();
+            engine.matrix(request);
+            round(started.elapsed().as_secs_f64())
+        })
+        .collect::<Vec<_>>();
 
     println!(
         "{}",
@@ -260,6 +282,8 @@ fn main() {
             "openS": round(open_s),
             "warmupS": round(warmup_s),
             "wallS": round(wall_s),
+            "engineS": round(engine_s),
+            "repeatS": repeat_s,
             "cpuS": round(cpu_s),
             "rssBeforeMib": round(rss_before_mib),
             "peakRssMib": round(peak_rss_mib),

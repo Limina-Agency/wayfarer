@@ -177,6 +177,9 @@ pub struct RoutePackageMemoryStats {
     pub potential_bytes: usize,
     /// Destination-only pockets walked so far.
     pub pocket_bytes: usize,
+    /// Matrix targets searched on the turn CCH, kept for later matrices
+    /// towards them (see [`RoutingPackage::prepare_turn_potentials`]).
+    pub matrix_target_bytes: usize,
 }
 
 /// A warm-up started by [`RoutingPackage::warm_up_in_background`]. Dropping
@@ -467,8 +470,8 @@ impl RoutingPackage {
     /// default_memory_budget`]).
     ///
     /// When a search ends over the budget, the package drops, until it is
-    /// under or nothing is left to drop: the pooled search states' slot
-    /// pages, then derived columns and then profiles' own metrics, least
+    /// under or nothing is left to drop: the matrix targets kept for later
+    /// matrices, the pooled search states' slot pages, then derived columns and then profiles' own metrics, least
     /// recently used first, then the walked destination-only pockets.
     /// Requests that need them again build them again. A request that
     /// needs more than the budget still runs (the budget bounds what is
@@ -496,8 +499,15 @@ impl RoutingPackage {
             .filter_map(OnceLock::get)
             .map(destination::DestinationPockets::heap_bytes)
             .sum::<usize>();
-        let budgeted_bytes =
-            search_state_bytes + derived_column_bytes + own_metric_bytes + pocket_bytes;
+        let matrix_target_bytes = self
+            .turn_cch
+            .built()
+            .map_or(0, |turns| turns.matrix_target_bytes());
+        let budgeted_bytes = search_state_bytes
+            + derived_column_bytes
+            + own_metric_bytes
+            + pocket_bytes
+            + matrix_target_bytes;
         RoutePackageMemoryStats {
             budget_bytes: self.memory_budget(),
             total_bytes: budgeted_bytes + potential_bytes,
@@ -507,18 +517,25 @@ impl RoutingPackage {
             own_metric_bytes,
             potential_bytes,
             pocket_bytes,
+            matrix_target_bytes,
         }
     }
 
     /// Drops what the package keeps until it is within its memory budget
     /// (see [`Self::set_memory_budget`]).
-    fn enforce_memory_budget(&self) {
+    pub(crate) fn enforce_memory_budget(&self) {
         let Some(budget) = self.memory_budget() else {
             return;
         };
         let over = || self.memory_stats().budgeted_bytes > budget;
         if !over() {
             return;
+        }
+        if let Some(turns) = self.turn_cch.built() {
+            turns.forget_matrix_targets();
+            if !over() {
+                return;
+            }
         }
         if let Ok(mut pool) = self.state_pool.lock() {
             pool.iter_mut()
@@ -609,7 +626,8 @@ impl RoutingPackage {
     /// stored node order (no package format change). Searches then bound
     /// with turn-aware potentials where a query allows them (see
     /// `package::turn_cch`), and large vehicle matrices are answered from
-    /// it (see `package::turn_matrix`). Each metric is customized on first
+    /// it (see `package::turn_matrix`), keeping their targets for later
+    /// matrices towards the same places. Each metric is customized on first
     /// use; `profiles` customizes theirs ahead, two per profile: routes'
     /// and strict matrix passes' (destination-only edges unusable). On
     /// Małopolskie (2.57 M edges, 4 threads) the order and topology take
