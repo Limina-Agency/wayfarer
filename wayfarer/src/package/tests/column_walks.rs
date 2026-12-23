@@ -601,7 +601,7 @@ fn via_candidates_match_the_reference_listing() {
                                 min_plateau,
                                 excluded,
                             );
-                            let (mut candidates, trees) = cch::via_plateaus(
+                            let mut candidates = cch::via_plateaus(
                                 &view,
                                 topology,
                                 metric,
@@ -612,11 +612,9 @@ fn via_candidates_match_the_reference_listing() {
                                 min_plateau,
                                 excluded,
                             );
-                            if let Some(trees) = trees {
-                                candidates.extend(cch::via_singles(
-                                    &view, topology, costs, &trees, excluded,
-                                ));
-                            }
+                            candidates.extend(cch::via_singles(
+                                &view, topology, metric, costs, source, target, max_ratio, excluded,
+                            ));
                             assert_eq!(candidates, expected, "{name}: {source} -> {target}");
                             listed += candidates.len();
                         }
