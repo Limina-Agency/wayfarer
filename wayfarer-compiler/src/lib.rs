@@ -52,6 +52,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use wayfarer_line_network::{
@@ -538,6 +539,10 @@ struct PendingFerry {
 /// finish, graph building and enrichment. Encoded, Małopolskie's 670k ways
 /// take 57 MB plus a 16-byte index entry per way.
 ///
+/// Many ways have the facts of another (most have no name), so distinct facts
+/// are kept once, without the way id: a way's offset then also tells its facts
+/// from other ones, and enrichment derives each distinct one's attributes once.
+///
 /// Between collection and enrichment the bytes wait in a scratch file
 /// ([`spill`](EncodedWayFacts::spill)): nothing reads them while the line
 /// network and the graph are built, the compile's highest steps before the
@@ -548,7 +553,13 @@ struct PendingFerry {
 struct EncodedWayFacts {
     /// `(way id, byte offset)`, sorted by way id once collection ends.
     index: Vec<(i64, u64)>,
+    /// The distinct facts' encodings, with 0 for the way id, each after its
+    /// length without the id ([`FACTS_LEN_BYTES`]). Offsets are to the
+    /// encoding.
     bytes: Vec<u8>,
+    /// The offset of the last facts of each content hash, until collection
+    /// ends.
+    by_hash: FxHashMap<u64, u64>,
     /// Where the bytes are while spilled.
     spilled: Option<PathBuf>,
     /// The spilled file once restored, and its path, removed on drop.
@@ -556,10 +567,41 @@ struct EncodedWayFacts {
 }
 
 impl EncodedWayFacts {
-    /// Appends facts already encoded with [`codec::to_vec`].
+    /// Adds facts already encoded with [`codec::to_vec`].
     fn insert_encoded(&mut self, way_id: i64, encoded: &[u8]) {
-        self.index.push((way_id, self.bytes.len() as u64));
-        self.bytes.extend_from_slice(encoded);
+        let offset = self.intern(encoded);
+        self.index.push((way_id, offset));
+    }
+
+    /// The offset of `encoded` facts, but for their way id, appended unless
+    /// equal ones are there.
+    fn intern(&mut self, encoded: &[u8]) -> u64 {
+        // The way id is the first field.
+        let (_, facts) =
+            codec::take_from_slice::<i64>(encoded).expect("encoded facts start with the way id");
+        let hash = {
+            let mut hasher = rustc_hash::FxHasher::default();
+            hasher.write(facts);
+            hasher.finish()
+        };
+        if let Some(&offset) = self.by_hash.get(&hash) {
+            let start = offset as usize;
+            let len = self.bytes[start - FACTS_LEN_BYTES..start]
+                .try_into()
+                .map(u32::from_le_bytes)
+                .expect("a length before the facts");
+            if self.bytes[start + 1..start + 1 + len as usize] == *facts {
+                return offset;
+            }
+        }
+        let len = u32::try_from(facts.len()).expect("facts under 4 GiB");
+        self.bytes.extend_from_slice(&len.to_le_bytes());
+        let offset = self.bytes.len() as u64;
+        // 0 for the way id, a byte in this encoding.
+        self.bytes.push(0);
+        self.bytes.extend_from_slice(facts);
+        self.by_hash.insert(hash, offset);
+        offset
     }
 
     /// Takes `way_id`'s place in the index now, for facts encoded later and
@@ -572,8 +614,7 @@ impl EncodedWayFacts {
 
     /// The facts for a slot [`reserve`](Self::reserve) returned.
     fn fill(&mut self, slot: usize, encoded: &[u8]) {
-        self.index[slot].1 = self.bytes.len() as u64;
-        self.bytes.extend_from_slice(encoded);
+        self.index[slot].1 = self.intern(encoded);
     }
 
     /// Sorts the index for lookup. A way id inserted more than once keeps its
@@ -591,6 +632,7 @@ impl EncodedWayFacts {
         sealed.shrink_to_fit();
         self.index = sealed;
         self.bytes.shrink_to_fit();
+        self.by_hash = FxHashMap::default();
     }
 
     /// Moves the bytes to a file in `dir` until [`restore`](Self::restore).
@@ -636,17 +678,37 @@ impl EncodedWayFacts {
         }
     }
 
-    fn get(&self, way_id: i64) -> Result<Option<RoadWayFacts>, String> {
+    /// Where `way_id`'s facts are, once sealed: equal offsets, equal facts.
+    /// `near` is a place in the index to look from, left at the way's: ways
+    /// asked for in ascending order are mostly the next one.
+    fn offset(&self, way_id: i64, near: &mut usize) -> Option<u64> {
+        const LOOK_AHEAD: usize = 8;
+        let ahead = self.index.get(*near..).unwrap_or(&[]);
+        for (step, &(id, offset)) in ahead.iter().take(LOOK_AHEAD).enumerate() {
+            if id >= way_id {
+                if id == way_id {
+                    *near += step;
+                    return Some(offset);
+                }
+                break;
+            }
+        }
+        let found = self.index.binary_search_by_key(&way_id, |(id, _)| *id);
+        *near = found.unwrap_or_else(|next| next);
+        found.ok().map(|at| self.index[at].1)
+    }
+
+    /// The facts at `offset`, with 0 for their way id.
+    fn at(&self, offset: u64) -> Result<RoadWayFacts, String> {
         debug_assert!(self.spilled.is_none(), "way facts read while spilled");
-        let Ok(position) = self.index.binary_search_by_key(&way_id, |(id, _)| *id) else {
-            return Ok(None);
-        };
-        let offset = self.index[position].1 as usize;
-        codec::take_from_slice(&self.bytes()[offset..])
-            .map(|(facts, _)| Some(facts))
-            .map_err(|error| format!("Failed to decode way facts for way {way_id}: {error}"))
+        codec::take_from_slice(&self.bytes()[offset as usize..])
+            .map(|(facts, _)| facts)
+            .map_err(|error| format!("Failed to decode way facts: {error}"))
     }
 }
+
+/// Bytes of the length before each of [`EncodedWayFacts`]' facts.
+const FACTS_LEN_BYTES: usize = size_of::<u32>();
 
 impl Drop for EncodedWayFacts {
     fn drop(&mut self) {
@@ -1391,7 +1453,10 @@ fn build_road_graph(
     let turn_restrictions = filtered_turn_restrictions(turn_restrictions, &graph_way_ids);
     drop(graph_way_ids);
     way_facts.restore().map_err(CompileError::Failed)?;
-    road_graph.refresh_shared_edge_way_facts_par_with(|way_id| way_facts.get(way_id))?;
+    road_graph.refresh_shared_edge_way_facts_by_key(
+        |way_id, near| way_facts.offset(way_id, near),
+        |offset| way_facts.at(offset).map(Some),
+    )?;
     // Not read again.
     drop(way_facts);
     report_finalize_checkpoint(job, "after_apply_way_facts", rows_written)?;
@@ -2318,12 +2383,31 @@ mod tests {
         store.insert_encoded(10, &codec::to_vec(&facts(10, "first")).unwrap());
         store.insert_encoded(20, &codec::to_vec(&facts(20, "stale")).unwrap());
         store.insert_encoded(20, &codec::to_vec(&facts(20, "second")).unwrap());
+        // The facts of way 30, once more, kept once.
+        let len = store.bytes.len();
+        store.insert_encoded(1 << 40, &codec::to_vec(&facts(1 << 40, "third")).unwrap());
+        assert_eq!(store.bytes.len(), len);
         store.seal();
 
-        assert_eq!(store.get(10).unwrap(), Some(facts(10, "first")));
-        assert_eq!(store.get(20).unwrap(), Some(facts(20, "second")));
-        assert_eq!(store.get(30).unwrap(), Some(facts(30, "third")));
-        assert_eq!(store.get(15).unwrap(), None);
+        let ways = [
+            (10, Some("first")),
+            (15, None),
+            (20, Some("second")),
+            (30, Some("third")),
+            (40, None),
+            (1 << 40, Some("third")),
+        ];
+        for near in 0..6 {
+            for (way_id, name) in ways {
+                let offset = store.offset(way_id, &mut { near });
+                assert_eq!(
+                    offset.map(|offset| store.at(offset).unwrap()),
+                    name.map(|name| facts(0, name)),
+                    "way {way_id} from {near}"
+                );
+            }
+        }
+        assert_eq!(store.offset(30, &mut 0), store.offset(1 << 40, &mut 0));
     }
 
     fn protobuf_varint(mut value: u64, output: &mut Vec<u8>) {
