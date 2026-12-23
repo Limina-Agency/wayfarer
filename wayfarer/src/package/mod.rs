@@ -138,6 +138,18 @@ impl RoutePackageMemoryProfile {
         }
     }
 
+    /// The memory a matrix may take at most to prepare turn potentials for
+    /// itself by default (see
+    /// [`RoutingPackage::set_matrix_preparation_limit`]): 2 GiB on desktop,
+    /// enough for about 5 million edges (a region or a small country), and
+    /// none on mobile.
+    pub fn default_matrix_preparation_limit(self) -> usize {
+        match self {
+            Self::Desktop => 2 << 30,
+            Self::Mobile => 0,
+        }
+    }
+
     /// Threads a matrix searches its cells on; `None` uses as many as rayon's
     /// global pool, in a pool the process's packages share (or the rayon
     /// pool the caller runs in, if any).
@@ -180,6 +192,9 @@ pub struct RoutePackageMemoryStats {
     /// Matrix targets searched on the turn CCH, kept for later matrices
     /// towards them (see [`RoutingPackage::prepare_turn_potentials`]).
     pub matrix_target_bytes: usize,
+    /// The turn potentials matrices prepared for themselves (see
+    /// [`RoutingPackage::set_matrix_preparation_limit`]).
+    pub matrix_turn_bytes: usize,
 }
 
 /// A warm-up started by [`RoutingPackage::warm_up_in_background`]. Dropping
@@ -230,6 +245,8 @@ pub struct RoutingPackage {
     /// Edge-based (turn) CCH potentials, built by
     /// [`RoutingPackage::prepare_turn_potentials`].
     turn_cch: turn_cch::TurnCache,
+    /// The turn potentials matrices built for themselves.
+    pub(crate) matrix_turns: turn_cch::MatrixTurns,
     /// See [`RoutingPackage::set_memory_budget`]; `usize::MAX`: unbounded.
     memory_budget: AtomicUsize,
 }
@@ -450,6 +467,7 @@ impl RoutingPackage {
             profile_attrs: OnceLock::new(),
             cch: cch::CchCache::new(memory.keeps_customization_arrays()),
             turn_cch: turn_cch::TurnCache::default(),
+            matrix_turns: turn_cch::MatrixTurns::new(memory.default_matrix_preparation_limit()),
             memory_budget: AtomicUsize::new(memory.default_memory_budget().unwrap_or(usize::MAX)),
         })
     }
@@ -493,6 +511,25 @@ impl RoutingPackage {
         self.enforce_memory_budget();
     }
 
+    /// The memory a matrix may take at most to prepare turn potentials for
+    /// itself, in bytes; see [`Self::set_matrix_preparation_limit`].
+    pub fn matrix_preparation_limit(&self) -> usize {
+        self.matrix_turns.limit.load(Ordering::Relaxed)
+    }
+
+    /// Bounds the memory a matrix may take to prepare turn potentials for
+    /// itself. A matrix whose search takes longer than preparing them (some
+    /// 10,000 drives or 2,000 walks across a region) does so if building
+    /// them stays within the limit, about 420 bytes per edge of the package
+    /// at the peak, and is answered from them many times faster. About half
+    /// of that is kept for later matrices; it counts towards the memory
+    /// budget ([`RoutePackageMemoryStats::matrix_turn_bytes`]). 0 leaves
+    /// preparing to [`Self::prepare_turn_potentials`]. The cells are the
+    /// same either way.
+    pub fn set_matrix_preparation_limit(&self, bytes: usize) {
+        self.matrix_turns.limit.store(bytes, Ordering::Relaxed);
+    }
+
     /// The dirty memory the package holds for queries now, by part.
     pub fn memory_stats(&self) -> RoutePackageMemoryStats {
         let search_state_bytes = self.state_pool.lock().map_or(0, |pool| {
@@ -512,11 +549,13 @@ impl RoutingPackage {
             .turn_cch
             .built()
             .map_or(0, |turns| turns.matrix_target_bytes());
+        let matrix_turn_bytes = self.matrix_turns.heap_bytes();
         let budgeted_bytes = search_state_bytes
             + derived_column_bytes
             + own_metric_bytes
             + pocket_bytes
-            + matrix_target_bytes;
+            + matrix_target_bytes
+            + matrix_turn_bytes;
         RoutePackageMemoryStats {
             budget_bytes: self.memory_budget(),
             total_bytes: budgeted_bytes + potential_bytes,
@@ -527,6 +566,7 @@ impl RoutingPackage {
             potential_bytes,
             pocket_bytes,
             matrix_target_bytes,
+            matrix_turn_bytes,
         }
     }
 
@@ -545,6 +585,10 @@ impl RoutingPackage {
             if !over() {
                 return;
             }
+        }
+        self.matrix_turns.forget();
+        if !over() {
+            return;
         }
         if let Ok(mut pool) = self.state_pool.lock() {
             pool.iter_mut()

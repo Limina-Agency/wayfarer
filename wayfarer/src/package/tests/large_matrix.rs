@@ -577,3 +577,111 @@ fn matrices_to_kept_targets_are_unchanged() {
         }
     }
 }
+
+/// Matrices build the turn metrics that pay for themselves, for stored
+/// columns and for a request's own costs, with and without edge ids: they
+/// give the cells they give without, and a package that allows no memory for
+/// them, or is over its budget, keeps none.
+#[test]
+fn matrices_that_prepare_themselves_are_unchanged() {
+    for (name, graph, span) in grids() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("grid.mrt");
+        let options = PackageBuildOptions {
+            cch_order: true,
+            ..crate::test_support::test_options()
+        };
+        wayfarer_compiler::package_build::write_package(&graph, None, &file, &options).unwrap();
+        let engine = |limit: usize| {
+            let package = RoutingPackage::open(&file).unwrap();
+            package.set_matrix_preparation_limit(limit);
+            assert_eq!(package.matrix_preparation_limit(), limit);
+            RoutingEngine::from_package(Arc::new(package))
+        };
+        let searched = engine(0);
+        let prepared = engine(usize::MAX);
+        let ends = (graph.graph.edge_references())
+            .map(|edge| (edge.weight().edge_id, (edge.source(), edge.target())))
+            .collect::<std::collections::HashMap<_, _>>();
+        let turn_bytes = |engine: &RoutingEngine| engine.package().memory_stats().matrix_turn_bytes;
+        let mut draw = Draw(0x2f0b_7a63 ^ name.len() as u64);
+        let edges = edge_ids(&graph);
+        for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+            // A search from a point right on a junction may take the edge
+            // that ends there for the one that starts there, at the same
+            // cost, and count the wait at the junction.
+            let on_a_junction = |point: &GeoPoint| {
+                let policy = crate::CorrelationPolicy {
+                    max_distance_m: 60,
+                    ..Default::default()
+                };
+                (crate::correlator::Correlator::new(searched.route_graph_view()))
+                    .candidates(*point, profile, &policy)
+                    .unwrap()
+                    .iter()
+                    .any(|candidate| candidate.fraction_along_edge >= 1.0 - 1e-9)
+            };
+            let mut sources = random_points(&mut draw, 22, span);
+            sources.retain(|source| !on_a_junction(source));
+            assert!(sources.len() >= 8);
+            let targets = random_points(&mut draw, 14, span);
+            let picked = (0..edges.len() / 8)
+                .map(|_| edges[draw.below(edges.len())])
+                .collect::<Vec<_>>();
+            let durations = searched.matrix(request(&sources, &targets, profile)).cells;
+            let mut durations = durations
+                .iter()
+                .filter_map(|cell| cell.duration_s)
+                .collect::<Vec<_>>();
+            durations.sort_by(f64::total_cmp);
+            let median = durations[durations.len() / 2] * (1.0 + 1e-9);
+            for costs in [
+                "plain",
+                "speed cap",
+                "avoided",
+                "dearer",
+                "blocked",
+                "cut off",
+            ] {
+                let request = |include_edge_ids: bool| {
+                    let mut request = request(&sources, &targets, profile);
+                    request.include_edge_ids = include_edge_ids;
+                    let options = &mut request.options;
+                    match costs {
+                        "speed cap" => options.costing.top_speed_kph = Some(20.0),
+                        "avoided" => options.costing.avoid_tracks = 0.8,
+                        "dearer" => options
+                            .edge_cost_multipliers
+                            .extend(picked.iter().map(|edge| (*edge, 3.0))),
+                        "blocked" => options.blocked_edge_ids.extend(&picked),
+                        "cut off" => request.max_duration_s = Some(median),
+                        _ => {}
+                    }
+                    request
+                };
+                let expected = searched.matrix(request(true)).cells;
+                // The second one finds the first one's metrics.
+                for round in ["first", "second"] {
+                    let context = format!("{name} {profile:?} {costs} {round}");
+                    let mut cells = prepared.matrix(request(true)).cells;
+                    assert_same_cells(&expected, &cells, &context);
+                    for cell in &mut cells {
+                        for pair in cell.edge_ids.windows(2) {
+                            let (end, start) = (ends[&pair[0]].1, ends[&pair[1]].0);
+                            assert_eq!(end, start, "{context}: {cell:?}");
+                        }
+                        cell.edge_ids.clear();
+                    }
+                    let without_edges = prepared.matrix(request(false)).cells;
+                    assert_same_cells(&cells, &without_edges, &context);
+                }
+                assert_eq!(turn_bytes(&searched), 0, "{name} {profile:?} {costs}");
+            }
+            assert!(turn_bytes(&prepared) > 0, "{name} {profile:?}");
+        }
+        let stats = prepared.package().memory_stats();
+        assert!(stats.budgeted_bytes >= stats.matrix_turn_bytes);
+        prepared.package().set_memory_budget(Some(0));
+        assert_eq!(turn_bytes(&prepared), 0);
+    }
+}

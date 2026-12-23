@@ -28,6 +28,11 @@
 //! - `MATRIX_REPEAT=<n>`: `n` more matrices after it, each from new sources
 //!   to the same targets, as a service with fixed destinations asks them;
 //!   `repeatS` lists their engine times;
+//! - `MATRIX_PREPARATION_MIB=<n>`: the memory a matrix may take to prepare
+//!   turn potentials for itself
+//!   (`RoutingPackage::set_matrix_preparation_limit`; 0 for none);
+//! - `MATRIX_FIELDS=<json>`: more fields of the request, such as
+//!   `{"options": {"costing": {"avoidTolls": 1}}}`;
 //! - `MATRIX_REQUEST=<file>`: write the request as JSON and stop, to time
 //!   the same matrix with `wayfarer matrix --request <file>`.
 
@@ -175,6 +180,10 @@ fn main() {
     let engine = RoutingEngine::open(std::path::Path::new(&args[0])).expect("open package");
     let open_s = opened.elapsed().as_secs_f64();
 
+    if let Some(mib) = env_f64("MATRIX_PREPARATION_MIB") {
+        (engine.package()).set_matrix_preparation_limit((mib * f64::from(1 << 20)) as usize);
+    }
+
     let sources = sampled_points(&engine, area, sources_n, profile, seed);
     let targets = sampled_points(&engine, area, targets_n, profile, seed ^ 0x5bd1_e995);
 
@@ -194,6 +203,12 @@ fn main() {
     let max_distance_m = env_f64("MATRIX_MAX_DISTANCE_M");
     request.max_duration_s = max_duration_s;
     request.max_distance_m = max_distance_m;
+    if let Ok(fields) = std::env::var("MATRIX_FIELDS") {
+        let fields = serde_json::from_str::<serde_json::Map<_, _>>(&fields).expect("fields");
+        let mut json = serde_json::to_value(&request).expect("request");
+        json.as_object_mut().expect("an object").extend(fields);
+        request = serde_json::from_value(json).expect("request with MATRIX_FIELDS");
+    }
     let stream = std::env::var("MATRIX_STREAM").is_ok_and(|value| value == "1");
     if let Ok(path) = std::env::var("MATRIX_REQUEST") {
         let file = std::fs::File::create(path).expect("request file");

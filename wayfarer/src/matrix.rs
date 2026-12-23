@@ -10,6 +10,7 @@ use crate::costing::CostingPolicy;
 use crate::graph_view::PackageGraphView;
 use crate::limits::{MAX_MATRIX_CELLS, MAX_STREAMED_MATRIX_CELLS};
 use crate::package::SearchGraph;
+use crate::package::columns::PotentialBase;
 use crate::package::destination::relax_split_costs;
 use crate::package::search::SearchState;
 use crate::package::search::analysis::{
@@ -22,6 +23,7 @@ use crate::package::search::patch::{
     PatchCosts, PatchCounters, PatchGraph, PatchOutcome, PatchPath, PatchQuery, analysis_overlay,
     matrix_row as patch_row, run as run_patch,
 };
+use crate::package::turn_cch::{TurnMetric, TurnMetricKey};
 use crate::package::turn_matrix::TurnCell;
 use crate::search::RoutingEngine;
 use crate::trip::{
@@ -790,8 +792,9 @@ impl RoutingEngine {
         };
         let column = column.with_durations(&durations);
         // The unblocked pockets' edges, each with its pocket: rows keep the
-        // edges of the paths that cross one (see `RowDetail::marked`).
-        let unblocked_pockets = if unblocked.is_empty() || request.include_edge_ids {
+        // edges of the paths that cross one (see `RowDetail::marked`), and
+        // the turn matrix searches them locally.
+        let unblocked_pockets = if unblocked.is_empty() {
             FxHashMap::default()
         } else {
             let pockets = graph.destination_pockets(request.profile);
@@ -840,6 +843,34 @@ impl RoutingEngine {
             .map(|(limit, pace)| CellReach::of(view, limit, pace, &sources, &targets, &retries));
         let within_reach =
             |source: usize, target: usize| reach.as_ref().is_none_or(|r| r.within(source, target));
+        // Most cells a strict pass found no path for have none, as few roads
+        // lead to or from one endpoint: one look around it answers all of
+        // its cells, each of which would flood the region.
+        let cut_off = if retry.is_some()
+            && allow_destination_only
+            && overlay.is_none()
+            && request.options.max_visited_edge_count.is_none()
+        {
+            let pairs = (0..sources.len())
+                .filter(|source| !sources[*source].is_empty())
+                .flat_map(|source| (0..target_count).map(move |target| (source, target)))
+                .filter(|(source, target)| {
+                    !targets[*target].is_empty()
+                        && retries(*source, *target)
+                        && within_reach(*source, *target)
+                })
+                .collect::<Vec<_>>();
+            cut_off_cells(
+                view,
+                &pairs,
+                &source_edges,
+                &target_edges,
+                |edge| query_cost(edge).is_finite(),
+                &request.options.cancellation,
+            )
+        } else {
+            FxHashSet::default()
+        };
         let searches = match &reach {
             Some(reach) => reach.cells,
             None => (0..sources.len())
@@ -851,6 +882,7 @@ impl RoutingEngine {
                 })
                 .sum::<usize>(),
         };
+        let searches = searches - cut_off.len();
         let effort = limit
             .zip(pace)
             .zip(reach.as_ref())
@@ -868,31 +900,114 @@ impl RoutingEngine {
             });
         // Exact many-to-many on the turn CCH where the request is one it
         // stands for (see `package::turn_matrix`): no overlay, early stop,
-        // budget, edge ids or SAR penalty, and costs at least the metric's
-        // on every edge outside the unblocked pockets (which it searches
-        // locally). Its cells need no request metric.
-        let turn = (overlay.is_none()
+        // budget or SAR penalty, and costs at least the metric's on every
+        // edge outside the unblocked pockets (which it searches locally).
+        // Its cells need no request metric. The metric is one prepared
+        // ahead, or built here when that takes less than searching the
+        // cells.
+        let turns = overlay.is_none()
             && stop_after.is_none()
-            && !request.include_edge_ids
             && request.options.max_visited_edge_count.is_none()
             && crate::sar::restriction_penalty(&request.options).is_none()
-            && wants_turn_matrix(searches, effort.as_ref()))
-        .then(|| {
-            turn_matrix_plan(
-                view,
-                &column,
-                &cost_overrides,
-                view.profile_bit(request.profile),
-                &unblocked_pockets,
+            && view.transitions.is_none_or(|t| t.sar.is_none())
+            && wants_turn_matrix(searches, effort.as_ref());
+        // Whether searching `cells` instead takes longer than building a
+        // turn metric for them.
+        let effort_us = |cells: usize| {
+            let all = match &effort {
+                Some(effort) => effort.pairwise.min(effort.rows),
+                None => search_effort_us(view, &sources, &targets, searches, request.profile),
+            };
+            all * cells as f64 / searches.max(1) as f64
+        };
+        let on_foot = walks(request.profile);
+        let pays = |cells: usize| (graph.matrix_turns).pays(&view, on_foot, effort_us(cells));
+        // The metric of the query's own costs, the unblocked pockets' aside.
+        let own_turns = |cost: &(dyn Fn(u32) -> f32 + Sync), build: bool| {
+            let transitions = crate::package::search::metric_transitions(&view);
+            graph.matrix_turns.request_metric(
+                &view,
+                || {
+                    (0..view.edge_count as u32)
+                        .into_par_iter()
+                        .with_min_len(1 << 14)
+                        .map(|edge| {
+                            if unblocked_pockets.contains_key(&edge) {
+                                f32::INFINITY
+                            } else {
+                                cost(edge)
+                            }
+                        })
+                        .collect()
+                },
+                TurnMetricKey {
+                    column: TurnMetricKey::REQUEST,
+                    profile_bit: view.profile_bit(request.profile),
+                    transitions,
+                    masked: false,
+                },
+                build,
             )
-        })
-        .flatten();
+        };
+        let turn = turns
+            .then(|| {
+                let build = pays(searches);
+                let near_stored = turn_matrix_plan(
+                    view,
+                    &column,
+                    &cost_overrides,
+                    view.profile_bit(request.profile),
+                    &unblocked_pockets,
+                    build,
+                    |key| {
+                        (view.turn_cch.and_then(|turns| turns.metric(&view, key)))
+                            .or_else(|| graph.matrix_turns.built(&view, key))
+                            .or_else(|| {
+                                let effort = effort_us(searches);
+                                if !(graph.matrix_turns).pays_by_now(&view, key, on_foot, effort) {
+                                    return None;
+                                }
+                                // A strict pass leaves about a hundredth of
+                                // its cells to the relaxed one: its metric
+                                // too, if those pay for it.
+                                let relaxed = TurnMetricKey {
+                                    masked: false,
+                                    ..key
+                                };
+                                let both = key.masked
+                                    && !view.turn_cch.is_some_and(|turns| turns.has(relaxed))
+                                    && (graph.matrix_turns).pays(
+                                        &view,
+                                        on_foot,
+                                        effort * RETRIED_SHARE,
+                                    );
+                                let keys = [key, relaxed];
+                                (graph.matrix_turns).build(&view, &keys[..1 + usize::from(both)]);
+                                graph.matrix_turns.built(&view, key)
+                            })
+                    },
+                );
+                near_stored.or_else(|| own_turns(&query_cost, build))
+            })
+            .flatten();
+        // Costs other than the potentials' leave their bounds weak: a speed
+        // cap made each cell search a hundred times as long.
+        let far_from_potentials = match column.potential {
+            Some((PotentialBase::Stored(stored), _)) => !column.is_stored(&view, stored),
+            Some((PotentialBase::Metric(_), _)) | None => false,
+        } || cost_overrides.len()
+            > unblocked.len() + view.edge_count / REQUEST_METRIC_OVERRIDE_SHARE;
         let forced = crate::debug::request_metric();
         #[cfg(test)]
         let forced = test_mode::request_metric().or(forced);
         let request_metric = (overlay.is_none()
             && turn.is_none()
-            && forced.unwrap_or_else(|| bounds.wants_request_metric(searches)))
+            && forced.unwrap_or_else(|| {
+                bounds.wants_request_metric(searches)
+                    || (far_from_potentials
+                        && effort_us(searches)
+                            > view.edge_count as f64 * REQUEST_METRIC_US_PER_EDGE)
+            }))
         .then(|| crate::package::search::request_metric(view, query_cost))
         .flatten();
         let query = AnalysisQuery {
@@ -1159,28 +1274,47 @@ impl RoutingEngine {
         };
         // The turn matrix's cells, the rest searched one by one.
         let turn_cells = |pairs: &[(usize, usize)]| {
-            let metric = turn.as_ref().expect("a turn plan");
-            let unpacking = metric.unpacking(&view);
             let edge_cost = |edge: u32| query.edge_cost(view, edge);
-            let turn_query = crate::package::turn_matrix::TurnMatrixQuery {
-                column: query.column.unmasked(),
-                edge_cost: &edge_cost,
-                base: metric.base(&view),
-                transitions: metric.key().transitions,
-                pockets: &unblocked_pockets,
-                profile_bit: metric.key().profile_bit,
-                targets: (stored_costs && query.column.is_stored(&view, metric.key().column))
-                    .then(|| metric.targets()),
+            let answer = |metric: &TurnMetric, pairs: &[(usize, usize)]| {
+                let column = metric.key().column;
+                let stored =
+                    column != TurnMetricKey::REQUEST && query.column.is_stored(&view, column);
+                let turn_query = crate::package::turn_matrix::TurnMatrixQuery {
+                    column: query.column.unmasked(),
+                    edge_cost: &edge_cost,
+                    base: metric.base(&view),
+                    transitions: metric.key().transitions,
+                    pockets: &unblocked_pockets,
+                    edges: request.include_edge_ids,
+                    profile_bit: metric.key().profile_bit,
+                    targets: (stored_costs && stored).then(|| metric.targets()),
+                };
+                crate::package::turn_matrix::turn_matrix(
+                    &view,
+                    metric.metric(),
+                    &metric.unpacking(&view),
+                    &turn_query,
+                    &sources,
+                    &targets,
+                    pairs,
+                )
             };
-            let outcomes = crate::package::turn_matrix::turn_matrix(
-                &view,
-                metric.metric(),
-                unpacking,
-                &turn_query,
-                &sources,
-                &targets,
-                pairs,
-            );
+            let metric = turn.as_ref().expect("a turn plan");
+            let mut outcomes = answer(metric, pairs);
+            // Many cells whose path takes an edge that costs more than the
+            // stored column has it: a metric of the query's own costs.
+            let left = (0..pairs.len())
+                .filter(|at| matches!(outcomes[*at], TurnCell::Search))
+                .collect::<Vec<_>>();
+            let own = (!stored_costs && pays(left.len()))
+                .then(|| own_turns(&edge_cost, true))
+                .flatten();
+            if let Some(metric) = &own {
+                let again = left.iter().map(|at| pairs[*at]).collect::<Vec<_>>();
+                for (at, cell) in left.iter().zip(answer(metric, &again)) {
+                    outcomes[*at] = cell;
+                }
+            }
             graph.enforce_memory_budget();
             let searched = pairs
                 .iter()
@@ -1224,13 +1358,16 @@ impl RoutingEngine {
                         distance_m,
                         origin_index,
                         destination_index,
+                        edges,
                     } => {
                         let access = sources[*source][origin_index]
                             .access
                             .plus(targets[*target][destination_index].access);
                         (
                             Some(MatrixPath {
-                                edge_ids: Vec::new(),
+                                edge_ids: (edges.iter().flatten())
+                                    .map(|edge| view.edge_id(*edge as usize))
+                                    .collect(),
                                 distance_m: distance_m + access.distance_m,
                                 duration_s: duration_s + access.duration_s,
                                 cost: cost + access.cost,
@@ -1309,6 +1446,7 @@ impl RoutingEngine {
                         .map(move |target| (source, target))
                 })
                 .filter(|(source, target)| connected[*source][*target] && retries(*source, *target))
+                .filter(|pair| !cut_off.contains(pair))
                 .collect::<Vec<_>>();
             let (pairs, out_of_reach) = pairs
                 .into_iter()
@@ -1583,7 +1721,8 @@ impl RoutingEngine {
                                 stop_after,
                                 RowDetail {
                                     edges: request.include_edge_ids,
-                                    marked: (!unblocked_pockets.is_empty())
+                                    marked: (!unblocked_pockets.is_empty()
+                                        && !request.include_edge_ids)
                                         .then_some(&marked as &(dyn Fn(u32) -> bool + Sync)),
                                     limit,
                                     pace,
@@ -1919,6 +2058,10 @@ fn wants_turn_matrix(cells: usize, effort: Option<&LimitedEffort>) -> bool {
     if let Some(turns) = test_mode::turns() {
         return turns;
     }
+    #[cfg(test)]
+    if test_mode::get().is_some() {
+        return false;
+    }
     match crate::debug::matrix_mode().as_deref() {
         Some("turns") => true,
         Some(_) => false,
@@ -2132,29 +2275,32 @@ fn edges_per_m2(graph: SearchGraph<'_>, edge: u32) -> f64 {
     edges as f64 / (std::f64::consts::PI * radius_m * radius_m).max(1.0)
 }
 
-/// The turn metric a matrix query on `column` with `cost_overrides`
-/// can be answered with: the package's turn potentials built, no SAR
-/// transitions, and the query's costs at least the metric's on every edge
-/// outside the unblocked `pockets`. A strict pass's masked column gets a
-/// metric with destination-only edges masked too.
+/// The turn metric of a stored column that a matrix query on `column` with
+/// `cost_overrides` can be answered with, from `metric`: the query's costs
+/// are at least the metric's on every edge outside the unblocked `pockets`.
+/// A strict pass's masked column gets a metric with destination-only edges
+/// masked too. Paths over edges that cost more than there are left to the
+/// cell search, so not where the column is another one than the stored
+/// although a metric of its own pays (`own_pays`).
 fn turn_matrix_plan(
     view: SearchGraph<'_>,
     column: &crate::package::columns::CostColumn<'_>,
     cost_overrides: &FxHashMap<u32, f32>,
     profile_bit: u16,
     pockets: &FxHashMap<u32, u32>,
-) -> Option<crate::package::turn_cch::TurnMetric> {
-    use crate::package::columns::{PotentialBase, masks};
-    let turns = view.turn_cch?;
-    if view.transitions.is_some_and(|t| t.sar.is_some()) {
-        return None;
-    }
+    own_pays: bool,
+    metric: impl FnOnce(TurnMetricKey) -> Option<TurnMetric>,
+) -> Option<TurnMetric> {
+    use crate::package::columns::masks;
     let (PotentialBase::Stored(stored_column), _) = column.potential? else {
         return None;
     };
     let stored = view
         .edge_cost
         .get(stored_column * view.edge_count..(stored_column + 1) * view.edge_count)?;
+    if own_pays && !column.is_stored(&view, stored_column) {
+        return None;
+    }
     // A strict pass's column is the stored one with destination-only edges
     // masked; its metric masks them too.
     let masked = column.blocked.is_some();
@@ -2182,16 +2328,68 @@ fn turn_matrix_plan(
     if below {
         return None;
     }
-    turns.metric(
-        &view,
-        crate::package::turn_cch::TurnMetricKey {
-            column: stored_column,
-            profile_bit,
-            transitions: crate::package::search::metric_transitions(&view),
-            masked,
-        },
-    )
+    metric(TurnMetricKey {
+        column: stored_column,
+        profile_bit,
+        transitions: crate::package::search::metric_transitions(&view),
+        masked,
+    })
 }
+
+/// About how long a matrix without a cut-off is searched, in microseconds of
+/// one core: `searches` cells one by one, or rows, whichever is less.
+///
+/// Measured 2026-12-23 on Malopolskie (4 threads, process CPU): a drive
+/// takes 0.5 ms across Krakow and 1.2 ms across the region, a walk 2.6 ms and
+/// 10 ms, a row 1.2 s driving and 0.6 s on foot (0.2 s across Krakow).
+fn search_effort_us(
+    graph: SearchGraph<'_>,
+    sources: &[Vec<AnalysisPoint>],
+    targets: &[Vec<AnalysisPoint>],
+    searches: usize,
+    profile: MobilityProfile,
+) -> f64 {
+    // The straight line between some of the points.
+    let some = |points: &[Vec<AnalysisPoint>]| {
+        let step = points.len().div_ceil(EFFORT_SAMPLES).max(1);
+        (points.iter().step_by(step))
+            .filter_map(|points| points.first())
+            .map(|point| graph.xyz(graph.edge_target[point.edge as usize]))
+            .collect::<Vec<_>>()
+    };
+    let (from, to) = (some(sources), some(targets));
+    let chords_m = (from.iter())
+        .flat_map(|a| to.iter().map(|b| crate::package::chord_m(*a, *b)))
+        .sum::<f64>();
+    let km = chords_m / 1e3 / (from.len() * to.len()).max(1) as f64;
+    let (cell_us, us_per_km, row_us_per_edge) = if walks(profile) {
+        (1_500.0, 125.0, 0.25)
+    } else {
+        (450.0, 11.0, 0.5)
+    };
+    let cells = searches as f64 * (cell_us + us_per_km * km);
+    let rows = sources.len() as f64 * graph.edge_count as f64 * row_us_per_edge;
+    cells.min(rows)
+}
+
+/// How long the search of a matrix whose costs are not the potentials' should
+/// take at least, by [`search_effort_us`], to customize potentials of its own
+/// first (`package::search::request_metric`), per edge of the package.
+/// Customizing takes 0.1 s on Malopolskie (4 threads), about 0.2 us an edge;
+/// the search takes several times the estimate, which is for costs near the
+/// potentials'.
+const REQUEST_METRIC_US_PER_EDGE: f64 = 0.05;
+
+/// A request that sets one in this many edges' costs (traffic speeds, a
+/// hazard) is taken to have other costs than the potentials'.
+const REQUEST_METRIC_OVERRIDE_SHARE: usize = 1_000;
+
+/// The share of a strict pass's search that the relaxed pass after it takes
+/// about.
+const RETRIED_SHARE: f64 = 0.01;
+
+/// Sources and targets [`search_effort_us`] measures between.
+const EFFORT_SAMPLES: usize = 32;
 
 /// The pairwise cut-off for `profile` (`potentials`: CCH potentials bound
 /// the cells); [`crate::debug::matrix_pairwise_max_targets`] overrides it
@@ -2505,24 +2703,103 @@ fn reaching_edges(
     usable: impl Fn(u32) -> bool,
     cancellation: &RouteCancellation,
 ) -> Option<FxHashSet<u32>> {
-    let mut reaching = target_edges.iter().copied().collect::<FxHashSet<_>>();
-    let mut pending = target_edges.to_vec();
+    connected_edges(target_edges, usable, cancellation, |edge| {
+        graph
+            .in_edges(graph.edge_source(edge as usize) as usize)
+            .map(|(previous, _)| previous)
+    })
+}
+
+/// [`reaching_edges`] the other way: every edge a path from one of
+/// `source_edges` can reach.
+fn reached_edges(
+    graph: SearchGraph<'_>,
+    source_edges: &[u32],
+    usable: impl Fn(u32) -> bool,
+    cancellation: &RouteCancellation,
+) -> Option<FxHashSet<u32>> {
+    connected_edges(source_edges, usable, cancellation, |edge| {
+        let node = graph.edge_target[edge as usize] as usize;
+        graph.first_out[node]..graph.first_out[node + 1]
+    })
+}
+
+/// `edges` and the `usable` ones `next` leads to from them, up to
+/// [`MATRIX_REACHING_EDGES_LIMIT`] (see [`reaching_edges`]).
+fn connected_edges<I: Iterator<Item = u32>>(
+    edges: &[u32],
+    usable: impl Fn(u32) -> bool,
+    cancellation: &RouteCancellation,
+    next: impl Fn(u32) -> I,
+) -> Option<FxHashSet<u32>> {
+    let mut reaching = edges.iter().copied().collect::<FxHashSet<_>>();
+    let mut pending = edges.to_vec();
     let mut visits = 0usize;
     while let Some(edge) = pending.pop() {
         visits += 1;
         if cancellation.interrupted_at(visits) {
             return None;
         }
-        for (previous, _) in graph.in_edges(graph.edge_source(edge as usize) as usize) {
-            if usable(previous) && reaching.insert(previous) {
+        for edge in next(edge) {
+            if usable(edge) && reaching.insert(edge) {
                 if reaching.len() > MATRIX_REACHING_EDGES_LIMIT {
                     return None;
                 }
-                pending.push(previous);
+                pending.push(edge);
             }
         }
     }
     Some(reaching)
+}
+
+/// The ones of `cells` (source, target) whose target few edges reach, or
+/// whose source reaches few, none of them the other endpoint's: they have
+/// no path. Of a cell's two endpoints the one with more of the `cells` is
+/// looked at.
+fn cut_off_cells(
+    graph: SearchGraph<'_>,
+    cells: &[(usize, usize)],
+    source_edges: &[Vec<u32>],
+    target_edges: &[Vec<u32>],
+    usable: impl Fn(u32) -> bool + Sync,
+    cancellation: &RouteCancellation,
+) -> FxHashSet<(usize, usize)> {
+    let mut by_source = FxHashMap::<usize, Vec<usize>>::default();
+    let mut by_target = FxHashMap::<usize, Vec<usize>>::default();
+    for (source, target) in cells {
+        by_source.entry(*source).or_default().push(*target);
+        by_target.entry(*target).or_default().push(*source);
+    }
+    let leaves_to_target =
+        |source: &usize, target: &usize| by_target[target].len() >= by_source[source].len();
+    let ends = |edges: &[u32], within: &FxHashSet<u32>| edges.iter().any(|e| within.contains(e));
+    let into_targets = by_target.par_iter().flat_map_iter(|(target, sources)| {
+        let mut sources = sources.clone();
+        sources.retain(|source| leaves_to_target(source, target));
+        let reaching = (!sources.is_empty())
+            .then(|| reaching_edges(graph, &target_edges[*target], &usable, cancellation))
+            .flatten();
+        sources.retain(|source| {
+            (reaching.as_ref()).is_some_and(|reaching| !ends(&source_edges[*source], reaching))
+        });
+        sources.into_iter().map(|source| (source, *target))
+    });
+    let from_sources = by_source.par_iter().flat_map_iter(|(source, targets)| {
+        let mut targets = targets.clone();
+        targets.retain(|target| !leaves_to_target(source, target));
+        let reached = (!targets.is_empty())
+            .then(|| reached_edges(graph, &source_edges[*source], &usable, cancellation))
+            .flatten();
+        targets.retain(|target| {
+            (reached.as_ref()).is_some_and(|reached| !ends(&target_edges[*target], reached))
+        });
+        targets.into_iter().map(|target| (*source, target))
+    });
+    into_targets
+        .chain(from_sources)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// `[source][target]`: whether the cell's candidates may share a weak
