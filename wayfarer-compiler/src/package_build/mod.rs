@@ -2275,13 +2275,13 @@ pub fn write_package(
     options: &PackageBuildOptions,
 ) -> Result<PackageBuildReport, RoutingPackageError> {
     let metadata = package_metadata(graph, manifest);
-    let (writer, mut report) = build_package(graph, &metadata, options)?;
+    let (mut writer, mut report) = build_package(graph, &metadata, options)?;
     without_job(|job| {
         let mut clock = PhaseClock::new(job);
         if options.stored_turn_metrics.is_empty() {
             PackageFile::write_encoded(path, &writer)?;
         } else {
-            let turns = write_file(path, &writer, options, false, job)?.turns;
+            let turns = write_file(path, &mut writer, options, false, job)?.turns;
             report.add_turn_metrics(turns);
         }
         clock.time("write");
@@ -2369,16 +2369,15 @@ pub(crate) fn write_package_for_job(
         None => None,
     };
     let result = (|| {
-        let (writer, report) = build_package_from(
+        let (mut writer, mut report) = build_package_from(
             GraphSource::Owned(Box::new(graph)),
             &metadata,
             options,
             job,
             spill,
         )?;
-        let mut report = report;
         let mut clock = PhaseClock::new(job);
-        let written = write_file(path, &writer, options, open_written, job)?;
+        let written = write_file(path, &mut writer, options, open_written, job)?;
         report.container = written.container;
         report.add_turn_metrics(written.turns);
         clock.time("write");
@@ -2417,17 +2416,34 @@ impl PackageBuildReport {
 /// into place with [`PackageFile::move_into_place`], which replaces an open
 /// package), reporting [`CompileStage::WritePackage`] and checking the job
 /// between chunks. On any error or cancel the temp file is removed and
-/// `path` is untouched. With a `container` the synced package is cut
-/// ([`cut_container`]) before it is moved into place, and with stored turn
-/// metrics they are appended to it ([`append_turn_metrics`]); with
-/// `open_written` it is then opened and read ([`WrittenPackage`]) first.
+/// `path` is untouched. With a `container` the package is cut
+/// ([`cut_container`]) before it is written, and with stored turn metrics
+/// they are appended to the file ([`append_turn_metrics`]); a container, or
+/// with `open_written` any package, is then opened (every check) and read
+/// ([`WrittenPackage`]) before it is moved into place.
 fn write_file(
     path: &std::path::Path,
-    writer: &PackageWriter,
+    writer: &mut PackageWriter,
     options: &PackageBuildOptions,
     open_written: bool,
     job: &Job<'_>,
 ) -> Result<Written, RoutingPackageError> {
+    let container = match &options.container {
+        Some(container) => {
+            job.report(
+                CompileStage::WritePackage,
+                Some(0.0),
+                0,
+                "Cutting the container",
+            );
+            let report = cut_container(writer, container)?;
+            if job.cancelled() {
+                return Err(cancelled_error());
+            }
+            Some(report)
+        }
+        None => None,
+    };
     let total = writer.byte_len();
     job.report(
         CompileStage::WritePackage,
@@ -2463,9 +2479,6 @@ fn write_file(
             return Err(error.into());
         }
     };
-    let mut cut_temp = temp.clone().into_os_string();
-    cut_temp.push(".cut");
-    let cut_temp = std::path::PathBuf::from(cut_temp);
     let result = (|| -> Result<Written, RoutingPackageError> {
         let mut file = file;
         let mut out = ProgressFile {
@@ -2484,22 +2497,6 @@ fn write_file(
         if job.cancelled() {
             return Err(cancelled_error());
         }
-        let report = match &options.container {
-            Some(container) => {
-                job.report(
-                    CompileStage::WritePackage,
-                    Some(1.0),
-                    0,
-                    "Cutting the container",
-                );
-                let report = cut_container(&temp, &cut_temp, container)?;
-                if job.cancelled() {
-                    return Err(cancelled_error());
-                }
-                Some(report)
-            }
-            None => None,
-        };
         let turns = if options.stored_turn_metrics.is_empty() {
             (0, 0)
         } else {
@@ -2511,7 +2508,7 @@ fn write_file(
             );
             append_turn_metrics(&temp, &options.stored_turn_metrics, job)?
         };
-        let written = if open_written {
+        let written = if open_written || container.is_some() {
             let file = PackageFile::open(&temp).map_err(|error| {
                 RoutingPackageError::Invalid(format!(
                     "the written package cannot be opened: {error}"
@@ -2524,14 +2521,13 @@ fn write_file(
         // Replaces a package that is open, on Windows too.
         PackageFile::move_into_place(&temp, path)?;
         Ok(Written {
-            container: report,
+            container,
             turns,
             package: written,
         })
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
-        let _ = std::fs::remove_file(&cut_temp);
         remove_created(&created);
         if job.cancelled() {
             return Err(cancelled_error());
@@ -2575,22 +2571,22 @@ fn append_turn_metrics(
     Ok((started.elapsed().as_millis(), bytes))
 }
 
-/// Cuts the package at `temp` as `container` says, through `cut_temp`
-/// (synced, then renamed over `temp`).
+/// Cuts the package `writer` holds as `container` says: puts the region
+/// sections and the portal bounds, worked out from the sections put before,
+/// so that the file is written once.
 fn cut_container(
-    temp: &std::path::Path,
-    cut_temp: &std::path::Path,
+    writer: &mut PackageWriter,
     container: &ContainerOptions,
 ) -> Result<ContainerReport, RoutingPackageError> {
-    use wayfarer_package::region::{ContainerCut, container_package};
+    use wayfarer_package::region::{ContainerCut, container_seam, portal_bounds_of};
     let started = Instant::now();
-    let file = PackageFile::open(temp)?;
-    let (bytes, seam, mut report) = match &container.rule {
+    let file = writer.read_back()?;
+    let (seam, mut report) = match &container.rule {
         ContainerRule::Map {
             map,
             container: index,
         } => {
-            let (bytes, seam, cut) = wayfarer_package::container_map::map_package(
+            let (seam, cut) = wayfarer_package::container_map::map_seam(
                 &file,
                 map,
                 *index as usize,
@@ -2601,7 +2597,7 @@ fn cut_container(
                 nearest_node_count: cut.nearest_nodes,
                 ..ContainerReport::default()
             };
-            (bytes, seam, report)
+            (seam, report)
         }
         ContainerRule::Band {
             boundary,
@@ -2621,7 +2617,7 @@ fn cut_container(
                 neighbour_id: *neighbour_id,
                 frozen: frozen.as_ref(),
             };
-            let (bytes, seam, cut) = container_package(&file, &cut)?;
+            let (seam, cut) = container_seam(&file, &cut)?;
             let report = ContainerReport {
                 band_node_count: cut.band_count,
                 cut_pair_count: cut.cut_pairs,
@@ -2629,7 +2625,7 @@ fn cut_container(
                 unmatched_portal_count: seam.neighbours[0].unmatched_count as usize,
                 ..ContainerReport::default()
             };
-            (bytes, seam, report)
+            (seam, report)
         }
     };
     let stubs: usize = seam
@@ -2648,17 +2644,15 @@ fn cut_container(
     report.portal_edges_entering = entering;
     report.portal_edges_leaving = seam.portal_edges.len() - entering;
     report.cut_ms = started.elapsed().as_millis();
-    drop(file);
     let bounds_started = Instant::now();
-    let bytes = wayfarer_package::region::with_portal_bounds(&bytes)?;
-    report.portal_bound_columns = PackageFile::from_bytes(&bytes)?.view().portal_bound_columns;
+    let bounds = portal_bounds_of(&file.view(), &seam.portal_edges);
+    drop(file);
+    writer.put_seam(&seam);
+    if let Some((columns, bounds)) = bounds {
+        report.portal_bound_columns = columns;
+        writer.put_portal_bounds(columns, bounds);
+    }
     report.portal_bounds_ms = bounds_started.elapsed().as_millis();
-    let mut out = std::fs::File::create(cut_temp)?;
-    out.write_all(&bytes)?;
-    out.sync_all()?;
-    drop(out);
-    drop(bytes);
-    std::fs::rename(cut_temp, temp)?;
     Ok(report)
 }
 
@@ -3076,6 +3070,87 @@ mod tests {
         assert_eq!(package.region_info(), None);
         assert_eq!(view.osm_node_id(0), None);
         assert!(view.nodes_with_osm_id(11).is_empty());
+    }
+
+    /// A grid of two-way streets, big enough to cut into containers.
+    fn grid_graph(side: i64) -> RoadGraph {
+        let mut builder = RoadGraphBuilder::new("grid");
+        let at = |row: i64, column: i64| (50.0 + 0.001 * row as f64, 19.9 + 0.0015 * column as f64);
+        for line in 0..side {
+            for across in [false, true] {
+                let cells = (0..side)
+                    .map(|k| if across { (line, k) } else { (k, line) })
+                    .collect::<Vec<_>>();
+                builder.push_way(RoutableWay {
+                    osm_way_id: 2 * line + i64::from(across) + 1,
+                    points: cells.iter().map(|(r, c)| at(*r, *c)).collect(),
+                    // One node without an OSM node, as the compiler's own.
+                    source_node_ids: cells
+                        .iter()
+                        .map(|(r, c)| Some(r * side + c + 1).filter(|id| *id != side + 2))
+                        .collect(),
+                    road_type: RoadType::Residential,
+                    ..RoutableWay::default()
+                });
+            }
+        }
+        let mut graph = builder.finish();
+        wayfarer_road_graph::enhance_road_graph(&mut graph);
+        order::renumber_in_package_order(&mut graph).unwrap();
+        graph
+    }
+
+    /// The writer's cut gives the bytes of the finished package cut
+    /// afterwards, whether its sections are in memory or in a spill file.
+    #[test]
+    fn a_container_is_cut_before_the_write_as_after_it() {
+        use wayfarer_package::container_map::{map_package, partition};
+        let graph = grid_graph(12);
+        let (bytes, _) = package_bytes(&graph, &format_3_options()).unwrap();
+        let whole = PackageFile::from_bytes(&bytes).unwrap();
+        let (map, _) = partition(&whole, 200).unwrap();
+        assert!(map.containers.len() > 1);
+        let map = std::sync::Arc::new(map);
+        let dir = tempfile::tempdir().unwrap();
+        for container in 0..map.containers.len() {
+            let (cut, seam, _) = map_package(&whole, &map, container, 500).unwrap();
+            let expected = wayfarer_package::region::with_portal_bounds(&cut).unwrap();
+            let options = ContainerOptions {
+                halo_m: 500,
+                rule: ContainerRule::Map {
+                    map: map.clone(),
+                    container: container as u32,
+                },
+            };
+            for spill in [false, true] {
+                let spill = spill.then(|| {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(dir.path().join("spill"))
+                        .unwrap()
+                });
+                let (mut writer, _) = without_job(|job| {
+                    build_package_from(
+                        GraphSource::Borrowed(&graph),
+                        &package_metadata(&graph, None),
+                        &format_3_options(),
+                        job,
+                        spill,
+                    )
+                })
+                .unwrap();
+                let report = cut_container(&mut writer, &options).unwrap();
+                assert!(writer.finish() == expected);
+                assert_eq!(
+                    report.portal_edges_entering + report.portal_edges_leaving,
+                    seam.portal_edges.len()
+                );
+                assert_eq!(report.portal_bound_columns, 1);
+            }
+        }
     }
 
     /// An id at the top of the 48-bit range is stored; one past it, or a

@@ -821,11 +821,21 @@ fn round_down(value: f64) -> f32 {
 /// through matching portals of neighbouring regions count each crossing
 /// once. `None` without portals or stored metrics.
 pub fn portal_bounds(view: &Sections<'_>) -> Option<(u32, Vec<f32>)> {
-    let (entering, leaving) = view.portal_sides();
-    if entering.is_empty() && leaving.is_empty() {
+    let portals: Vec<PortalEdge> = (0..view.portal_edge_count())
+        .map(|index| view.portal_edge(index))
+        .collect();
+    portal_bounds_of(view, &portals)
+}
+
+/// [`portal_bounds`] of the portal edges `portals` (in
+/// [`Section::PortalEdge`] order), which `view` need not hold yet.
+pub fn portal_bounds_of(view: &Sections<'_>, portals: &[PortalEdge]) -> Option<(u32, Vec<f32>)> {
+    if portals.is_empty() {
         return None;
     }
-    let source = |index: &u32| view.edge_source(view.portal_edge(*index as usize).edge as usize);
+    let (entering, leaving): (Vec<&PortalEdge>, Vec<&PortalEdge>) =
+        portals.iter().partition(|portal| portal.entering());
+    let source = |portal: &&PortalEdge| view.edge_source(portal.edge as usize);
     let sources: Vec<u32> = entering.iter().map(source).collect();
     let targets: Vec<u32> = leaving.iter().map(source).collect();
     let mut columns = 0u32;
