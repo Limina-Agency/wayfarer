@@ -1206,7 +1206,7 @@ fn permute_in_place_applies_the_order() {
         .iter()
         .map(|&from| items[from as usize])
         .collect::<Vec<_>>();
-    permute_in_place(&mut items, &order);
+    permute_in_place(&mut items, order.to_vec());
     assert_eq!(items, expected);
 }
 

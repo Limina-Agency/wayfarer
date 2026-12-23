@@ -18,13 +18,13 @@ pub struct SharedLineNetworkBuilder {
 impl SharedLineNetworkBuilder {
     pub fn push_input(&mut self, mut input: SharedLineInput) {
         input.attrs = if attrs_are_normalized(&input.attrs) {
-            self.attrs.intern_slice(&input.attrs)
+            self.attrs.intern_shared(input.attrs)
         } else {
             let mut attrs = input.attrs.to_vec();
             normalize_attrs(&mut attrs);
             self.attrs.intern(attrs)
         };
-        input.compile_inputs = self.attrs.intern_slice(&input.compile_inputs);
+        input.compile_inputs = self.attrs.intern_shared(input.compile_inputs);
         input.routing = input
             .routing
             .map(|routing| match self.routing.get(&*routing) {
@@ -122,32 +122,32 @@ impl SharedLineNetworkBuilder {
     ) -> (SharedLineNetwork, Vec<Vec<SharedTopologyEdge>>) {
         // Layer processing order decides topology id assignment; do not reorder.
         // Equal inputs keep their push order (the index breaks ties), as the
-        // stable `sort_by` this replaces kept them. Sorting indices and
-        // permuting in place needs 4 bytes an input, where sorting the
-        // ~250-byte inputs themselves allocated a buffer as large as them.
+        // stable `sort_by` this replaces kept them. Sorting keys and permuting
+        // in place needs 16 bytes an input, where sorting the inputs
+        // themselves allocated a buffer as large as them.
         let inputs = &self.inputs;
-        let mut order =
-            (0..u32::try_from(inputs.len()).expect("fewer than 2^32 inputs")).collect::<Vec<u32>>();
-        order.par_sort_unstable_by(|&left, &right| {
-            let (l, r) = (&inputs[left as usize], &inputs[right as usize]);
-            (
-                l.layer,
-                l.min_zoom,
-                l.sort_order,
-                l.feature_id,
-                &l.attrs,
-                left,
-            )
-                .cmp(&(
-                    r.layer,
-                    r.min_zoom,
-                    r.sort_order,
-                    r.feature_id,
-                    &r.attrs,
-                    right,
-                ))
+        let mut order = inputs
+            .par_iter()
+            .enumerate()
+            .map(|(index, input)| InputKey {
+                class: (input.layer as u32) << 16
+                    | u32::from(input.min_zoom) << 8
+                    | u32::from(input.sort_order),
+                index: u32::try_from(index).expect("fewer than 2^32 inputs"),
+                feature_id: input.feature_id,
+            })
+            .collect::<Vec<_>>();
+        order.par_sort_unstable_by(|left, right| {
+            let attrs = |key: &InputKey| &inputs[key.index as usize].attrs;
+            (left.class, left.feature_id)
+                .cmp(&(right.class, right.feature_id))
+                .then_with(|| attrs(left).cmp(attrs(right)))
+                .then_with(|| left.index.cmp(&right.index))
         });
-        permute_in_place(&mut self.inputs, &order);
+        permute_in_place(
+            &mut self.inputs,
+            order.iter().map(|key| key.index).collect(),
+        );
         drop(order);
 
         let mut network = SharedLineNetwork::default();
@@ -212,20 +212,24 @@ impl SharedLineNetworkBuilder {
     }
 }
 
+/// What decides an input's place in the network: its layer, minimum zoom and
+/// sort order as one number, then its feature id, its attributes, and its
+/// index.
+struct InputKey {
+    class: u32,
+    index: u32,
+    feature_id: i64,
+}
+
 /// Puts `items[order[i]]` at `i`, following each cycle of the permutation
-/// with swaps.
-pub(crate) fn permute_in_place<T>(items: &mut [T], order: &[u32]) {
+/// with swaps. A place that is done leads to itself.
+pub(crate) fn permute_in_place<T>(items: &mut [T], mut order: Vec<u32>) {
     debug_assert_eq!(items.len(), order.len());
-    let mut placed = vec![false; items.len()];
     for start in 0..items.len() {
-        if placed[start] {
-            continue;
-        }
         let mut at = start;
         loop {
-            placed[at] = true;
-            let from = order[at] as usize;
-            if from == start {
+            let from = std::mem::replace(&mut order[at], at as u32) as usize;
+            if from == start || from == at {
                 break;
             }
             items.swap(at, from);
