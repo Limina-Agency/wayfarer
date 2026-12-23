@@ -44,7 +44,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use wayfarer_package::CancelToken;
-use wayfarer_package::cch_order::{NodeGraph, cell_major_order_until};
+use wayfarer_package::cch_order::{NodeGraph, cell_major_order_down_to};
 use wayfarer_package::container_map::{
     ContainerMap, DissectedGraph, MAP_CELL_E7, MapNodes, PartitionReport, build_map,
     partition_graph,
@@ -488,10 +488,11 @@ fn partition_in_pool(
             .par_iter()
             .flat_map_iter(|index| xyz_of(position(*index)))
             .collect();
-        let (order, tree, _) =
-            cell_major_order_until(&graph, &xyz, &is_cancelled).ok_or_else(cancelled)?;
-        drop(xyz);
         let edges_of = |node: u32| u64::from(edges[members[node as usize] as usize]);
+        let (order, tree) =
+            cell_major_order_down_to(&graph, &xyz, &edges_of, container_edges, &is_cancelled)
+                .ok_or_else(cancelled)?;
+        drop(xyz);
         let position_of = |node: u32| position(members[node as usize]);
         let (part_label, part_containers) = partition_graph(
             &DissectedGraph {
@@ -707,8 +708,9 @@ fn cut_into_parts(
     };
     let graph = NodeGraph::from_pairs(cells, cell_pairs);
     let xyz: Vec<i32> = (0..cells).flat_map(|cell| xyz_of(centre(cell))).collect();
-    let (order, tree, _) = cell_major_order_until(&graph, &xyz, is_cancelled)?;
     let edges_of = |cell: u32| weight[cell as usize];
+    let (order, tree) =
+        cell_major_order_down_to(&graph, &xyz, &edges_of, part_edges, is_cancelled)?;
     let position_of = |cell: u32| centre(cell as usize);
     let (part, part_count) = partition_graph(
         &DissectedGraph {

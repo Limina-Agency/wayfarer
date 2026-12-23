@@ -9,6 +9,16 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **The nested dissection takes less than half the time.** The minimum cuts
+  behind the CCH node order and a bundle's partition are found in rounds of
+  guided depth-first searches over a network laid out in search order,
+  instead of by ISAP over the cell's own numbers, and `wayfarer partition`
+  no longer dissects cells that already fit a container. Orders, packages
+  and maps are byte-identical. On Poland, 4 cores, dissecting its road
+  skeleton whole takes 26 s instead of 60 s, and `wayfarer partition
+  --keep-roads` as a whole 46 s instead of 93 s.
+  `cch_order::cell_major_order_down_to` is the partition's order.
+
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from
