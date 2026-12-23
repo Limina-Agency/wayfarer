@@ -353,26 +353,6 @@ impl PackedWays {
             each(index, Way { id, refs: &refs });
         }
     }
-
-    /// The ways at `indices` (ascending), in order.
-    pub(crate) fn each_at(&self, indices: &[u32], each: &mut dyn FnMut(usize, Way<'_>)) {
-        let mut at = 0;
-        while at < indices.len() {
-            let block = indices[at] as usize / WAYS_PER_BLOCK;
-            let end = at
-                + indices[at..]
-                    .partition_point(|index| (*index as usize) < (block + 1) * WAYS_PER_BLOCK);
-            let wanted = &indices[at..end];
-            let mut next = 0;
-            self.each_in_block(block, &mut |index, way| {
-                if next < wanted.len() && wanted[next] as usize == index {
-                    next += 1;
-                    each(index, way);
-                }
-            });
-            at = end;
-        }
-    }
 }
 
 /// A [`Pass2Sink`] that packs the ways it is given.
@@ -468,6 +448,12 @@ impl NodeIds {
             .binary_search(&low)
             .ok()
             .map(|at| start + at)
+    }
+
+    /// The id at position `at`.
+    pub(crate) fn id_at(&self, at: usize) -> i64 {
+        let bucket = self.starts.partition_point(|start| *start as usize <= at) - 1;
+        ((self.first_bucket + bucket as i64) << 16) | i64::from(self.low[at])
     }
 
     /// The ids at positions `range`, in order.
@@ -1087,21 +1073,29 @@ impl TaggedNodes {
         self.strings.finish();
     }
 
-    /// The tags of the node at `at`, into `out` (cleared); false when it
-    /// has none kept.
-    pub(crate) fn tags<'s>(&'s self, at: usize, out: &mut Vec<(&'s str, &'s str)>) -> bool {
-        out.clear();
-        let Ok(found) = self.at.binary_search(&(at as u32)) else {
-            return false;
-        };
-        let mut offset = self.starts[found] as usize;
+    /// The tagged nodes' ids, ascending; their positions are in `ids`.
+    pub(crate) fn node_ids(&self, ids: &NodeIds) -> Vec<i64> {
+        let mut bucket = 0;
+        self.at
+            .iter()
+            .map(|at| {
+                while ids.starts[bucket + 1] <= *at {
+                    bucket += 1;
+                }
+                ((ids.first_bucket + bucket as i64) << 16) | i64::from(ids.low[*at as usize])
+            })
+            .collect()
+    }
+
+    /// The tags of the `index`th tagged node, appended to `out`.
+    pub(crate) fn tags<'s>(&'s self, index: usize, out: &mut Vec<(&'s str, &'s str)>) {
+        let mut offset = self.starts[index] as usize;
         let count = get_varint(&self.bytes, &mut offset);
         for _ in 0..count {
             let key = get_varint(&self.bytes, &mut offset) as u32;
             let value = get_varint(&self.bytes, &mut offset) as u32;
             out.push((self.strings.get(key), self.strings.get(value)));
         }
-        true
     }
 }
 
@@ -1270,9 +1264,6 @@ mod tests {
             });
         }
         assert_eq!(seen, 3000);
-        let mut picked = Vec::new();
-        ways.each_at(&[3, 1500, 1501, 2999], &mut |index, _| picked.push(index));
-        assert_eq!(picked, vec![3, 1500, 1501, 2999]);
         let (ids, shared) = road_node_ids(&ways);
         let mut all: Vec<i64> = refs.iter().flatten().copied().collect();
         all.sort_unstable();
@@ -1280,6 +1271,19 @@ mod tests {
         distinct.dedup();
         assert_eq!(ids.len(), distinct.len());
         assert_eq!(ids.ids(0..ids.len()), distinct);
+        for (at, id) in distinct.iter().enumerate().step_by(97) {
+            assert_eq!(ids.id_at(at), *id);
+        }
+        let mut tagged = TaggedNodes::default();
+        for at in (0..ids.len()).step_by(31) {
+            tagged.push(at, [("at", at.to_string().as_str())].into_iter());
+        }
+        tagged.finish();
+        let tagged_ids: Vec<i64> = distinct.iter().copied().step_by(31).collect();
+        assert_eq!(tagged.node_ids(&ids), tagged_ids);
+        let mut tags = Vec::new();
+        tagged.tags(2, &mut tags);
+        assert_eq!(tags, [("at", "62")]);
         for (at, id) in distinct.iter().enumerate() {
             assert_eq!(ids.index_of(*id), Some(at));
             let repeated = all.iter().filter(|other| *other == id).count() > 1;

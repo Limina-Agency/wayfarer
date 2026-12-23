@@ -823,7 +823,12 @@ its compile however long the edge, as on a motorway), and every
 restriction or route relation with one of those ways as a member. It holds
 the ways, their tags, the relations and the tagged nodes packed and the
 locations in a temporary file, as the partition does: Poland's inputs are
-byte for byte the earlier split's at 1.8 GiB instead of 3.8. The partition
+byte for byte the earlier split's at 1.8 GiB instead of 3.8. One sweep over
+the ways appends each, with its nodes' ids and locations and its tags, to
+its containers' blocks of a second temporary file, and each container's
+input is written from its own blocks: the ways are not decoded again per
+container, which on 422 containers of Poland took two thirds of the time
+(51.4 s, now 17.7 s on 4 cores). The partition
 and the split read the same ways and locate the same road nodes, which on
 Europe under 8 GiB is 71 of their 106 minutes. `wayfarer partition
 --keep-roads DIR` keeps the ways (their tags and the relations read in the
