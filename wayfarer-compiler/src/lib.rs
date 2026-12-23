@@ -508,6 +508,8 @@ pub(crate) struct OsmRoadNetworkCollector {
     turn_restrictions: Vec<RoadTurnRestriction>,
     route_memberships: CollectedRouteMemberships,
     way_facts: EncodedWayFacts,
+    /// The lines' nodes among those to locate, once all lines are pushed.
+    node_refs: NodeRefs,
     /// The last way id appended, and whether some way id was not above the
     /// one before it: only then can a way id appear twice (a file sorted by
     /// id, as PBF extracts are, never sets it).
@@ -681,20 +683,14 @@ struct CollectedRoadInputs {
 
 impl OsmRoadNetworkCollector {
     /// Appends the last way batch, and returns the distinct node IDs of the
-    /// routable ways, sorted: the nodes to locate.
+    /// routable ways, sorted: the nodes to locate. Where each node of each way
+    /// is among them stays in `node_refs`.
     fn take_node_ids(&mut self) -> Result<Vec<i64>, String> {
         let mut last = std::mem::take(&mut self.collected);
         self.append(&mut last)?;
         self.appended = Vec::new();
-        let inputs = self.builder.inputs_mut();
-        let total = inputs.iter().map(|input| input.node_chain.len()).sum();
-        let mut node_ids = Vec::with_capacity(total);
-        for input in inputs.iter() {
-            node_ids.extend_from_slice(&input.node_chain);
-        }
-        node_ids.par_sort_unstable();
-        node_ids.dedup();
-        node_ids.shrink_to_fit();
+        let (node_ids, node_refs) = NodeRefs::of(self.builder.inputs_mut());
+        self.node_refs = node_refs;
         Ok(node_ids)
     }
 
@@ -719,14 +715,19 @@ impl OsmRoadNetworkCollector {
         apply_junction_exits(&mut self.way_facts, &self.exit_links, &junctions)?;
         drop(junctions);
         drop(std::mem::take(&mut self.exit_links));
-        let locations = &located.locations;
+        let positions = node_positions(located.locations);
+        let node_refs = std::mem::take(&mut self.node_refs);
         let inputs = self.builder.inputs_mut();
         // The lines with nodes the file does not hold, cut there, by position.
         let cut_lines = inputs
             .par_iter_mut()
             .enumerate()
-            .filter_map(|(position, input)| place_line(locations, input).map(|cut| (position, cut)))
+            .filter_map(|(line, input)| {
+                place_line(&positions, node_refs.of_line(line), input).map(|cut| (line, cut))
+            })
             .collect::<Vec<_>>();
+        drop(positions);
+        drop(node_refs);
         let cut_line = |position: usize| {
             cut_lines
                 .binary_search_by_key(&position, |(at, _)| *at)
@@ -1190,38 +1191,111 @@ fn encode_way_facts(way_id: i64, facts: &RoadWayFacts) -> Result<Vec<u8>, String
     Ok(encoded)
 }
 
-/// Gives a line its nodes' positions as its geometry. A node the file does not
+/// Every line's nodes as places in the sorted list of their distinct IDs,
+/// line after line. The list comes from sorting the lines' node IDs, which
+/// tells each its place for little more, where finding one in the list
+/// again takes several reads from memory.
+#[derive(Default)]
+struct NodeRefs {
+    places: Vec<u32>,
+    /// Where each line's nodes start in `places`, and their count.
+    starts: Vec<u32>,
+}
+
+impl NodeRefs {
+    /// The sorted distinct node IDs of `lines`, and where their nodes are
+    /// among them.
+    fn of(lines: &[SharedLineInput]) -> (Vec<i64>, Self) {
+        let total = lines
+            .iter()
+            .map(|line| line.node_chain.len())
+            .sum::<usize>();
+        u32::try_from(total).expect("the lines' nodes are counted in u32");
+        let mut starts = Vec::with_capacity(lines.len() + 1);
+        let mut refs = Vec::with_capacity(total);
+        for line in lines {
+            let start = refs.len() as u32;
+            starts.push(start);
+            refs.extend((start..).zip(&line.node_chain).map(|(at, &id)| (id, at)));
+        }
+        starts.push(total as u32);
+        refs.par_sort_unstable_by_key(|&(id, _)| id);
+        let mut node_ids = Vec::<i64>::with_capacity(total);
+        let mut places = vec![0; total];
+        for (id, at) in refs {
+            if node_ids.last() != Some(&id) {
+                node_ids.push(id);
+            }
+            places[at as usize] = node_ids.len() as u32 - 1;
+        }
+        node_ids.shrink_to_fit();
+        (node_ids, Self { places, starts })
+    }
+
+    fn of_line(&self, line: usize) -> &[u32] {
+        &self.places[self.starts[line] as usize..self.starts[line + 1] as usize]
+    }
+}
+
+/// The nodes' positions in degrees, in the order of their IDs; not a number
+/// for those the file does not hold.
+fn node_positions(locations: NodeLocations) -> Vec<(f64, f64)> {
+    const CHUNK: usize = 1 << 16;
+    let ids = locations.node_ids();
+    let mut positions = vec![(f64::NAN, f64::NAN); ids.len()];
+    positions
+        .par_chunks_mut(CHUNK)
+        .zip(ids.par_chunks(CHUNK))
+        .for_each(|(positions, ids)| {
+            let mut cursor = locations.cursor();
+            for (position, &id) in positions.iter_mut().zip(ids) {
+                if let Some(located) = cursor.get(id) {
+                    *position = located;
+                }
+            }
+        });
+    positions
+}
+
+/// Gives a line its nodes' positions as its geometry: its nodes are at
+/// `places` in `positions` ([`node_positions`]). A node the file does not
 /// hold cuts the line there: the line keeps its first stretch of two or more
 /// located nodes in a row (or none, and is then dropped), and the later
 /// stretches come back as [`CutLine::pieces`]. `None` when every node was
 /// located.
-fn place_line(locations: &NodeLocations, input: &mut SharedLineInput) -> Option<CutLine> {
-    let mut cursor = locations.cursor();
-    let mut geometry = Vec::with_capacity(input.node_chain.len());
+fn place_line(
+    positions: &[(f64, f64)],
+    places: &[u32],
+    input: &mut SharedLineInput,
+) -> Option<CutLine> {
+    let is_missing = |position: &(f64, f64)| position.0.is_nan();
+    let mut geometry = places
+        .iter()
+        .map(|&place| positions[place as usize])
+        .collect::<Vec<_>>();
+    if !geometry.iter().any(is_missing) {
+        input.geometry = geometry;
+        return None;
+    }
     // Where the located nodes are cut: the number of located nodes before
     // each missing one.
     let mut cuts = Vec::new();
     let mut missing = 0;
-    input
-        .node_chain
-        .retain(|node_id| match cursor.get(*node_id) {
-            Some(position) => {
-                geometry.push(position);
-                true
+    let mut located = 0;
+    let mut nodes = geometry.iter();
+    input.node_chain.retain(|_| {
+        let is_located = nodes.next().is_some_and(|position| !is_missing(position));
+        if is_located {
+            located += 1;
+        } else {
+            missing += 1;
+            if cuts.last() != Some(&located) {
+                cuts.push(located);
             }
-            None => {
-                missing += 1;
-                if cuts.last() != Some(&geometry.len()) {
-                    cuts.push(geometry.len());
-                }
-                false
-            }
-        });
-    if missing == 0 {
-        input.geometry = geometry;
-        return None;
-    }
-    let located = geometry.len();
+        }
+        is_located
+    });
+    geometry.retain(|position| !is_missing(position));
     cuts.push(located);
     let mut stretches = Vec::new();
     let mut start = 0;
