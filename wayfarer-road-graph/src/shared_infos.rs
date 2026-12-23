@@ -132,7 +132,9 @@ pub struct SharedInfoClasses {
     #[allow(clippy::vec_box)]
     classes: Vec<Box<SharedEdgeInfo>>,
     /// Class content hash to the newest class with that hash; `next` chains
-    /// the older ones (`u32::MAX` ends a chain).
+    /// the older ones (`u32::MAX` ends a chain). They cover the first
+    /// `next.len()` classes: all of them, or none after the classes moved
+    /// ([`Self::reindex`]).
     by_hash: FxHashMap<u64, u32>,
     next: Vec<u32>,
 }
@@ -159,11 +161,25 @@ impl SharedInfoClasses {
         }
     }
 
-    /// Rebuilds the hash chains for the classes in their current order, as
-    /// interning them in that order would (the classes are distinct).
+    /// Forgets the hash chains, after the classes moved: the next lookup
+    /// rebuilds them. A graph's classes move a few times after the last one is
+    /// added, and hashing them reads every attribute.
+    fn drop_index(&mut self) {
+        self.by_hash = FxHashMap::default();
+        self.next = Vec::new();
+    }
+
+    /// Rebuilds the hash chains, if they were dropped, for the classes in
+    /// their current order, as interning them in that order would (the classes
+    /// are distinct).
     fn reindex(&mut self) {
+        if self.next.len() == self.classes.len() {
+            return;
+        }
         self.by_hash.clear();
         self.next.clear();
+        self.by_hash.reserve(self.classes.len());
+        self.next.reserve(self.classes.len());
         for (class, attrs) in self.classes.iter().enumerate() {
             let head = self
                 .by_hash
@@ -171,8 +187,6 @@ impl SharedInfoClasses {
                 .unwrap_or(u32::MAX);
             self.next.push(head);
         }
-        self.by_hash.shrink_to_fit();
-        self.next.shrink_to_fit();
     }
 
     /// The classes' attribute sets, by number.
@@ -184,6 +198,7 @@ impl SharedInfoClasses {
     /// The class of `attrs` (its id, way id and geometry are dropped), added
     /// if new.
     pub fn intern(&mut self, mut attrs: SharedEdgeInfo) -> u32 {
+        self.reindex();
         strip_segment_fields(&mut attrs);
         let hash = class_hash(&attrs);
         match self.find(hash, &attrs) {
@@ -195,6 +210,7 @@ impl SharedInfoClasses {
     /// [`Self::intern`] for attributes already boxed: a new class keeps the
     /// box.
     pub(crate) fn intern_boxed(&mut self, mut attrs: Box<SharedEdgeInfo>) -> u32 {
+        self.reindex();
         strip_segment_fields(&mut attrs);
         let hash = class_hash(&attrs);
         match self.find(hash, &attrs) {
@@ -738,7 +754,7 @@ impl SharedEdgeInfos {
         }
         classes.truncate(used as usize);
         classes.shrink_to_fit();
-        self.classes.reindex();
+        self.classes.drop_index();
     }
 
     /// Every info whole, in order (for snapshots and tests).
