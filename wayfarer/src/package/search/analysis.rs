@@ -1893,7 +1893,7 @@ fn matrix_row_with(
     let mut found = 0;
     let mut stopped_at = None;
     let mut limited = false;
-    let mut capped = false;
+    let mut capped = None;
     // With `stop_after`: per target, the least cost of any finish evaluated.
     let mut floor = vec![
         f64::INFINITY;
@@ -2002,7 +2002,7 @@ fn matrix_row_with(
             break;
         }
         if cost_cap.is_some_and(|cap| label.cost > cap) {
-            capped = true;
+            capped = Some(label);
             break;
         }
         row.counters.settled_edge_count += 1;
@@ -2223,16 +2223,18 @@ fn matrix_row_with(
         row.limited = (0..target_count).filter(|target| open[*target]).collect();
     }
     // Stopped at the cost cap: an open target is beyond the cut-off if no
-    // queued label could reach it within it (its duration and distance so
-    // far plus the straight line to the target at the best pace) and its
-    // best path so far is beyond it too; the others are left to cells.
-    if capped && let Some(limit) = limit {
+    // queued label, nor the one the row stopped at, could reach it within it
+    // (its duration and distance so far plus the straight line to the target
+    // at the best pace) and its best path so far is beyond it too; the
+    // others are left to cells.
+    if let (Some(stopped), Some(limit)) = (capped, limit) {
         let queued = search
             .state
             .heap
             .iter()
             .filter(|entry| search.within_flags[(entry.label - first_label) as usize])
             .map(|entry| search.state.analysis_labels[entry.label as usize])
+            .chain([stopped])
             .map(|label| {
                 (
                     graph.xyz(graph.edge_target[label.edge as usize]),
@@ -2306,7 +2308,7 @@ fn matrix_row_with(
         durations[&label]
     };
     for (target, finish) in best.into_iter().enumerate() {
-        if (stopped_at.is_some() || limited || capped) && open[target] {
+        if (stopped_at.is_some() || limited || capped.is_some()) && open[target] {
             continue;
         }
         let Some(finish) = finish else {

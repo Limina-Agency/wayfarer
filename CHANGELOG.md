@@ -9,6 +9,12 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Fixed: a matrix with a cut-off could report a reachable cell as
+  `beyond_limit`.** A row whose only way on was a penalised road (a track, a
+  destination-only street) stopped there and took every target left for
+  beyond the cut-off. It affected matrices with a cut-off and more than 300
+  targets by vehicle, or 16 on foot: 4 of 80,000 cells in a 200 x 400 matrix
+  within 10 km on Małopolskie.
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from

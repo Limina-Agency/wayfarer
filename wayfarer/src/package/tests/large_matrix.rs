@@ -450,3 +450,49 @@ fn streamed_matrix_cells_are_the_matrix_cells() {
         Some(crate::RouteError::Cancelled { .. })
     ));
 }
+
+/// A row with a cut-off whose only way out is a road dearer than the row's
+/// cost cap still finds the targets within it.
+#[test]
+fn a_cut_off_row_from_a_penalised_road_reaches_the_targets_within_it() {
+    let dir = tempdir().unwrap();
+    let graph = grid_graph();
+    let reader = persist(&graph, &dir.path().join("grid.mrt"));
+    let (_, compact) = engines(&reader);
+    let targets = many_grid_targets();
+    let edges = (graph.graph.edge_references())
+        .map(|edge| ((edge.source(), edge.target()), edge.weight().edge_id))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut found = 0;
+    for source in &grid_points() {
+        let request = |blocked: &[u64]| {
+            let mut request = request(&[*source], &targets, MobilityProfile::Wheeled);
+            for edge in edges.values() {
+                (request.options.edge_cost_multipliers).insert(*edge, 1_000.0);
+            }
+            request.options.blocked_edge_ids.extend(blocked);
+            request
+        };
+        // One way along the source's road: the row starts with one label.
+        let both = in_mode(MatrixMode::Pairwise, || compact.matrix(request(&[])));
+        let Some(way) = both.cells.iter().find_map(|cell| cell.edge_ids.first()) else {
+            continue;
+        };
+        let (from, to) = (edges.iter())
+            .find_map(|(ends, edge)| (edge == way).then_some(*ends))
+            .unwrap();
+        let blocked = Vec::from_iter(edges.get(&(to, from)).copied());
+        let full = in_mode(MatrixMode::Pairwise, || compact.matrix(request(&blocked)));
+        let longest = (full.cells.iter())
+            .filter_map(|cell| cell.duration_s)
+            .fold(0.0, f64::max);
+        let limited = in_mode(MatrixMode::Rows, || {
+            compact.matrix(request(&blocked).with_max_duration_s(Some(longest * (1.0 + 1e-9))))
+        });
+        assert_same_cells(&full.cells, &limited.cells, &format!("{source:?}"));
+        found += (limited.cells.iter())
+            .filter(|cell| cell.status == RouteMatrixCellStatus::Reachable)
+            .count();
+    }
+    assert!(found > targets.len(), "only {found} cells");
+}
