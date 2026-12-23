@@ -2621,8 +2621,10 @@ pub enum ValidationMode {
 
 /// What a trust token binds: the root checksum (`content_hash`), the file's
 /// length and modification time (`stamp`), and the version of the build
-/// whose checks passed. `None` without a modification time.
-fn trust_token(content_hash: &str, stamp: &std::fs::Metadata) -> Option<String> {
+/// whose checks passed. `None` without a modification time. Public for the
+/// bundle compile, which opens again the packages its compiles just checked.
+#[doc(hidden)]
+pub fn trust_token(content_hash: &str, stamp: &std::fs::Metadata) -> Option<String> {
     let modified = stamp
         .modified()
         .ok()?

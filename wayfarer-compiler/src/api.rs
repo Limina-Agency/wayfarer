@@ -260,7 +260,17 @@ impl CompileRequest {
     /// without repeats, so that the same set always gives the same columns.
     /// A container's boundary is read here, so a bad one fails the request
     /// before the compile starts.
+    #[cfg(test)]
     pub(crate) fn package_build_options(&self) -> Result<PackageBuildOptions, CompileError> {
+        self.package_build_options_with(None)
+    }
+
+    /// The build's options; `map` is the map the container names, when it is
+    /// already read.
+    fn package_build_options_with(
+        &self,
+        map: Option<&std::sync::Arc<ContainerMap>>,
+    ) -> Result<PackageBuildOptions, CompileError> {
         let mut options = PackageBuildOptions::default();
         if let Some(profiles) = &self.profiles {
             let mut profiles = profiles.clone();
@@ -286,7 +296,7 @@ impl CompileRequest {
         options.container = self
             .container
             .as_ref()
-            .map(ContainerSpec::options)
+            .map(|container| container.options(map))
             .transpose()?;
         Ok(options)
     }
@@ -513,8 +523,11 @@ impl ContainerSpec {
     }
 
     /// The build's container options, with the map or the boundary read
-    /// and checked.
-    fn options(&self) -> Result<ContainerOptions, CompileError> {
+    /// and checked; `read` is the map when the caller has read it already.
+    fn options(
+        &self,
+        read: Option<&std::sync::Arc<ContainerMap>>,
+    ) -> Result<ContainerOptions, CompileError> {
         let invalid = |message: String| CompileError::InvalidRequest(message);
         if let Some(map_path) = &self.map {
             if self.boundary.is_some()
@@ -531,13 +544,10 @@ impl ContainerSpec {
             let container = self
                 .container
                 .ok_or_else(|| invalid("the container's map needs its container index".into()))?;
-            let text = std::fs::read_to_string(map_path).map_err(|error| {
-                invalid(format!(
-                    "cannot read the container map {map_path:?}: {error}"
-                ))
-            })?;
-            let map = ContainerMap::from_json(&text)
-                .map_err(|error| invalid(format!("the container map: {error}")))?;
+            let map = match read {
+                Some(map) => map.clone(),
+                None => std::sync::Arc::new(read_map(map_path)?),
+            };
             if container as usize >= map.containers.len() {
                 return Err(invalid(format!(
                     "the container map has {} containers, not container {container}",
@@ -546,10 +556,7 @@ impl ContainerSpec {
             }
             return Ok(ContainerOptions {
                 halo_m: self.halo_m,
-                rule: ContainerRule::Map {
-                    map: std::sync::Arc::new(map),
-                    container,
-                },
+                rule: ContainerRule::Map { map, container },
             });
         }
         if self.container.is_some() {
@@ -811,6 +818,25 @@ pub fn compile(
     })
 }
 
+/// The container map at `path`, read and checked.
+pub(crate) fn read_map(path: &Path) -> Result<ContainerMap, CompileError> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        CompileError::InvalidRequest(format!("cannot read the container map {path:?}: {error}"))
+    })?;
+    ContainerMap::from_json(&text)
+        .map_err(|error| CompileError::InvalidRequest(format!("the container map: {error}")))
+}
+
+/// [`compile`] of a request whose container names `map`, already read: a
+/// bundle's compiles share it, tens of megabytes of JSON for a continent.
+pub(crate) fn compile_with_map(
+    request: &CompileRequest,
+    map: &std::sync::Arc<ContainerMap>,
+    cancel: &CancelToken,
+) -> Result<CompileResult, CompileError> {
+    compile_resolved(request, Some(map), &|| cancel.is_cancelled(), &mut |_| {})
+}
+
 /// [`compile`], polling `should_cancel` (tests count the polls) and sending
 /// the internal reports.
 pub(crate) fn compile_reporting(
@@ -818,8 +844,17 @@ pub(crate) fn compile_reporting(
     should_cancel: &(dyn Fn() -> bool + Sync),
     on_report: &mut (dyn FnMut(&Report) + Send),
 ) -> Result<CompileResult, CompileError> {
+    compile_resolved(request, None, should_cancel, on_report)
+}
+
+fn compile_resolved(
+    request: &CompileRequest,
+    map: Option<&std::sync::Arc<ContainerMap>>,
+    should_cancel: &(dyn Fn() -> bool + Sync),
+    on_report: &mut (dyn FnMut(&Report) + Send),
+) -> Result<CompileResult, CompileError> {
     request.validate()?;
-    let package_options = request.package_build_options()?;
+    let package_options = request.package_build_options_with(map)?;
     let graph_id = request.resolved_graph_id();
     let scratch_root = match &request.scratch_dir {
         Some(dir) => dir.clone(),
