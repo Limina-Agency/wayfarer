@@ -228,6 +228,19 @@ settled edges.
 | local, first pass | 48/50 | 47 / 107 | 10 | 26 |
 | local, warm | 48/50 | 18 / 54 | 6 | 11 |
 
+Since then a trusted open leaves each container's checks and portal sources
+to the first route that reaches it. On the same map and extract (2026-12-23,
+the same kind of machine, a faster disk), alternating the builds from a cold
+page cache unless stated (eight rounds of opens, the last three for routes):
+
+| | Before | After |
+|---|---|---|
+| trusted open, cold | 3.1–4.4 s, reading 6.2 GB | 0.10–0.13 s, reading 0.19 GB |
+| trusted open, warm | 0.29–0.38 s | 0.04–0.06 s |
+| first long route after it | 2.2–2.4 s | 2.7–2.8 s |
+| the 17 long routes after that, mean | 468–496 ms | 574–606 ms |
+| the open and all 18 routes | 13.6–14.1 s | 12.5–13.2 s |
+
 The 9 random pairs and 2 local pairs that fail are the same as in earlier
 runs: an endpoint on a small one-way pocket, on an island without a ferry,
 or with no car road within 1 km. The production endpoint policy, which

@@ -9,6 +9,23 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **A trusted bundle open reads headers and portals only**
+  (`experimental-regions`). `Bundle::open_with` with trust tokens found every
+  portal edge's source, counted each container's stubs and ran each
+  package's trusted checks (cell tree, cell directory, top cells) before it
+  returned, which on Europe's 297 containers read 6.2 GB. The first route
+  that reaches a container now does that for it, with the reads asked for
+  ahead (`madvise`), and a check that fails fails the route. On a cold page
+  cache, 4 cores, Europe opens in 0.10 to 0.13 s instead of 3.1 to 4.4 s
+  and reads 0.19 GB; warm, in 0.04 to 0.06 s instead of 0.29 to 0.38 s.
+  The open and 18 long routes after it take 12.5 to 13.2 s instead of 13.6
+  to 14.1 s, but a route into containers not read yet takes longer than it
+  did (0.57 to 0.61 s on average over those routes instead of 0.47 to 0.50
+  s). Routes are the same. New: `PackageFile::open_deferred` and
+  `check_deferred` (also on `RoutingPackage`), and `Sections::stub_count`.
+  `open_with` on one package checks what it did before. A host that routes
+  on one of a trusted bundle's packages alone (`Bundle::package`) calls
+  `check_deferred` first.
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from
