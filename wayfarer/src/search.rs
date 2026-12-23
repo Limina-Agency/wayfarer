@@ -25,11 +25,9 @@ mod dispatch;
 const VIA_MIN_PLATEAU: f64 = 0.15;
 
 /// What a plain package route's via candidates are listed on: the package
-/// graph, its CCH topology, the request column's metric and costs, the
-/// primary's first and last nodes, and its edges (which no candidate uses).
+/// graph, the request column's metric and costs, the primary's first and last nodes, and its edges (which no candidate uses).
 struct ViaPlan<'g> {
     graph: crate::package::SearchGraph<'g>,
-    topology: &'g crate::package::cch::CchTopology,
     metric: &'g crate::package::cch::CchMetric,
     costs: &'g [f32],
     source: u32,
@@ -42,7 +40,6 @@ impl ViaPlan<'_> {
     fn plateaus(&self, policy: &RouteAlternativePolicy) -> Vec<crate::package::cch::ViaCandidate> {
         crate::package::cch::via_plateaus(
             &self.graph,
-            self.topology,
             self.metric,
             self.costs,
             self.source,
@@ -57,7 +54,6 @@ impl ViaPlan<'_> {
     fn singles(&self, policy: &RouteAlternativePolicy) -> Vec<crate::package::cch::ViaCandidate> {
         crate::package::cch::via_singles(
             &self.graph,
-            self.topology,
             self.metric,
             self.costs,
             self.source,
@@ -998,7 +994,7 @@ impl RoutingEngine {
         }
         let package = self.route_view().routing_package();
         let graph = package.view();
-        let potentials = graph.cch?;
+        graph.cch?;
         let handle =
             package.request_column_sar(request.profile, &request.options.costing, true, None);
         let column = handle.column(&graph);
@@ -1015,7 +1011,6 @@ impl RoutingEngine {
         }
         Some(work(&ViaPlan {
             graph,
-            topology: &potentials.topology,
             metric: plan.metric.metric(),
             costs: plan.metric.costs(),
             source,

@@ -699,10 +699,10 @@ fn band_min_cut(
     (reached, flow + direct)
 }
 
-/// Distances in cost column `column`'s stored CCH metric from each of
-/// `sources` to each of `targets` (package nodes), row-major,
-/// `f64::INFINITY` for none; `None` when the package stores no metric for
-/// the column. These are exact shortest distances of a metric no higher
+/// Distances in cost column `column`'s stored CCH metric (or its search arcs,
+/// [`crate::search_arcs`]) from each of `sources` to each of `targets`
+/// (package nodes), row-major, `f64::INFINITY` for none; `None` when the
+/// package stores neither for the column. These are exact shortest distances of a metric no higher
 /// than the column without turn costs, so lower bounds on route costs.
 ///
 /// An up-down shortest path meets at a common elimination-tree ancestor, so
@@ -716,15 +716,25 @@ pub fn cch_distances(
     targets: &[u32],
 ) -> Option<Vec<f64>> {
     use rayon::prelude::*;
-    let (up, down) = view.stored_cch_metric(column)?;
-    // A stored topology means nodes are numbered by rank.
-    if view.cch_first_up.len() != view.node_count + 1 {
+    // Either means nodes are numbered by rank.
+    let arcs = view.stored_search_arcs(column);
+    let metric = view
+        .stored_cch_metric(column)
+        .filter(|_| view.cch_first_up.len() == view.node_count + 1);
+    if arcs.is_none() && metric.is_none() {
         return None;
     }
+    let search = |node: u32, reversed: bool, space: &mut Vec<(u32, f64)>| match (&arcs, metric) {
+        (Some(arcs), _) => arcs.search_up(node, reversed, space),
+        (None, Some((up, down))) => {
+            elimination_search(view, node, if reversed { down } else { up }, space);
+        }
+        (None, None) => space.clear(),
+    };
     let mut buckets = rustc_hash::FxHashMap::<u32, Vec<(u32, f64)>>::default();
     let mut space = Vec::new();
     for (index, target) in targets.iter().enumerate() {
-        elimination_search(view, *target, down, &mut space);
+        search(*target, true, &mut space);
         for (ancestor, distance) in &space {
             if distance.is_finite() {
                 buckets
@@ -738,7 +748,7 @@ pub fn cch_distances(
         .par_iter()
         .map_init(Vec::new, |space, source| {
             let mut row = vec![f64::INFINITY; targets.len()];
-            elimination_search(view, *source, up, space);
+            search(*source, false, space);
             for (ancestor, distance) in space.iter() {
                 if !distance.is_finite() {
                     continue;
@@ -823,7 +833,7 @@ pub fn portal_bounds(view: &Sections<'_>) -> Option<(u32, Vec<f32>)> {
     let mut columns = 0u32;
     let mut bounds = Vec::new();
     for column in 0..32 {
-        if view.cch_metric_columns & (1 << column) == 0 {
+        if (view.cch_metric_columns | view.cch_search_columns) & (1 << column) == 0 {
             continue;
         }
         let distances = cch_distances(view, column, &sources, &targets)?;

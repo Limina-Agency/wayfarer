@@ -447,11 +447,17 @@ pub enum Section {
     TurnArcHead,
     /// Format 3 (id 644): and its weight (f32).
     TurnArcWeight,
+    /// Format 3 (id 326), optional: the CCH arcs searches need, of the stored
+    /// columns whose bits the entry's `param` sets ([`crate::search_arcs`]).
+    /// Replaces [`Section::CchMetric`] and, for searches, the topology.
+    /// Derived data: neither REQUIRED nor IDENTITY. Needs nodes numbered by
+    /// rank.
+    CchSearchArcs,
 }
 
 /// Every section this build knows, of any format; the internal index of
 /// [`Section`] (not its format-3 id, see [`Section::id`]).
-pub const SECTION_COUNT: usize = Section::TurnArcWeight as usize + 1;
+pub const SECTION_COUNT: usize = Section::CchSearchArcs as usize + 1;
 /// The sections a format-2 table lists, in slot order: `Metadata` to
 /// `CchRank`.
 pub const FORMAT2_SECTION_COUNT: usize = Section::CchRank as usize + 1;
@@ -584,6 +590,7 @@ pub const SECTIONS: [Section; SECTION_COUNT] = [
     Section::TurnArcFirst,
     Section::TurnArcHead,
     Section::TurnArcWeight,
+    Section::CchSearchArcs,
 ];
 
 /// Whether a section is in format-3 packages.
@@ -631,6 +638,7 @@ impl Section {
             Self::SharedInfoCostTuple32 => 142,
             Self::CchFirstUp => 322,
             Self::CchUpHead => 323,
+            Self::CchSearchArcs => 326,
             Self::CchMetric => 324,
             Self::RegionNeighbours => 257,
             Self::NodeOwner => 258,
@@ -670,6 +678,7 @@ impl Section {
             142 => Some(Self::SharedInfoCostTuple32),
             322 => Some(Self::CchFirstUp),
             323 => Some(Self::CchUpHead),
+            326 => Some(Self::CchSearchArcs),
             324 => Some(Self::CchMetric),
             257 => Some(Self::RegionNeighbours),
             258 => Some(Self::NodeOwner),
@@ -737,6 +746,7 @@ impl Section {
             Self::CchFirstUp
             | Self::CchUpHead
             | Self::CchMetric
+            | Self::CchSearchArcs
             | Self::RegionNeighbours
             | Self::NodeOwner
             | Self::PortalEdge
@@ -755,7 +765,8 @@ impl Section {
 
     /// The `param` a format-3 table entry of the section carries: the
     /// record revision for [`Section::AttrClassBytes`], 0 for the others
-    /// (but [`Section::CchMetric`], whose `param` is its columns).
+    /// (but [`Section::CchMetric`] and [`Section::CchSearchArcs`], whose
+    /// `param` is their columns).
     pub fn format_3_param(self) -> u32 {
         match self {
             Section::AttrClassBytes => LEG_ATTRS_REVISION,
@@ -780,6 +791,7 @@ impl Section {
             | Self::CchFirstUp
             | Self::CchUpHead
             | Self::CchMetric
+            | Self::CchSearchArcs
             | Self::RegionNeighbours
             | Self::PortalBound
             | Self::CellDirectory
@@ -982,6 +994,7 @@ pub const SECTION_ELEMENT_BYTES: [usize; SECTION_COUNT] = [
     4, // TurnArcFirst (format 3, optional)
     4, // TurnArcHead (format 3, optional)
     4, // TurnArcWeight (format 3, optional)
+    4, // CchSearchArcs: u32 words (format 3, optional)
 ];
 
 pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
@@ -1111,6 +1124,7 @@ pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
     "TurnArcFirst",
     "TurnArcHead",
     "TurnArcWeight",
+    "CchSearchArcs",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1677,6 +1691,9 @@ pub struct PackageFile {
     /// The columns [`Section::CchMetric`] holds, as a bitmask (its param); 0
     /// when the section is absent.
     pub(crate) cch_metric_columns: u32,
+    /// The columns [`Section::CchSearchArcs`] holds, as a bitmask (its
+    /// param); 0 when the section is absent.
+    pub(crate) cch_search_columns: u32,
     /// The columns [`Section::PortalBound`] holds, as a bitmask (its param).
     pub(crate) portal_bound_columns: u32,
     /// The [`Section::TurnRank`] entry's `param`, and the arc sections'; 0
@@ -2930,6 +2947,14 @@ impl PackageFile {
                 self.read_ahead::<u32>(Section::SharedInfoCostTuple32, shared);
             }
         }
+        for words in crate::search_arcs::words_of(
+            self.slice::<u32>(Section::CchSearchArcs),
+            self.cch_search_columns,
+            self.counts.node_count,
+            nodes.clone(),
+        ) {
+            self.read_ahead::<u32>(Section::CchSearchArcs, words);
+        }
         let first_up = self.slice::<u64>(Section::CchFirstUp);
         self.read_ahead::<u64>(Section::CchFirstUp, nodes.start..nodes.end + 1);
         if let (Some(start), Some(end)) = (first_up.get(nodes.start), first_up.get(nodes.end)) {
@@ -3245,6 +3270,7 @@ impl PackageFile {
             unknown_sections: header.unknown_sections,
             leg_attrs_revision: header.leg_attrs_revision,
             cch_metric_columns: header.cch_metric_columns,
+            cch_search_columns: header.cch_search_columns,
             portal_bound_columns: header.portal_bound_columns,
             turn_revision: header.turn_revision,
             turn_metrics: header.turn_metrics,
@@ -3729,14 +3755,25 @@ impl PackageFile {
                 return invalid("topology");
             }
         }
-        if !self.has_section(Section::CchMetric) {
-            return Ok(());
-        }
-        let columns = self.cch_metric_columns;
         let stored_columns = u32::try_from(self.counts.column_count)
             .ok()
             .filter(|count| *count < 32)
             .map_or(u32::MAX, |count| (1u32 << count) - 1);
+        if self.has_section(Section::CchSearchArcs)
+            && (!self.layout.nodes_by_rank
+                || self.cch_search_columns & !stored_columns != 0
+                || !crate::search_arcs::check(
+                    self.slice::<u32>(Section::CchSearchArcs),
+                    self.cch_search_columns,
+                    self.counts.node_count,
+                ))
+        {
+            return invalid("search arcs");
+        }
+        if !self.has_section(Section::CchMetric) {
+            return Ok(());
+        }
+        let columns = self.cch_metric_columns;
         let expected = (columns.count_ones() as usize)
             .checked_mul(2)
             .and_then(|weights| weights.checked_mul(up_head.len()));
@@ -3928,7 +3965,8 @@ impl PackageFile {
     /// package with them must route as one without them.
     fn check_stored_potentials_exact(&self) -> Result<(), RoutingPackageError> {
         use crate::cch::{CchArcs, CchGraph, CustomizationArrays};
-        if !self.has_section(Section::CchFirstUp) {
+        let topology = self.has_section(Section::CchFirstUp);
+        if !topology && !self.has_section(Section::CchSearchArcs) {
             return Ok(());
         }
         let invalid = |what: &str| {
@@ -3944,10 +3982,12 @@ impl PackageFile {
             lone_in_present: view.lone_in_present,
         };
         let arcs = CchArcs::build(&graph, None).ok_or_else(|| invalid("topology"))?;
-        if *arcs.first_up != *view.cch_first_up || *arcs.up_head != *view.cch_up_head {
+        if topology && (*arcs.first_up != *view.cch_first_up || *arcs.up_head != *view.cch_up_head)
+        {
             return Err(invalid("topology"));
         }
-        if view.cch_metric_columns == 0 {
+        let columns = view.cch_metric_columns | view.cch_search_columns;
+        if columns == 0 {
             return Ok(());
         }
         let arrays =
@@ -3956,15 +3996,25 @@ impl PackageFile {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
         };
         let edges = view.edge_count;
-        for column in 0..self.counts.column_count {
-            let Some((up, down)) = view.stored_cch_metric(column) else {
-                continue;
-            };
+        let mut parts = Vec::new();
+        for column in (0..32).filter(|column| columns & (1 << column) != 0) {
             let cost = &view.edge_cost[column * edges..(column + 1) * edges];
-            let (built_up, built_down) = crate::cch::customize(&arcs, &arrays, cost);
-            if !same(&built_up, up) || !same(&built_down, down) {
+            let (mut up, mut down) = crate::cch::customize(&arcs, &arrays, cost);
+            if let Some((stored_up, stored_down)) = view.stored_cch_metric(column)
+                && (!same(&up, stored_up) || !same(&down, stored_down))
+            {
                 return Err(invalid("metric"));
             }
+            if view.cch_search_columns & (1 << column) != 0 {
+                crate::search_arcs::prune(&arcs, &mut up, &mut down);
+                parts.push(
+                    crate::search_arcs::encode(&arcs, &up, &down)
+                        .ok_or_else(|| invalid("search arcs"))?,
+                );
+            }
+        }
+        if !parts.is_empty() && crate::search_arcs::section(&parts) != view.cch_search_arcs {
+            return Err(invalid("search arcs"));
         }
         Ok(())
     }
@@ -4274,12 +4324,23 @@ impl PackageFile {
     /// first up-arcs ascend over them, each node's heads are above it and
     /// below the node count, strictly ascending, and its parent's (but the
     /// parent), and the stored weights of their arcs are not negative or
-    /// NaN. True without a stored topology. A head's parent may be in
+    /// NaN; and so for the stored search arcs of the blocks that hold them
+    /// ([`crate::search_arcs::check_range`]). True without either. A head's parent may be in
     /// another range: its list is read, so the check of a cell assumes its
     /// ancestors' lists are checked (they are the separators above it).
     fn check_arc_range(&self, nodes: Range<usize>) -> bool {
         let first_up = self.slice::<u64>(Section::CchFirstUp);
         let up_head = self.slice::<u32>(Section::CchUpHead);
+        if self.cch_search_columns != 0
+            && !crate::search_arcs::check_range(
+                self.slice::<u32>(Section::CchSearchArcs),
+                self.cch_search_columns,
+                self.counts.node_count,
+                nodes.clone(),
+            )
+        {
+            return false;
+        }
         if first_up.is_empty() {
             return true;
         }
@@ -4680,6 +4741,8 @@ impl PackageFile {
             cch_up_head: self.slice(Section::CchUpHead),
             cch_metric: self.slice(Section::CchMetric),
             cch_metric_columns: self.cch_metric_columns,
+            cch_search_arcs: self.slice(Section::CchSearchArcs),
+            cch_search_columns: self.cch_search_columns,
             node_owner: self.slice(Section::NodeOwner),
             portal_edge: self.section_raw(Section::PortalEdge),
             portal_ref: self.section_raw(Section::PortalRef),
@@ -4733,6 +4796,8 @@ pub struct ParsedHeader {
     leg_attrs_revision: u32,
     /// The [`Section::CchMetric`] entry's `param`, or 0 without one.
     cch_metric_columns: u32,
+    /// The [`Section::CchSearchArcs`] entry's `param`, or 0 without one.
+    cch_search_columns: u32,
     /// The [`Section::PortalBound`] entry's `param`, or 0 without one.
     portal_bound_columns: u32,
     /// See [`PackageFile`]'s fields of the same names.
@@ -4921,6 +4986,7 @@ fn parse_header_v2(
         unknown_sections: Vec::new(),
         leg_attrs_revision: 0,
         cch_metric_columns: 0,
+        cch_search_columns: 0,
         portal_bound_columns: 0,
         turn_revision: 0,
         turn_metrics: 0,
@@ -4985,6 +5051,7 @@ fn parse_header_v3(
     let mut unknown_sections = Vec::new();
     let mut leg_attrs_revision = 0;
     let mut cch_metric_columns = 0;
+    let mut cch_search_columns = 0;
     let mut portal_bound_columns = 0;
     let (mut turn_revision, mut turn_metrics) = (0, 0);
     let mut identity = blake3::Hasher::new();
@@ -5039,7 +5106,9 @@ fn parse_header_v3(
                 }
                 let param_ok = match known {
                     Section::AttrClassBytes => param >= 1,
-                    Section::CchMetric | Section::PortalBound => param != 0,
+                    Section::CchMetric | Section::CchSearchArcs | Section::PortalBound => {
+                        param != 0
+                    }
                     Section::TurnRank => param != 0,
                     Section::TurnParent => param != 0,
                     // The table is in id order: the first of them came.
@@ -5068,6 +5137,9 @@ fn parse_header_v3(
                 }
                 if known == Section::CchMetric {
                     cch_metric_columns = param;
+                }
+                if known == Section::CchSearchArcs {
+                    cch_search_columns = param;
                 }
                 if known == Section::PortalBound {
                     portal_bound_columns = param;
@@ -5166,6 +5238,7 @@ fn parse_header_v3(
         unknown_sections,
         leg_attrs_revision,
         cch_metric_columns,
+        cch_search_columns,
         portal_bound_columns,
         turn_revision,
         turn_metrics,
@@ -5289,6 +5362,10 @@ pub struct Sections<'g> {
     /// Read through [`Self::stored_cch_metric`].
     pub cch_metric: &'g [f32],
     pub cch_metric_columns: u32,
+    /// The stored search arcs of `cch_search_columns` (a bitmask), checked
+    /// at open. Read through [`Self::stored_search_arcs`].
+    pub cch_search_arcs: &'g [u32],
+    pub cch_search_columns: u32,
     /// The stub nodes' bits ([`Section::NodeOwner`]), checked at open; empty
     /// when the package owns every node. Read through [`Self::is_stub`].
     pub node_owner: &'g [u64],
@@ -6030,6 +6107,17 @@ impl<'g> Sections<'g> {
         Some(weights.split_at(arcs))
     }
 
+    /// The stored search arcs of cost column `column`; `None` when the
+    /// package stores none for the column.
+    pub fn stored_search_arcs(&self, column: usize) -> Option<crate::search_arcs::SearchArcs<'g>> {
+        crate::search_arcs::SearchArcs::of_column(
+            self.cch_search_arcs,
+            self.cch_search_columns,
+            self.node_count,
+            column,
+        )
+    }
+
     /// Every node's CCH rank: the stored ranks, the node ids when nodes are
     /// numbered by rank, `None` for a package without an order.
     pub fn cch_ranks(&self) -> Option<std::borrow::Cow<'g, [u32]>> {
@@ -6554,6 +6642,9 @@ pub struct PackageWriter {
     /// [`Section::CchMetric`]'s columns (its `param`), set by
     /// [`Self::put_cch_metric`].
     cch_metric_columns: u32,
+    /// [`Section::CchSearchArcs`]'s columns (its `param`), set by
+    /// [`Self::put_cch_search_arcs`].
+    cch_search_columns: u32,
     /// The header's counts, set by [`Self::set_header`].
     counts: Option<PackageCounts>,
     /// The attribute-class record revision the request sections were
@@ -6655,6 +6746,7 @@ impl PackageWriter {
             nodes_by_rank: false,
             sections: (0..SECTION_COUNT).map(|_| None).collect(),
             cch_metric_columns: 0,
+            cch_search_columns: 0,
             counts: None,
             leg_attrs_revision: LEG_ATTRS_REVISION,
             slot_profiles: FORMAT_3_SLOT_PROFILES.to_vec(),
@@ -6958,6 +7050,18 @@ impl PackageWriter {
         self.put(Section::CchMetric, weights);
     }
 
+    /// Puts the search arcs of the cost columns in `columns` (a bitmask, its
+    /// [`Section::CchSearchArcs`] `param`; none: nothing), laid out by
+    /// [`crate::search_arcs::section`]. Only a format-3 package with nodes
+    /// numbered by rank holds them.
+    pub fn put_cch_search_arcs(&mut self, columns: u32, words: Vec<u32>) {
+        if columns == 0 {
+            return;
+        }
+        self.cch_search_columns = columns;
+        self.put(Section::CchSearchArcs, words);
+    }
+
     /// Puts [`Section::CellDirectory`], built from the sections put so far
     /// ([`crate::cell_directory::build`] with `levels`), so it is put last,
     /// after every section its hashes cover. Only a format-3 package with
@@ -7070,6 +7174,7 @@ impl PackageWriter {
     fn param(&self, section: Section) -> u32 {
         match section {
             Section::CchMetric => self.cch_metric_columns,
+            Section::CchSearchArcs => self.cch_search_columns,
             Section::AttrClassBytes => self.leg_attrs_revision,
             _ => section.format_3_param(),
         }

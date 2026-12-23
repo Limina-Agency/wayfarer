@@ -151,13 +151,10 @@ fn check_potential(router: &SeamRouter, profile: MobilityProfile, targets: &[u32
         .with_query(profile, &[], &[], |prepared| {
             let g = prepared.view;
             let scratch: [RefCell<PotentialScratch>; 2] = Default::default();
-            let (seam, _) = prepared.bounds.potential(
-                prepared.topology,
-                &router.seam,
-                targets,
-                prepared.factor,
-                &scratch,
-            );
+            let (seam, _) =
+                prepared
+                    .bounds
+                    .potential(&router.seam, targets, prepared.factor, &scratch);
             let package_scratch: [RefCell<PotentialScratch>; 2] = Default::default();
             let plan = potential_plan(g, &prepared.query.column, &Default::default(), false)
                 .expect("a plan");

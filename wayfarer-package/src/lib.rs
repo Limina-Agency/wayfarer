@@ -89,6 +89,7 @@ pub mod region;
 #[doc(hidden)]
 pub mod request;
 pub mod sar;
+pub mod search_arcs;
 mod setters;
 #[doc(hidden)]
 pub mod temp_file;

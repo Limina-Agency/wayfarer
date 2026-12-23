@@ -887,7 +887,6 @@ impl<'g> Bounds<'g> {
     ) -> Option<PatchCch<'g>> {
         let g = self.graph;
         let reversed = self.side == Side::Backward;
-        let topology = &plan.potentials.topology;
         let metric = plan.metric.metric();
         let scale = plan.factor * crate::package::cch::POTENTIAL_MARGIN;
         let mut finals = terminal_edges
@@ -964,16 +963,8 @@ impl<'g> Bounds<'g> {
         }
         let slot_count = real_slots + endpoint_slots.len();
 
-        let base = CchPotential::with_offsets(
-            topology,
-            metric,
-            &finals,
-            &[],
-            reversed,
-            plan.factor,
-            scratch,
-        );
-        let distances = GateDistances::new(topology, metric, reversed, &slot_nodes);
+        let base = CchPotential::with_offsets(metric, &finals, &[], reversed, plan.factor, scratch);
+        let distances = GateDistances::new(metric, reversed, &slot_nodes);
         let real_terms = |node: u32| -> (f64, Vec<f64>) {
             let mut terms = distances
                 .from(node)
@@ -1062,15 +1053,8 @@ impl<'g> Bounds<'g> {
             .zip(&offsets)
             .map(|(node, offset)| (*node, *offset))
             .collect::<Vec<_>>();
-        let potential = CchPotential::with_offsets(
-            topology,
-            metric,
-            &finals,
-            &seeds,
-            reversed,
-            plan.factor,
-            scratch,
-        );
+        let potential =
+            CchPotential::with_offsets(metric, &finals, &seeds, reversed, plan.factor, scratch);
         Some(PatchCch {
             potential,
             edge_gates: edge_slots

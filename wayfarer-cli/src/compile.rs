@@ -94,10 +94,10 @@ pub(crate) struct CompileArgs {
     profiles: Option<Vec<MobilityProfile>>,
     /// The CCH potentials the package stores, which the engine then reads
     /// in place instead of building on a profile's first route: none, or
-    /// any of topology, all (every stored profile's metric) and profiles
-    /// (wheeled, on_foot, …: the metric of the column the profile routes
-    /// on), comma-separated. Each metric adds about 8 bytes an arc
-    /// [default: wheeled].
+    /// any of all (every stored profile's search arcs), profiles (wheeled,
+    /// on_foot, …: the search arcs of the column the profile routes on) and
+    /// topology (what a profile with costs of its own customizes on),
+    /// comma-separated [default: wheeled,on_foot].
     #[arg(
         long,
         value_name = "WHICH,...",

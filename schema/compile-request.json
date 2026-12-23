@@ -69,7 +69,7 @@
       ]
     },
     "storedPotentials": {
-      "description": "The CCH potentials the package stores, read in place by the engine\ninstead of built on a profile's first route: a set of `\"topology\"`,\n`\"all\"` (every stored profile's metric) and profiles (`\"wheeled\"`,\n`\"on_foot\"`, …: the metric of the column the profile routes on, which\nit must have). `[]` stores none. Each metric adds about 8 bytes an\narc (365 MiB on Poland) and saves its profile's first route about\n0.9 GB of heap; the topology adds 263 MiB on Poland. Default:\n`[\"wheeled\"]`, or the topology alone when `wheeled` is not stored.",
+      "description": "The CCH potentials the package stores, read in place by the engine\ninstead of built on a profile's first route: a set of `\"all\"` (every\nstored profile's search arcs), profiles (`\"wheeled\"`, `\"on_foot\"`, …:\nthe search arcs of the column the profile routes on, which it must\nhave) and `\"topology\"` (what a profile with costs of its own, such as\n`\"tracked\"`, customizes on; built then unless stored). `[]` stores\nnone. On Poland the car's search arcs add 165 MiB, the walking ones\n236 MiB (and save the first walk 3 s and 1 GB of heap), the topology\n264 MiB. Default: `[\"wheeled\", \"on_foot\"]`, of those that are\nstored profiles.",
       "anyOf": [
         {
           "$ref": "#/$defs/StoredPotentials"
@@ -266,11 +266,11 @@
       "description": "An item of [`StoredPotentials`].",
       "anyOf": [
         {
-          "description": "`\"topology\"`: the topology alone; `\"all\"`: every column's metric.",
+          "description": "`\"topology\"`: the topology; `\"all\"`: every column's search arcs.",
           "$ref": "#/$defs/StoredPotentialSet"
         },
         {
-          "description": "A profile (`\"wheeled\"`, `\"on_foot\"`, …): the metric of the column it\nroutes on (`default` is `wheeled`'s).",
+          "description": "A profile (`\"wheeled\"`, `\"on_foot\"`, …): the search arcs of the column\nit routes on (`default` is `wheeled`'s).",
           "$ref": "#/$defs/MobilityProfile"
         }
       ]
@@ -284,7 +284,7 @@
       ]
     },
     "StoredPotentials": {
-      "description": "The CCH potentials a package stores (`docs/design/stored-potentials.md`),\na set: the topology, with the metrics of the cost columns its items name.\nThe engine reads them in place instead of building them on a profile's\nfirst route; a profile whose metric is not stored customizes it then,\nfrom the stored topology. They are derived data, outside the dataset\nhash: a package routes the same with or without them. Empty: none, and\nthe engine builds the topology too. Default: `[wheeled]`.",
+      "description": "The CCH potentials a package stores (`docs/design/stored-potentials.md`),\na set: the search arcs of the cost columns its items name, and the\ntopology. The engine reads a column's search arcs in place instead of\nbuilding them on a profile's first route. A profile without them, or a\nrequest with costs of its own, customizes a metric on the topology, which\nthe engine builds then unless it is stored. They are derived data,\noutside the dataset hash: a package routes the same with or without\nthem. Empty: none. Default: `[wheeled, on_foot]`, of those the package\nhas a column for.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/StoredPotential"
