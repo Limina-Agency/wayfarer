@@ -672,6 +672,52 @@ pub struct RouteManeuver {
     pub leg_index: Option<usize>,
 }
 
+/// Lane markings anchored to a directed edge of this leg.
+#[derive(Debug)]
+pub struct RouteLaneApproach<'a> {
+    pub edge: &'a RouteEdgeAttribution,
+    /// Selected OSM tag key, absent when this direction has no lane markings.
+    pub source_tag: Option<&'a str>,
+    /// Left to right looking in the direction of travel.
+    pub lanes: &'a [RouteLane],
+    /// One-based indexes with explicit arrows matching the immediate maneuver.
+    /// Empty when evidence is insufficient. These are marking matches only.
+    pub marked_lane_indexes: Vec<usize>,
+}
+
+impl RouteLeg {
+    /// Resolves a junction maneuver from this leg. Older responses and
+    /// endpoints without an approach anchor return None.
+    pub fn lane_approach<'a>(
+        &'a self,
+        maneuver: &'a RouteManeuver,
+    ) -> Option<RouteLaneApproach<'a>> {
+        let id = maneuver
+            .instruction_parameters
+            .get("lane_approach_edge_id")?
+            .parse::<u64>()
+            .ok()?;
+        let index = maneuver
+            .instruction_parameters
+            .get("lane_approach_edge_index")?
+            .parse::<usize>()
+            .ok()?;
+        let edge = self.edges.get(index).filter(|edge| edge.edge_id == id)?;
+        let lanes = maneuver.lanes.as_slice();
+        let source_tag = maneuver
+            .instruction_parameters
+            .get("turn_lanes_source")
+            .map(String::as_str);
+        let marked_lane_indexes = crate::guidance::marked_lane_indexes(edge, lanes, maneuver.kind);
+        Some(RouteLaneApproach {
+            edge,
+            source_tag,
+            lanes,
+            marked_lane_indexes,
+        })
+    }
+}
+
 /// One lane of the road approaching a maneuver's junction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

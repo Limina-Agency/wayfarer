@@ -258,6 +258,9 @@ pub(crate) fn build_maneuvers_with(
             None,
             roundabout_exit_number,
         );
+        route_maneuver
+            .instruction_parameters
+            .insert("lane_approach_edge_index".into(), (index - 1).to_string());
         if let Some(modifier) = modifier {
             route_maneuver
                 .instruction_parameters
@@ -1063,11 +1066,14 @@ fn append_lane_guidance_parameters(
     kind: RouteManeuverKind,
     turn_angle_deg: Option<i16>,
 ) -> Vec<RouteLane> {
-    let Some(turn_lanes) = selected_turn_lanes(edge).filter(|value| !value.trim().is_empty())
+    parameters.insert("lane_approach_edge_id".into(), edge.edge_id.to_string());
+    let Some((source, turn_lanes)) =
+        selected_turn_lanes(edge).filter(|(_, value)| !value.trim().is_empty())
     else {
         return Vec::new();
     };
-    parameters.insert("turn_lanes".to_string(), turn_lanes.clone());
+    parameters.insert("turn_lanes".to_string(), turn_lanes.to_owned());
+    parameters.insert("turn_lanes_source".into(), source.into());
     if let Some(forward) = edge.turn_lanes_forward.as_deref() {
         parameters.insert("turn_lanes_forward".to_string(), forward.to_string());
     }
@@ -1082,14 +1088,25 @@ fn append_lane_guidance_parameters(
     }
 
     let target = maneuver_lane_target(kind, turn_angle_deg);
-    let lanes = turn_lanes
+    let lanes: Vec<_> = turn_lanes
         .split('|')
         .map(|lane| RouteLane {
             indications: lane_indications(lane),
             valid: target.is_some_and(|target| lane_matches_target(lane, target)),
         })
         .collect();
-    if let Some(hint) = target.and_then(|target| lane_guidance_hint(&turn_lanes, target)) {
+    let marked = marked_lane_indexes(edge, &lanes, kind);
+    if !marked.is_empty() {
+        parameters.insert(
+            "lane_marked_indexes".into(),
+            marked
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    if let Some(hint) = target.and_then(|target| lane_guidance_hint(turn_lanes, target)) {
         parameters.insert("lane_guidance".to_string(), hint.label);
         parameters.insert("lane_guidance_target".to_string(), hint.target);
         parameters.insert(
@@ -1108,24 +1125,55 @@ fn append_lane_guidance_parameters(
     lanes
 }
 
+pub(crate) fn marked_lane_indexes(
+    edge: &crate::types::RouteEdgeAttribution,
+    lanes: &[RouteLane],
+    kind: RouteManeuverKind,
+) -> Vec<usize> {
+    // On two-way roads the count bounds both directions together.
+    if edge.lane_count.is_some_and(|count| {
+        lanes.len() > usize::from(count)
+            || (edge.opposing_edge_id.is_none() && lanes.len() != usize::from(count))
+    }) {
+        return Vec::new();
+    }
+    lanes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, lane)| {
+            let marked = match kind {
+                RouteManeuverKind::Turn | RouteManeuverKind::UTurn => lane.valid,
+                RouteManeuverKind::Continue => {
+                    lane.indications.contains(&RouteLaneIndication::Through)
+                }
+                _ => false,
+            };
+            marked.then_some(i + 1)
+        })
+        .collect()
+}
+
 /// The `turn:lanes` value for the direction the route travels `edge` in. The
 /// unsuffixed tag is the forward one on a two-way road, and the lanes of the
 /// only direction on a oneway (an edge without an opposing edge).
-fn selected_turn_lanes(edge: &crate::types::RouteEdgeAttribution) -> Option<String> {
-    match edge.traversal_direction {
-        wayfarer_package::TraversalDirection::Forward => edge
-            .turn_lanes_forward
-            .clone()
-            .or_else(|| edge.turn_lanes.clone()),
-        wayfarer_package::TraversalDirection::Backward => {
-            edge.turn_lanes_backward.clone().or_else(|| {
-                edge.opposing_edge_id
-                    .is_none()
-                    .then(|| edge.turn_lanes.clone())
-                    .flatten()
-            })
+fn selected_turn_lanes(edge: &crate::types::RouteEdgeAttribution) -> Option<(&'static str, &str)> {
+    use wayfarer_package::TraversalDirection;
+    let directional = match edge.traversal_direction {
+        TraversalDirection::Forward => ("turn:lanes:forward", edge.turn_lanes_forward.as_deref()),
+        TraversalDirection::Backward => {
+            ("turn:lanes:backward", edge.turn_lanes_backward.as_deref())
         }
+    };
+    if let (key, Some(value)) = directional {
+        return Some((key, value));
     }
+    if edge.traversal_direction == TraversalDirection::Forward || edge.opposing_edge_id.is_none() {
+        return edge
+            .turn_lanes
+            .as_deref()
+            .map(|value| ("turn:lanes", value));
+    }
+    None
 }
 
 struct LaneGuidanceHint {
@@ -1878,7 +1926,10 @@ mod tests {
             Some(-90),
         );
         assert!(lanes.is_empty());
-        assert!(parameters.is_empty());
+        assert_eq!(
+            parameters,
+            BTreeMap::from([("lane_approach_edge_id".into(), "2".into())])
+        );
 
         // Travelled forward, the tag applies.
         two_way.traversal_direction = TraversalDirection::Forward;
@@ -1973,6 +2024,30 @@ mod tests {
             assert_eq!(
                 lanes.iter().filter(|lane| lane.valid).count(),
                 usize::from(indexes.is_some())
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_markings_preserve_groups_and_withhold_uncertain_choices() {
+        use RouteManeuverKind::{Continue, Fork, Merge};
+        let mut approach = edge(1, "Approach");
+        for (tag, count, kind, expected) in [
+            ("through|through;right|right", 3, Continue, Some("1,2")),
+            ("none|unknown|right", 3, Continue, None),
+            ("left|right", 2, Continue, None),
+            ("through|through|right", 2, Continue, None),
+            ("through|through|right", 3, Merge, None),
+            ("through|through|right", 3, Fork, None),
+        ] {
+            approach.turn_lanes_forward = Some(tag.into());
+            approach.lane_count = Some(count);
+            let mut parameters = BTreeMap::new();
+            append_lane_guidance_parameters(&mut parameters, &approach, kind, Some(15));
+            assert_eq!(
+                parameters.get("lane_marked_indexes").map(String::as_str),
+                expected,
+                "{tag} {kind:?}"
             );
         }
     }
