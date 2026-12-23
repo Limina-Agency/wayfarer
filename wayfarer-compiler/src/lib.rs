@@ -329,6 +329,19 @@ fn compile_with_job(
     road_graph.way_facts = Vec::new();
     road_graph.route_memberships = Vec::new();
     road_graph.turn_restrictions = Vec::new();
+    // The package's ids, from the graph rather than from the order it was
+    // built in. A build that numbers nodes by rank gives them itself, in one
+    // move; a snapshot holds the package order's.
+    #[cfg(feature = "road-graph-snapshot")]
+    let snapshot = request.road_graph_snapshot.is_some();
+    #[cfg(not(feature = "road-graph-snapshot"))]
+    let snapshot = false;
+    if snapshot || !package_build::numbers_nodes_by_rank(&request.package_options) {
+        let phase = Phase::start("renumber_in_package_order");
+        package_build::renumber_in_package_order(&mut road_graph)
+            .map_err(|error| CompileError::Failed(error.to_string()))?;
+        drop(phase);
+    }
     #[cfg(feature = "road-graph-snapshot")]
     if let Some(path) = &request.road_graph_snapshot {
         wayfarer_road_graph::persist_road_graph_file(path, &road_graph).map_err(|error| {
@@ -1612,12 +1625,6 @@ fn build_road_graph(
             node_road_type_counts: false,
         },
     );
-    drop(phase);
-    // The package's ids, from the graph rather than from the order it was
-    // built in (see `package_build::renumber_in_package_order`).
-    let phase = Phase::start("renumber_in_package_order");
-    package_build::renumber_in_package_order(&mut road_graph)
-        .map_err(|error| CompileError::Failed(error.to_string()))?;
     drop(phase);
     report_finalize_checkpoint(job, "after_enhance_road_graph", rows_written)?;
 

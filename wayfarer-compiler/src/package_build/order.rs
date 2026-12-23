@@ -1,8 +1,9 @@
 //! Tile-ready ids: the package's order of nodes, edges and shared infos,
 //! and the road graph ids that follow from it.
 //!
-//! A compile renumbers its road graph ([`renumber_in_package_order`]) before
-//! it writes the package, so every id the package stores is a position in
+//! A compile renumbers its road graph ([`renumber_in_package_order`], or
+//! [`renumber_by_rank`] on top of that order when the package numbers nodes by
+//! CCH rank) before it writes the package, so every id the package stores is a position in
 //! the package's order: node `i` has id `i`, edge `i` id
 //! [`PACKAGE_EDGE_ID_BASE`]` + i`, shared info `i` id `i + 1`, and
 //! components are numbered by their first node. The order itself follows
@@ -16,7 +17,9 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use wayfarer_package::TraversalDirection;
-use wayfarer_package::format::{RoutingPackageError, edge_id_span_limit, to_e7};
+use wayfarer_package::format::{
+    RoutingPackageError, edge_id_span_limit, fixed_xyz, to_e7, unit_xyz,
+};
 use wayfarer_road_graph::{
     EdgeColumn, NodeColumn, ResolvedEdgeRestriction, RoadGraph, SharedInfoIndex,
 };
@@ -177,6 +180,14 @@ pub fn has_package_order_ids(graph: &RoadGraph) -> bool {
 /// restriction or opposing edge that names no edge of the graph is left
 /// naming none (id 0, which no edge has).
 pub fn renumber_in_package_order(graph: &mut RoadGraph) -> Result<(), RoutingPackageError> {
+    let (nodes, _) = package_node_order(graph)?;
+    let edges = package_edge_order(graph, &nodes)?;
+    renumber(graph, nodes, edges.raw)
+}
+
+/// The nodes in the package's order, those edges use first (their count
+/// comes with them).
+fn package_node_order(graph: &RoadGraph) -> Result<(Vec<u32>, usize), RoutingPackageError> {
     let network = &graph.graph;
     let node_count = network.node_count();
     let edge_count = network.edge_count();
@@ -218,36 +229,33 @@ pub fn renumber_in_package_order(graph: &mut RoadGraph) -> Result<(), RoutingPac
     };
     let used = by_key(true);
     let unused = by_key(false);
+    let used_count = used.len();
     let nodes = used
         .into_iter()
         .chain(unused)
         .map(|(_, raw)| raw)
         .collect::<Vec<_>>();
     drop(node_used);
-    renumber_in_node_order(graph, nodes, EdgeOrder::ByKey)
+    Ok((nodes, used_count))
 }
 
-/// How [`renumber_in_node_order`] orders a node's out-edges.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EdgeOrder {
-    /// By [`within_node_edge_key`], with targets by their new positions.
-    ByKey,
-    /// As they are stored now.
-    Kept,
-}
-
-/// Nodes whose out-edges a task of [`renumber_in_node_order`] sorts.
+/// Nodes whose out-edges a task of [`package_edge_order`] sorts.
 const EDGE_SORT_NODES: usize = 1 << 12;
 
-/// Renumbers `graph` with node `nodes[i]` as node `i` (`nodes` lists every
-/// node once), a node's out-edges in `edge_order`, and its shared infos and
-/// components in the order that follows, as [`renumber_in_package_order`]
-/// does for its node order.
-fn renumber_in_node_order(
-    graph: &mut RoadGraph,
-    nodes: Vec<u32>,
-    edge_order: EdgeOrder,
-) -> Result<(), RoutingPackageError> {
+/// A graph's edges in the package's order, by their current index.
+struct EdgeOrder {
+    /// Where each node's out-edges start in `raw`, by the node's place in the
+    /// order; one more entry than nodes.
+    first_out: Vec<u32>,
+    raw: Vec<u32>,
+    /// The place of each current node.
+    node_position: Vec<u32>,
+}
+
+/// The edges in the package's order when its nodes are in the order `nodes`:
+/// by source, then by [`within_node_edge_key`] with targets by their places
+/// in it.
+fn package_edge_order(graph: &RoadGraph, nodes: &[u32]) -> Result<EdgeOrder, RoutingPackageError> {
     let network = &graph.graph;
     let node_count = network.node_count();
     let edge_count = network.edge_count();
@@ -259,24 +267,10 @@ fn renumber_in_node_order(
         node_position[*raw as usize] = position as u32;
     }
 
-    // Each edge's shared info (its index in the store).
-    let shared_by_id = SharedInfoIndex::new(&graph.shared_edge_infos);
-    let edge_shared_raw = (0..edge_count)
-        .into_par_iter()
-        .map(|raw| {
-            shared_by_id
-                .get(network.edge_shared_info_id(raw))
-                .map(|index| index as u32)
-        })
-        .collect::<Option<Vec<u32>>>()
-        .ok_or_else(|| {
-            RoutingPackageError::Unsupported("an edge's shared edge info is missing".into())
-        })?;
-    drop(shared_by_id);
-
-    // Edges: by source, counted into place in their current order, then each
-    // node's few by `within_node_edge_key`.
+    // By source, counted into place in their current order, then each node's
+    // few by `within_node_edge_key`.
     let shared_edges = graph.shared_edge_infos.edges();
+    let shared_by_id = SharedInfoIndex::new(&graph.shared_edge_infos);
     let mut first_out = vec![0u32; node_count + 1];
     for source in sources {
         first_out[node_position[*source as usize] as usize + 1] += 1;
@@ -292,50 +286,76 @@ fn renumber_in_node_order(
         *slot += 1;
     }
     drop(next_out);
-    if edge_order == EdgeOrder::ByKey {
-        let within_node_key = |raw: u32| {
-            let edge = raw as usize;
-            (
-                within_node_edge_key(
-                    shared_edges[edge_shared_raw[edge] as usize].osm_way_id,
-                    network.edge_traversal_direction(edge),
-                    node_position[targets[edge] as usize],
-                    network.edge_segment_index(edge),
-                    network.edge_distance_m(edge),
-                ),
-                network.edge_id(edge),
-                raw,
-            )
-        };
-        // Runs of nodes, each with its part of the edges.
-        let mut runs = Vec::with_capacity(node_count.div_ceil(EDGE_SORT_NODES));
-        let mut rest = edge_raw.as_mut_slice();
-        for first in (0..node_count).step_by(EDGE_SORT_NODES) {
-            let bounds = &first_out[first..=(first + EDGE_SORT_NODES).min(node_count)];
-            let len = (bounds[bounds.len() - 1] - bounds[0]) as usize;
-            let (run, tail) = std::mem::take(&mut rest).split_at_mut(len);
-            runs.push((bounds, run));
-            rest = tail;
-        }
-        runs.into_par_iter().for_each(|(bounds, run)| {
-            let mut keys = Vec::new();
-            for node in bounds.windows(2) {
-                let place = |bound: u32| (bound - bounds[0]) as usize;
-                let edges = &mut run[place(node[0])..place(node[1])];
-                if edges.len() < 2 {
-                    continue;
-                }
-                keys.clear();
-                keys.extend(edges.iter().map(|&raw| within_node_key(raw)));
-                keys.sort_unstable();
-                for (edge, (_, _, raw)) in edges.iter_mut().zip(&keys) {
-                    *edge = *raw;
-                }
-            }
-        });
+    let within_node_key = |raw: u32| {
+        let edge = raw as usize;
+        let shared = shared_by_id
+            .get(network.edge_shared_info_id(edge))
+            .ok_or_else(missing_shared_info)?;
+        Ok::<_, RoutingPackageError>((
+            within_node_edge_key(
+                shared_edges[shared].osm_way_id,
+                network.edge_traversal_direction(edge),
+                node_position[targets[edge] as usize],
+                network.edge_segment_index(edge),
+                network.edge_distance_m(edge),
+            ),
+            network.edge_id(edge),
+            raw,
+        ))
+    };
+    // Runs of nodes, each with its part of the edges.
+    let mut runs = Vec::with_capacity(node_count.div_ceil(EDGE_SORT_NODES));
+    let mut rest = edge_raw.as_mut_slice();
+    for first in (0..node_count).step_by(EDGE_SORT_NODES) {
+        let bounds = &first_out[first..=(first + EDGE_SORT_NODES).min(node_count)];
+        let len = (bounds[bounds.len() - 1] - bounds[0]) as usize;
+        let (run, tail) = std::mem::take(&mut rest).split_at_mut(len);
+        runs.push((bounds, run));
+        rest = tail;
     }
-    drop(first_out);
-    drop(node_position);
+    runs.into_par_iter().try_for_each(|(bounds, run)| {
+        let mut keys = Vec::new();
+        for node in bounds.windows(2) {
+            let place = |bound: u32| (bound - bounds[0]) as usize;
+            let edges = &mut run[place(node[0])..place(node[1])];
+            if edges.len() < 2 {
+                continue;
+            }
+            keys.clear();
+            for &raw in edges.iter() {
+                keys.push(within_node_key(raw)?);
+            }
+            keys.sort_unstable();
+            for (edge, (_, _, raw)) in edges.iter_mut().zip(&keys) {
+                *edge = *raw;
+            }
+        }
+        Ok::<_, RoutingPackageError>(())
+    })?;
+    Ok(EdgeOrder {
+        first_out,
+        raw: edge_raw,
+        node_position,
+    })
+}
+
+fn missing_shared_info() -> RoutingPackageError {
+    RoutingPackageError::Unsupported("an edge's shared edge info is missing".into())
+}
+
+/// Renumbers `graph` with node `nodes[i]` as node `i` and edge `edge_raw[i]`
+/// as edge `i` (each lists all once; the edges grouped by source, in the
+/// nodes' order), and its shared infos and components in the order that
+/// follows, as [`renumber_in_package_order`] does for its order.
+fn renumber(
+    graph: &mut RoadGraph,
+    nodes: Vec<u32>,
+    edge_raw: Vec<u32>,
+) -> Result<(), RoutingPackageError> {
+    let network = &graph.graph;
+    let node_count = network.node_count();
+    let edge_count = network.edge_count();
+    let shared_by_id = SharedInfoIndex::new(&graph.shared_edge_infos);
     // Position per current edge id (a dense lookup, as the package build's).
     let old_base = (0..edge_count)
         .map(|raw| network.edge_id(raw))
@@ -371,22 +391,24 @@ fn renumber_in_node_order(
     // Shared infos: by their first edge, then the unused ones in their
     // current order; and each edge's new shared-info id, in the new edge
     // order.
-    let shared_count = shared_edges.len();
+    let shared_count = graph.shared_edge_infos.len();
     let mut shared_ids = vec![0u32; shared_count];
     let mut shared_order = Vec::with_capacity(shared_count);
     let edge_shared_ids = edge_raw
         .iter()
         .map(|raw| {
-            let index = edge_shared_raw[*raw as usize];
-            let id = &mut shared_ids[index as usize];
+            let index = shared_by_id
+                .get(network.edge_shared_info_id(*raw as usize))
+                .ok_or_else(missing_shared_info)?;
+            let id = &mut shared_ids[index];
             if *id == 0 {
-                shared_order.push(index);
+                shared_order.push(index as u32);
                 *id = shared_order.len() as u32;
             }
-            *id
+            Ok(*id)
         })
-        .collect::<Vec<_>>();
-    drop(edge_shared_raw);
+        .collect::<Result<Vec<_>, RoutingPackageError>>()?;
+    drop(shared_by_id);
     shared_order.extend((0..shared_count as u32).filter(|index| shared_ids[*index as usize] == 0));
     drop(shared_ids);
 
@@ -465,24 +487,124 @@ fn renumber_in_node_order(
     Ok(())
 }
 
-/// Renumbers `graph`, already in package order
-/// ([`renumber_in_package_order`]), by CCH rank: node `i` becomes the node of
-/// rank `i` in `order` (rank → node, over the nodes edges use, which come
-/// first), the nodes no edge uses stay after them, a node's out-edges keep
-/// their order, and shared infos and components follow as in the package
-/// order. Format 3 numbers nodes this way (`docs/design/format-3.md`,
-/// section 8.3).
+/// A graph's nodes and edges in the package's order, without moving the graph
+/// into it: what the CCH order reads, and what [`renumber_by_rank`] composes
+/// with it.
+pub(crate) struct PackageOrder {
+    /// The current node of each place; the first `used` have an edge.
+    nodes: Vec<u32>,
+    /// Where each node's out-edges start, by place, over the used nodes.
+    pub(crate) first_out: Vec<u32>,
+    edge_raw: Vec<u32>,
+    /// Each edge's target's place, by the edge's.
+    pub(crate) edge_target: Vec<u32>,
+    /// The used nodes' positions as the package stores them, by place.
+    pub(crate) node_xyz: Vec<i32>,
+}
+
+impl PackageOrder {
+    /// The order [`renumber_in_package_order`] would give `graph`. A graph
+    /// with ids of that order already ([`has_package_order_ids`]) keeps the
+    /// order it is in.
+    pub(crate) fn of(graph: &RoadGraph) -> Result<Self, RoutingPackageError> {
+        let network = &graph.graph;
+        let (nodes, used, first_out, edge_raw, edge_target);
+        if has_package_order_ids(graph) {
+            let node_count = network.node_count();
+            let mut starts = vec![0u32; node_count + 1];
+            for source in network.sources() {
+                starts[*source as usize + 1] += 1;
+            }
+            for node in 0..node_count {
+                starts[node + 1] += starts[node];
+            }
+            nodes = (0..node_count as u32).collect::<Vec<_>>();
+            used = node_count;
+            first_out = starts;
+            edge_raw = (0..network.edge_count() as u32).collect::<Vec<_>>();
+            edge_target = network.targets().to_vec();
+        } else {
+            let (order, used_count) = package_node_order(graph)?;
+            let edges = package_edge_order(graph, &order)?;
+            let mut starts = edges.first_out;
+            starts.truncate(used_count + 1);
+            let targets = network.targets();
+            edge_target = edges
+                .raw
+                .par_iter()
+                .map(|raw| edges.node_position[targets[*raw as usize] as usize])
+                .collect();
+            nodes = order;
+            used = used_count;
+            first_out = starts;
+            edge_raw = edges.raw;
+        }
+        let mut node_xyz = vec![0i32; used * 3];
+        node_xyz
+            .par_chunks_mut(3)
+            .with_min_len(1 << 10)
+            .zip(&nodes)
+            .for_each(|(xyz, raw)| {
+                let (lat, lng) = network.node_lat_lng(*raw as usize);
+                xyz.copy_from_slice(&fixed_xyz(unit_xyz(lat, lng)));
+            });
+        Ok(Self {
+            nodes,
+            first_out,
+            edge_raw,
+            edge_target,
+            node_xyz,
+        })
+    }
+}
+
+/// Renumbers `graph` by CCH rank: the node at place `order[i]` of the
+/// package's order `package` becomes node `i` (`order` is rank → place, over
+/// the nodes edges use), the nodes no edge uses stay after them, a node's
+/// out-edges keep the order they have in the package's, and shared infos and
+/// components follow as in the package order. Format 3 numbers nodes this way
+/// (`docs/design/format-3.md`, section 8.3). Returns the used nodes'
+/// positions ([`PackageOrder::node_xyz`]) in the new order.
+///
+/// The graph moves once, straight from the order it was built in: put into
+/// the package's order first, its columns were gathered twice.
 pub(crate) fn renumber_by_rank(
     graph: &mut RoadGraph,
+    package: PackageOrder,
     order: &[u32],
-) -> Result<(), RoutingPackageError> {
-    let node_count = graph.graph.node_count();
-    let nodes = order
+) -> Result<Vec<i32>, RoutingPackageError> {
+    let PackageOrder {
+        nodes,
+        first_out,
+        edge_raw,
+        edge_target,
+        node_xyz,
+    } = package;
+    drop(edge_target);
+    debug_assert_eq!(order.len() + 1, first_out.len());
+    let xyz = order
         .iter()
-        .copied()
-        .chain(order.len() as u32..node_count as u32)
+        .flat_map(|place| {
+            let at = *place as usize * 3;
+            [node_xyz[at], node_xyz[at + 1], node_xyz[at + 2]]
+        })
         .collect::<Vec<_>>();
-    renumber_in_node_order(graph, nodes, EdgeOrder::Kept)
+    drop(node_xyz);
+    let mut edges = Vec::with_capacity(edge_raw.len());
+    for place in order {
+        let at = *place as usize;
+        edges.extend_from_slice(&edge_raw[first_out[at] as usize..first_out[at + 1] as usize]);
+    }
+    drop(edge_raw);
+    drop(first_out);
+    let ranked = order
+        .iter()
+        .map(|place| nodes[*place as usize])
+        .chain(nodes[order.len()..].iter().copied())
+        .collect::<Vec<_>>();
+    drop(nodes);
+    renumber(graph, ranked, edges)?;
+    Ok(xyz)
 }
 
 #[cfg(test)]
@@ -635,6 +757,29 @@ mod tests {
         let before = ids(&first);
         renumber_in_package_order(&mut first).unwrap();
         assert_eq!(ids(&first), before);
+    }
+
+    #[test]
+    fn numbering_by_rank_skips_the_package_order() {
+        let reversed = |package: &PackageOrder| {
+            (0..package.first_out.len() as u32 - 1)
+                .rev()
+                .collect::<Vec<_>>()
+        };
+        let mut twice = streets(&[3, 1, 0, 2]);
+        renumber_in_package_order(&mut twice).unwrap();
+        let package = PackageOrder::of(&twice).unwrap();
+        let rank = reversed(&package);
+        let twice_xyz = renumber_by_rank(&mut twice, package, &rank).unwrap();
+
+        let mut once = streets(&[0, 1, 2, 3]);
+        let package = PackageOrder::of(&once).unwrap();
+        let once_xyz = renumber_by_rank(&mut once, package, &rank).unwrap();
+
+        assert_eq!(once_xyz, twice_xyz);
+        assert_eq!(once.graph.sources(), twice.graph.sources());
+        assert_eq!(once.graph.targets(), twice.graph.targets());
+        assert_eq!(ids(&once), ids(&twice));
     }
 
     /// The Hilbert index one level at a time, as its definition goes.

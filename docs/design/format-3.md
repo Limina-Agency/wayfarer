@@ -1141,13 +1141,13 @@ use OSM ids, overlay sets bind to the identity hash.
 
 *As built (draft revision 5).* A format-3 compile numbers nodes by rank
 (option 1 of section 8.3) whenever it computes a CCH order, and says so with
-header layout flag bit 1 (`LAYOUT_NODES_BY_RANK`). Right after
-`renumber_in_package_order`, `cch_order::cell_major_order_until` dissects
-the Hilbert-numbered graph as `elimination_order_until` does and places the
-chain nodes by the rule of section 8.2; `renumber_by_rank` then renumbers
-the road graph by that order. Unlike the first renumbering it keeps each
-node's out-edges in their order (by way, direction, Hilbert target, segment
-and length) instead of sorting them again by the targets' new ids, so a
+header layout flag bit 1 (`LAYOUT_NODES_BY_RANK`).
+`cch_order::cell_major_order_until` dissects the graph in the package's
+Hilbert order (`PackageOrder`) as `elimination_order_until` does and places
+the chain nodes by the rule of section 8.2; `renumber_by_rank` then
+renumbers the road graph once, by both orders together. It keeps each
+node's out-edges in the Hilbert order's (by way, direction, Hilbert target,
+segment and length) instead of sorting them by the targets' new ids, so a
 node's edges are format 2's in format 2's order. Nodes no edge uses come
 after the ranked ones, as before. The package build skips its own CCH order
 and writes `CchCellTree` (id 320, conditional on the flag) instead of
