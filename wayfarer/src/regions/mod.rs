@@ -53,7 +53,6 @@ pub use seam::SeamSummary;
 
 use crate::package::SearchGraph;
 use crate::package::cch::{CchTopology, PotentialScratch, PotentialStats};
-use crate::package::columns::{ColumnHandle, PotentialBase};
 use crate::package::search::analysis::{override_bounds, resolve_location};
 use crate::package::search::{
     SearchCounters, SearchOutcome, SearchPath, SearchQuery, approach_costs, potential_plan,
@@ -391,11 +390,9 @@ pub(crate) fn with_plain_query<T, E: From<SeamError>>(
     let potentials = view.cch.ok_or(SeamError::NoPotentials)?;
     let topology = &potentials.topology;
     let column = handle.column(&view);
-    let stored = match (&handle, column.potential) {
-        (ColumnHandle::Stored { .. }, Some((PotentialBase::Stored(stored), _))) => Some(stored),
-        _ => None,
-    };
-    let stored = stored.ok_or(SeamError::UnsupportedProfile)?;
+    let stored = handle
+        .bounding_stored_column()
+        .ok_or(SeamError::UnsupportedProfile)?;
     let resolve = |location: &CorrelatedLocation| {
         resolve_location(view, location).ok_or(SeamError::MissingEdge(location.edge_id))
     };

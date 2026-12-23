@@ -64,7 +64,8 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
   `truck`, `road-flags` and `lane-connectivity` (all four add about 0.3 %
   to a package). `elevation`, not part of `all`, stores climb, descent and
   grades per road segment sampled from `--terrain FILE`, a terrain file
-  from `wayfarer terrain compile` (about 3.3 %). Default `none`; `info`
+  from `wayfarer terrain compile` (about 3.3 %); walking, bicycle and truck
+  times then follow climbs and descents. Default `none`; `info`
   lists the groups a package stores.
 - `--container FILE`: compile one container of a bundle, as the
   `ContainerSpec` JSON in `FILE` says (the request's `container`). A

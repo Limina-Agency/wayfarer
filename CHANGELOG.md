@@ -76,6 +76,29 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   --keep-roads` as a whole 46 s instead of 93 s.
   `cch_order::cell_major_order_down_to` is the partition's order.
 
+- **Walking times follow climbs and descents** (roadmap FEAT-T2). In a
+  package with the `elevation` group, `OnFoot` and `Legged` take their flat
+  time on an edge times a slope factor: the walking pace model's curve,
+  fitted on 2,945 km of GPS tracks (`wayfarer_costing::walking`), 1.15 up a
+  10 % grade, 1.44 up 20 %, 1.23 down 20 %, never below 1. Steps take the
+  longer of their stair time and a footpath's on the slope; ferries take
+  none. Routes, matrices, isochrones, trips, bundles, the network export
+  and the SAR tools all read it.
+  **Results change** for these two profiles on packages with elevation:
+  longer times in hills, and routes that climb less (Kasprowy Wierch to
+  Morskie Oko: 12,407 s and 825 m of climb instead of 9,516 s and 956 m).
+  Packages without elevation, and the other profiles, give the same
+  results. Packages with elevation need no recompile: package bytes and the
+  costing model version (1) are unchanged, since the stored on-foot costs
+  stay flat and bound the slope-aware ones.
+  SAR reach reports `slopeApplied: true` there, and measures the pace
+  model's ratio with slopes on both sides. New in `wayfarer-costing`:
+  `walking_time_factor`, `slope_stretches`, `SlopeStretches` and
+  `PaceModel::slope_time_factor`.
+- **Fixed: a route's cost breakdown left out hills.** On a package with
+  elevation, `costSummary` and each edge's `costBreakdown` costed a
+  bicycle's or truck's edges as flat, so they did not add up to the route's
+  `cost`. Routes, times and costs themselves were right.
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from

@@ -65,8 +65,9 @@ pub(super) struct Records<'a> {
     /// of one (the whole sequence included), read on first use by searches
     /// that grow chains backwards.
     sequences: std::cell::OnceCell<Sequences>,
-    /// The routing package's compact edge of an edge id, by which in-edges
-    /// are ordered as the package lists them (`None`: road graph order).
+    /// The routing package's graph, for the two things the road graph cannot
+    /// say: the order in-edges are listed in (`None`: road graph order) and
+    /// the climb and grades sampled for an edge when the package was built.
     pub(super) package_order: Option<crate::package::SearchGraph<'a>>,
 }
 
@@ -215,10 +216,15 @@ impl<'a> Records<'a> {
         if let Some(edge) = self.edges.borrow().get(&raw) {
             return Some(edge.clone());
         }
-        let record = self
+        let mut record = self
             .access
             .edge_record_by_raw_edge_index(raw)?
             .to_view_edge();
+        if let Some(graph) = self.package_order {
+            record.elevation = graph
+                .edge_for_id(record.edge.edge_id)
+                .and_then(|edge| graph.edge_elevation(edge as usize));
+        }
         let costing = match &self.unblocked {
             Some((relaxed, edges)) if edges.contains(&record.edge.edge_id) => relaxed,
             _ => &self.costing,
