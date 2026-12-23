@@ -932,6 +932,16 @@ the exact one, which is why the radius can be this tight. The forward side
 walks a column of the bounds per state; it reads a transposed copy of each
 container's bounds, made on first use.
 
+Measuring the landmarks takes a few dozen Dijkstras over the whole overlay.
+`Bundle::store_landmarks` writes a column's to a file beside the manifest
+(`<manifest>.landmarks-<column>.bin`), which later opens read on the column's
+first route. It is derived data outside the packages and the manifest: it
+names what it was measured on by a hash over the column, the rule that chose
+the landmarks and the containers' region ids and content hashes in manifest
+order, and ends in a BLAKE3 checksum. A reader that finds no file, another
+hash or a bad checksum measures the landmarks itself, so a rebuilt container
+never routes on old ones.
+
 `CchFirstUp` is u64 because arc counts reach 2^31 between Europe and the
 planet (section 10); the engine's in-memory `UP_BIT` packing is its own business.
 

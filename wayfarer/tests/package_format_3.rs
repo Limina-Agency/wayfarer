@@ -3812,6 +3812,104 @@ fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
     assert_eq!(again, routed);
     let memory = mixed.memory();
     assert_eq!((memory.state_bytes, memory.containers_held), (0, 0));
+    drop(mixed);
+    stored_landmarks_route_the_same(&report.manifest, &plain);
+    a_damaged_container_fails_its_routes(&report.manifest, &verified.trust_tokens());
+}
+
+/// Landmarks stored once are read by later opens, which route the same; a
+/// file that is damaged, or of another bundle, is passed over.
+#[cfg(feature = "experimental-regions")]
+fn stored_landmarks_route_the_same(manifest: &Path, plain: &Arc<RoutingPackage>) {
+    use wayfarer::regions::Bundle;
+
+    let profiles = [MobilityProfile::Wheeled, MobilityProfile::OnFoot];
+    let measured = Bundle::open(manifest).unwrap();
+    let expected = bundle_route_parity(&measured, plain, 80);
+    let paths = profiles.map(|profile| measured.store_landmarks(profile).unwrap());
+    let stored = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+    let bytes = measured.memory().landmark_bytes;
+    assert!(bytes > 0 && paths[0] != paths[1]);
+
+    let read = Bundle::open(manifest).unwrap();
+    assert_eq!(read.memory().landmark_bytes, 0);
+    assert_eq!(bundle_route_parity(&read, plain, 80), expected);
+    assert_eq!(read.memory().landmark_bytes, bytes);
+    // Measured or read, the landmarks are the same bytes, and so again when
+    // the file there is another column's or cut short.
+    std::fs::write(&paths[0], &stored[1]).unwrap();
+    std::fs::write(&paths[1], &stored[1][..stored[1].len() / 2]).unwrap();
+    let again = Bundle::open(manifest).unwrap();
+    assert_eq!(bundle_route_parity(&again, plain, 80), expected);
+    for ((profile, path), bytes) in profiles.iter().zip(&paths).zip(&stored) {
+        for bundle in [&read, &again] {
+            assert_eq!(&bundle.store_landmarks(*profile).unwrap(), path);
+            assert_eq!(&std::fs::read(path).unwrap(), bytes);
+        }
+    }
+    // Without a manifest there is nowhere to store them.
+    let packages = (0..read.region_count())
+        .map(|region| read.package(region).clone())
+        .collect();
+    let bundle = Bundle::new(packages).unwrap();
+    assert!(bundle.store_landmarks(MobilityProfile::Wheeled).is_err());
+}
+
+/// A trusted bundle open leaves each package's checks to the first route
+/// that reaches it: with every container's cell tree zeroed behind the
+/// token's back (same length and modification time), the bundle opens, and
+/// a route fails with the check's error rather than running.
+#[cfg(feature = "experimental-regions")]
+fn a_damaged_container_fails_its_routes(
+    manifest: &Path,
+    tokens: &std::collections::BTreeMap<String, String>,
+) {
+    use wayfarer::SnapRequest;
+    use wayfarer::regions::{Bundle, BundleError, BundleValidation};
+
+    let trusted = BundleValidation::Trusted(tokens.clone());
+    let points = points();
+    let ends = {
+        let bundle = Bundle::open_with(manifest, &trusted).unwrap();
+        let snap =
+            |point: GeoPoint| bundle.snap(&SnapRequest::new(point, MobilityProfile::Wheeled));
+        let ends = [snap(points[0]), snap(points[1])];
+        let route = bundle.route(MobilityProfile::Wheeled, &ends[0], &ends[1]);
+        assert!(route.unwrap().is_some());
+        ends
+    };
+    let mut path = manifest.to_path_buf();
+    for name in tokens.keys() {
+        path = manifest.parent().unwrap().join(name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let raw = RawPackage::parse(&bytes).unwrap();
+        let at = section_offset(&raw, &bytes, Section::CchCellTree);
+        let len = raw.sections[raw.position(Section::CchCellTree.id()).unwrap()]
+            .bytes
+            .len();
+        bytes[at..at + len].fill(0);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+    let bundle = Bundle::open_with(manifest, &trusted).unwrap();
+    for _ in 0..2 {
+        let error = bundle
+            .route(MobilityProfile::Wheeled, &ends[0], &ends[1])
+            .unwrap_err();
+        assert!(matches!(&error, BundleError::Package(_)), "{error}");
+        assert!(error.to_string().contains("cell tree"), "{error}");
+    }
+    // One package: the deferred open leaves the check, `open_with` runs it.
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let token = PackageValidation::Trusted(tokens[name].clone());
+    let package = PackageFile::open_deferred(&path, &token).unwrap();
+    assert_eq!(package.validation(), ValidationMode::Trusted);
+    assert!(package.check_deferred().is_err());
+    assert!(PackageFile::open_with(&path, &token).is_err());
+    let full = PackageFile::open_deferred(&path, &PackageValidation::Full);
+    assert!(full.is_err());
 }
 
 /// Rebuilding a bundle in place: a cancel after some containers compiled,

@@ -1630,6 +1630,9 @@ pub struct PackageFile {
     pub(crate) osm_node_lookup: OnceLock<Vec<u32>>,
     /// Which checks the open ran.
     pub(crate) validation: ValidationMode,
+    /// What the checks left by [`Self::open_deferred`] found, once run;
+    /// `None` when the open left none.
+    pub(crate) deferred: Option<OnceLock<Result<(), String>>>,
 }
 
 impl std::fmt::Debug for PackageFile {
@@ -2603,20 +2606,62 @@ impl PackageFile {
         path: &Path,
         validation: &PackageValidation,
     ) -> Result<Self, RoutingPackageError> {
+        let mut graph = Self::open_deferred(path, validation)?;
+        if graph.deferred.take().is_some() && graph.check_trusted().is_err() {
+            graph.validation = ValidationMode::Full;
+            graph.check_sections()?;
+        }
+        Ok(graph)
+    }
+
+    /// [`Self::open_with`], except that on a trust token that matches the
+    /// open reads the header, the section table and the package's
+    /// parameters, and leaves the checks of the cell tree, the cell
+    /// directory and the top cells to [`Self::check_deferred`]. Those read a
+    /// few megabytes spread over a package of two million edges, which adds
+    /// up for a host that opens hundreds of packages and routes on a few.
+    /// Call `check_deferred` before the first route on the package.
+    pub fn open_deferred(
+        path: &Path,
+        validation: &PackageValidation,
+    ) -> Result<Self, RoutingPackageError> {
         let PackageValidation::Trusted(token) = validation else {
             return Self::open(path);
         };
         let (map, stamp) = map_package(path)?;
         let mut graph = Self::from_storage(Storage::Mapped(map), false)?;
-        if trust_token(&graph.content_hash, &stamp).as_deref() == Some(token.as_str())
-            && graph.check_trusted().is_ok()
-        {
+        if trust_token(&graph.content_hash, &stamp).as_deref() == Some(token.as_str()) {
             graph.validation = ValidationMode::Trusted;
-            return Ok(graph);
+            graph.deferred = Some(OnceLock::new());
+        } else {
+            graph.check_sections()?;
         }
-        graph.validate()?;
-        graph.validate_request_sections()?;
         Ok(graph)
+    }
+
+    /// Runs the checks [`Self::open_deferred`] left, on the first call;
+    /// later calls return what they found. Nothing to do on a package
+    /// opened any other way.
+    pub fn check_deferred(&self) -> Result<(), RoutingPackageError> {
+        let Some(deferred) = &self.deferred else {
+            return Ok(());
+        };
+        deferred
+            .get_or_init(|| {
+                self.check_trusted().map_err(|error| match error {
+                    RoutingPackageError::Invalid(what) => what,
+                    other => other.to_string(),
+                })
+            })
+            .clone()
+            .map_err(RoutingPackageError::Invalid)
+    }
+
+    /// Every check `open` runs on the sections, on a package parsed without
+    /// them.
+    fn check_sections(&self) -> Result<(), RoutingPackageError> {
+        self.validate()?;
+        self.validate_request_sections()
     }
 
     /// The checks the open ran.
@@ -2629,6 +2674,8 @@ impl PackageFile {
     /// and the cells of the coarsest level's top runs (the separators no
     /// cell holds, which a route's search reaches first).
     fn check_trusted(&self) -> Result<(), RoutingPackageError> {
+        // The directory's check reads the adjacency at every cell's start.
+        self.read_ahead::<u32>(Section::NodeFirstOut, 0..self.counts.node_count + 1);
         if self.layout.nodes_by_rank
             && !crate::cch_order::is_cell_tree(&self.cell_tree(), self.counts.node_count)
         {
@@ -2643,12 +2690,88 @@ impl PackageFile {
         let Some(top) = directory.level_count().checked_sub(1) else {
             return Ok(());
         };
-        for (index, entry) in directory.level(top).iter().enumerate() {
-            if !entry.is_cell() {
-                self.check_cell(&directory, top, index)?;
-            }
+        let top_runs = || {
+            let entries = directory.level(top).iter().enumerate();
+            entries
+                .filter(|(_, entry)| !entry.is_cell())
+                .map(|(index, _)| index)
+        };
+        for index in top_runs() {
+            self.read_ahead_ranges(&directory.ranges(top, index));
+        }
+        for index in top_runs() {
+            self.check_cell(&directory, top, index)?;
         }
         Ok(())
+    }
+
+    /// Asks the system to start reading `elements` of `section`, where the
+    /// package is a mapped file and the platform has such a hint
+    /// (`madvise`): a check of ranges in many sections then waits for the
+    /// disk about once rather than at each of them. Out of range elements
+    /// are left out.
+    fn read_ahead<T>(&self, section: Section, elements: Range<usize>) {
+        #[cfg(unix)]
+        if let Storage::Mapped(map) = &self.storage {
+            let (offset, len) = self.sections[section as usize];
+            let size = std::mem::size_of::<T>();
+            let start = elements.start.saturating_mul(size).min(len);
+            let end = elements.end.saturating_mul(size).min(len);
+            if start < end {
+                let _ = map.advise_range(memmap2::Advice::WillNeed, offset + start, end - start);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (section, elements, std::mem::size_of::<T>());
+    }
+
+    /// [`Self::read_ahead`] of what [`Self::check_cell`] reads of an entry
+    /// with `ranges`.
+    fn read_ahead_ranges(&self, ranges: &crate::cell_directory::CellRanges) {
+        let range = |r: &Range<u64>| r.start as usize..r.end as usize;
+        let (nodes, edges) = (range(&ranges.nodes), range(&ranges.edges));
+        let shared = range(&ranges.shared);
+        self.read_ahead::<u16>(Section::NodeSourceIdHigh, nodes.clone());
+        self.read_ahead::<u32>(Section::NodeSourceIdLow, nodes.clone());
+        for section in [
+            Section::EdgeTarget,
+            Section::EdgeSharedInfo,
+            Section::EdgeTwin,
+            Section::EdgeLength,
+        ] {
+            self.read_ahead::<u32>(section, edges.clone());
+        }
+        self.read_ahead::<u16>(Section::EdgeHeadingStart, edges.clone());
+        for section in [Section::EdgeJunction, Section::EdgeRoadRank] {
+            self.read_ahead::<u8>(section, edges.clone());
+        }
+        for column in 0..self.counts.column_count {
+            let base = column * self.counts.edge_count;
+            for section in [Section::EdgeCost, Section::EdgeDuration] {
+                self.read_ahead::<f32>(section, base + edges.start..base + edges.end);
+            }
+        }
+        self.read_ahead::<u8>(Section::SharedInfoLegalReason, shared.clone());
+        match self.cost_tuples() {
+            CostTuples::Narrow(_) => {
+                self.read_ahead::<u16>(Section::SharedInfoCostTuple, shared);
+            }
+            CostTuples::Wide(_) => {
+                self.read_ahead::<u32>(Section::SharedInfoCostTuple32, shared);
+            }
+        }
+        let first_up = self.slice::<u64>(Section::CchFirstUp);
+        self.read_ahead::<u64>(Section::CchFirstUp, nodes.start..nodes.end + 1);
+        if let (Some(start), Some(end)) = (first_up.get(nodes.start), first_up.get(nodes.end)) {
+            let (start, end) = (*start as usize, *end as usize);
+            self.read_ahead::<u32>(Section::CchUpHead, start..end);
+            let arcs = self.slice::<u32>(Section::CchUpHead).len();
+            let blocks = self.slice::<f32>(Section::CchMetric).len();
+            for block in 0..blocks.checked_div(arcs).unwrap_or(0) {
+                let base = block * arcs;
+                self.read_ahead::<f32>(Section::CchMetric, base + start..base + end);
+            }
+        }
     }
 
     /// Opens a package held in memory.
@@ -2961,6 +3084,7 @@ impl PackageFile {
             region,
             osm_node_lookup: OnceLock::new(),
             validation: ValidationMode::Full,
+            deferred: None,
         };
         if validate {
             graph.validate()?;
@@ -5525,6 +5649,14 @@ impl<'g> Sections<'g> {
         self.node_owner
             .get(node as usize / 64)
             .is_some_and(|bits| bits >> (node % 64) & 1 != 0)
+    }
+
+    /// The number of stubs: nodes another region owns ([`Self::is_stub`]).
+    pub fn stub_count(&self) -> usize {
+        self.node_owner
+            .iter()
+            .map(|bits| bits.count_ones() as usize)
+            .sum()
     }
 
     /// The number of portal edges ([`Section::PortalEdge`]).

@@ -9,6 +9,35 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **A bundle's landmarks can be stored** (`experimental-regions`).
+  `Bundle::store_landmarks(profile)` writes the overlay's landmarks for the
+  profile's column to a file beside the manifest
+  (`manifest.landmarks-<column>.bin`), and later opens read it on the
+  column's first route instead of measuring the overlay from and to 16
+  states. On Europe's 297 containers that takes 16 to 20 ms instead of 1.8
+  s for a car and 3.0 s on foot, for 18 MB a column. The open and the first
+  long route, cold, take 1.8 to 2.0 s, against 2.8 to 2.9 s without the
+  file. Call it once, after `Bundle::verify`. The file names the packages
+  it was measured on and ends in a checksum: after a container is rebuilt,
+  or without the file, the landmarks are measured as before. Routes are the
+  same either way.
+- **A trusted bundle open reads headers and portals only**
+  (`experimental-regions`). `Bundle::open_with` with trust tokens found every
+  portal edge's source, counted each container's stubs and ran each
+  package's trusted checks (cell tree, cell directory, top cells) before it
+  returned, which on Europe's 297 containers read 6.2 GB. The first route
+  that reaches a container now does that for it, with the reads asked for
+  ahead (`madvise`), and a check that fails fails the route. On a cold page
+  cache, 4 cores, Europe opens in 0.10 to 0.13 s instead of 3.1 to 4.4 s
+  and reads 0.19 GB; warm, in 0.04 to 0.06 s instead of 0.29 to 0.38 s.
+  The open and 18 long routes after it take 12.5 to 13.2 s instead of 13.6
+  to 14.1 s, but a route into containers not read yet takes longer than it
+  did (0.57 to 0.61 s on average over those routes instead of 0.47 to 0.50
+  s). Routes are the same. New: `PackageFile::open_deferred` and
+  `check_deferred` (also on `RoutingPackage`), and `Sections::stub_count`.
+  `open_with` on one package checks what it did before. A host that routes
+  on one of a trusted bundle's packages alone (`Bundle::package`) calls
+  `check_deferred` first.
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from
