@@ -235,8 +235,11 @@ pub enum BundleValidation {
     /// Trust tokens from [`Bundle::verify`], by package path as the
     /// manifest names it. A package whose token still matches its file
     /// opens with [`PackageValidation::Trusted`]'s checks, O(cells) rather
-    /// than O(file); one without a token, or whose token no longer matches,
-    /// opens with every check.
+    /// than O(file), those of its sections run by the first route that
+    /// reaches the container ([`RoutingPackage::open_deferred`]): the open
+    /// reads each package's header, tables and portals only, and a route
+    /// fails when a check does. One without a token, or whose token no
+    /// longer matches, opens with every check.
     Trusted(BTreeMap<String, String>),
 }
 
@@ -371,8 +374,9 @@ pub(super) struct Region {
     /// portal bounds.
     entering: Vec<u32>,
     leaving: Vec<u32>,
-    entering_sources: Vec<u32>,
-    leaving_sources: Vec<u32>,
+    /// The sources of `entering` and of `leaving`, read on first use
+    /// ([`Self::sources`]).
+    sources: OnceLock<PortalSources>,
     /// By leaving column: the region and entering row it crosses into.
     crosses_into: Vec<Option<(usize, usize)>>,
     /// By entering row: the region and leaving column it comes from.
@@ -383,7 +387,69 @@ pub(super) struct Region {
     /// By column: the portal bounds transposed (leaving × entering), for
     /// the forward overlay's walk down a column, made on first use.
     transposed: Box<[OnceLock<Box<[f32]>>]>,
-    summary: BundleRegionSummary,
+}
+
+/// The source nodes of a container's portal edges.
+struct PortalSources {
+    entering: Vec<u32>,
+    leaving: Vec<u32>,
+}
+
+impl Region {
+    /// The portal edges' sources. Finding them reads the edges' twins all
+    /// over the package, so opening a bundle leaves it to the first route
+    /// that needs the container's.
+    fn sources(&self) -> &PortalSources {
+        self.sources.get_or_init(|| {
+            let view = self.package.file().view();
+            let of = |edges: &[u32]| {
+                edges
+                    .iter()
+                    .map(|edge| view.edge_source(*edge as usize))
+                    .collect()
+            };
+            PortalSources {
+                entering: of(&self.entering),
+                leaving: of(&self.leaving),
+            }
+        })
+    }
+
+    fn summary(&self) -> BundleRegionSummary {
+        let view = self.package.file().view();
+        BundleRegionSummary {
+            region_id: hex(&self.region_id),
+            node_count: view.node_count,
+            owned_node_count: view.node_count - view.stub_count(),
+            portal_edges_entering: self.entering.len(),
+            portal_edges_leaving: self.leaving.len(),
+            matched_leaving: self.crosses_into.iter().flatten().count(),
+            portal_bound_columns: (0..32)
+                .filter(|column| view.portal_bound_columns & (1 << column) != 0)
+                .collect(),
+            validation: self.package.validation(),
+        }
+    }
+}
+
+/// One side of a container's portal edges, as [`Bundle::new`] matches them:
+/// the package edges and their references.
+#[derive(Default)]
+struct PortalSide {
+    edges: Vec<u32>,
+    refs: Vec<PortalRef>,
+}
+
+/// `view`'s portal edges, entering and leaving.
+fn portal_sides(view: &wayfarer_package::format::Sections<'_>) -> [PortalSide; 2] {
+    let mut sides = <[PortalSide; 2]>::default();
+    for index in 0..view.portal_edge_count() {
+        let portal = view.portal_edge(index);
+        let side = &mut sides[usize::from(!portal.entering())];
+        side.edges.push(portal.edge);
+        side.refs.push(view.portal_ref(index));
+    }
+    sides
 }
 
 /// Containers of one bundle, opened together (see the module docs).
@@ -547,15 +613,27 @@ impl Bundle {
                 packages.len()
             )));
         }
+        // Each container's portal sections, read side by side: a cold open
+        // waits for the disk here.
+        let portals = packages
+            .par_iter()
+            .map(|package| portal_sides(&package.file().view()))
+            .collect::<Vec<_>>();
         let mut bundle_id = None;
         let mut entering_at = FxHashMap::<PortalRef, (usize, usize)>::default();
+        entering_at.reserve(
+            portals
+                .iter()
+                .map(|[entering, _]| entering.refs.len())
+                .sum(),
+        );
+        let mut leaving_refs = Vec::with_capacity(packages.len());
         let mut regions = Vec::with_capacity(packages.len());
-        for (at, package) in packages.into_iter().enumerate() {
-            let file = package.file();
-            let view = file.view();
-            let info = file
+        for (at, (package, [entering, leaving])) in packages.into_iter().zip(portals).enumerate() {
+            let info = package
+                .file()
                 .region_info()
-                .filter(|_| view.portal_edge_count() > 0)
+                .filter(|_| !entering.edges.is_empty() || !leaving.edges.is_empty())
                 .ok_or_else(|| {
                     BundleError::NotABundle(format!("package {at} is not a region with portals"))
                 })?;
@@ -567,49 +645,22 @@ impl Bundle {
             if package.prepare_potentials().is_none() {
                 return Err(SeamError::NoPotentials.into());
             }
-            let (entering, leaving) = view.portal_sides();
-            let source =
-                |index: &u32| view.edge_source(view.portal_edge(*index as usize).edge as usize);
-            for (row, index) in entering.iter().enumerate() {
-                entering_at
-                    .entry(view.portal_ref(*index as usize))
-                    .or_insert((at, row));
+            for (row, reference) in entering.refs.iter().enumerate() {
+                entering_at.entry(*reference).or_insert((at, row));
             }
-            let owned_node_count = (0..view.node_count as u32)
-                .filter(|node| !view.is_stub(*node))
-                .count();
-            let summary = BundleRegionSummary {
-                region_id: hex(&info.region_id),
-                node_count: view.node_count,
-                owned_node_count,
-                portal_edges_entering: entering.len(),
-                portal_edges_leaving: leaving.len(),
-                matched_leaving: 0,
-                portal_bound_columns: (0..32)
-                    .filter(|column| view.portal_bound_columns & (1 << column) != 0)
-                    .collect(),
-                validation: package.validation(),
-            };
             regions.push(Region {
                 region_id: info.region_id,
-                entering_sources: entering.iter().map(source).collect(),
-                leaving_sources: leaving.iter().map(source).collect(),
-                entering: entering
-                    .iter()
-                    .map(|index| view.portal_edge(*index as usize).edge)
-                    .collect(),
-                leaving: leaving
-                    .iter()
-                    .map(|index| view.portal_edge(*index as usize).edge)
-                    .collect(),
-                crosses_into: vec![None; leaving.len()],
-                comes_from: vec![None; entering.len()],
-                crosses_into_state: vec![NO_STATE; leaving.len()],
+                sources: OnceLock::new(),
+                crosses_into: vec![None; leaving.edges.len()],
+                comes_from: vec![None; entering.edges.len()],
+                crosses_into_state: vec![NO_STATE; leaving.edges.len()],
+                entering: entering.edges,
+                leaving: leaving.edges,
                 transposed: (0..32).map(|_| OnceLock::new()).collect(),
-                summary,
                 engine: RoutingEngine::from_package(package.clone()),
                 package,
             });
+            leaving_refs.push(leaving.refs);
         }
         let mut ids = regions.iter().map(|r| r.region_id).collect::<Vec<_>>();
         ids.sort_unstable();
@@ -618,20 +669,16 @@ impl Bundle {
                 "two packages share a region id".into(),
             ));
         }
-        for at in 0..regions.len() {
-            let package = regions[at].package.clone();
-            let view = package.file().view();
-            let (_, leaving) = view.portal_sides();
-            for (column, index) in leaving.iter().enumerate() {
+        for (at, refs) in leaving_refs.iter().enumerate() {
+            for (column, reference) in refs.iter().enumerate() {
                 let Some((into, row)) = entering_at
-                    .get(&view.portal_ref(*index as usize))
+                    .get(reference)
                     .copied()
                     .filter(|(other, _)| *other != at)
                 else {
                     continue;
                 };
                 regions[at].crosses_into[column] = Some((into, row));
-                regions[at].summary.matched_leaving += 1;
                 regions[into].comes_from[row] = Some((at, column));
             }
         }
@@ -686,7 +733,7 @@ impl Bundle {
                         }),
                     BundleValidation::Full => PackageValidation::Full,
                 };
-                let package = RoutingPackage::open_with(
+                let package = RoutingPackage::open_deferred(
                     &base.join(&region.path),
                     RoutePackageMemoryProfile::Desktop,
                     &checks,
@@ -845,14 +892,16 @@ impl Bundle {
         Ok(self.landmarks(column, &bounds).build_ms)
     }
 
-    /// Container `region`'s package.
+    /// Container `region`'s package. A trusted open leaves the checks of
+    /// its sections to the first route through it: run
+    /// [`RoutingPackage::check_deferred`] before routing on it alone.
     pub fn package(&self, region: usize) -> &Arc<RoutingPackage> {
         &self.regions[region].package
     }
 
     /// The containers and how their portals matched.
     pub fn summary(&self) -> Vec<BundleRegionSummary> {
-        self.regions.iter().map(|r| r.summary.clone()).collect()
+        self.regions.iter().map(Region::summary).collect()
     }
 
     /// The container that owns the source of the edge `reference` names,
@@ -1183,6 +1232,14 @@ impl Bundle {
                 ));
             }
         }
+        // The checks a trusted open left, in the containers the potentials
+        // start from; the others' run when the search reaches them
+        // ([`Guided::build`]).
+        for (region, (targets, sources)) in self.regions.iter().zip(targets.iter().zip(&sources)) {
+            if !targets.is_empty() || !sources.is_empty() {
+                region.package.check_deferred()?;
+            }
+        }
         let mut state = self
             .states
             .lock()
@@ -1274,7 +1331,9 @@ impl Bundle {
         if let Some(from_sources) = from_sources {
             from_sources.mark_built(&mut used);
         }
-        if let Some(overlay) = Rc::into_inner(overlay) {
+        let mut failed = None;
+        if let Some(mut overlay) = Rc::into_inner(overlay) {
+            failed = overlay.failed.take();
             overlay.give_back(self);
         }
         drop((forward_scratch, backward_scratch));
@@ -1287,6 +1346,9 @@ impl Bundle {
             && pool.len() < POOLED_STATES
         {
             pool.push(state);
+        }
+        if let Some(error) = failed {
+            return Err(error.into());
         }
         Ok(path.map(|path| {
             let refs = path
@@ -1394,7 +1456,7 @@ impl Bundle {
                     scratch[0][at],
                 );
                 let first = self.first_state[at];
-                for (row, source) in region.entering_sources.iter().enumerate() {
+                for (row, source) in region.sources().entering.iter().enumerate() {
                     let value = plain.get(*source);
                     if value.is_finite() {
                         forward.improve(first + row as u32, value);
@@ -1418,7 +1480,8 @@ impl Bundle {
                     scratch[1][at],
                 );
                 for (source, into) in region
-                    .leaving_sources
+                    .sources()
+                    .leaving
                     .iter()
                     .zip(&region.crosses_into_state)
                 {
@@ -1540,6 +1603,7 @@ impl Bundle {
             from_sources,
             to_targets,
             radius,
+            failed: OnceCell::new(),
         });
         let built = || (0..self.regions.len()).map(|_| OnceCell::new()).collect();
         let to_targets = Guided {
@@ -1970,6 +2034,9 @@ struct Overlay {
     to_targets: Vec<f64>,
     /// Infinite without a meeting.
     radius: f64,
+    /// The first container the search reached whose deferred checks failed
+    /// ([`RoutingPackage::check_deferred`]): the route fails with it.
+    failed: OnceCell<RoutingPackageError>,
 }
 
 impl Overlay {
@@ -2200,10 +2267,14 @@ impl<'a> Guided<'_, 'a> {
     /// own state's bound. `None` without either.
     fn build(&self, at: usize) -> Option<CchPotential<'a>> {
         let region = &self.bundle.regions[at];
+        if let Err(error) = region.package.check_deferred() {
+            let _ = self.overlay.failed.set(error);
+            return None;
+        }
         let mut seeds = self.ends[at].clone();
         if self.reversed {
             let first = self.bundle.first_state[at] as usize;
-            for (row, source) in region.entering_sources.iter().enumerate() {
+            for (row, source) in region.sources().entering.iter().enumerate() {
                 let bound = self.overlay.backward_label(first + row);
                 if bound.is_finite() {
                     seeds.push((*source, bound * OFFSET_MARGIN));
@@ -2211,7 +2282,8 @@ impl<'a> Guided<'_, 'a> {
             }
         } else {
             for (source, into) in region
-                .leaving_sources
+                .sources()
+                .leaving
                 .iter()
                 .zip(&region.crosses_into_state)
             {

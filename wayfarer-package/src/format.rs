@@ -1630,6 +1630,9 @@ pub struct PackageFile {
     pub(crate) osm_node_lookup: OnceLock<Vec<u32>>,
     /// Which checks the open ran.
     pub(crate) validation: ValidationMode,
+    /// What the checks left by [`Self::open_deferred`] found, once run;
+    /// `None` when the open left none.
+    pub(crate) deferred: Option<OnceLock<Result<(), String>>>,
 }
 
 impl std::fmt::Debug for PackageFile {
@@ -2603,20 +2606,62 @@ impl PackageFile {
         path: &Path,
         validation: &PackageValidation,
     ) -> Result<Self, RoutingPackageError> {
+        let mut graph = Self::open_deferred(path, validation)?;
+        if graph.deferred.take().is_some() && graph.check_trusted().is_err() {
+            graph.validation = ValidationMode::Full;
+            graph.check_sections()?;
+        }
+        Ok(graph)
+    }
+
+    /// [`Self::open_with`], except that on a trust token that matches the
+    /// open reads the header, the section table and the package's
+    /// parameters, and leaves the checks of the cell tree, the cell
+    /// directory and the top cells to [`Self::check_deferred`]. Those read a
+    /// few megabytes spread over a package of two million edges, which adds
+    /// up for a host that opens hundreds of packages and routes on a few.
+    /// Call `check_deferred` before the first route on the package.
+    pub fn open_deferred(
+        path: &Path,
+        validation: &PackageValidation,
+    ) -> Result<Self, RoutingPackageError> {
         let PackageValidation::Trusted(token) = validation else {
             return Self::open(path);
         };
         let (map, stamp) = map_package(path)?;
         let mut graph = Self::from_storage(Storage::Mapped(map), false)?;
-        if trust_token(&graph.content_hash, &stamp).as_deref() == Some(token.as_str())
-            && graph.check_trusted().is_ok()
-        {
+        if trust_token(&graph.content_hash, &stamp).as_deref() == Some(token.as_str()) {
             graph.validation = ValidationMode::Trusted;
-            return Ok(graph);
+            graph.deferred = Some(OnceLock::new());
+        } else {
+            graph.check_sections()?;
         }
-        graph.validate()?;
-        graph.validate_request_sections()?;
         Ok(graph)
+    }
+
+    /// Runs the checks [`Self::open_deferred`] left, on the first call;
+    /// later calls return what they found. Nothing to do on a package
+    /// opened any other way.
+    pub fn check_deferred(&self) -> Result<(), RoutingPackageError> {
+        let Some(deferred) = &self.deferred else {
+            return Ok(());
+        };
+        deferred
+            .get_or_init(|| {
+                self.check_trusted().map_err(|error| match error {
+                    RoutingPackageError::Invalid(what) => what,
+                    other => other.to_string(),
+                })
+            })
+            .clone()
+            .map_err(RoutingPackageError::Invalid)
+    }
+
+    /// Every check `open` runs on the sections, on a package parsed without
+    /// them.
+    fn check_sections(&self) -> Result<(), RoutingPackageError> {
+        self.validate()?;
+        self.validate_request_sections()
     }
 
     /// The checks the open ran.
@@ -2961,6 +3006,7 @@ impl PackageFile {
             region,
             osm_node_lookup: OnceLock::new(),
             validation: ValidationMode::Full,
+            deferred: None,
         };
         if validate {
             graph.validate()?;
@@ -5525,6 +5571,14 @@ impl<'g> Sections<'g> {
         self.node_owner
             .get(node as usize / 64)
             .is_some_and(|bits| bits >> (node % 64) & 1 != 0)
+    }
+
+    /// The number of stubs: nodes another region owns ([`Self::is_stub`]).
+    pub fn stub_count(&self) -> usize {
+        self.node_owner
+            .iter()
+            .map(|bits| bits.count_ones() as usize)
+            .sum()
     }
 
     /// The number of portal edges ([`Section::PortalEdge`]).

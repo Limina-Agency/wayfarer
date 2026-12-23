@@ -3812,6 +3812,65 @@ fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
     assert_eq!(again, routed);
     let memory = mixed.memory();
     assert_eq!((memory.state_bytes, memory.containers_held), (0, 0));
+    drop(mixed);
+    a_damaged_container_fails_its_routes(&report.manifest, &verified.trust_tokens());
+}
+
+/// A trusted bundle open leaves each package's checks to the first route
+/// that reaches it: with every container's cell tree zeroed behind the
+/// token's back (same length and modification time), the bundle opens, and
+/// a route fails with the check's error rather than running.
+#[cfg(feature = "experimental-regions")]
+fn a_damaged_container_fails_its_routes(
+    manifest: &Path,
+    tokens: &std::collections::BTreeMap<String, String>,
+) {
+    use wayfarer::SnapRequest;
+    use wayfarer::regions::{Bundle, BundleError, BundleValidation};
+
+    let trusted = BundleValidation::Trusted(tokens.clone());
+    let points = points();
+    let ends = {
+        let bundle = Bundle::open_with(manifest, &trusted).unwrap();
+        let snap =
+            |point: GeoPoint| bundle.snap(&SnapRequest::new(point, MobilityProfile::Wheeled));
+        let ends = [snap(points[0]), snap(points[1])];
+        let route = bundle.route(MobilityProfile::Wheeled, &ends[0], &ends[1]);
+        assert!(route.unwrap().is_some());
+        ends
+    };
+    let mut path = manifest.to_path_buf();
+    for name in tokens.keys() {
+        path = manifest.parent().unwrap().join(name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let raw = RawPackage::parse(&bytes).unwrap();
+        let at = section_offset(&raw, &bytes, Section::CchCellTree);
+        let len = raw.sections[raw.position(Section::CchCellTree.id()).unwrap()]
+            .bytes
+            .len();
+        bytes[at..at + len].fill(0);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+    let bundle = Bundle::open_with(manifest, &trusted).unwrap();
+    for _ in 0..2 {
+        let error = bundle
+            .route(MobilityProfile::Wheeled, &ends[0], &ends[1])
+            .unwrap_err();
+        assert!(matches!(&error, BundleError::Package(_)), "{error}");
+        assert!(error.to_string().contains("cell tree"), "{error}");
+    }
+    // One package: the deferred open leaves the check, `open_with` runs it.
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let token = PackageValidation::Trusted(tokens[name].clone());
+    let package = PackageFile::open_deferred(&path, &token).unwrap();
+    assert_eq!(package.validation(), ValidationMode::Trusted);
+    assert!(package.check_deferred().is_err());
+    assert!(PackageFile::open_with(&path, &token).is_err());
+    let full = PackageFile::open_deferred(&path, &PackageValidation::Full);
+    assert!(full.is_err());
 }
 
 /// Rebuilding a bundle in place: a cancel after some containers compiled,

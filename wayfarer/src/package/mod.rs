@@ -342,6 +342,23 @@ impl RoutingPackage {
         Self::with_runtime(PackageFile::open_with(path, validation)?, memory)
     }
 
+    /// [`Self::open_with`], with a matching trust token's checks of the
+    /// sections left to [`Self::check_deferred`] (see
+    /// [`PackageFile::open_deferred`]).
+    pub fn open_deferred(
+        path: &Path,
+        memory: RoutePackageMemoryProfile,
+        validation: &PackageValidation,
+    ) -> Result<Self, RoutingPackageError> {
+        Self::with_runtime(PackageFile::open_deferred(path, validation)?, memory)
+    }
+
+    /// Runs the checks [`Self::open_deferred`] left, once (see
+    /// [`PackageFile::check_deferred`]).
+    pub fn check_deferred(&self) -> Result<(), RoutingPackageError> {
+        self.file.check_deferred()
+    }
+
     /// The checks the open ran: every check, or a trusted open's.
     pub fn validation(&self) -> ValidationMode {
         self.file.validation()
