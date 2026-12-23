@@ -37,7 +37,7 @@ use crate::cch_order::{CellTreeEntry, NO_PARENT, NodeGraph};
 use crate::format::{
     PackageFile, RegionInfo, RegionNeighbour, RoutingPackageError, Section, cut_rule,
 };
-use crate::region::{Seam, seam_with_owners};
+use crate::region::{Seam, seam_with_positions};
 
 /// [`ContainerMap::map_version`] written today.
 pub const MAP_VERSION: u32 = 2;
@@ -155,43 +155,70 @@ impl ContainerMap {
     /// The map's hash: blake3 of its JSON, as [`Self::to_json`] writes it.
     /// Containers cut by the map store it as their boundary hash.
     pub fn hash(&self) -> [u8; 32] {
-        *blake3::hash(self.to_json().as_bytes()).as_bytes()
+        let mut hasher = blake3::Hasher::new();
+        self.write_json(&mut |bytes| {
+            hasher.update(bytes);
+        });
+        *hasher.finalize().as_bytes()
     }
 
     /// The map as JSON, one container, run or exception per line.
     pub fn to_json(&self) -> String {
-        let mut text = serde_json::to_string_pretty(&ContainerMap {
+        let mut text = Vec::new();
+        self.write_json(&mut |bytes| text.extend_from_slice(bytes));
+        String::from_utf8(text).expect("JSON is UTF-8")
+    }
+
+    /// Hands the map's JSON to `out` piece by piece (a continent's map is
+    /// tens of megabytes).
+    fn write_json(&self, out: &mut dyn FnMut(&[u8])) {
+        let outline = serde_json::to_string_pretty(&ContainerMap {
+            map_version: self.map_version,
+            bundle_id: self.bundle_id.clone(),
+            dataset_hash: self.dataset_hash.clone(),
+            container_edges: self.container_edges,
+            cell_e7: self.cell_e7,
             containers: Vec::new(),
             cells: Vec::new(),
             exceptions: Vec::new(),
-            ..self.clone()
         })
         .expect("a map serializes");
-        // Long lists one entry per line rather than one number per line.
-        fn list<T: Serialize>(entries: &[T]) -> String {
+        // The long lists, the outline's last fields, one entry per line
+        // rather than one number per line.
+        fn list<T: Serialize>(
+            outline: &mut &str,
+            name: &str,
+            entries: &[T],
+            out: &mut dyn FnMut(&[u8]),
+        ) {
+            let empty = format!("\"{name}\": []");
+            let at = outline.find(&empty).expect("an empty list") + empty.len();
+            let (before, after) = outline.split_at(at);
+            *outline = after;
             if entries.is_empty() {
-                return "[]".to_string();
+                out(before.as_bytes());
+                return;
             }
-            let lines: Vec<String> = entries
-                .iter()
-                .map(|entry| serde_json::to_string(entry).expect("an entry serializes"))
-                .collect();
-            format!("[\n    {}\n  ]", lines.join(",\n    "))
+            out(&before.as_bytes()[..at - 1]);
+            const PIECE: usize = 1 << 16;
+            let mut piece = Vec::with_capacity(PIECE + 4096);
+            for (index, entry) in entries.iter().enumerate() {
+                piece.extend_from_slice(if index == 0 { b"\n    " } else { b",\n    " });
+                serde_json::to_writer(&mut piece, entry).expect("an entry serializes");
+                if piece.len() >= PIECE {
+                    out(&piece);
+                    piece.clear();
+                }
+            }
+            piece.extend_from_slice(b"\n  ]");
+            out(&piece);
         }
-        text = text.replace(
-            "\"containers\": []",
-            &format!("\"containers\": {}", list(&self.containers)),
-        );
-        text = text.replace(
-            "\"cells\": []",
-            &format!("\"cells\": {}", list(&self.cells)),
-        );
-        text = text.replace(
-            "\"exceptions\": []",
-            &format!("\"exceptions\": {}", list(&self.exceptions)),
-        );
-        text.push('\n');
-        text
+        let mut rest = outline.as_str();
+        list(&mut rest, "containers", &self.containers, out);
+        list(&mut rest, "cells", &self.cells, out);
+        list(&mut rest, "exceptions", &self.exceptions, out);
+        out(rest.as_bytes());
+        out(b"\n");
     }
 
     pub fn from_json(text: &str) -> Result<Self, RoutingPackageError> {
@@ -250,23 +277,28 @@ impl ContainerMap {
         {
             return (self.exceptions[at][2] as u32, OwnerSource::Exception);
         }
-        let (row, column) = (
-            lat_e7.div_euclid(self.cell_e7),
-            lng_e7.div_euclid(self.cell_e7),
-        );
-        if let Some(owner) = self.run_at(row, column) {
-            return (owner, OwnerSource::Cell);
+        let (row, column) = self.cell_of(lat_e7, lng_e7);
+        if let Some(run) = self.run_at(row, column) {
+            return (run[3] as u32, OwnerSource::Cell);
         }
         (self.nearest(row, column), OwnerSource::Nearest)
     }
 
-    fn run_at(&self, row: i32, column: i32) -> Option<u32> {
+    fn cell_of(&self, lat_e7: i32, lng_e7: i32) -> (i32, i32) {
+        (
+            lat_e7.div_euclid(self.cell_e7),
+            lng_e7.div_euclid(self.cell_e7),
+        )
+    }
+
+    /// The run a cell lies in.
+    fn run_at(&self, row: i32, column: i32) -> Option<[i32; 4]> {
         // The last run starting at or before the cell.
         let at = self
             .cells
             .partition_point(|[r, first, _, _]| (*r, *first) <= (row, column));
-        let [r, _, last, owner] = *self.cells.get(at.checked_sub(1)?)?;
-        (r == row && column <= last).then_some(owner as u32)
+        let run = *self.cells.get(at.checked_sub(1)?)?;
+        (run[0] == row && column <= run[2]).then_some(run)
     }
 
     /// The owner of the run nearest to a cell no run covers: by Chebyshev
@@ -1029,10 +1061,14 @@ pub fn map_seam(
     let bundle_id = unhex::<16>(&map.bundle_id).ok_or_else(invalid_id)?;
     let view = file.view();
     let mut report = MapCutReport::default();
-    let label: Vec<u32> = (0..view.node_count as u32)
-        .map(|node| {
-            let (lat, lng) = view.node_e7(node);
-            let (owner, source) = map.owner(lat, lng);
+    let position: Vec<(i32, i32)> = (0..view.node_count as u32)
+        .map(|node| view.node_e7(node))
+        .collect();
+    let mut owners = OwnerLookup::new(map, &position);
+    let label: Vec<u32> = position
+        .iter()
+        .map(|(lat, lng)| {
+            let (owner, source) = owners.owner(*lat, *lng);
             match source {
                 OwnerSource::Exception => report.exception_nodes += 1,
                 OwnerSource::Nearest => report.nearest_nodes += 1,
@@ -1041,6 +1077,7 @@ pub fn map_seam(
             owner
         })
         .collect();
+    drop(owners);
     let label = synthetic_owners(&view, label);
     let container = container as u32;
     // Neighbours: the owners of the stubs portal edges reach, in map order.
@@ -1111,7 +1148,59 @@ pub fn map_seam(
         cut_param: container,
         ..base
     };
-    Ok((seam_with_owners(&view, region, &owner, neighbours), report))
+    Ok((
+        seam_with_positions(&view, region, &owner, neighbours, &|node| {
+            position[node as usize]
+        }),
+        report,
+    ))
+}
+
+/// [`ContainerMap::owner`] for the nodes of one package, a small part of the
+/// map's extent, asked for in an order that keeps neighbours together.
+struct OwnerLookup<'m> {
+    map: &'m ContainerMap,
+    /// The map's exceptions within the nodes' extent, by point.
+    exceptions: FxHashMap<(i32, i32), u32>,
+    /// The run the last point lay in.
+    run: [i32; 4],
+}
+
+impl<'m> OwnerLookup<'m> {
+    fn new(map: &'m ContainerMap, points: &[(i32, i32)]) -> Self {
+        let bounds = |axis: fn(&(i32, i32)) -> i32| {
+            let values = points.iter().map(axis);
+            (values.clone().min().unwrap_or(0), values.max().unwrap_or(0))
+        };
+        let ((south, north), (west, east)) = (bounds(|point| point.0), bounds(|point| point.1));
+        let from = map.exceptions.partition_point(|point| point[0] < south);
+        let to = map.exceptions.partition_point(|point| point[0] <= north);
+        Self {
+            map,
+            exceptions: map.exceptions[from..to]
+                .iter()
+                .filter(|[_, lng, _]| (west..=east).contains(lng))
+                .map(|[lat, lng, owner]| ((*lat, *lng), *owner as u32))
+                .collect(),
+            // No cell lies in it.
+            run: [0, 1, 0, 0],
+        }
+    }
+
+    fn owner(&mut self, lat_e7: i32, lng_e7: i32) -> (u32, OwnerSource) {
+        if let Some(owner) = self.exceptions.get(&(lat_e7, lng_e7)) {
+            return (*owner, OwnerSource::Exception);
+        }
+        let (row, column) = self.map.cell_of(lat_e7, lng_e7);
+        let within = |run: &[i32; 4]| run[0] == row && (run[1]..=run[2]).contains(&column);
+        if !within(&self.run) {
+            match self.map.run_at(row, column) {
+                Some(run) => self.run = run,
+                None => return (self.map.nearest(row, column), OwnerSource::Nearest),
+            }
+        }
+        (self.run[3] as u32, OwnerSource::Cell)
+    }
 }
 
 /// `label` with each node the compiler made (no OSM node) given to the
@@ -1127,33 +1216,45 @@ pub fn map_seam(
 /// stretches of one (a proposed motorway crossing thirty roads without
 /// junctions) and would name different owners for it.
 fn synthetic_owners(view: &crate::format::Sections<'_>, label: Vec<u32>) -> Vec<u32> {
-    let graph = NodeGraph::new(view.first_out, view.edge_target);
+    // A node's neighbours in ascending order, each once, into `out`: found
+    // for the few nodes without an OSM node, not for the whole package.
+    let neighbours = |node: u32, out: &mut Vec<u32>| {
+        out.clear();
+        let edges = view.first_out[node as usize]..view.first_out[node as usize + 1];
+        out.extend(edges.map(|edge| view.edge_target[edge as usize]));
+        out.extend(view.in_edges(node as usize).map(|(_, source)| source));
+        out.retain(|next| *next != node);
+        out.sort_unstable();
+        out.dedup();
+    };
     // The OSM node and its owner that the walk from `node` towards `next`
     // reaches past nodes the compiler made with two neighbours.
-    let reach = |node: u32, next: u32| {
+    let reach = |node: u32, next: u32, space: &mut Vec<u32>| {
         let (mut from, mut at) = (node, next);
         loop {
             if let Some(osm) = view.osm_node_id(at) {
                 return Some((osm, label[at as usize]));
             }
-            match graph.neighbours(at) {
-                [a, b] if at != node => {
-                    let onward = if *a == from { *b } else { *a };
-                    (from, at) = (at, onward);
-                }
-                _ => return None,
+            if at == node {
+                return None;
             }
+            neighbours(at, space);
+            let [a, b] = space[..] else {
+                return None;
+            };
+            (from, at) = (at, if a == from { b } else { a });
         }
     };
+    let (mut around, mut space) = (Vec::new(), Vec::new());
     (0..view.node_count as u32)
         .map(|node| {
             if view.osm_node_id(node).is_some() {
                 return label[node as usize];
             }
-            graph
-                .neighbours(node)
+            neighbours(node, &mut around);
+            around
                 .iter()
-                .filter_map(|next| reach(node, *next))
+                .filter_map(|next| reach(node, *next, &mut space))
                 .min()
                 .map_or(label[node as usize], |(_, owner)| owner)
         })
@@ -1208,6 +1309,17 @@ mod tests {
         assert_eq!(map.owner(25, 25), (2, OwnerSource::Nearest));
         // Left of every run in row 0.
         assert_eq!(map.owner(0, -30), (0, OwnerSource::Nearest));
+        // A package's lookup, whatever the order of its nodes and wherever
+        // they lie, finds the same owners.
+        let points: Vec<(i32, i32)> = (-10..45)
+            .flat_map(|lat| (-35..110).map(move |lng| (lat, lng)))
+            .collect();
+        for points in [&points[..], &points[..800], &[(5, 5)], &[(9, 95), (5, 5)]] {
+            let mut lookup = OwnerLookup::new(&map, points);
+            for (lat, lng) in points.iter().chain(points.iter().rev()) {
+                assert_eq!(lookup.owner(*lat, *lng), map.owner(*lat, *lng));
+            }
+        }
         assert_eq!(map.container_cells(1), vec![[0, 0, 0], [0, 5, 9]]);
     }
 
@@ -1302,6 +1414,7 @@ mod tests {
         assert_eq!(map.containers[1].edge_count, 5);
         assert_eq!((report.occupied_cells, report.mixed_cells), (4, 1));
         let text = map.to_json();
+        assert_eq!(map.hash(), *blake3::hash(text.as_bytes()).as_bytes());
         assert_eq!(ContainerMap::from_json(&text).unwrap(), map);
     }
 }

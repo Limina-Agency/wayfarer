@@ -14,7 +14,7 @@
 use crate::cch_order::NO_PARENT;
 use crate::format::{
     PORTAL_ENTERING, PackageFile, PortalEdge, PortalRef, REGION_HAS_NODE_OWNER, RegionInfo,
-    RegionNeighbour, RoutingPackageError, Section, Sections, cut_rule, to_e7,
+    RegionNeighbour, RoutingPackageError, Section, Sections, cut_rule,
 };
 use crate::raw::{RawPackage, RawSection};
 
@@ -59,9 +59,20 @@ pub fn seam(
 /// stub's owner; each neighbour's counts are filled in.
 pub fn seam_with_owners(
     view: &Sections<'_>,
+    region: RegionInfo,
+    owner: &[Option<u16>],
+    neighbours: Vec<RegionNeighbour>,
+) -> Seam {
+    seam_with_positions(view, region, owner, neighbours, &|node| view.node_e7(node))
+}
+
+/// [`seam_with_owners`] with each node's position in E7 from `position`.
+pub(crate) fn seam_with_positions(
+    view: &Sections<'_>,
     mut region: RegionInfo,
     owner: &[Option<u16>],
     mut neighbours: Vec<RegionNeighbour>,
+    position: &dyn Fn(u32) -> (i32, i32),
 ) -> Seam {
     assert_eq!(owner.len(), view.node_count);
     let mut stubs = vec![0u64; view.node_count.div_ceil(64)];
@@ -96,10 +107,7 @@ pub fn seam_with_owners(
     }
     let extent = (0..view.node_count as u32)
         .filter(|node| owner[*node as usize].is_none())
-        .map(|node| {
-            let (lat, lng) = view.node_lat_lng(node);
-            (to_e7(lat), to_e7(lng))
-        })
+        .map(position)
         .fold(None, |extent: Option<[i32; 4]>, (lat, lng)| {
             Some(match extent {
                 None => [lat, lng, lat, lng],
