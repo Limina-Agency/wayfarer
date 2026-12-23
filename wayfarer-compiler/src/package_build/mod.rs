@@ -45,7 +45,6 @@ use wayfarer_package::{AttributeGroups, RoadEdge, SharedEdgeInfo, TraversalDirec
 use wayfarer_road_graph::{
     EdgeColumn, NodeColumn, ResolvedEdgeRestriction, RoadGraph, RoadGraphAccessMaskCount,
     RoadGraphPackageManifest, RoadGraphQualityManifest, RoadNetwork, SharedInfoIndex,
-    opposing_edge_indices_of,
 };
 
 use wayfarer_costing::turns::StoredTurnMetric;
@@ -782,6 +781,52 @@ pub fn build_package(
     })
 }
 
+/// Each edge's opposing edge as `wayfarer_road_graph::opposing_edge_indices`
+/// pairs them (over the same shared info and segment, the other way; the last
+/// edge of a repeated one; `u32::MAX` for none), with `edge_shared` giving
+/// each edge's shared info as an index below `shared_count`: grouped by it
+/// instead of sorted.
+fn opposing_edges(network: &RoadNetwork, edge_shared: &[u32], shared_count: usize) -> Vec<u32> {
+    let mut first = vec![0u32; shared_count + 1];
+    for shared in edge_shared {
+        first[*shared as usize + 1] += 1;
+    }
+    for shared in 0..shared_count {
+        first[shared + 1] += first[shared];
+    }
+    let mut fill = first.clone();
+    let mut by_shared = vec![0u32; edge_shared.len()];
+    for (edge, shared) in edge_shared.iter().enumerate() {
+        let slot = &mut fill[*shared as usize];
+        by_shared[*slot as usize] = edge as u32;
+        *slot += 1;
+    }
+    drop(fill);
+    let key = |edge: usize| {
+        (
+            network.edge_segment_index(edge),
+            network.edge_traversal_direction(edge),
+        )
+    };
+    edge_shared
+        .par_iter()
+        .enumerate()
+        .map(|(edge, shared)| {
+            let group = first[*shared as usize] as usize..first[*shared as usize + 1] as usize;
+            let (segment, direction) = key(edge);
+            by_shared[group]
+                .iter()
+                .rev()
+                .copied()
+                .find(|other| {
+                    let (other_segment, other_direction) = key(*other as usize);
+                    other_segment == segment && other_direction != direction
+                })
+                .unwrap_or(u32::MAX)
+        })
+        .collect()
+}
+
 /// The road graph a package is built from: borrowed (and copied), or owned,
 /// so that the build can reorder it and free each column once the sections
 /// derived from it are built.
@@ -960,7 +1005,7 @@ fn build_package_from(
     // Correlation pairs opposing edges by (shared info, segment, direction),
     // the last edge of a key winning: found in the graph's own edge order,
     // before the edges are reordered.
-    let correlation_raw = opposing_edge_indices_of(&network);
+    let correlation_raw = opposing_edges(&network, &edge_shared_raw, shared_infos.len());
     // Each component's node count over the whole graph, edgeless nodes too.
     let mut component_sizes = FxHashMap::<u32, usize>::default();
     for node in 0..raw_node_count {
@@ -997,8 +1042,11 @@ fn build_package_from(
         .collect::<Vec<_>>();
     drop(node_used);
     if nodes_by_rank {
-        // Node ids are ranks.
-        nodes.par_sort_by_cached_key(|raw| (network.node_id(*raw as usize), *raw));
+        // Node ids are ranks, and the graph was just renumbered by them.
+        let id = |raw: &u32| (network.node_id(*raw as usize), *raw);
+        if !nodes.is_sorted_by_key(id) {
+            nodes.par_sort_by_cached_key(id);
+        }
     } else {
         nodes.par_sort_by_cached_key(|raw| {
             let (lat, lng) = network.node_lat_lng(*raw as usize);
@@ -1015,45 +1063,53 @@ fn build_package_from(
     // (the adjacency order of the road graph's index, which keeps
     // tie-breaking comparable). Edge ids are unique (checked below), so the
     // order is total.
-    let mut edge_raw = (0..raw_edge_count as u32).collect::<Vec<_>>();
-    {
-        let mut raw_node_to_compact = vec![u32::MAX; raw_node_count];
+    let raw_node_to_compact = {
+        let mut compact = vec![u32::MAX; raw_node_count];
         for (index, raw) in nodes.iter().enumerate() {
-            raw_node_to_compact[*raw as usize] = index as u32;
+            compact[*raw as usize] = index as u32;
         }
-        let sources = network.sources();
-        let network = &network;
-        edge_raw.par_sort_unstable_by_key(|&raw| {
-            (
-                raw_node_to_compact[sources[raw as usize] as usize],
-                network.edge_id(raw as usize),
-                raw,
-            )
-        });
-    }
+        compact
+    };
     // The graph in package order: node `i` and edge `i` are compact node and
-    // edge `i` from here on.
-    let edge_shared_raw = edge_raw
-        .par_iter()
-        .map(|raw| edge_shared_raw[*raw as usize])
-        .collect::<Vec<_>>();
-    let correlation_opposing = {
+    // edge `i` from here on. A graph renumbered in that order (every format-3
+    // build) already is.
+    let edge_key = |raw: usize| {
+        (
+            raw_node_to_compact[network.sources()[raw] as usize],
+            network.edge_id(raw),
+        )
+    };
+    let edges_in_order = (1..raw_edge_count)
+        .into_par_iter()
+        .all(|raw| edge_key(raw - 1) <= edge_key(raw));
+    let (edge_shared_raw, correlation_opposing) = if edges_in_order {
+        (edge_shared_raw, correlation_raw)
+    } else {
+        let mut edge_raw = (0..raw_edge_count as u32).collect::<Vec<_>>();
+        edge_raw.par_sort_unstable_by_key(|&raw| (edge_key(raw as usize), raw));
+        let shared = edge_raw
+            .par_iter()
+            .map(|raw| edge_shared_raw[*raw as usize])
+            .collect::<Vec<_>>();
         let mut compact_of_raw = vec![0u32; raw_edge_count];
         for (compact, raw) in edge_raw.iter().enumerate() {
             compact_of_raw[*raw as usize] = compact as u32;
         }
-        edge_raw
+        let opposing = edge_raw
             .par_iter()
             .map(|raw| match correlation_raw[*raw as usize] {
                 u32::MAX => u32::MAX,
                 opposing => compact_of_raw[opposing as usize],
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        drop(compact_of_raw);
+        network.permute_edges(&edge_raw);
+        (shared, opposing)
     };
-    drop(correlation_raw);
-    network.permute_edges(&edge_raw);
-    drop(edge_raw);
-    network.permute_nodes(&nodes);
+    drop(raw_node_to_compact);
+    if nodes.len() != raw_node_count || !nodes.is_sorted() {
+        network.permute_nodes(&nodes);
+    }
     drop(nodes);
     if implied_ids {
         // Format 3: every node's OSM node id, low 32 and high 16 bits.
@@ -1161,7 +1217,9 @@ fn build_package_from(
             *first = shape_nodes;
         }
         let (from, to) = *first;
-        if node_e7_of(&network, from) != node_e7_of(&network, shape_nodes.0)
+        if *first == shape_nodes {
+            // As for nearly every edge: no position to compare.
+        } else if node_e7_of(&network, from) != node_e7_of(&network, shape_nodes.0)
             || node_e7_of(&network, to) != node_e7_of(&network, shape_nodes.1)
         {
             si_consistent[shared as usize] = false;
@@ -1878,15 +1936,21 @@ fn build_package_from(
 
     // Twins: stored as each edge's reverse edge (`Section::EdgeTwin`) and the
     // few edges without one.
-    let edge_twin = edge_twins(
-        &first_out,
-        &edge_source,
-        &edge_target,
-        &edge_shared_info,
-        &edge_flags,
-        &heading_start,
-        &heading_end,
-    );
+    let edge_opposing = (0..edge_count as u32)
+        .into_par_iter()
+        .map(|edge| {
+            derived_opposing(
+                &first_out,
+                &edge_source,
+                &edge_target,
+                &edge_shared_info,
+                &edge_flags,
+                edge,
+            )
+            .unwrap_or(NO_TWIN)
+        })
+        .collect::<Vec<_>>();
+    let edge_twin = edge_twins(&edge_opposing, &heading_start, &heading_end);
     let mut lone_in_edge = (0..edge_count as u32)
         .filter(|edge| edge_twin[*edge as usize] == NO_TWIN)
         .collect::<Vec<_>>();
@@ -1958,8 +2022,8 @@ fn build_package_from(
         edge_id_base,
         edge_id_lookup: &edge_id_lookup,
         correlation_opposing: &correlation_opposing,
+        derived_opposing: &edge_opposing,
         edge_shared_info: &edge_shared_info,
-        edge_flags: &edge_flags,
         edge_profile_access: &edge_profile_access,
         profile_bits: profile_bits_written,
         shared_raw: &shared_raw,
@@ -1974,6 +2038,7 @@ fn build_package_from(
     report.request_ms = request_started.elapsed().as_millis();
     drop(shared_raw);
     drop(correlation_opposing);
+    drop(edge_opposing);
     drop(component_sizes);
     // Not stored: engines build the lookup from the ids on first use.
     drop(edge_id_lookup);
@@ -2152,50 +2217,34 @@ fn stored_potentials(
 }
 
 /// Each edge's twin ([`Section::EdgeTwin`]): the edge the adjacency rule
-/// for opposing edges finds (`request::derived_opposing`: out of the target,
-/// back to the source over the same shared info, against its shape), when
-/// the rule pairs the two both ways and each one's end heading is the
-/// other's start heading reversed ([`reverse_heading`]); [`NO_TWIN`]
-/// otherwise. A twin then determines the edge's source, its end heading and
-/// its place among its target's in-edges.
-fn edge_twins(
-    first_out: &[u32],
-    edge_source: &[u32],
-    edge_target: &[u32],
-    edge_shared_info: &[u32],
-    edge_flags: &[u8],
-    heading_start: &[u16],
-    heading_end: &[u16],
-) -> Vec<u32> {
-    let rule = |edge: u32| {
-        derived_opposing(
-            first_out,
-            edge_source,
-            edge_target,
-            edge_shared_info,
-            edge_flags,
-            edge,
-        )
-    };
-    (0..edge_source.len() as u32)
-        .into_par_iter()
-        .map(|edge| {
-            let Some(twin) = rule(edge) else {
+/// for opposing edges finds (`opposing`, from `request::derived_opposing`:
+/// out of the target, back to the source over the same shared info, against
+/// its shape; [`NO_TWIN`] for none), when the rule pairs the two both ways
+/// and each one's end heading is the other's start heading reversed
+/// ([`reverse_heading`]); [`NO_TWIN`] otherwise. A twin then determines the
+/// edge's source, its end heading and its place among its target's in-edges.
+fn edge_twins(opposing: &[u32], heading_start: &[u16], heading_end: &[u16]) -> Vec<u32> {
+    opposing
+        .par_iter()
+        .enumerate()
+        .map(|(e, twin)| {
+            if *twin == NO_TWIN {
                 return NO_TWIN;
-            };
-            let (e, t) = (edge as usize, twin as usize);
-            let paired = rule(twin) == Some(edge)
+            }
+            let t = *twin as usize;
+            let paired = opposing[t] as usize == e
                 && heading_end[e] == reverse_heading(heading_start[t])
                 && heading_end[t] == reverse_heading(heading_start[e]);
-            if paired { twin } else { NO_TWIN }
+            if paired { *twin } else { NO_TWIN }
         })
         .collect()
 }
 
-/// Builds the package of `graph` in memory (in-memory engines and tests).
-/// `values` (one per shared info) as one value per attribute class, failing
-/// if two shared infos of a class disagree: the reader takes the class's
-/// value for every shared info of it.
+/// `values` (one per attribute class of the graph) as one value per class of
+/// the package, with `package_class` giving each graph class's (`NO_CLASS`
+/// for one the package doesn't use), failing if two graph classes of a
+/// package class disagree: the reader takes the class's value for every
+/// shared info of it.
 fn per_class(
     values: &[u32],
     shared_class: &[u32],
@@ -2694,6 +2743,20 @@ impl Write for ProgressFile<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     #[allow(deprecated)]
+    #[test]
+    fn opposing_edges_pair_as_the_road_graph_does() {
+        for graph in [curved_graph(), compact_layout_graph(), grid_graph(5)] {
+            let index = SharedInfoIndex::new(&graph.shared_edge_infos);
+            let shared = (0..graph.graph.edge_count())
+                .map(|edge| index.get(graph.graph.edge_shared_info_id(edge)).unwrap() as u32)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                opposing_edges(&graph.graph, &shared, graph.shared_edge_infos.len()),
+                wayfarer_road_graph::opposing_edge_indices(&graph)
+            );
+        }
+    }
+
     #[test]
     fn stored_potentials_are_a_set_of_columns() {
         use MobilityProfile::{Default, OnFoot, Tracked, Wheeled};

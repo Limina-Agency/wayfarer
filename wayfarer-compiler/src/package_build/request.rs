@@ -31,8 +31,10 @@ pub(crate) struct RequestBuildInput<'a> {
     /// The compact edge correlation pairs each edge with (`u32::MAX` for
     /// none): see [`wayfarer_road_graph::opposing_edge_indices`].
     pub correlation_opposing: &'a [u32],
+    /// The compact edge the adjacency rule ([`derived_opposing`]) pairs each
+    /// edge with (`u32::MAX` for none).
+    pub derived_opposing: &'a [u32],
     pub edge_shared_info: &'a [u32],
-    pub edge_flags: &'a [u8],
     /// Edge access words (`wayfarer_package::format::edge_access_word`).
     pub edge_profile_access: &'a [u16],
     /// The build bits of the profiles the package has a slot for.
@@ -639,55 +641,29 @@ pub(crate) fn build_request_sections(
     // (shared info, segment, direction) (the last edge of a key wins); legs
     // report the edge's own `opposing_edge_id`. Both are stored as
     // exceptions to the adjacency rule.
-    let derived = (0..edge_count as u32)
-        .into_par_iter()
-        .map(|edge| {
-            derived_opposing(
-                input.first_out,
-                input.edge_source,
-                input.edge_target,
-                input.edge_shared_info,
-                input.edge_flags,
-                edge,
-            )
-            .unwrap_or(NONE_U32)
-        })
-        .collect::<Vec<_>>();
+    let derived = input.derived_opposing;
     // (edges, values) where `actual` differs from the rule; an opposing edge
     // the graph does not hold reads as none.
-    let exceptions = |actual: &(dyn Fn(usize) -> u64 + Sync)| -> (Vec<u32>, Vec<u32>) {
+    let exceptions = |actual: &(dyn Fn(usize) -> u32 + Sync)| -> (Vec<u32>, Vec<u32>) {
         (0..edge_count as u32)
             .into_par_iter()
             .filter_map(|edge| {
                 let actual = actual(edge as usize);
-                let value = if actual == NONE_U64 {
-                    NONE_U32
-                } else {
-                    actual
-                        .checked_sub(input.edge_id_base)
-                        .and_then(|slot| input.edge_id_lookup.get(slot as usize))
-                        .copied()
-                        .unwrap_or(NONE_U32)
-                };
-                let actual = if value == NONE_U32 { NONE_U64 } else { actual };
-                let derived = match derived[edge as usize] {
-                    NONE_U32 => NONE_U64,
-                    opposing => network.edge_id(opposing as usize),
-                };
-                (derived != actual).then_some((edge, value))
+                (derived[edge as usize] != actual).then_some((edge, actual))
             })
             .collect::<Vec<_>>()
             .into_iter()
             .unzip()
     };
-    let (opposing_edge, opposing_value) =
-        exceptions(&|edge| match input.correlation_opposing[edge] {
-            u32::MAX => NONE_U64,
-            opposing => network.edge_id(opposing as usize),
-        });
-    let (leg_opposing_edge, leg_opposing_value) =
-        exceptions(&|edge| network.edge_opposing_edge_id(edge).unwrap_or(NONE_U64));
-    drop(derived);
+    let (opposing_edge, opposing_value) = exceptions(&|edge| input.correlation_opposing[edge]);
+    let (leg_opposing_edge, leg_opposing_value) = exceptions(&|edge| {
+        network
+            .edge_opposing_edge_id(edge)
+            .and_then(|id| id.checked_sub(input.edge_id_base))
+            .and_then(|slot| input.edge_id_lookup.get(slot as usize))
+            .copied()
+            .unwrap_or(NONE_U32)
+    });
 
     // Leg record exceptions: masks the profile bits do not rebuild. Tier
     // exceptions stay empty: no hierarchy tier is stored.
