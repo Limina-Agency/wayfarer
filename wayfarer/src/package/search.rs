@@ -260,7 +260,10 @@ pub(crate) struct TurnPlan<'g> {
 /// stored column scaled without gates (gates bound discounts the turn
 /// metric cannot see), no request metric (its own costs) and no SAR
 /// restriction penalty (which turns banned turns into dear ones, below the
-/// turn metric's infinity). Otherwise the node potentials bound it.
+/// turn metric's infinity). Nor for a profile whose restrictions of several
+/// turns the metric counts (vehicles'): its bounds depend on the way to an
+/// edge, and these are taken edge by edge. Otherwise the node potentials
+/// bound it.
 pub(crate) fn turn_plan<'g>(
     g: SearchGraph<'g>,
     plan: &PotentialPlan<'g>,
@@ -295,6 +298,9 @@ pub(crate) fn turn_plan<'g>(
             masked: false,
         },
     )?;
+    if metric.metric().states.bans_any(q.profile_bit) {
+        return None;
+    }
     Some(TurnPlan {
         metric,
         // Turn costs are not scaled with the column: a factor above 1

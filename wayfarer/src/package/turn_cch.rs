@@ -1,5 +1,5 @@
 //! Edge-based (turn-expanded) CCH potentials: lower bounds that count turn
-//! costs and simple turn restrictions, for the edge-based searches of
+//! costs and turn restrictions, for the edge-based searches of
 //! `package::search`.
 //!
 //! The node-based potentials of `package::cch` bound a search whose labels
@@ -10,16 +10,22 @@
 //! package edge, an arc per turn, in an order derived from the stored node
 //! order). The topology is built from an open package when a host asks for
 //! it, or a package stores its metrics (`wayfarer_package::turn_metric`),
-//! which are then read in place and nothing is built.
+//! which are then read in place and nothing is built. A matrix worth it
+//! builds the metric it needs itself, for its own costs if they are no
+//! stored column's ([`MatrixTurns`]).
 //!
 //! **Metric.** A turn `e → f` weighs `turn(e, f) + c(f)` (the "head" model:
 //! vertex `e` stands for the end of edge `e`), with `turn` the package's
 //! legacy turn cost (the cost the searches add, without a request's
 //! transition costs, which only add) and `c` a stored cost column. A turn
 //! the profile's simple restrictions ban, or onto an edge the column cannot
-//! use, is infinite. Complex (via-way) restrictions are left out: they only
-//! remove paths, so the distances stay lower bounds. Weights are rounded
-//! down to f32, as the node metric's.
+//! use, is infinite. A vehicle's complex (via-way) restrictions are banned
+//! turns too, at copies of the edges they run over
+//! ([`wayfarer_package::turn_cch::TurnStates`]). A walker's or cyclist's are
+//! left out: they only remove paths, so the distances stay lower bounds, and
+//! the potentials below stay consistent, which a bound taken over an edge's
+//! copies is not: a route whose profile has such copies is bounded by the
+//! node potentials. Weights are rounded down to f32, as the node metric's.
 //!
 //! **Potentials** (see [`TurnBounds`]), for a query whose costs are at least
 //! `factor` times the column's on every edge (`package::search::potential_plan`):
@@ -48,7 +54,9 @@ use rayon::prelude::*;
 use wayfarer_costing::turns::{self, StoredTurnMetric, TURN_COST_REVISION, node_graph};
 use wayfarer_package::cch::CchArray;
 use wayfarer_package::cch_push::customize_pushing;
-use wayfarer_package::turn_cch::{DerivedOrder, TurnGraph, TurnTopology, derived_ranks};
+use wayfarer_package::turn_cch::{
+    DerivedOrder, TurnGraph, TurnStates, TurnTopology, derived_ranks,
+};
 use wayfarer_package::turn_metric::DirectedArcs;
 
 use super::cch::{CompactMetric, NodesByRank, StoredMetric};
@@ -61,7 +69,8 @@ use crate::query_pool::build_shared;
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct TurnPotentialStats {
-    /// Turn-graph vertices (package edges).
+    /// Turn-graph vertices: the package's edges, and a copy of one per
+    /// restriction of several turns a path can be part of the way through.
     pub vertex_count: usize,
     /// Turns.
     pub turn_count: usize,
@@ -122,9 +131,11 @@ impl TurnMetricKey {
 /// order, the tree and those metrics are read in place, and the others are
 /// built only once a host asks ([`TurnPotentials::build_missing`]).
 pub(crate) struct TurnPotentials {
-    /// Package edge → rank.
+    /// The turn graph's vertices.
+    states: Arc<TurnStates>,
+    /// Vertex → rank.
     rank: Arc<CchArray<u32>>,
-    /// Rank → package edge.
+    /// Rank → vertex.
     node: Arc<NodesByRank>,
     /// By rank, the elimination-tree parent.
     parent: Arc<CchArray<u32>>,
@@ -142,10 +153,12 @@ impl TurnPotentials {
     /// 32-bit (31-bit) ids. `keep_topology`: keep the arcs for later
     /// customizations.
     pub(crate) fn build(g: &Sections<'_>, keep_topology: bool) -> Option<Self> {
-        let (topology, mut stats) = Self::build_topology(g)?;
+        let states = Arc::new(turns::turn_states(g));
+        let (topology, mut stats) = Self::build_topology(g, &states)?;
         let rank = Arc::new(CchArray::Built(topology.ranks()));
         stats.vertex_count = rank.len();
         Some(Self {
+            states,
             node: Arc::new(NodesByRank::of(rank.clone())),
             rank,
             parent: Arc::new(CchArray::Built(topology.parents())),
@@ -167,6 +180,10 @@ impl TurnPotentials {
         {
             return None;
         }
+        let states = Arc::new(turns::turn_states(g));
+        if states.vertex_count() != stored.rank.len() {
+            return None;
+        }
         // SAFETY (here and below): the package outlives its potentials (see
         // `CchTopology::build`).
         let rank = Arc::new(unsafe { CchArray::stored(stored.rank) });
@@ -180,7 +197,13 @@ impl TurnPotentials {
                 let arcs = unsafe { (up.stored(), down.stored()) };
                 let data = TurnMetricData {
                     base: OnceLock::new(),
-                    compact: CompactMetric::new(arcs, rank.clone(), node.clone(), parent.clone()),
+                    compact: CompactMetric::new(
+                        arcs,
+                        states.clone(),
+                        rank.clone(),
+                        node.clone(),
+                        parent.clone(),
+                    ),
                     triangles: OnceLock::new(),
                     targets: TargetCache::new(MATRIX_TARGET_BYTES),
                 };
@@ -192,6 +215,7 @@ impl TurnPotentials {
                 vertex_count: rank.len(),
                 ..Default::default()
             },
+            states,
             rank,
             node,
             parent,
@@ -218,7 +242,10 @@ impl TurnPotentials {
     }
 
     /// The topology, and its statistics.
-    fn build_topology(g: &Sections<'_>) -> Option<(TurnTopology, TurnPotentialStats)> {
+    fn build_topology(
+        g: &Sections<'_>,
+        states: &TurnStates,
+    ) -> Option<(TurnTopology, TurnPotentialStats)> {
         #[cfg(test)]
         wayfarer_package::cch::use_small_batches();
         let started = crate::clock::Stopwatch::start();
@@ -228,13 +255,13 @@ impl TurnPotentials {
             Some("tail") => DerivedOrder::Tail,
             _ => DerivedOrder::Head,
         };
-        let turns = TurnGraph::build(&graph)?;
-        let ranks = derived_ranks(&graph, &node_rank, order);
+        let turns = TurnGraph::build(&graph, states)?;
+        let ranks = derived_ranks(&graph, &node_rank, order, states);
         drop(node_rank);
         let order_ms = started.elapsed_ms();
         let topology = TurnTopology::build(turns, ranks)?;
         let stats = TurnPotentialStats {
-            vertex_count: g.edge_count,
+            vertex_count: states.vertex_count(),
             turn_count: topology.turn_count,
             arc_count: topology.arcs.arc_count(),
             elimination_tree_height: topology.levels.count(),
@@ -249,7 +276,7 @@ impl TurnPotentials {
     fn topology(&self, g: &Sections<'_>) -> Option<Arc<TurnTopology>> {
         let mut held = self.topology.lock().ok()?;
         if held.is_none() {
-            *held = Some(Arc::new(Self::build_topology(g)?.0));
+            *held = Some(Arc::new(Self::build_topology(g, &self.states)?.0));
         }
         held.clone()
     }
@@ -354,13 +381,14 @@ impl TurnPotentials {
     ) -> TurnMetricData {
         let barriers = key.transitions.map(|transitions| transitions.gate_s());
         let (up, down) = customize_pushing(&topology.arcs, &topology.levels, |e, add| {
-            turns::turns_of(g, &base, key.profile_bit, barriers, e, add);
+            turns::turns_of(g, &self.states, &base, key.profile_bit, barriers, e, add);
         })
         .expect("the topology of the package's turns");
         TurnMetricData {
             base: OnceLock::from(base),
             compact: CompactMetric::new(
                 DirectedArcs::both(&topology.arcs, up, down),
+                self.states.clone(),
                 self.rank.clone(),
                 self.node.clone(),
                 self.parent.clone(),
@@ -373,7 +401,8 @@ impl TurnPotentials {
     /// Statistics: the topology's, and the metrics customized so far.
     pub(crate) fn stats(&self) -> TurnPotentialStats {
         let mut stats = self.stats.clone();
-        stats.heap_bytes = self.rank.heap_bytes()
+        stats.heap_bytes = self.states.heap_bytes()
+            + self.rank.heap_bytes()
             + self.node.heap_bytes()
             + self.parent.heap_bytes()
             + self
@@ -397,21 +426,6 @@ impl TurnPotentials {
         }
         stats
     }
-}
-
-/// The weight of turn `e → f` in a metric on the edge costs `cost`
-/// (`turns::turn_weight`).
-#[inline]
-pub(crate) fn turn_weight(
-    g: &SearchGraph<'_>,
-    cost: &[f32],
-    profile_bit: u16,
-    transitions: Option<crate::transitions::Transitions>,
-    e: u32,
-    f: u32,
-) -> f32 {
-    let barriers = transitions.map(|transitions| transitions.gate_s());
-    turns::turn_weight(g, cost, profile_bit, barriers, e, f)
 }
 
 /// The cost of turn `e → f` the metric counts: the legacy turn cost plus

@@ -48,6 +48,7 @@ pub(crate) use wayfarer_package::turn_metric::DirectedArcs;
 
 #[cfg(test)]
 use wayfarer_package::cch_order::is_permutation;
+use wayfarer_package::turn_cch::TurnStates;
 
 use super::Sections;
 use super::columns::MetricKey;
@@ -2141,9 +2142,11 @@ impl Deref for NodesByRank {
 /// and a column leaves many edges unusable), so this is a fraction of the
 /// topology and metric it was made from.
 pub(crate) struct CompactMetric {
-    /// Node (package edge, for a turn graph) → rank.
+    /// The turn graph's vertices: package edges and their copies.
+    pub states: Arc<TurnStates>,
+    /// Vertex → rank.
     pub rank: Arc<CchArray<u32>>,
-    /// Rank → node.
+    /// Rank → vertex.
     pub node: Arc<NodesByRank>,
     /// By rank: the elimination-tree parent, or [`NO_NODE`].
     pub parent: Arc<CchArray<u32>>,
@@ -2160,11 +2163,13 @@ impl CompactMetric {
     /// metrics of one topology).
     pub(crate) fn new(
         (up, down): (DirectedArcs, DirectedArcs),
+        states: Arc<TurnStates>,
         rank: Arc<CchArray<u32>>,
         node: Arc<NodesByRank>,
         parent: Arc<CchArray<u32>>,
     ) -> Self {
         Self {
+            states,
             rank,
             node,
             parent,
@@ -2177,6 +2182,20 @@ impl CompactMetric {
     /// Bytes of heap, the shared order and tree left out.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.up.heap_bytes() + self.down.heap_bytes()
+    }
+
+    /// The package edge of the vertex ranked `x`.
+    #[inline]
+    pub(crate) fn edge(&self, x: u32) -> u32 {
+        self.states.edge(self.node[x as usize])
+    }
+
+    /// The ranks of `edge` and its copies.
+    #[inline]
+    pub(crate) fn ranks(&self, edge: u32) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(edge)
+            .chain(self.states.copies(edge))
+            .map(|vertex| self.rank[vertex as usize])
     }
 
     pub(crate) fn node_count(&self) -> usize {
@@ -2193,7 +2212,7 @@ pub(crate) struct CompactPotential<'a> {
 }
 
 impl<'a> CompactPotential<'a> {
-    /// `targets` are (node, initial distance) pairs; `factor` scales the
+    /// `targets` are (edge, initial distance) pairs; `factor` scales the
     /// metric to the query's (≤ 1).
     pub(crate) fn new(
         metric: &'a CompactMetric,
@@ -2229,8 +2248,18 @@ impl<'a> CompactPotential<'a> {
         let s = &mut *s;
         s.begin(m.node_count());
         s.ancestors.clear();
-        for (node, initial) in targets {
-            let r = m.rank[*node as usize];
+        // A path may come to a target's edge on any of its copies, and sets
+        // out on none.
+        let seeds = targets.iter().flat_map(|(edge, initial)| {
+            let copies = if self.reversed {
+                0..0
+            } else {
+                m.states.copies(*edge)
+            };
+            (std::iter::once(*edge).chain(copies))
+                .map(move |vertex| (m.rank[vertex as usize], initial))
+        });
+        for (r, initial) in seeds {
             if let Some(index) = s.find(r) {
                 let b = &mut s.entries[index].b;
                 *b = b.min(*initial);
@@ -2267,11 +2296,23 @@ impl<'a> CompactPotential<'a> {
         }
     }
 
-    /// The potential at `node` (infinite: no target reachable), scaled.
+    /// The potential at `edge` (infinite: no target reachable), scaled. A
+    /// metric whose copies differ from their edges
+    /// ([`TurnStates::bans_any`]) has none that is consistent edge by edge.
     #[inline]
-    pub(crate) fn get(&self, node: u32) -> f64 {
+    pub(crate) fn get(&self, edge: u32) -> f64 {
+        let copies = if self.reversed {
+            self.metric.states.copies(edge)
+        } else {
+            0..0
+        };
+        copies.fold(self.at(edge), |least, copy| least.min(self.at(copy)))
+    }
+
+    #[inline]
+    fn at(&self, vertex: u32) -> f64 {
         let m = self.metric;
-        let r = m.rank[node as usize];
+        let r = m.rank[vertex as usize];
         let mut s = self.scratch.borrow_mut();
         let s = &mut *s;
         let memoised = s.find(r).map(|index| s.entries[index].pot);

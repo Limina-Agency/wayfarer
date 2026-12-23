@@ -498,8 +498,10 @@ impl RoutingPackage {
     ///
     /// When a search ends over the budget, the package drops, until it is
     /// under or nothing is left to drop: the matrix targets kept for later
-    /// matrices, the pooled search states' slot pages, then derived columns and then profiles' own metrics, least
-    /// recently used first, then the walked destination-only pockets.
+    /// matrices, the turn potentials matrices prepared for themselves, the
+    /// pooled search states' slot pages, then derived columns and then
+    /// profiles' own metrics, least recently used first, then the walked
+    /// destination-only pockets.
     /// Requests that need them again build them again. A request that
     /// needs more than the budget still runs (the budget bounds what is
     /// kept, not what a request may use), and a search still using what is
@@ -677,7 +679,9 @@ impl RoutingPackage {
     /// Builds the edge-based (turn-expanded) CCH: a CCH over the package's
     /// directed edges whose arcs are turns, in an order derived from the
     /// stored node order. Large vehicle matrices are then answered from it
-    /// (see `package::turn_matrix`), and walking and cycling routes bounded
+    /// (see `package::turn_matrix`) from the first on, where otherwise one
+    /// has to be worth preparing them for itself
+    /// ([`Self::set_matrix_preparation_limit`]), and walking and cycling routes bounded
     /// with turn-aware potentials where a query allows them (see
     /// `package::turn_cch`). Matrices keep their targets for later ones
     /// towards the same places. Each metric is customized on first use;

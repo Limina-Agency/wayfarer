@@ -24,15 +24,17 @@
 //! 3. **Exact totals.** The metric is f32 rounded down; the reported cost,
 //!    duration and distance are f64 sums over the path's edges, as the cell
 //!    search sums them (up to the order of the additions): each arc keeps
-//!    the triangle it was customized from ([`Unpacking`]). Once the cells'
+//!    the triangle it was customized from, found when a path first needs it
+//!    ([`Triangles`]). Once the cells'
 //!    meetings are known, the arcs on the tree paths from them to their
 //!    seeds are unpacked into per-arc sums, once per matrix, and each of
 //!    those slots accumulates them from its seed, so a cell is one addition.
 //! 4. **Fallback.** A path is the query's only where the metric is: a path
 //!    over the metric through an edge whose query cost differs from the
-//!    metric's (an override), a path that takes a complex restriction's
-//!    whole sequence (checked on the unpacked path when it takes a last
-//!    turn of one), a cell whose endpoints share an edge or whose
+//!    metric's (an override the metric wasn't built for), a path that takes
+//!    a complex restriction's whole sequence (a vehicle's metric has none,
+//!    but its first edges come from the endpoint's own search; checked on
+//!    the unpacked path when it takes a last turn of one), a cell whose endpoints share an edge or whose
 //!    destination is straight out of an untraversed origin (where the cell
 //!    search waives a turn), and a cell with no path whose endpoints lie in
 //!    two pockets (each side folds in the returns to its own only) are left
@@ -51,13 +53,14 @@ use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use wayfarer_costing::turns::state_turn_weight;
 use wayfarer_package::cch::NO_NODE;
 
 use super::cch::{CompactMetric, DirectedArcs};
 use super::columns::CostColumn;
 use super::search::analysis::AnalysisPoint;
 use super::search::{SEED_TRAVERSED_FRACTION_EPSILON, tie_window};
-use super::turn_cch::{turn_cost, turn_weight};
+use super::turn_cch::turn_cost;
 use super::{EDGE_FLAG_COMPLEX_RESTRICTION_TO, SearchGraph};
 
 /// Per directed arc of a [`CompactMetric`] (up arcs first, then down), the
@@ -125,17 +128,22 @@ impl Unpacking<'_> {
     #[cold]
     fn find(&self, m: &CompactMetric, x: u32) {
         let g = self.g;
+        let barriers = self.transitions.map(|transitions| transitions.gate_s());
+        let weigh = |from: u32, f: u32| {
+            state_turn_weight(g, &m.states, self.base, self.profile_bit, barriers, from, f)
+        };
         // The least triangle of each arc, or, of a turn that none beats, a
         // cost that none does.
         let least = |arcs: &DirectedArcs, upward: bool| {
             let (mut least, mut most) = (Vec::new(), f32::NEG_INFINITY);
             for a in arcs.arcs(x as usize) {
                 let (y, weight) = (arcs.head[a], arcs.weight[a]);
-                let (e, f) = if upward { (x, y) } else { (y, x) };
-                let (e, f) = (m.node[e as usize], m.node[f as usize]);
+                let (from, to) = if upward { (x, y) } else { (y, x) };
+                let (from, to) = (m.node[from as usize], m.node[to as usize]);
+                let (e, f) = (m.states.edge(from), m.states.edge(to));
                 let turns = g.edge_source(f as usize) == g.edge_target[e as usize]
-                    && turn_weight(g, self.base, self.profile_bit, self.transitions, e, f)
-                        <= weight;
+                    && m.states.next(from, f) == to
+                    && weigh(from, f) <= weight;
                 least.push(if turns {
                     (f64::NEG_INFINITY, NO_NODE)
                 } else {
@@ -573,6 +581,19 @@ struct Seed {
     local: Vec<u32>,
 }
 
+impl Seed {
+    /// The end of the vertex ranked `rank`.
+    fn at(rank: u32) -> Self {
+        Self {
+            rank,
+            dist: 0.0,
+            candidate: 0,
+            start: Sums::default(),
+            local: Vec::new(),
+        }
+    }
+}
+
 impl Reach {
     /// From `seeds`, upward (`upward`: over up arcs, a source's search;
     /// else down arcs, a target's).
@@ -693,7 +714,7 @@ impl Reach {
         mut slot: usize,
         out: &mut Vec<u32>,
     ) {
-        out.push(m.node[self.rank[slot] as usize]);
+        out.push(m.edge(self.rank[slot]));
         while self.pred[slot] != NO_SLOT {
             let arc = self.arc[slot];
             slot = self.pred[slot] as usize;
@@ -831,15 +852,19 @@ impl LocalSearch {
         None
     }
 
-    fn seeds(&self, m: &CompactMetric) -> Vec<Seed> {
-        self.labels
-            .iter()
-            .map(|(edge, label)| Seed {
-                rank: m.rank[*edge as usize],
-                dist: label.dist,
-                candidate: label.candidate,
-                start: label.sums,
-                local: label.local.clone(),
+    /// The labels as a source's seeds, or a target's (`to_target`): a path
+    /// sets out on an edge itself, and comes to it or one of its copies.
+    fn seeds(&self, m: &CompactMetric, to_target: bool) -> Vec<Seed> {
+        (self.labels.iter())
+            .flat_map(|(edge, label)| {
+                let copies = if to_target { usize::MAX } else { 1 };
+                m.ranks(*edge).take(copies).map(|rank| Seed {
+                    rank,
+                    dist: label.dist,
+                    candidate: label.candidate,
+                    start: label.sums,
+                    local: label.local.clone(),
+                })
             })
             .collect()
     }
@@ -939,7 +964,7 @@ fn source_seeds(
         }
     }
     if own.is_empty() {
-        return Some(search.seeds(m));
+        return Some(search.seeds(m, false));
     }
     // Turns into the pockets from outside them: (from, into).
     let entries = pocket_edges(q, &own)
@@ -953,7 +978,7 @@ fn source_seeds(
                 && !g.simple_restricted(*u, *p, q.profile_bit)
         })
         .collect::<Vec<_>>();
-    let entered = Ancestors::of(m, entries.iter().map(|(u, _)| m.rank[*u as usize]));
+    let entered = Ancestors::of(m, entries.iter().flat_map(|(u, _)| m.ranks(*u)));
     for _ in 0..POCKET_ROUNDS {
         while let Some(e) = search.pop() {
             let node = g.edge_target[e as usize] as usize;
@@ -978,7 +1003,7 @@ fn source_seeds(
             }
         }
         // Returns into the pockets over the metric.
-        let reach = Reach::new(m, search.seeds(m), true);
+        let reach = Reach::new(m, search.seeds(m, false), true);
         let bounds = entered.costs(m, &reach, false);
         let mut returned = false;
         for (u, p) in &entries {
@@ -987,21 +1012,13 @@ fn source_seeds(
                 .labels
                 .get(p)
                 .map_or(f64::INFINITY, |label| label.dist);
-            let bound = entered.at(&bounds, m.rank[*u as usize]);
+            let bound = (m.ranks(*u))
+                .map(|rank| entered.at(&bounds, rank))
+                .fold(f64::INFINITY, f64::min);
             if !into.cost.is_finite() || bound + into.cost >= known {
                 continue;
             }
-            let to_u = Reach::new(
-                m,
-                vec![Seed {
-                    rank: m.rank[*u as usize],
-                    dist: 0.0,
-                    candidate: 0,
-                    start: Sums::default(),
-                    local: Vec::new(),
-                }],
-                false,
-            );
+            let to_u = Reach::new(m, m.ranks(*u).map(Seed::at).collect(), false);
             // The metric is a lower bound: only a cheaper bound may return.
             let Some((bound, sslot, tslot)) = meet(&reach, &to_u) else {
                 continue;
@@ -1030,7 +1047,7 @@ fn source_seeds(
             }
         }
         if !returned {
-            return Some(search.seeds(m));
+            return Some(search.seeds(m, false));
         }
     }
     None
@@ -1082,7 +1099,7 @@ fn target_seeds(
         );
     }
     if own.is_empty() {
-        return Some(search.seeds(m));
+        return Some(search.seeds(m, true));
     }
     // Turns out of the pockets: (from, onto).
     let exits = pocket_edges(q, &own)
@@ -1129,7 +1146,7 @@ fn target_seeds(
             }
         }
         // Leaving the pockets over the metric, to come back or not.
-        let reach = Reach::new(m, search.seeds(m), false);
+        let reach = Reach::new(m, search.seeds(m, true), false);
         let bounds = left.costs(m, &reach, true);
         let mut returned = false;
         for (p, v) in &exits {
@@ -1143,17 +1160,7 @@ fn target_seeds(
                 continue;
             }
             // From `v`'s end: the turn onto it charged `q(v)` already.
-            let from_v = Reach::new(
-                m,
-                vec![Seed {
-                    rank: m.rank[*v as usize],
-                    dist: 0.0,
-                    candidate: 0,
-                    start: Sums::default(),
-                    local: Vec::new(),
-                }],
-                true,
-            );
+            let from_v = Reach::new(m, vec![Seed::at(m.rank[*v as usize])], true);
             let Some((bound, sslot, tslot)) = meet(&from_v, &reach) else {
                 continue;
             };
@@ -1180,7 +1187,7 @@ fn target_seeds(
             }
         }
         if !returned {
-            return Some(search.seeds(m));
+            return Some(search.seeds(m, true));
         }
     }
     None
@@ -1711,10 +1718,10 @@ fn turn_of(m: &CompactMetric, arc: u32, x: u32) -> (u32, u32) {
     let up_len = m.up.head.len() as u32;
     if arc < up_len {
         let y = m.up.head[arc as usize];
-        (m.node[x as usize], m.node[y as usize])
+        (m.edge(x), m.edge(y))
     } else {
         let y = m.down.head[(arc - up_len) as usize];
-        (m.node[y as usize], m.node[x as usize])
+        (m.edge(y), m.edge(x))
     }
 }
 
@@ -1809,7 +1816,7 @@ fn path_edges(
         slot = source.pred[slot] as usize;
         up.push((arc, source.rank[slot]));
     }
-    let seed = m.node[source.rank[slot] as usize];
+    let seed = m.edge(source.rank[slot]);
     if out.last() != Some(&seed) {
         out.push(seed);
     }

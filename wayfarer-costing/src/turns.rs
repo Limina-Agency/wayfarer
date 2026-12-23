@@ -8,7 +8,8 @@
 //! A turn `e → f` of a metric weighs its cost ([`turn_cost`]), the profile's
 //! barrier at the node between ([`barrier_cost`]) and the stored cost of
 //! `f`, rounded down to f32; it is unusable when the profile's simple
-//! restrictions ban it.
+//! restrictions ban it, or, to a vehicle, one of several turns the path has
+//! come through ([`turn_states`]).
 
 use rayon::prelude::*;
 use wayfarer_package::MobilityProfile;
@@ -20,7 +21,9 @@ use wayfarer_package::format::{
     EDGE_FLAG_SIMPLE_RESTRICTION_FROM, NO_HEADING, NO_TOKEN, PackageFile, RoutingPackageError,
     Sections,
 };
-use wayfarer_package::turn_cch::{DerivedOrder, TurnGraph, TurnTopology, derived_ranks};
+use wayfarer_package::turn_cch::{
+    DerivedOrder, TurnGraph, TurnStates, TurnTopology, derived_ranks,
+};
 use wayfarer_package::turn_metric::{DirectedArcs, TurnMetrics, is_customized, metric_bit};
 
 use crate::{
@@ -33,7 +36,7 @@ use crate::{
 /// restrictions ban. Bump it with any change to them (a test pins their
 /// values): an engine reads only metrics of its own revision, and builds
 /// the others when asked to.
-pub const TURN_COST_REVISION: u32 = 1;
+pub const TURN_COST_REVISION: u32 = 2;
 
 /// Seconds a vehicle loses passing a gate.
 pub const GATE_VEHICLE_S: f64 = 30.0;
@@ -233,19 +236,50 @@ pub fn turn_weight(
     round_down(turn + f64::from(c))
 }
 
-/// Calls `add(f, weight)` for every turn out of `e` ([`turn_weight`]).
+/// The vertices of `g`'s turn graph. Its restrictions of several turns are
+/// those of vehicles: walkers' and cyclists' metrics leave theirs out (few
+/// apply to them), as the metric bounds their routes' searches edge by edge,
+/// whatever came before.
+pub fn turn_states(g: &Sections<'_>) -> TurnStates {
+    let vehicles = (PROFILES.into_iter().filter(|profile| is_vehicle(*profile)))
+        .fold(0, |bits, profile| bits | g.profiles.bit(profile));
+    TurnStates::of(g, vehicles)
+}
+
+/// The weight of the turn from vertex `v` of `states` onto edge `f`
+/// ([`turn_weight`], or infinite where the way to `v` bans it).
 #[inline]
-pub fn turns_of(
+pub fn state_turn_weight(
     g: &Sections<'_>,
+    states: &TurnStates,
     cost: &[f32],
     profile_bit: u16,
     barriers: Option<f64>,
-    e: u32,
+    v: u32,
+    f: u32,
+) -> f32 {
+    if states.bans(v, f, profile_bit) {
+        return f32::INFINITY;
+    }
+    turn_weight(g, cost, profile_bit, barriers, states.edge(v), f)
+}
+
+/// Calls `add(to, weight)` for every turn out of vertex `v` of `states`
+/// ([`state_turn_weight`]).
+#[inline]
+pub fn turns_of(
+    g: &Sections<'_>,
+    states: &TurnStates,
+    cost: &[f32],
+    profile_bit: u16,
+    barriers: Option<f64>,
+    v: u32,
     add: &mut dyn FnMut(u32, f32),
 ) {
-    let head = g.edge_target[e as usize] as usize;
+    let head = g.edge_target[states.edge(v) as usize] as usize;
     for f in g.first_out[head]..g.first_out[head + 1] {
-        add(f, turn_weight(g, cost, profile_bit, barriers, e, f));
+        let weight = state_turn_weight(g, states, cost, profile_bit, barriers, v, f);
+        add(states.next(v, f), weight);
     }
 }
 
@@ -360,13 +394,14 @@ pub fn build_turn_metrics(
     }
     wanted.sort_by_key(|(bit, _)| *bit);
     let too_large = || unsupported("the turn CCH exceeds 2^31 arcs");
+    let states = turn_states(g);
     let topology = {
         let graph = node_graph(g);
         let node_rank = g
             .cch_ranks()
             .ok_or_else(|| unsupported("stored turn metrics need a node order"))?;
-        let turns = TurnGraph::build(&graph).ok_or_else(too_large)?;
-        let ranks = derived_ranks(&graph, &node_rank, DerivedOrder::Head);
+        let turns = TurnGraph::build(&graph, &states).ok_or_else(too_large)?;
+        let ranks = derived_ranks(&graph, &node_rank, DerivedOrder::Head, &states);
         drop(node_rank);
         check()?;
         TurnTopology::build(turns, ranks).ok_or_else(too_large)?
@@ -375,7 +410,7 @@ pub fn build_turn_metrics(
         .into_iter()
         .map(|(bit, metric)| {
             check()?;
-            let (up, down) = customize(g, &topology, metric);
+            let (up, down) = customize(g, &states, &topology, metric);
             Ok((bit, up, down))
         })
         .collect::<Result<_, RoutingPackageError>>()?;
@@ -391,12 +426,13 @@ pub fn build_turn_metrics(
 /// and down.
 fn customize(
     g: &Sections<'_>,
+    states: &TurnStates,
     topology: &TurnTopology,
     metric: StoredTurnMetric,
 ) -> (DirectedArcs, DirectedArcs) {
     let inputs = MetricInputs::of(g, metric);
     let (up, down) = customize_pushing(&topology.arcs, &topology.levels, |e, add| {
-        inputs.turns_of(g, e, add);
+        inputs.turns_of(g, states, e, add);
     })
     .expect("the topology of the package's turns");
     drop(inputs);
@@ -420,8 +456,15 @@ impl MetricInputs {
         }
     }
 
-    fn turns_of(&self, g: &Sections<'_>, e: u32, add: &mut dyn FnMut(u32, f32)) {
-        turns_of(g, &self.costs, self.profile_bit, Some(self.gate_s), e, add);
+    fn turns_of(
+        &self,
+        g: &Sections<'_>,
+        states: &TurnStates,
+        v: u32,
+        add: &mut dyn FnMut(u32, f32),
+    ) {
+        let barriers = Some(self.gate_s);
+        turns_of(g, states, &self.costs, self.profile_bit, barriers, v, add);
     }
 }
 
@@ -441,9 +484,10 @@ pub fn check_stored(file: &PackageFile) -> Result<(), RoutingPackageError> {
             "the stored turn {what} the one the package's graph gives"
         )))
     };
+    let states = turn_states(&g);
     let order = g
         .cch_ranks()
-        .map(|ranks| derived_ranks(&node_graph(&g), &ranks, DerivedOrder::Head));
+        .map(|ranks| derived_ranks(&node_graph(&g), &ranks, DerivedOrder::Head, &states));
     if order.as_deref() != Some(stored.rank) {
         return invalid("order is not");
     }
@@ -455,7 +499,9 @@ pub fn check_stored(file: &PackageFile) -> Result<(), RoutingPackageError> {
             continue;
         };
         let inputs = MetricInputs::of(&g, metric);
-        if !is_customized(stored.rank, up, down, |e, add| inputs.turns_of(&g, e, add)) {
+        if !is_customized(stored.rank, up, down, |v, add| {
+            inputs.turns_of(&g, &states, v, add)
+        }) {
             return invalid("metric is not");
         }
         checked |= bit;
@@ -509,6 +555,6 @@ mod tests {
         for profile in PROFILES {
             add(gate_s(profile));
         }
-        assert_eq!((TURN_COST_REVISION, hash), (1, 2_950_986_054_050_757_497));
+        assert_eq!((TURN_COST_REVISION, hash), (2, 2_950_986_054_050_757_497));
     }
 }

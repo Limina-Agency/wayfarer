@@ -2045,9 +2045,9 @@ const MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_VEHICLE: usize = 300;
 /// wall, cell searches against the turn matrix), across the region: 5x5
 /// 34 ms and 6 ms, 12x12 118 ms and 11 ms, 1x50 40 ms and 5 ms, 1x1000 0.7 s
 /// and 0.06 s; across Krakow: 5x5 9 ms and 9 ms, 12x12 38 ms and 12 ms, 1x50
-/// 17 ms and 10 ms. The first turn matrix on a metric also finds its arcs'
-/// triangles (about 0.5 s there), so matrices whose cells take less than
-/// about a tenth of a second keep to them.
+/// 17 ms and 10 ms. The first turn matrix on a metric also lists the arcs
+/// below each vertex and finds the triangles its paths need, so matrices
+/// whose cells take less than about a tenth of a second keep to them.
 const TURN_MATRIX_MIN_CELLS: usize = 100;
 
 /// Whether a matrix that searches `cells` cells is answered on the turn CCH
