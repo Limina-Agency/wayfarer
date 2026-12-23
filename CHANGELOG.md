@@ -9,6 +9,21 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Routes with alternatives take less than half the time on large
+  packages.** Finding them swept the whole network twice, once from the
+  start and once to the target. Now only the parts a long enough shared
+  stretch can cross are swept, on every core of the query. Routes are the
+  same. With two alternatives on Poland, 4 cores, the median is 90 ms
+  instead of 220 and 4 clients get 17 routes a second instead of 10; on
+  Małopolskie 19 ms instead of 24, and 88 a second instead of 71. Peak
+  memory on Poland is up to 90 MiB higher.
+- **`wayfarer-server` answers more requests a second, for more memory.** It
+  allocates with mimalloc (feature `mimalloc`, on by default) and makes room
+  for the whole answer before writing it. On Małopolskie with 4 clients,
+  `/v1/route` answers 403 requests a second instead of 364 and the OSRM
+  endpoint 914 instead of 786, at a peak of about 590 and 545 MiB instead of
+  470 and 400. Build with `--no-default-features` for the system's
+  allocator. New harness: the `concurrent_bundle` example.
 - **A bundle's landmarks can be stored** (`experimental-regions`).
   `Bundle::store_landmarks(profile)` writes the overlay's landmarks for the
   profile's column to a file beside the manifest
