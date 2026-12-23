@@ -151,28 +151,36 @@ MiB and takes 14–25 ms; cold reads on this machine's disk vary run to run.
 
 ### Matrices on Małopolskie
 
-`matrix/matrix.sh`, the default cases, 4 threads, during a download on the
-same disk:
+`matrix/matrix.sh`, the default cases, 4 threads, nothing prepared, each case
+in a process of its own, so every time includes preparing whatever the matrix
+decided to (2026-12-23). "Before" is the same case's wall time before
+matrices prepared themselves (2026-12-13, 0.8.0, during a download on the same
+disk):
 
-| Case | Cells | Wall s | CPU s | Peak RSS MiB | Reachable | Beyond limit |
-|---|---:|---:|---:|---:|---:|---:|
-| 100x100-wheeled | 10,000 | 4.0 | 15.3 | 417 | 10,000 | 0 |
-| 100x100-on_foot | 10,000 | 17.1 | 65.5 | 792 | 10,000 | 0 |
-| 1000x1000-wheeled | 1,000,000 | 347.5 | 1,342.6 | 887 | 991,020 | 0 |
-| 1000x1000-on_foot | 1,000,000 | 205.0 | 794.4 | 978 | 999,000 | 0 |
-| 2000x300-wheeled | 600,000 | 229.1 | 869.4 | 774 | 595,908 | 0 |
-| 2000x300-on_foot | 600,000 | 108.6 | 417.9 | 939 | 599,700 | 0 |
-| 2000x75-wheeled | 150,000 | 57.6 | 223.4 | 574 | 149,475 | 0 |
-| 2000x75-on_foot | 150,000 | 28.7 | 103.8 | 859 | 149,925 | 0 |
-| 2000x75-wheeled-30min | 150,000 | 27.1 | 103.0 | 553 | 7,980 | 141,720 |
-| 2000x75-on_foot-30min | 150,000 | 1.6 | 6.2 | 388 | 84 | 149,841 |
-| 2000x300-wheeled-30min | 600,000 | 107.9 | 413.5 | 766 | 33,026 | 565,774 |
-| 2000x300-on_foot-30min | 600,000 | 1.1 | 4.0 | 503 | 334 | 599,366 |
-| 1000x1000-wheeled-10km | 1,000,000 | 6.8 | 24.2 | 859 | 6,921 | 988,085 |
+| Case | Cells | Before s | Wall s | CPU s | Peak RSS MiB | Reachable | Beyond limit |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 100x100-wheeled | 10,000 | 4.0 | 1.5 | 4.9 | 847 | 10,000 | 0 |
+| 100x100-on_foot | 10,000 | 17.1 | 2.6 | 9.2 | 1150 | 10,000 | 0 |
+| 1000x1000-wheeled | 1,000,000 | 347.5 | 3.6 | 11.1 | 1401 | 991,020 | 0 |
+| 1000x1000-on_foot | 1,000,000 | 205.0 | 3.4 | 11.4 | 1415 | 999,000 | 0 |
+| 2000x300-wheeled | 600,000 | 229.1 | 2.6 | 8.3 | 983 | 595,908 | 0 |
+| 2000x300-on_foot | 600,000 | 108.6 | 3.2 | 10.9 | 1294 | 599,700 | 0 |
+| 2000x75-wheeled | 150,000 | 57.6 | 1.9 | 6.3 | 939 | 149,475 | 0 |
+| 2000x75-on_foot | 150,000 | 28.7 | 2.9 | 10.3 | 1219 | 149,925 | 0 |
+| 2000x75-wheeled-30min | 150,000 | 27.1 | 1.9 | 6.0 | 869 | 7,980 | 141,720 |
+| 2000x75-on_foot-30min | 150,000 | 1.6 | 0.1 | 0.2 | 394 | 84 | 149,841 |
+| 2000x300-wheeled-30min | 600,000 | 107.9 | 2.3 | 7.2 | 980 | 33,026 | 565,774 |
+| 2000x300-on_foot-30min | 600,000 | 1.1 | 0.2 | 0.5 | 513 | 334 | 599,366 |
+| 1000x1000-wheeled-10km | 1,000,000 | 6.8 | 2.4 | 7.0 | 1037 | 7,067 | 987,939 |
 
-Without `prepare_turn_potentials` (the opt-in turn CCH answers a
-1,000 x 1,000 car matrix in 3 to 5 s, `CHANGELOG.md`; `MATRIX_TURNS=1`, and
-`MATRIX_REPEAT=<n>` for `n` more from other sources to the same targets).
+A matrix whose search would take longer than building turn potentials builds
+them first (1 to 2.5 s of the times above) and keeps them, so later ones are
+faster: a second 1,000 x 1,000 takes about 1 s by car and 0.6 s on foot
+(`MATRIX_REPEAT=<n>` for `n` more from other sources to the same targets).
+`MATRIX_PREPARATION_MIB=0` keeps a matrix from preparing anything, and
+`MATRIX_TURNS=1` prepares ahead with `prepare_turn_potentials`. The 10 km
+case reports 146 more reachable cells than before, which were wrongly beyond
+the cut-off (`CHANGELOG.md`).
 
 ### Europe as a bundle
 
@@ -357,7 +365,11 @@ memory (4.8 at the first one's peak). One accounting gap remains:
 `potential_bytes` are the node potentials' alone), only the targets its
 matrices keep (`matrix_target_bytes`, up to 64 MiB a metric; added after
 the measurements above).
-`TurnPotentialStats::heap_bytes` includes the matrix's unpacking once built.
+`TurnPotentialStats::heap_bytes` includes the matrix's triangles once built.
+Those a matrix prepared for itself are counted (`matrix_turn_bytes`): it
+builds one metric, or two if both of its passes need one, in at most 420
+bytes per edge (260 measured for a car on Małopolskie, 355 on foot) and only
+within `set_matrix_preparation_limit`.
 
 Times (quiet, 4 threads): preparing the car profile takes 2.7 s on
 Małopolskie, 11.3 s on Czechia and 38 s on Poland;
