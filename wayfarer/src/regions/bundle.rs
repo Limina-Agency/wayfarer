@@ -402,9 +402,11 @@ impl Region {
     fn sources(&self) -> &PortalSources {
         self.sources.get_or_init(|| {
             let view = self.package.file().view();
+            // Side by side: on a cold package each waits for the disk.
             let of = |edges: &[u32]| {
                 edges
-                    .iter()
+                    .par_iter()
+                    .with_min_len(16)
                     .map(|edge| view.edge_source(*edge as usize))
                     .collect()
             };
