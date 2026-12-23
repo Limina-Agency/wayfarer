@@ -32,6 +32,12 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   Packages are byte-identical: Monaco, Małopolskie and Poland compile to the
   same bytes as with 0.5.0, in the same time and peak memory (Poland about
   3:40 and 4.9 GiB on 4 cores, both versions).
+- **A compile takes about a tenth less CPU time.** Reading a road segment's
+  shared attributes searched three sparse lists (exact points, lineage and
+  coverage ids) that hold nothing for nearly every segment; a bit per segment
+  now says which have an entry. Packages are byte-identical: a container of
+  Germany compiled on one thread takes 19.6 s instead of 22.1 s.
+
 - **A bundle chooses the containers a snap reads** (`experimental-regions`).
   `Bundle::snap` used to snap in every container and keep the candidates
   on edges each owns; it now reads only the containers

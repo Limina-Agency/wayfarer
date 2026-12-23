@@ -301,6 +301,10 @@ pub struct SharedEdgeInfos {
     lineage: Vec<(u32, Box<[i64]>)>,
     /// `(index, coverage id)` of the infos that have one, by index.
     coverage: Vec<(u32, Arc<str>)>,
+    /// A bit per info, set for every one with an entry in `exact_points`,
+    /// `lineage` or `coverage` (and maybe for one that had one): most have
+    /// none, and reading them needs no search. Ends at the last one set.
+    extras: Vec<u64>,
 }
 
 impl SharedEdgeInfos {
@@ -345,7 +349,11 @@ impl SharedEdgeInfos {
         geometry: &[(f64, f64)],
         class: u32,
     ) {
+        let exact_before = self.exact_points.len();
         self.push_points(geometry);
+        if self.exact_points.len() > exact_before {
+            self.mark_extra(self.edges.len());
+        }
         self.edges.push(SharedEdge {
             shared_edge_info_id,
             osm_way_id,
@@ -364,6 +372,20 @@ impl SharedEdgeInfos {
             }
             self.points.push(fixed);
         }
+    }
+
+    fn mark_extra(&mut self, index: usize) {
+        let word = index / 64;
+        if self.extras.len() <= word {
+            self.extras.resize(word + 1, 0);
+        }
+        self.extras[word] |= 1 << (index % 64);
+    }
+
+    fn may_have_extra(&self, index: usize) -> bool {
+        self.extras
+            .get(index / 64)
+            .is_some_and(|word| word >> (index % 64) & 1 != 0)
     }
 
     fn geometry_at(&self, range: std::ops::Range<usize>) -> InfoGeometry<'_> {
@@ -414,6 +436,22 @@ impl SharedEdgeInfos {
 
     fn view(&self, index: usize) -> SharedInfoRef<'_> {
         let edge = &self.edges[index];
+        if !self.may_have_extra(index) {
+            let range = self.geometry_range(index);
+            return SharedInfoRef {
+                shared_edge_info_id: edge.shared_edge_info_id,
+                osm_way_id: edge.osm_way_id,
+                geometry: InfoGeometry {
+                    start: range.start as u32,
+                    fixed: &self.points[range],
+                    exact: &[],
+                },
+                source_lineage_ids: std::slice::from_ref(&edge.osm_way_id),
+                coverage_id: None,
+                attrs: self.classes.get(edge.class),
+                class: edge.class,
+            };
+        }
         SharedInfoRef {
             shared_edge_info_id: edge.shared_edge_info_id,
             osm_way_id: edge.osm_way_id,
@@ -431,12 +469,18 @@ impl SharedEdgeInfos {
     pub fn set_source_lineage_ids(&mut self, index: usize, lineage: Vec<i64>) {
         assert!(index < self.edges.len(), "no shared info {index}");
         let lineage = (lineage != [self.edges[index].osm_way_id]).then(|| lineage.into());
+        if lineage.is_some() {
+            self.mark_extra(index);
+        }
         sparse_set(&mut self.lineage, index, lineage);
     }
 
     /// Sets the `coverage_id` of the info at `index`.
     pub fn set_coverage_id(&mut self, index: usize, coverage_id: Option<Arc<str>>) {
         assert!(index < self.edges.len(), "no shared info {index}");
+        if coverage_id.is_some() {
+            self.mark_extra(index);
+        }
         sparse_set(&mut self.coverage, index, coverage_id);
     }
 
@@ -471,6 +515,16 @@ impl SharedEdgeInfos {
         pool_index(first_point + batch.points.len());
         pool_index(first + batch.edges.len());
         self.points.extend_from_slice(&batch.points);
+        for (at, _) in &batch.exact_points {
+            let index = batch.edges.partition_point(|edge| edge.geometry_end <= *at);
+            self.mark_extra(first + index);
+        }
+        for at in batch.lineage.iter().map(|(at, _)| at) {
+            self.mark_extra(first + *at as usize);
+        }
+        for at in batch.coverage.iter().map(|(at, _)| at) {
+            self.mark_extra(first + *at as usize);
+        }
         self.exact_points.extend(
             batch
                 .exact_points
@@ -534,6 +588,9 @@ impl SharedEdgeInfos {
             .collect::<Vec<_>>();
         self.points.truncate(range.start);
         self.push_points(geometry);
+        if self.exact_points.len() > exact_from {
+            self.mark_extra(index);
+        }
         self.points.extend(tail);
         self.exact_points.extend(
             exact_tail
@@ -585,6 +642,13 @@ impl SharedEdgeInfos {
                 geometry_end: pool_index(points.len()),
                 ..self.edges[old]
             });
+        }
+        let extras = std::mem::take(&mut self.extras);
+        for (new, old) in order.iter().enumerate() {
+            let word = extras.get(*old as usize / 64).copied().unwrap_or(0);
+            if word >> (old % 64) & 1 != 0 {
+                self.mark_extra(new);
+            }
         }
         self.edges = edges;
         self.points = points;
@@ -1092,6 +1156,65 @@ fn is_exact_fixed((lat, lng): (f64, f64), (lat7, lng7): (i32, i32)) -> bool {
 #[cfg(test)]
 mod class_tests {
     use super::*;
+
+    /// Whatever the infos went through, the ones with entries of their own
+    /// are marked, and reading each gives what a search of the lists would.
+    fn check_extras(infos: &SharedEdgeInfos) {
+        for index in 0..infos.len() {
+            let range = infos.geometry_range(index);
+            let exact = infos.geometry_at(range).exact.len();
+            let info = infos.at(index);
+            assert_eq!(info.geometry.exact.len(), exact, "info {index}");
+            assert_eq!(info.coverage_id, sparse_get(&infos.coverage, index));
+            let own = [info.osm_way_id];
+            let lineage = sparse_get(&infos.lineage, index).map_or(&own[..], |at| at);
+            assert_eq!(info.source_lineage_ids, lineage, "info {index}");
+        }
+    }
+
+    #[test]
+    fn infos_with_entries_of_their_own_stay_marked() {
+        let inexact = |at: usize| {
+            let mut one = info(at as u64, at as i64, "a");
+            one.geometry = vec![(1.0, 2.0), (0.123_456_789_123, at as f64), (3.0, 4.0)];
+            one
+        };
+        let mut infos = SharedEdgeInfos::new();
+        for at in 0..200 {
+            infos.push(if at % 67 == 3 {
+                inexact(at)
+            } else {
+                info(at as u64, at as i64, "a")
+            });
+        }
+        check_extras(&infos);
+        assert_eq!((0..200).filter(|at| infos.may_have_extra(*at)).count(), 3);
+        infos.set_source_lineage_ids(5, vec![1, 2]);
+        infos.set_source_lineage_ids(199, vec![7, 8]);
+        infos.set_source_lineage_ids(5, vec![5]);
+        infos.set_coverage_id(130, Some(Arc::from("c")));
+        infos.set_geometry(60, &[(0.123_456_789_123, 1.0), (2.0, 3.0)]);
+        infos.set_geometry(3, &[(1.0, 1.0), (2.0, 2.0)]);
+        check_extras(&infos);
+        assert_eq!(infos.exact_points.len(), 3);
+        let order: Vec<u32> = (0..200).map(|at| (at * 77 + 11) % 200).collect();
+        infos.reorder(&order, 1);
+        check_extras(&infos);
+        assert_eq!(infos.lineage.len() + infos.coverage.len(), 2);
+
+        let mut batch = SharedInfoBatch::default();
+        for at in 0..100 {
+            batch.push(at, at as i64, &[(1.0, 2.0), (3.0, 4.0)], 0);
+        }
+        let at = 0.123_456_789_123;
+        batch.push(100, 100, &[(1.0, 2.0), (at, 4.0)], 0);
+        batch.set_source_lineage_ids(40, &[1, 2]);
+        batch.set_coverage_id(41, Arc::from("d"));
+        infos.append(batch, |key| key);
+        check_extras(&infos);
+        assert_eq!(infos.at(300).geometry.exact.len(), 1);
+        assert_eq!(infos.at(240).source_lineage_ids, [1, 2]);
+    }
 
     #[test]
     fn reorder_moves_every_part_of_an_info_with_it() {
