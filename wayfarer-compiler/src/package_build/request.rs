@@ -323,6 +323,44 @@ fn grid_pairs<'s, K: Ord + Send + Copy>(
     pairs
 }
 
+/// The lattice cells (row, column) that must list a shape of `points`: those
+/// of its segments' [`segment_boxes`], each once, into `cells`.
+fn lattice_cells(
+    points: impl Iterator<Item = (f64, f64)>,
+    spacing: u32,
+    cells: &mut Vec<(i32, i32)>,
+) {
+    cells.clear();
+    let cell_of = |(lat, lng)| (lattice_cell(lat, spacing), lattice_cell(lng, spacing));
+    let mut list = |(i0, j0): (i32, i32), (i1, j1): (i32, i32)| {
+        for i in i0..=i1 {
+            for j in j0..=j1 {
+                if cells.last() != Some(&(i, j)) {
+                    cells.push((i, j));
+                }
+            }
+        }
+    };
+    let mut previous = None;
+    for point in points {
+        let (tile, cell) = (detail_tile_xy(point.0, point.1), cell_of(point));
+        if let Some((from, from_tile, from_cell)) = previous.replace((point, tile, cell)) {
+            let (a, b): ((i32, i32), (i32, i32)) = (from_cell, cell);
+            if from_tile == tile {
+                // Within one detail cell: the whole box, whose corners' cells
+                // are the ends' (`lattice_cell` never decreases).
+                list((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)));
+            } else {
+                segment_boxes(from, point, |low, high| list(cell_of(low), cell_of(high)));
+            }
+        }
+    }
+    if cells.len() > 1 {
+        cells.sort_unstable();
+        cells.dedup();
+    }
+}
+
 /// Format 2's grid: 0.003° cells over the shapes' extent.
 fn dense_grid<'s>(
     entry_edges: &[(u32, u32)],
@@ -388,23 +426,28 @@ fn lattice_grid<'s>(
     shared_info: &(dyn Fn(usize) -> wayfarer_road_graph::SharedInfoRef<'s> + Sync),
 ) -> BuiltGrid {
     let spacing = REQUEST_GRID_SPACING_TICKS;
-    let side = GRID_BLOCK_CELLS as i64;
-    let pairs = grid_pairs(
-        entry_edges,
-        shared_info,
-        &|low, high| {
-            (
-                i64::from(lattice_cell(low.0, spacing))..=i64::from(lattice_cell(high.0, spacing)),
-                i64::from(lattice_cell(low.1, spacing))..=i64::from(lattice_cell(high.1, spacing)),
-            )
-        },
-        &|i, j| {
-            (
-                grid_block_key(i.div_euclid(side) as i32, j.div_euclid(side) as i32),
-                (i.rem_euclid(side) * side + j.rem_euclid(side)) as u16,
-            )
-        },
-    );
+    let side = GRID_BLOCK_CELLS as i32;
+    let mut pairs = entry_edges
+        .par_iter()
+        .fold(
+            || (Vec::new(), Vec::new()),
+            |(mut pairs, mut cells), (edge, shared)| {
+                let shape = shared_info(*shared as usize).geometry;
+                lattice_cells(shape.iter(), spacing, &mut cells);
+                pairs.extend(cells.iter().map(|(i, j)| {
+                    let key = grid_block_key(i.div_euclid(side), j.div_euclid(side));
+                    let cell = (i.rem_euclid(side) * side + j.rem_euclid(side)) as u16;
+                    ((key, cell), *edge)
+                }));
+                (pairs, cells)
+            },
+        )
+        .map(|(pairs, _)| pairs)
+        .reduce(Vec::new, |mut pairs, mut more| {
+            pairs.append(&mut more);
+            pairs
+        });
+    pairs.par_sort_unstable();
     let mut blocks = Vec::new();
     let mut block_cell_start = Vec::new();
     let mut at = 0;
@@ -480,27 +523,24 @@ pub(crate) fn build_request_sections(
 
     // Components: the road graph's component ids, and each component's node
     // count over the whole graph.
-    let size_by_component = input.component_sizes;
     let components = (0..node_count)
-        .map(|at| {
-            network
-                .node_component_id(at)
-                .filter(|component| *component != NONE_U32)
-                .unwrap_or(NONE_U32)
-        })
+        .map(|at| network.node_component_id(at).unwrap_or(NONE_U32))
         .collect::<Vec<_>>();
     let mut id_counts = FxHashMap::<u32, usize>::default();
-    let mut component_sizes = FxHashMap::<u32, u32>::default();
-    for component in &components {
-        *id_counts.entry(*component).or_default() += 1;
-        let size = (*component != NONE_U32)
-            .then(|| size_by_component.get(component).copied())
-            .flatten()
-            .and_then(|size| u32::try_from(size).ok())
-            .filter(|size| *size != NONE_U32)
-            .unwrap_or(NONE_U32);
-        component_sizes.insert(*component, size);
+    for run in components.chunk_by(|a, b| a == b) {
+        *id_counts.entry(run[0]).or_default() += run.len();
     }
+    let component_sizes = id_counts
+        .keys()
+        .map(|component| {
+            let size = (*component != NONE_U32)
+                .then(|| input.component_sizes.get(component).copied())
+                .flatten()
+                .and_then(|size| u32::try_from(size).ok())
+                .unwrap_or(NONE_U32);
+            (*component, size)
+        })
+        .collect::<Vec<_>>();
     // Most nodes share one component (the main network): store its id once
     // and the other nodes as exceptions.
     let default_component = id_counts
@@ -514,7 +554,7 @@ pub(crate) fn build_request_sections(
         .flat_map(|(node, component)| [node as u32, *component])
         .collect::<Vec<_>>();
     drop(components);
-    let mut component_sizes = component_sizes.into_iter().collect::<Vec<_>>();
+    let mut component_sizes = component_sizes;
     component_sizes.sort_unstable();
     let component_sizes = component_sizes
         .into_iter()
@@ -687,9 +727,14 @@ pub(crate) fn build_request_sections(
             written_modes |= profile.mobility_mode_mask();
         }
     }
+    // A few masks make up a graph.
+    let mut exact_masks = FxHashMap::<u32, bool>::default();
     for edge in 0..edge_count {
         let mobility_mode_mask = network.edge_mobility_mode_mask(edge) & written_modes;
-        if !exact_mode_mask(mobility_mode_mask) {
+        let exact = *exact_masks
+            .entry(mobility_mode_mask)
+            .or_insert_with(|| exact_mode_mask(mobility_mode_mask));
+        if !exact {
             mode_mask_exceptions.extend([edge as u32, mobility_mode_mask]);
         }
     }
