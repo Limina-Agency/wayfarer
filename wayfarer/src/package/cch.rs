@@ -44,6 +44,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 pub(crate) use wayfarer_package::cch::CustomizationArrays;
 use wayfarer_package::cch::{CchArcs, CchArray, CchGraph, NO_NODE};
+pub(crate) use wayfarer_package::turn_metric::DirectedArcs;
 
 #[cfg(test)]
 use wayfarer_package::cch_order::is_permutation;
@@ -221,6 +222,14 @@ impl<M> StoredMetric<M> {
 }
 
 impl<M> StoredMetric<M> {
+    /// `metric`, as built already.
+    pub(crate) fn ready(metric: M) -> Self {
+        Self {
+            ready: OnceLock::from((metric, 0.0)),
+            ..Self::default()
+        }
+    }
+
     /// The metric and its build time (milliseconds), once built.
     pub(crate) fn built(&self) -> Option<(&M, f64)> {
         self.ready.get().map(|(metric, ms)| (metric, *ms))
@@ -2071,74 +2080,39 @@ pub(crate) fn exactness_mismatches(g: &Sections<'_>, potentials: &CchPotentials)
 // Compact metrics
 // -------------------------------------------------------------------------
 
-/// One direction of a [`CompactMetric`]: by rank `x`, the arcs to higher
-/// ranks `y` with a finite weight that way, `first[x]..first[x + 1]`, heads
-/// ascending.
-pub(crate) struct DirectedArcs {
-    pub first: Vec<u32>,
-    pub head: Vec<u32>,
-    pub weight: Vec<f32>,
+/// Rank → node, inverted from the ranks on first use: only matrices and
+/// customization read it, and a stored metric's package leaves it out.
+pub(crate) struct NodesByRank {
+    rank: Arc<CchArray<u32>>,
+    node: OnceLock<Vec<u32>>,
 }
 
-impl DirectedArcs {
-    #[inline]
-    pub(crate) fn arcs(&self, x: usize) -> std::ops::Range<usize> {
-        self.first[x] as usize..self.first[x + 1] as usize
-    }
-
-    fn heap_bytes(&self) -> usize {
-        (self.first.len() + self.head.len() + self.weight.len()) * 4
-    }
-
-    /// The arcs of `topology` whose `weights` are finite.
-    fn of(topology: &CchArcs, weights: &[f32]) -> Self {
-        let n = topology.node_count();
-        let counts = (0..n)
-            .into_par_iter()
-            .with_min_len(1 << 12)
-            .map(|x| {
-                weights[topology.up(x)]
-                    .iter()
-                    .filter(|w| w.is_finite())
-                    .count() as u32
-            })
-            .collect::<Vec<_>>();
-        let mut first = Vec::with_capacity(n + 1);
-        first.push(0u32);
-        let mut total = 0u32;
-        for count in counts {
-            total += count;
-            first.push(total);
-        }
-        let (mut head, mut weight) = (vec![0u32; total as usize], vec![0f32; total as usize]);
-        // Chunks of ranks, each with its part of the arrays.
-        const CHUNK: usize = 1 << 13;
-        let mut chunks = Vec::with_capacity(n.div_ceil(CHUNK));
-        let (mut heads, mut finite) = (head.as_mut_slice(), weight.as_mut_slice());
-        for start in (0..n).step_by(CHUNK) {
-            let ranks = start..(start + CHUNK).min(n);
-            let len = (first[ranks.end] - first[ranks.start]) as usize;
-            let (head_part, head_rest) = heads.split_at_mut(len);
-            let (weight_part, weight_rest) = finite.split_at_mut(len);
-            (heads, finite) = (head_rest, weight_rest);
-            chunks.push((ranks, head_part, weight_part));
-        }
-        chunks.into_par_iter().for_each(|(ranks, heads, finite)| {
-            let arcs =
-                topology.first_up[ranks.start] as usize..topology.first_up[ranks.end] as usize;
-            let kept = topology.up_head[arcs.clone()]
-                .iter()
-                .zip(&weights[arcs])
-                .filter(|(_, w)| w.is_finite());
-            for ((y, w), (head, weight)) in kept.zip(heads.iter_mut().zip(finite)) {
-                (*head, *weight) = (*y, *w);
-            }
-        });
+impl NodesByRank {
+    pub(crate) fn of(rank: Arc<CchArray<u32>>) -> Self {
         Self {
-            first,
-            head,
-            weight,
+            rank,
+            node: OnceLock::new(),
         }
+    }
+
+    /// Bytes of heap, the ranks left out.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.node.get().map_or(0, |node| node.len() * 4)
+    }
+}
+
+impl Deref for NodesByRank {
+    type Target = [u32];
+
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.node.get_or_init(|| {
+            let mut node = vec![0u32; self.rank.len()];
+            for (v, r) in self.rank.iter().enumerate() {
+                node[*r as usize] = v as u32;
+            }
+            node
+        })
     }
 }
 
@@ -2149,11 +2123,11 @@ impl DirectedArcs {
 /// topology and metric it was made from.
 pub(crate) struct CompactMetric {
     /// Node (package edge, for a turn graph) → rank.
-    pub rank: Arc<Vec<u32>>,
+    pub rank: Arc<CchArray<u32>>,
     /// Rank → node.
-    pub node: Arc<Vec<u32>>,
+    pub node: Arc<NodesByRank>,
     /// By rank: the elimination-tree parent, or [`NO_NODE`].
-    pub parent: Arc<Vec<u32>>,
+    pub parent: Arc<CchArray<u32>>,
     /// Finite weights lower → higher rank.
     pub up: DirectedArcs,
     /// Finite weights higher → lower rank, by the lower rank.
@@ -2162,23 +2136,15 @@ pub(crate) struct CompactMetric {
 }
 
 impl CompactMetric {
-    /// The metric of `up_weights` and `down_weights` on `topology` without its
-    /// infinite arcs; `rank` and `parent` are the topology's order and
-    /// elimination tree (shared by the metrics of one topology). One
-    /// direction at a time, so that the first's weights are freed before
-    /// the second's arcs take memory.
+    /// The metric with the usable arcs `up` and `down`; `rank`, `node` and
+    /// `parent` are the topology's order and elimination tree (shared by the
+    /// metrics of one topology).
     pub(crate) fn new(
-        topology: &CchArcs,
-        up_weights: Vec<f32>,
-        down_weights: Vec<f32>,
-        rank: Arc<Vec<u32>>,
-        node: Arc<Vec<u32>>,
-        parent: Arc<Vec<u32>>,
+        (up, down): (DirectedArcs, DirectedArcs),
+        rank: Arc<CchArray<u32>>,
+        node: Arc<NodesByRank>,
+        parent: Arc<CchArray<u32>>,
     ) -> Self {
-        let up = DirectedArcs::of(topology, &up_weights);
-        drop(up_weights);
-        let down = DirectedArcs::of(topology, &down_weights);
-        drop(down_weights);
         Self {
             rank,
             node,

@@ -420,7 +420,7 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
 
 pub(crate) fn verify(args: VerifyArgs) -> Result<(), Failure> {
     let path = &args.package;
-    let verification = PackageFile::verify(path)
+    let verification = wayfarer::RoutingPackage::verify(path)
         .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
     print_json(&json!({
         "datasetHash": verification.dataset_hash,

@@ -757,41 +757,6 @@ impl SarTransitions {
     }
 }
 
-/// Whether a barrier at `node` applies to the transition from compact edge
-/// `previous` onto `next`: when
-/// either edge's way ends at the node, or when no way ends there (every way
-/// passes through, so the barrier closes them all). A U-turn on one segment
-/// does not pass the barrier.
-pub(crate) fn barrier_applies(
-    g: &wayfarer_package::format::Sections<'_>,
-    node: u32,
-    previous: u32,
-    next: u32,
-) -> bool {
-    if g.edge_shared_info[previous as usize] == g.edge_shared_info[next as usize] {
-        return false;
-    }
-    let node = node as usize;
-    let incident = || {
-        let outgoing = g.first_out[node]..g.first_out[node + 1];
-        let incoming = g.in_edges(node).map(|(edge, _)| edge);
-        outgoing.chain(incoming)
-    };
-    // A way passes through the node when another of its segments (another
-    // shared info of the same way) meets there.
-    let passes_through = |shared: usize| {
-        incident().any(|edge| {
-            let other = g.edge_shared_info[edge as usize] as usize;
-            other != shared && g.si_way.same_way(shared, other)
-        })
-    };
-    let ends = |edge: u32| !passes_through(g.edge_shared_info[edge as usize] as usize);
-    if ends(previous) || ends(next) {
-        return true;
-    }
-    incident().all(|edge| !ends(edge))
-}
-
 /// The R3 penalty per violated restriction of a request, when it enables
 /// the relaxation (`None`: restrictions ban, as without SAR).
 pub(crate) fn restriction_penalty(options: &crate::types::RouteOptions) -> Option<f64> {
@@ -1413,7 +1378,7 @@ fn physical_uses(
             let node = graph.edge_target[from as usize];
             if transitions.barriers.is_some()
                 && let Some(class) = graph.barrier(node)
-                && barrier_applies(graph, node, from, edge)
+                && crate::costing::turns::barrier_applies(graph, node, from, edge)
             {
                 let cost = transitions.barrier_cost(class);
                 let point = GeoPoint {

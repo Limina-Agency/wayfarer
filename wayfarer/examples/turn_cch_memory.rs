@@ -15,11 +15,12 @@
 //! `profiles` is a comma-separated list (`none` prepares the topology
 //! alone, which is dropped after it: its peak is the topology's);
 //! `routes` random pairs are routed per profile, `matrix` sources and
-//! targets for the first vehicle profile (0 skips either). Points are drawn
+//! targets for the first vehicle profile, run twice (0 skips either). Points are drawn
 //! with a fixed seed from `TURN_BOX=min_lng,min_lat,max_lng,max_lat`
 //! (default: all of Małopolskie) and kept when they snap to a road within
 //! 150 m. Prints a table to stderr and one JSON line to stdout.
-//! `RAYON_NUM_THREADS` sets the threads; `TURN_ANON_LIMIT_MIB=<MiB>` stops
+//! `TURN_PREPARE=0` prepares nothing: routes then use the turn metrics the
+//! package stores, or node potentials alone. `RAYON_NUM_THREADS` sets the threads; `TURN_ANON_LIMIT_MIB=<MiB>` stops
 //! the process (exit code 3) once its anonymous resident memory passes the
 //! limit, to find where a package outgrows a machine without the OOM killer.
 
@@ -335,8 +336,10 @@ fn main() {
         );
         ((), extra)
     });
+    let prepare = std::env::var("TURN_PREPARE").as_deref() != Ok("0");
     let turn_stats = meter.run("turn potentials", || {
-        let stats = package.prepare_turn_potentials(&profiles);
+        let stats = prepare.then(|| package.prepare_turn_potentials(&profiles));
+        let stats = stats.flatten();
         let extra = stats.as_ref().map_or(json!({ "built": false }), |s| {
             json!({
                 "vertices": s.vertex_count,
@@ -355,7 +358,7 @@ fn main() {
     });
     let engine = RoutingEngine::from_package(Arc::new(package));
 
-    if routes > 0 && turn_stats.is_some() {
+    if routes > 0 && (turn_stats.is_some() || !prepare) {
         for profile in &profiles {
             let points = sampled_points(&engine, area, routes * 2, *profile, 7);
             let name = format!("routes {profile:?}");
@@ -391,25 +394,28 @@ fn main() {
 
     if let Some(profile) = profiles.iter().copied().find(|p| is_vehicle(*p))
         && matrix > 0
-        && turn_stats.is_some()
+        && (turn_stats.is_some() || !prepare)
     {
         let sources = sampled_points(&engine, area, matrix, profile, 1);
         let targets = sampled_points(&engine, area, matrix, profile, 1 ^ 0x5bd1_e995);
-        let name = format!("matrix {profile:?}");
-        meter.run(&name, || {
-            let mut request = RouteMatrixRequest::new(sources.clone(), targets.clone(), profile);
-            request.include_edge_ids = false;
-            let result = engine.matrix(request);
-            let reachable = result
-                .cells
-                .iter()
-                .filter(|cell| cell.status == RouteMatrixCellStatus::Reachable)
-                .count();
-            let extra = json!({ "sources": sources.len(), "targets": targets.len(),
-                "reachable": reachable, "cells": result.cells.len() });
-            drop(result);
-            ((), extra)
-        });
+        // Twice: the first builds the metric's triangles, which stay.
+        for name in [format!("matrix {profile:?}"), "matrix again".into()] {
+            meter.run(&name, || {
+                let mut request =
+                    RouteMatrixRequest::new(sources.clone(), targets.clone(), profile);
+                request.include_edge_ids = false;
+                let result = engine.matrix(request);
+                let reachable = result
+                    .cells
+                    .iter()
+                    .filter(|cell| cell.status == RouteMatrixCellStatus::Reachable)
+                    .count();
+                let extra = json!({ "sources": sources.len(), "targets": targets.len(),
+                    "reachable": reachable, "cells": result.cells.len() });
+                drop(result);
+                ((), extra)
+            });
+        }
     }
 
     let edges = counts.edge_count.max(1) as f64;

@@ -223,12 +223,12 @@ fn load(weight: &AtomicU32) -> f32 {
 
 /// Lowers `weight` to `value` if it is above.
 #[inline]
-fn lower(weight: &AtomicU32, value: f32) {
+pub(crate) fn lower(weight: &AtomicU32, value: f32) {
     // Adding 0 makes a -0 a 0, whose bits order.
     weight.fetch_min((value + 0.0).to_bits(), Relaxed);
 }
 
-fn infinite(len: usize) -> Vec<AtomicU32> {
+pub(crate) fn infinite(len: usize) -> Vec<AtomicU32> {
     (0..len)
         .into_par_iter()
         .with_min_len(1 << 14)

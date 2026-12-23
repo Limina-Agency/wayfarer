@@ -258,8 +258,8 @@ the single package's search takes 86 ms on average.
 
 `examples/turn_cch_memory` measures what the edge-based (turn) CCH costs on
 one package, phase by phase: open, node potentials,
-`prepare_turn_potentials(profiles)`, random routes per profile and one
-1,000 x 1,000 vehicle matrix. Each phase reports its time, the live heap
+`prepare_turn_potentials(profiles)`, random routes per profile and a
+1,000 x 1,000 vehicle matrix, run twice. Each phase reports its time, the live heap
 after it and its peak (a counting allocator over the system allocator), the
 anonymous resident memory after it and its peak (sampled every 5 ms) and
 the process's resident high-water mark. `profiles=none` builds the topology
@@ -330,9 +330,10 @@ run. So on one machine:
 
 The peak is the preparation, not the serving: the topology (about 5
 bytes per arc) and a metric's full customization (8 bytes per arc) are held
-beside the finished metrics, about twice what stays for the car profile. Persisted compact metrics would
-skip both: Poland would serve car routes in about 6 GiB (13 GiB at a large
-matrix's peak) and Germany in about 13.5 GiB (30 GiB). One accounting gap remains:
+beside the finished metrics, about twice what stays for the car profile.
+A package that stores turn metrics (`docs/design/stored-turn-metrics.md`)
+skips both: Poland then answers large car matrices from 2.3 GiB of its own
+memory (4.8 at the first one's peak). One accounting gap remains:
 `RoutingPackage::memory_stats` does not count the turn CCH (its
 `potential_bytes` are the node potentials' alone).
 `TurnPotentialStats::heap_bytes` includes the matrix's unpacking once built.

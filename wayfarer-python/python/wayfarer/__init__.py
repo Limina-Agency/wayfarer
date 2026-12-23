@@ -1093,6 +1093,7 @@ def compile(
     memory: str | None = None,
     profiles: Sequence[str] | None = None,
     stored_potentials: Sequence[str] | None = None,
+    stored_turn_metrics: Sequence[str] | None = None,
     attribute_groups: Sequence[str] | None = None,
     time_zone: str | None = None,
     terrain: StrPath | None = None,
@@ -1109,7 +1110,8 @@ def compile(
     also picks the time zone), ``graph_id`` (default: the file name),
     ``threads`` (default: all cores), ``memory`` (``"standard"`` or
     ``"low"``), ``profiles`` (stored cost columns, default ``["wheeled",
-    "on_foot"]``), ``stored_potentials``, ``attribute_groups``
+    "on_foot"]``), ``stored_potentials``, ``stored_turn_metrics``
+    (profiles, for fast large matrices and long walks), ``attribute_groups``
     (``["bicycle", "truck", ...]`` or ``["all"]``), ``time_zone``,
     ``terrain`` (for ``attribute_groups=["elevation"]``) and
     ``scratch_dir``. The package is the same bytes as ``wayfarer compile``
@@ -1131,6 +1133,9 @@ def compile(
             "profiles": list(profiles) if profiles is not None else None,
             "storedPotentials": (
                 list(stored_potentials) if stored_potentials is not None else None
+            ),
+            "storedTurnMetrics": (
+                list(stored_turn_metrics) if stored_turn_metrics is not None else None
             ),
             "attributeGroups": (list(attribute_groups) if attribute_groups is not None else None),
             "timeZone": time_zone,

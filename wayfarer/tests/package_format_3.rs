@@ -13,7 +13,9 @@ use wayfarer::{
     GeoPoint, MobilityProfile, RouteMatrixRequest, RoutePackageMemoryProfile, RouteRequest,
     RoutingEngine, RoutingPackage,
 };
-use wayfarer_compiler::{AttributeGroups, CancelToken, CompileRequest, StoredPotentials, compile};
+use wayfarer_compiler::{
+    AttributeGroups, CancelToken, CompileRequest, StoredPotentials, StoredTurnMetrics, compile,
+};
 use wayfarer_package::cch_order::{CELL_TREE_ENTRY_BYTES, CellTreeEntry, NO_PARENT};
 use wayfarer_package::cell_directory::{
     CELL_ENTRY_BYTES, CELL_FLAG_SUBTREE, CELL_HASH_BYTES, CellEntry, NO_TREE_NODE,
@@ -4184,4 +4186,242 @@ fn bicycles_and_trucks_read_grades_where_the_package_has_elevation() {
     let mut request = up(truck);
     request.options.costing.truck.max_grade_pct = Some(8.0);
     assert!(flat.route(request).is_err());
+}
+
+/// The stored turn metrics' sections.
+const STORED_TURNS: [Section; 5] = [
+    Section::TurnRank,
+    Section::TurnParent,
+    Section::TurnArcFirst,
+    Section::TurnArcHead,
+    Section::TurnArcWeight,
+];
+
+/// Monaco in format 3 with the turn metrics of driving and walking, once.
+fn monaco_with_turns() -> &'static [u8] {
+    static PACKAGE: OnceLock<Vec<u8>> = OnceLock::new();
+    PACKAGE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+        let output = dir.path().join("monaco-turns.mrt");
+        let request = CompileRequest::new(&pbf, &output)
+            .country("MC")
+            .stored_turn_metrics(StoredTurnMetrics(vec![
+                MobilityProfile::Wheeled,
+                MobilityProfile::OnFoot,
+            ]));
+        let result = compile(&request, &CancelToken::new(), |_| {}).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        let report = result.report;
+        assert_eq!(report.byte_len, bytes.len());
+        assert_eq!(
+            report.stored_turn_metrics_byte_len,
+            bytes.len() - monaco().1.len()
+        );
+        RoutingPackage::verify(&output).unwrap();
+        bytes
+    })
+}
+
+fn verify_turns(raw: &RawPackage) -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turns.mrt");
+    std::fs::write(&path, raw.encode()).unwrap();
+    RoutingPackage::verify(&path)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn turn_metrics_are_appended_outside_the_identity() {
+    let (plain, turns) = (&monaco().1, monaco_with_turns());
+    let (without, with) = (open(plain).unwrap(), open(turns).unwrap());
+    assert_eq!(without.dataset_hash(), with.dataset_hash());
+    let (plain, raw) = (
+        RawPackage::parse(plain).unwrap(),
+        RawPackage::parse(turns).unwrap(),
+    );
+    // The other sections, byte for byte, then the five.
+    assert_eq!(raw.sections.len(), plain.sections.len() + 5);
+    for (a, b) in plain.sections.iter().zip(&raw.sections) {
+        assert_eq!((a.id, a.param, &a.bytes), (b.id, b.param, &b.bytes));
+    }
+    for (entry, section) in raw.sections[plain.sections.len()..]
+        .iter()
+        .zip(STORED_TURNS)
+    {
+        assert_eq!((entry.id, entry.flags), (section.id(), 0));
+    }
+    // The file is the one a writer of every section writes.
+    assert_eq!(raw.encode(), turns);
+    // Once only.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("twice.mrt");
+    std::fs::write(&path, turns).unwrap();
+    let metrics = wayfarer_costing::turns::build_turn_metrics(
+        &with.view(),
+        &[wayfarer_costing::turns::StoredTurnMetric::of(
+            MobilityProfile::Wheeled,
+        )],
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert!(PackageFile::append_turn_metrics(&path, &metrics).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), turns);
+}
+
+#[test]
+fn stored_turn_metrics_route_as_built_ones_do() {
+    let open = |bytes: &[u8]| Arc::new(RoutingPackage::from_bytes(bytes).unwrap());
+    let (stored, built, plain) = (
+        open(monaco_with_turns()),
+        open(&monaco().1),
+        open(&monaco().1),
+    );
+    let profiles = [MobilityProfile::Wheeled, MobilityProfile::OnFoot];
+    built.prepare_turn_potentials(&profiles).unwrap();
+    let engines = [&stored, &built, &plain].map(|p| RoutingEngine::from_package(p.clone()));
+    let points = points();
+    let as_json = |result: &dyn erased::Json| {
+        let mut value = result.json();
+        zero_timings(&mut value);
+        value
+    };
+    for profile in profiles {
+        for (from, to) in points
+            .iter()
+            .flat_map(|a| points.iter().map(move |b| (a, b)))
+        {
+            let route = |at: usize| engines[at].route(RouteRequest::new(*from, *to, profile));
+            let what = format!("{profile:?} {from:?} -> {to:?}");
+            match (route(0), route(1), route(2)) {
+                (Ok(stored), Ok(built), Ok(plain)) => {
+                    // The same search as on built metrics, label by label.
+                    assert_same(&as_json(&stored), &as_json(&built), &what);
+                    let (a, b) = (as_json(&stored), as_json(&plain));
+                    assert_same(&a["route"], &b["route"], &what);
+                }
+                (Err(_), Err(_), Err(_)) => {}
+                _ => panic!("{what}: one fails"),
+            }
+        }
+    }
+    for profile in ["wheeled", "on_foot"] {
+        let places = points
+            .iter()
+            .cycle()
+            .take(24)
+            .map(|p| serde_json::json!({"lat": p.lat, "lng": p.lng}))
+            .collect::<Vec<_>>();
+        let [a, b] = [0, 1].map(|at| {
+            let request: RouteMatrixRequest = serde_json::from_value(serde_json::json!({
+                "sources": places, "targets": places, "profile": profile,
+            }))
+            .unwrap();
+            as_json(&engines[at].matrix(request))
+        });
+        assert_same(&a, &b, &format!("the {profile} matrix"));
+    }
+    // Nothing was built.
+    let stats = stored.prepare_turn_potentials(&[]).unwrap();
+    assert_eq!((stats.metric_count, stats.arc_count), (2, 0));
+    assert_eq!(stats.customize_ms, 0.0);
+}
+
+/// A package storing one profile's metric reads it, and builds the others when a host asks.
+#[test]
+fn missing_turn_metrics_are_built_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wheeled.mrt");
+    std::fs::write(&path, &monaco().1).unwrap();
+    let metrics = wayfarer_costing::turns::build_turn_metrics(
+        &open(&monaco().1).unwrap().view(),
+        &[wayfarer_costing::turns::StoredTurnMetric::of(
+            MobilityProfile::Wheeled,
+        )],
+        &|| Ok(()),
+    )
+    .unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+    let added = PackageFile::append_turn_metrics(&path, &metrics).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), len + added);
+    RoutingPackage::verify(&path).unwrap();
+    let package = RoutingPackage::open(&path).unwrap();
+    let wheeled = package.prepare_turn_potentials(&[]).unwrap();
+    assert_eq!((wheeled.metric_count, wheeled.arc_count), (1, 0));
+    let all = package
+        .prepare_turn_potentials(&[MobilityProfile::Wheeled, MobilityProfile::OnFoot])
+        .unwrap();
+    assert_eq!(all.metric_count, 4);
+}
+
+#[test]
+fn stored_turn_metrics_are_checked() {
+    let raw = || RawPackage::parse(monaco_with_turns()).unwrap();
+    let edited = |section: Section, edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut raw = raw();
+        let at = raw.position(section.id()).unwrap();
+        edit(&mut raw.sections[at].bytes);
+        raw
+    };
+    let set = |bytes: &mut [u8], index: usize, value: u32| {
+        bytes[4 * index..4 * index + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    verify_turns(&raw()).unwrap();
+    // What a query relies on fails the open.
+    let edges = open(monaco_with_turns()).unwrap().view().edge_count as u32;
+    type Edit<'a> = &'a dyn Fn(&mut Vec<u8>);
+    let malformed: [(Section, Edit<'_>); 10] = [
+        (Section::TurnRank, &|bytes| set(bytes, 0, edges)),
+        (Section::TurnRank, &|bytes| bytes.copy_within(0..4, 4)),
+        (Section::TurnParent, &|bytes| set(bytes, 7, 7)),
+        (Section::TurnParent, &|bytes| set(bytes, 7, edges)),
+        (Section::TurnParent, &|bytes| {
+            bytes.truncate(bytes.len() - 4)
+        }),
+        (Section::TurnArcFirst, &|bytes| set(bytes, 0, 1)),
+        (Section::TurnArcFirst, &|bytes| set(bytes, 5, u32::MAX)),
+        (Section::TurnArcHead, &|bytes| set(bytes, 0, edges)),
+        (Section::TurnArcWeight, &|bytes| set_f32(bytes, 3, -1.0)),
+        (Section::TurnArcWeight, &|bytes| set_f32(bytes, 3, f32::NAN)),
+    ];
+    for (index, (section, edit)) in malformed.into_iter().enumerate() {
+        let error = open_error(&edited(section, edit));
+        assert!(error.contains("turn metrics"), "{index}: {error}");
+    }
+    // The five come together, with one `param`.
+    for section in STORED_TURNS {
+        let mut raw = raw();
+        raw.sections.retain(|entry| entry.id != section.id());
+        open_error(&raw);
+    }
+    let mut other = raw();
+    let at = other.position(Section::TurnArcHead.id()).unwrap();
+    other.sections[at].param ^= 1;
+    open_error(&other);
+    // A weight that isn't the customized one opens, and fails the verify,
+    // either way it is off and in either direction.
+    let weights = open(monaco_with_turns()).unwrap().view().turns.weight.len();
+    for index in [0, weights / 7, weights / 3, weights / 2, weights - 1] {
+        for factor in [0.5, 2.0] {
+            let raw = edited(Section::TurnArcWeight, &|bytes| {
+                let at = 4 * index..4 * index + 4;
+                let weight = f32::from_le_bytes(bytes[at].try_into().unwrap());
+                set_f32(bytes, index, weight * factor + 1.0);
+            });
+            open(&raw.encode()).unwrap();
+            let error = verify_turns(&raw).unwrap_err();
+            assert!(error.contains("stored turn metric"), "{index}: {error}");
+        }
+    }
+    // Another revision of the turn costs opens, and its metrics are left
+    // alone.
+    let mut other = raw();
+    let at = other.position(Section::TurnRank.id()).unwrap();
+    other.sections[at].param += 1;
+    verify_turns(&other).unwrap();
+    let package = RoutingPackage::from_bytes(&other.encode()).unwrap();
+    let stats = package.prepare_turn_potentials(&[]).unwrap();
+    assert_eq!(stats.metric_count, 0);
+    assert!(stats.arc_count > 0);
 }

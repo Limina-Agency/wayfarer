@@ -120,7 +120,7 @@ request and result as a `TypedDict` (generated from `schema/`), and the package
 ships type stubs (`py.typed`), so editors and mypy check requests.
 
 `wayfarer.compile(pbf, output, *, country, graph_id, threads, memory,
-profiles, stored_potentials, attribute_groups, time_zone, terrain,
+profiles, stored_potentials, stored_turn_metrics, attribute_groups, time_zone, terrain,
 scratch_dir, progress, timeout, cancel)` compiles in the calling process, with
 the GIL released; the package is the same bytes the `wayfarer compile` command
 writes. `wayfarer.compile_request(dict)` takes the CLI's `--request` JSON.

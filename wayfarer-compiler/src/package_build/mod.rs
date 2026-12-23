@@ -48,6 +48,7 @@ use wayfarer_road_graph::{
     opposing_edge_indices_of,
 };
 
+use wayfarer_costing::turns::StoredTurnMetric;
 use wayfarer_costing::{
     COSTING_MODEL_VERSION, CostModel, EdgeCostClasses, EdgeCostDecision, EdgeCostFlags,
     EdgeCostInputs, NoOverrides, RouteCostingOptions,
@@ -88,6 +89,9 @@ pub struct PackageBuildOptions {
     /// `None`: the default, the topology and `wheeled`'s metric, or the
     /// topology alone when `wheeled` has no column.
     pub stored_potentials: Option<StoredPotentials>,
+    /// The turn metrics the package stores (format 3 with `cch_order`),
+    /// appended to the written package. Default: none.
+    pub stored_turn_metrics: StoredTurnMetrics,
     /// The package's time zone, a POSIX TZ rule (format 3 only): the local
     /// time of its conditional restrictions. `None`: UTC.
     pub time_zone: Option<String>,
@@ -116,6 +120,7 @@ impl Default for PackageBuildOptions {
             cch_order: true,
             package_format: PackageFormat::V3,
             stored_potentials: None,
+            stored_turn_metrics: StoredTurnMetrics::default(),
             time_zone: None,
             cell_directory: true,
             attribute_groups: AttributeGroups::NONE,
@@ -287,6 +292,29 @@ pub enum StoredPotentialSet {
     All,
 }
 
+/// The turn metrics a package stores (`docs/design/stored-turn-metrics.md`):
+/// per profile named, the usable arcs of the customized turn CCH its
+/// requests gain from ([`StoredTurnMetric::of`]): a vehicle's large matrices
+/// are answered from it, and a walker's routes bounded by it. An engine
+/// reads them in place; without them a host can have it build them
+/// (`prepare_turn_potentials`), which takes several times their memory.
+/// Derived data, outside the dataset hash: a package routes the same with or
+/// without them. Default: none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct StoredTurnMetrics(pub Vec<MobilityProfile>);
+
+impl StoredTurnMetrics {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn metrics(&self) -> Vec<StoredTurnMetric> {
+        self.0.iter().copied().map(StoredTurnMetric::of).collect()
+    }
+}
+
 /// What the package build made: counts of what it stored and its timings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -337,6 +365,11 @@ pub struct PackageBuildReport {
     pub stored_potentials_ms: u128,
     /// Bytes of the stored CCH sections.
     pub stored_potentials_byte_len: usize,
+    /// Building and appending the stored turn metrics, and their bytes.
+    #[serde(default)]
+    pub stored_turn_metrics_ms: u128,
+    #[serde(default)]
+    pub stored_turn_metrics_byte_len: usize,
     pub request_ms: u128,
     pub total_ms: u128,
     /// The container cut, for a container compile.
@@ -2241,10 +2274,15 @@ pub fn write_package(
     options: &PackageBuildOptions,
 ) -> Result<PackageBuildReport, RoutingPackageError> {
     let metadata = package_metadata(graph, manifest);
-    let (writer, report) = build_package(graph, &metadata, options)?;
+    let (writer, mut report) = build_package(graph, &metadata, options)?;
     without_job(|job| {
         let mut clock = PhaseClock::new(job);
-        PackageFile::write_encoded(path, &writer)?;
+        if options.stored_turn_metrics.is_empty() {
+            PackageFile::write_encoded(path, &writer)?;
+        } else {
+            let turns = write_file(path, &writer, options, false, job)?.turns;
+            report.add_turn_metrics(turns);
+        }
         clock.time("write");
         Ok::<_, RoutingPackageError>(())
     })?;
@@ -2339,11 +2377,11 @@ pub(crate) fn write_package_for_job(
         )?;
         let mut report = report;
         let mut clock = PhaseClock::new(job);
-        let (container, written) =
-            write_file(path, &writer, options.container.as_ref(), open_written, job)?;
-        report.container = container;
+        let written = write_file(path, &writer, options, open_written, job)?;
+        report.container = written.container;
+        report.add_turn_metrics(written.turns);
         clock.time("write");
-        Ok((report, written))
+        Ok((report, written.package))
     })();
     if let Some(spill_path) = &spill_path {
         let _ = std::fs::remove_file(spill_path);
@@ -2355,8 +2393,23 @@ pub(crate) fn write_package_for_job(
 /// or a progress report never waits on more than this.
 const WRITE_CHUNK: usize = 4 << 20;
 
-/// What [`write_file`] returns: the cut's report and what the package holds.
-type Written = (Option<ContainerReport>, Option<WrittenPackage>);
+/// What [`write_file`] returns.
+struct Written {
+    /// The cut's report.
+    container: Option<ContainerReport>,
+    /// Milliseconds and bytes of the stored turn metrics.
+    turns: (u128, u64),
+    /// What the package holds, when the write opened it.
+    package: Option<WrittenPackage>,
+}
+
+impl PackageBuildReport {
+    fn add_turn_metrics(&mut self, (ms, bytes): (u128, u64)) {
+        self.stored_turn_metrics_ms = ms;
+        self.stored_turn_metrics_byte_len = bytes as usize;
+        self.byte_len += bytes as usize;
+    }
+}
 
 /// Writes `writer` to `path` as [`PackageFile::write_encoded`] does (the same
 /// bytes, through a temp file of its own beside `path`, synced, then moved
@@ -2364,12 +2417,13 @@ type Written = (Option<ContainerReport>, Option<WrittenPackage>);
 /// package), reporting [`CompileStage::WritePackage`] and checking the job
 /// between chunks. On any error or cancel the temp file is removed and
 /// `path` is untouched. With a `container` the synced package is cut
-/// ([`cut_container`]) before it is moved into place; with `open_written`
-/// it is then opened and read ([`WrittenPackage`]) first.
+/// ([`cut_container`]) before it is moved into place, and with stored turn
+/// metrics they are appended to it ([`append_turn_metrics`]); with
+/// `open_written` it is then opened and read ([`WrittenPackage`]) first.
 fn write_file(
     path: &std::path::Path,
     writer: &PackageWriter,
-    container: Option<&ContainerOptions>,
+    options: &PackageBuildOptions,
     open_written: bool,
     job: &Job<'_>,
 ) -> Result<Written, RoutingPackageError> {
@@ -2429,7 +2483,7 @@ fn write_file(
         if job.cancelled() {
             return Err(cancelled_error());
         }
-        let report = match container {
+        let report = match &options.container {
             Some(container) => {
                 job.report(
                     CompileStage::WritePackage,
@@ -2445,6 +2499,17 @@ fn write_file(
             }
             None => None,
         };
+        let turns = if options.stored_turn_metrics.is_empty() {
+            (0, 0)
+        } else {
+            job.report(
+                CompileStage::WritePackage,
+                Some(1.0),
+                0,
+                "Storing the turn metrics",
+            );
+            append_turn_metrics(&temp, &options.stored_turn_metrics, job)?
+        };
         let written = if open_written {
             let file = PackageFile::open(&temp).map_err(|error| {
                 RoutingPackageError::Invalid(format!(
@@ -2457,7 +2522,11 @@ fn write_file(
         };
         // Replaces a package that is open, on Windows too.
         PackageFile::move_into_place(&temp, path)?;
-        Ok((report, written))
+        Ok(Written {
+            container: report,
+            turns,
+            package: written,
+        })
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -2483,6 +2552,26 @@ fn remove_created(created: &[std::path::PathBuf]) {
         // Only if empty: something else may have been put there meanwhile.
         let _ = std::fs::remove_dir(dir);
     }
+}
+
+/// Builds the turn metrics `stored` names from the written package at
+/// `temp` and appends them to it: from the package, after the build's own
+/// memory is freed. A cancel ends it between its steps (some seconds each
+/// on a country). Returns the milliseconds it took and the bytes added.
+fn append_turn_metrics(
+    temp: &std::path::Path,
+    stored: &StoredTurnMetrics,
+    job: &Job<'_>,
+) -> Result<(u128, u64), RoutingPackageError> {
+    let started = Instant::now();
+    let turns = {
+        let file = PackageFile::open(temp)?;
+        wayfarer_costing::turns::build_turn_metrics(&file.view(), &stored.metrics(), &|| {
+            job.check().map_err(|_| cancelled_error())
+        })?
+    };
+    let bytes = PackageFile::append_turn_metrics(temp, &turns)?;
+    Ok((started.elapsed().as_millis(), bytes))
 }
 
 /// Cuts the package at `temp` as `container` says, through `cut_temp`

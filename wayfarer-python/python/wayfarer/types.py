@@ -312,6 +312,7 @@ __all__ = [
     "StoredPotential",
     "StoredPotentialSet",
     "StoredPotentials",
+    "StoredTurnMetrics",
     "TeamArrival",
     "TeamAssignment",
     "TeamPace",
@@ -830,6 +831,9 @@ StoredPotentialSet = Literal["topology", "all"]
 StoredPotentials = list["StoredPotential"]
 
 
+StoredTurnMetrics = list["MobilityProfile"]
+
+
 class CompileRequest(TypedDict, total=False):
     """What to compile, where to, and how. The JSON form (camelCase, unknown
     fields rejected) is what the `wayfarer compile --request` command and the
@@ -846,6 +850,7 @@ class CompileRequest(TypedDict, total=False):
     profiles: NotRequired[Union[list["MobilityProfile"], None]]
     scratchDir: NotRequired[Union[str, None]]
     storedPotentials: NotRequired[Union["StoredPotentials", None]]
+    storedTurnMetrics: NotRequired["StoredTurnMetrics"]
     terrain: NotRequired[Union[str, None]]
     threads: NotRequired[Union[int, None]]
     timeZone: NotRequired[Union[str, None]]
@@ -910,6 +915,8 @@ class PackageBuildReport(TypedDict, total=False):
     skippedSimpleMissingToEdge: Required[int]
     storedPotentialsByteLen: Required[int]
     storedPotentialsMs: Required[int]
+    storedTurnMetricsByteLen: Required[int]
+    storedTurnMetricsMs: Required[int]
     tierExceptionCount: Required[int]
     totalMs: Required[int]
     wayIdWideCount: Required[int]

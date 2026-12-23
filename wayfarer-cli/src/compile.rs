@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use clap::Args;
 use wayfarer_compiler::{
     AttributeGroups, CancelToken, CompileError, CompileProgress, CompileRequest, CompileStage,
-    MemoryProfile, MobilityProfile, StoredPotential, StoredPotentialSet, StoredPotentials, compile,
+    MemoryProfile, MobilityProfile, StoredPotential, StoredPotentialSet, StoredPotentials,
+    StoredTurnMetrics, compile,
 };
 
 use crate::query::parse_profile;
@@ -32,7 +33,7 @@ pub(crate) const CANCELLED_STATUS: i32 = 130;
 ///
 /// Instead of paths and flags, `--request` takes the compile as JSON
 /// ({"input", "output", "scratchDir", "graphId", "country", "timeZone", "memory":
-/// "standard"|"low", "threads", "profiles", "storedPotentials", "container"}), the same
+/// "standard"|"low", "threads", "profiles", "storedPotentials", "storedTurnMetrics", "container"}), the same
 /// JSON the C ABI takes.
 /// With `--protocol` the command speaks the host protocol (version 1): JSON
 /// events on stdout, for applications that run the compiler as a child
@@ -104,6 +105,17 @@ pub(crate) struct CompileArgs {
         conflicts_with = "request"
     )]
     stored_potentials: Option<StoredPotentials>,
+    /// The turn metrics the package stores, read in place: none, or
+    /// profiles with a stored column (wheeled, on_foot, …), comma-separated.
+    /// A vehicle's answers its large matrices, a walker's speeds up its long
+    /// routes. A metric about doubles a package [default: none].
+    #[arg(
+        long,
+        value_name = "P,...",
+        value_parser = parse_stored_turn_metrics,
+        conflicts_with = "request"
+    )]
+    stored_turn_metrics: Option<StoredTurnMetrics>,
     /// The optional attribute groups the package stores: all, none, or any
     /// of bicycle, truck, road-flags and lane-connectivity, comma-separated.
     /// The bicycle and truck groups also give the package those routing
@@ -169,6 +181,7 @@ impl CompileArgs {
         request.threads = self.threads.map(NonZeroUsize::get);
         request.profiles = self.profiles.clone();
         request.stored_potentials = self.stored_potentials.clone();
+        request.stored_turn_metrics = self.stored_turn_metrics.clone().unwrap_or_default();
         request.attribute_groups = self.attributes.unwrap_or_default();
         request.terrain = self.terrain.clone();
         request.package_format = self.package_format.unwrap_or_default();
@@ -223,6 +236,17 @@ fn parse_stored_potentials(value: &str) -> Result<StoredPotentials, String> {
         })
         .collect::<Result<Vec<_>, _>>()
         .map(StoredPotentials)
+}
+
+fn parse_stored_turn_metrics(value: &str) -> Result<StoredTurnMetrics, String> {
+    if value == "none" {
+        return Ok(StoredTurnMetrics::default());
+    }
+    value
+        .split(',')
+        .map(parse_profile)
+        .collect::<Result<Vec<_>, _>>()
+        .map(StoredTurnMetrics)
 }
 
 fn parse_package_format(value: &str) -> Result<PackageFormat, String> {

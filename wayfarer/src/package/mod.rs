@@ -384,9 +384,18 @@ impl RoutingPackage {
         )
     }
 
-    /// Checks a package file end to end (see [`PackageFile::verify`]).
+    /// Checks a package file end to end (see [`PackageFile::verify`]), and
+    /// that stored turn metrics are the ones its turns give.
     pub fn verify(path: &Path) -> Result<RoutingPackageVerification, RoutingPackageError> {
-        PackageFile::verify(path)
+        let verified = PackageFile::verify(path)?;
+        // The turn metrics count turn costs, which the package crate doesn't
+        // know. What an open checks was just checked.
+        let validation = verified
+            .trust_token
+            .clone()
+            .map_or(PackageValidation::Full, PackageValidation::Trusted);
+        wayfarer_costing::turns::check_stored(&PackageFile::open_with(path, &validation)?)?;
+        Ok(verified)
     }
 
     /// Wraps an opened file with query-time state. A package of an older
@@ -587,49 +596,43 @@ impl RoutingPackage {
 
     /// Builds the edge-based (turn-expanded) CCH: a CCH over the package's
     /// directed edges whose arcs are turns, in an order derived from the
-    /// stored node order (no package format change). Searches then bound
+    /// stored node order. Large vehicle matrices are then answered from it
+    /// (see `package::turn_matrix`), and walking and cycling routes bounded
     /// with turn-aware potentials where a query allows them (see
-    /// `package::turn_cch`), and large vehicle matrices are answered from
-    /// it (see `package::turn_matrix`). Each metric is customized on first
-    /// use; `profiles` customizes theirs ahead, two per profile: routes'
-    /// and strict matrix passes' (destination-only edges unusable). On
-    /// Małopolskie (2.57 M edges, 4 threads) the order and topology take
-    /// about 0.9 s, each car metric about 1 s and 190 MB, each foot metric
-    /// about 1.6 s and 350 MB; the topology (about 580 MB) is dropped after
-    /// customizing. `None` without a node order or past the 31-bit arc ids.
+    /// `package::turn_cch`). Each metric is customized on first use;
+    /// `profiles` customizes theirs ahead, two per profile: routes' and
+    /// strict matrix passes' (destination-only edges unusable). On
+    /// Małopolskie (2.57 M edges, 4 threads) the car's two take 2.7 s, peak
+    /// at 0.8 GB and keep 0.4; the topology is dropped after customizing.
+    /// `None` without a node order or past the 31-bit arc ids.
+    ///
+    /// A package compiled with stored turn metrics
+    /// (`CompileRequest::stored_turn_metrics`) has its searches and matrices
+    /// use those without this call, which then builds the ones it lacks.
     pub fn prepare_turn_potentials(
         &self,
         profiles: &[crate::types::MobilityProfile],
     ) -> Option<turn_cch::TurnPotentialStats> {
         let sections = self.file.view();
         let turns = self.turn_cch.prepare(&sections)?.clone();
+        turns.build_missing();
         let view = self.view();
-        let hold = turns.hold_topology(&sections);
-        for profile in profiles {
-            let column = sections.profiles.column(*profile);
-            let Some(column) = column else {
-                continue;
-            };
-            // Routes' metric, and strict matrix passes' (destination-only
-            // edges masked).
-            for masked in [false, true] {
-                turns.metric(
-                    &view,
-                    turn_cch::TurnMetricKey {
-                        column,
-                        profile_bit: view.profile_bit(*profile),
-                        transitions: Some(
-                            crate::transitions::Transitions::of(
-                                &Default::default(),
-                                *profile,
-                                view.profile_bit(*profile),
-                            )
-                            .without_sar(),
-                        ),
-                        masked,
-                    },
-                );
-            }
+        // Routes' metric, and strict matrix passes' (destination-only edges
+        // masked), of each profile with a stored column.
+        let missing = profiles
+            .iter()
+            .flat_map(|profile| [false, true].map(|masked| (*profile, masked)))
+            .filter_map(|(profile, masked)| {
+                turn_cch::TurnMetricKey::of(
+                    &sections,
+                    wayfarer_costing::turns::StoredTurnMetric { profile, masked },
+                )
+            })
+            .filter(|key| !turns.has(*key))
+            .collect::<Vec<_>>();
+        let hold = (!missing.is_empty()).then(|| turns.hold_topology(&sections));
+        for key in missing {
+            turns.metric(&view, key);
         }
         drop(hold);
         turns.release_after_hold();
@@ -648,7 +651,7 @@ impl RoutingPackage {
             _ if cch.is_none() => None,
             Some(false) => None,
             Some(true) => self.turn_cch.prepare(&sections),
-            None => self.turn_cch.built(),
+            None => self.turn_cch.for_search(&sections),
         };
         SearchGraph {
             sections,

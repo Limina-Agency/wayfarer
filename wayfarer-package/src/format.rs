@@ -426,11 +426,32 @@ pub enum Section {
     /// profile reads it), not REQUIRED: an engine that doesn't know it routes
     /// without it.
     SegmentElevation,
+    /// Format 3 (id 640), optional: per edge its rank in the turn CCH
+    /// ([`crate::turn_cch::derived_ranks`], by target node first; u32), of
+    /// the stored turn metrics ([`crate::turn_metric`]). Its `param` is the
+    /// revision of the turn costs they count: an engine with other turn
+    /// costs leaves the metrics alone. Derived data, as the four below:
+    /// neither REQUIRED nor IDENTITY. The five come together, and have the
+    /// highest ids, so that a compile appends them to a finished package.
+    TurnRank,
+    /// Format 3 (id 641): per rank of the turn CCH its elimination-tree
+    /// parent, `u32::MAX` for a root. Its `param`, and the three below's,
+    /// is the stored metrics' bits ([`crate::turn_metric::metric_bit`]).
+    TurnParent,
+    /// Format 3 (id 642): per stored turn metric (by ascending bit) and
+    /// direction (up, then down), where each rank's usable arcs start among
+    /// the direction's (`edge_count + 1` u32).
+    TurnArcFirst,
+    /// Format 3 (id 643): per arc of [`Section::TurnArcFirst`], in its order,
+    /// the rank of its higher end.
+    TurnArcHead,
+    /// Format 3 (id 644): and its weight (f32).
+    TurnArcWeight,
 }
 
 /// Every section this build knows, of any format; the internal index of
 /// [`Section`] (not its format-3 id, see [`Section::id`]).
-pub const SECTION_COUNT: usize = Section::SegmentElevation as usize + 1;
+pub const SECTION_COUNT: usize = Section::TurnArcWeight as usize + 1;
 /// The sections a format-2 table lists, in slot order: `Metadata` to
 /// `CchRank`.
 pub const FORMAT2_SECTION_COUNT: usize = Section::CchRank as usize + 1;
@@ -558,6 +579,11 @@ pub const SECTIONS: [Section; SECTION_COUNT] = [
     Section::PortalBound,
     Section::CellDirectory,
     Section::SegmentElevation,
+    Section::TurnRank,
+    Section::TurnParent,
+    Section::TurnArcFirst,
+    Section::TurnArcHead,
+    Section::TurnArcWeight,
 ];
 
 /// Whether a section is in format-3 packages.
@@ -613,6 +639,11 @@ impl Section {
             Self::PortalBound => 262,
             Self::CellDirectory => 321,
             Self::SegmentElevation => 512,
+            Self::TurnRank => 640,
+            Self::TurnParent => 641,
+            Self::TurnArcFirst => 642,
+            Self::TurnArcHead => 643,
+            Self::TurnArcWeight => 644,
             other => other as u32,
         }
     }
@@ -647,6 +678,11 @@ impl Section {
             262 => Some(Self::PortalBound),
             321 => Some(Self::CellDirectory),
             512 => Some(Self::SegmentElevation),
+            640 => Some(Self::TurnRank),
+            641 => Some(Self::TurnParent),
+            642 => Some(Self::TurnArcFirst),
+            643 => Some(Self::TurnArcHead),
+            644 => Some(Self::TurnArcWeight),
             id if (id as usize) < FORMAT2_SECTION_COUNT => Self::from_index(id as usize),
             _ => None,
         }
@@ -707,7 +743,12 @@ impl Section {
             | Self::PortalRef
             | Self::PortalBound
             | Self::CellDirectory
-            | Self::SegmentElevation => Presence::Optional,
+            | Self::SegmentElevation
+            | Self::TurnRank
+            | Self::TurnParent
+            | Self::TurnArcFirst
+            | Self::TurnArcHead
+            | Self::TurnArcWeight => Presence::Optional,
             _ => Presence::Mandatory,
         }
     }
@@ -741,7 +782,12 @@ impl Section {
             | Self::CchMetric
             | Self::RegionNeighbours
             | Self::PortalBound
-            | Self::CellDirectory => 0,
+            | Self::CellDirectory
+            | Self::TurnRank
+            | Self::TurnParent
+            | Self::TurnArcFirst
+            | Self::TurnArcHead
+            | Self::TurnArcWeight => 0,
             Self::NodeOwner | Self::PortalEdge | Self::PortalRef | Self::SegmentElevation => {
                 SECTION_IDENTITY
             }
@@ -765,6 +811,15 @@ impl Section {
         }
     }
 }
+
+/// The stored turn metrics' sections, in id order.
+const TURN_SECTIONS: [Section; 5] = [
+    Section::TurnRank,
+    Section::TurnParent,
+    Section::TurnArcFirst,
+    Section::TurnArcHead,
+    Section::TurnArcWeight,
+];
 
 /// The reserved sections format 2 fills with `column_count *
 /// ceil(node_count / 64)` zeros (see [`Section::Reserved1`]).
@@ -922,6 +977,11 @@ pub const SECTION_ELEMENT_BYTES: [usize; SECTION_COUNT] = [
     4, // PortalBound: f32 bounds (format 3, optional)
     crate::cell_directory::CELL_ENTRY_BYTES, // CellDirectory: one CellEntry per cell (format 3, optional)
     2, // SegmentElevation: three u16 words per shared info (format 3, optional)
+    4, // TurnRank (format 3, optional)
+    4, // TurnParent (format 3, optional)
+    4, // TurnArcFirst (format 3, optional)
+    4, // TurnArcHead (format 3, optional)
+    4, // TurnArcWeight (format 3, optional)
 ];
 
 pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
@@ -1046,6 +1106,11 @@ pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
     "PortalBound",
     "CellDirectory",
     "SegmentElevation",
+    "TurnRank",
+    "TurnParent",
+    "TurnArcFirst",
+    "TurnArcHead",
+    "TurnArcWeight",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1614,6 +1679,10 @@ pub struct PackageFile {
     pub(crate) cch_metric_columns: u32,
     /// The columns [`Section::PortalBound`] holds, as a bitmask (its param).
     pub(crate) portal_bound_columns: u32,
+    /// The [`Section::TurnRank`] entry's `param`, and the arc sections'; 0
+    /// without stored turn metrics.
+    turn_revision: u32,
+    turn_metrics: u32,
     /// In format 3 the costing model, SAR factors and mode mask union come
     /// from [`Section::PackageParams`] (see [`Self::params`]), not the JSON.
     pub(crate) metadata: RoutingPackageMetadata,
@@ -2619,6 +2688,107 @@ impl PackageFile {
         Ok(graph)
     }
 
+    /// Appends `turns` to the finished format-3 package at `path`, which must
+    /// hold none yet: the sections go where the table was, and the table
+    /// and header are written anew, so nothing else is read or moved and the
+    /// file is what a writer holding every section would have written. Not
+    /// atomic: a failure leaves a file that doesn't open, so call it on a
+    /// file not in place yet ([`Self::move_into_place`]), and one no
+    /// [`PackageFile`] has mapped. Returns the bytes added.
+    pub fn append_turn_metrics(
+        path: &Path,
+        turns: &crate::turn_metric::TurnMetrics,
+    ) -> Result<u64, RoutingPackageError> {
+        use std::io::{Read, Seek, SeekFrom};
+        let invalid = |what: &str| {
+            Err(RoutingPackageError::Unsupported(format!(
+                "stored turn metrics {what}"
+            )))
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        let old_len = file.metadata()?.len();
+        let file_len = usize::try_from(old_len)
+            .map_err(|_| RoutingPackageError::Unsupported("the package is too large".into()))?;
+        let mut header = vec![0u8; HEADER_FIXED_BYTES.min(file_len)];
+        file.read_exact(&mut header)?;
+        let mut table = Vec::new();
+        let parsed = parse_header(&header, file_len, |offset, len| {
+            table = vec![0u8; len];
+            file.seek(SeekFrom::Start(offset as u64))?;
+            file.read_exact(&mut table)?;
+            Ok(table.clone())
+        })?;
+        if parsed.version < 3 || !parsed.layout.nodes_by_rank {
+            return invalid("need a format-3 package with nodes numbered by rank");
+        }
+        if turns.metrics.is_empty() || turns.revision == 0 {
+            return invalid("need a metric and a turn cost revision");
+        }
+        let first_id = Section::TurnRank.id();
+        let (table_offset, table_len) = parsed.table;
+        if parsed.entries.iter().any(|entry| entry.id >= first_id)
+            || (table_offset + table_len).next_multiple_of(SECTION_ALIGN) != file_len
+        {
+            return invalid("go after every other section, once");
+        }
+        // Writes a section where the last one ended, and its entry.
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+        out.seek(SeekFrom::Start(table_offset as u64))?;
+        let mut at = table_offset;
+        let mut added = 0u32;
+        let mask = turns.mask();
+        let mut put = |section: Section, param: u32, parts: &[&[u8]]| -> std::io::Result<()> {
+            let mut hasher = blake3::Hasher::new();
+            let mut len = 0;
+            for part in parts {
+                hasher.update(part);
+                out.write_all(part)?;
+                len += part.len();
+            }
+            table.extend_from_slice(&section.id().to_le_bytes());
+            table.extend_from_slice(&param.to_le_bytes());
+            table.extend_from_slice(&section.format_3_flags().to_le_bytes());
+            table.extend_from_slice(&(section.element_bytes() as u32).to_le_bytes());
+            table.extend_from_slice(&(at as u64).to_le_bytes());
+            table.extend_from_slice(&(len as u64).to_le_bytes());
+            table.extend_from_slice(hasher.finalize().as_bytes());
+            let end = at + len;
+            at = end.next_multiple_of(SECTION_ALIGN);
+            out.write_all(&[0u8; SECTION_ALIGN][..at - end])?;
+            added += 1;
+            Ok(())
+        };
+        put(Section::TurnRank, turns.revision, &[pod_bytes(&turns.rank)])?;
+        put(Section::TurnParent, mask, &[pod_bytes(&turns.parent)])?;
+        let parts = turns.directions().map(|arcs| pod_bytes(&arcs.first));
+        put(Section::TurnArcFirst, mask, &parts.collect::<Vec<_>>())?;
+        let parts = turns.directions().map(|arcs| pod_bytes(&arcs.head));
+        put(Section::TurnArcHead, mask, &parts.collect::<Vec<_>>())?;
+        let parts = turns.directions().map(|arcs| pod_bytes(&arcs.weight));
+        put(Section::TurnArcWeight, mask, &parts.collect::<Vec<_>>())?;
+        let table_offset = at;
+        out.write_all(&table)?;
+        let end = table_offset + table.len();
+        let len = end.next_multiple_of(SECTION_ALIGN);
+        out.write_all(&[0u8; SECTION_ALIGN][..len - end])?;
+        let entries = parsed.entries.len() as u32 + added;
+        header[HEADER_SECTION_COUNT..HEADER_SECTION_COUNT + 4]
+            .copy_from_slice(&entries.to_le_bytes());
+        header[HEADER_V3_TABLE_OFFSET..HEADER_V3_TABLE_OFFSET + 8]
+            .copy_from_slice(&(table_offset as u64).to_le_bytes());
+        let root = root_checksum(&header, HEADER_V3_ROOT_CHECKSUM, &table);
+        header[HEADER_V3_ROOT_CHECKSUM..HEADER_V3_ROOT_CHECKSUM + 32]
+            .copy_from_slice(root.as_bytes());
+        out.seek(SeekFrom::Start(0))?;
+        out.write_all(&header)?;
+        let file = out.into_inner().map_err(|error| error.into_error())?;
+        file.sync_all()?;
+        Ok(len as u64 - old_len)
+    }
+
     /// The checks the open ran.
     pub fn validation(&self) -> ValidationMode {
         self.validation
@@ -2953,6 +3123,8 @@ impl PackageFile {
             leg_attrs_revision: header.leg_attrs_revision,
             cch_metric_columns: header.cch_metric_columns,
             portal_bound_columns: header.portal_bound_columns,
+            turn_revision: header.turn_revision,
+            turn_metrics: header.turn_metrics,
             metadata,
             params,
             profiles,
@@ -3226,6 +3398,7 @@ impl PackageFile {
         let lone = self.check_ranges(0..c.node_count, 0..c.edge_count, 0..c.shared_info_count)?;
         self.check_twins(lone)?;
         self.check_stored_potentials()?;
+        self.check_stored_turns()?;
         self.check_region_sections()?;
         self.check_cell_directory()?;
         self.check_segment_elevation()?;
@@ -3450,6 +3623,32 @@ impl PackageFile {
             || !self.check_arc_metric()
         {
             return invalid("metric");
+        }
+        Ok(())
+    }
+
+    /// The stored turn metrics (`docs/design/stored-turn-metrics.md`): the
+    /// five sections come together, in a package with nodes numbered by
+    /// rank, and hold what a query relies on
+    /// ([`crate::turn_metric::StoredTurns::is_well_formed`]). That the
+    /// metrics are the ones the package's turns give is
+    /// `wayfarer_costing::turns::check_stored`'s check (the turn costs are
+    /// not known here).
+    fn check_stored_turns(&self) -> Result<(), RoutingPackageError> {
+        let present = TURN_SECTIONS
+            .iter()
+            .filter(|section| self.has_section(**section))
+            .count();
+        if present == 0 {
+            return Ok(());
+        }
+        if present != TURN_SECTIONS.len()
+            || !self.layout.nodes_by_rank
+            || !self.view().turns.is_well_formed(self.counts.edge_count)
+        {
+            return Err(RoutingPackageError::Invalid(
+                "the stored turn metrics are invalid".into(),
+            ));
         }
         Ok(())
     }
@@ -4362,6 +4561,15 @@ impl PackageFile {
             portal_ref: self.section_raw(Section::PortalRef),
             portal_bound: self.slice(Section::PortalBound),
             portal_bound_columns: self.portal_bound_columns,
+            turns: crate::turn_metric::StoredTurns {
+                revision: self.turn_revision,
+                metrics: self.turn_metrics,
+                rank: self.slice(Section::TurnRank),
+                parent: self.slice(Section::TurnParent),
+                first: self.slice(Section::TurnArcFirst),
+                head: self.slice(Section::TurnArcHead),
+                weight: self.slice(Section::TurnArcWeight),
+            },
             node_count: self.counts.node_count,
             edge_count: self.counts.edge_count,
         }
@@ -4403,6 +4611,9 @@ pub struct ParsedHeader {
     cch_metric_columns: u32,
     /// The [`Section::PortalBound`] entry's `param`, or 0 without one.
     portal_bound_columns: u32,
+    /// See [`PackageFile`]'s fields of the same names.
+    turn_revision: u32,
+    turn_metrics: u32,
     root_checksum_hex: String,
     identity_hash_hex: String,
 }
@@ -4587,6 +4798,8 @@ fn parse_header_v2(
         leg_attrs_revision: 0,
         cch_metric_columns: 0,
         portal_bound_columns: 0,
+        turn_revision: 0,
+        turn_metrics: 0,
         identity_hash_hex: root_checksum_hex.clone(),
         root_checksum_hex,
     })
@@ -4649,6 +4862,7 @@ fn parse_header_v3(
     let mut leg_attrs_revision = 0;
     let mut cch_metric_columns = 0;
     let mut portal_bound_columns = 0;
+    let (mut turn_revision, mut turn_metrics) = (0, 0);
     let mut identity = blake3::Hasher::new();
     identity.update(IDENTITY_HASH_TAG);
     let mut identity_header = header[..HEADER_FIXED_BYTES].to_vec();
@@ -4702,6 +4916,12 @@ fn parse_header_v3(
                 let param_ok = match known {
                     Section::AttrClassBytes => param >= 1,
                     Section::CchMetric | Section::PortalBound => param != 0,
+                    Section::TurnRank => param != 0,
+                    Section::TurnParent => param != 0,
+                    // The table is in id order: the first of them came.
+                    Section::TurnArcFirst | Section::TurnArcHead | Section::TurnArcWeight => {
+                        param == turn_metrics
+                    }
                     _ => param == 0,
                 };
                 if elem as usize != known.element_bytes()
@@ -4727,6 +4947,11 @@ fn parse_header_v3(
                 }
                 if known == Section::PortalBound {
                     portal_bound_columns = param;
+                }
+                match known {
+                    Section::TurnRank => turn_revision = param,
+                    Section::TurnParent => turn_metrics = param,
+                    _ => {}
                 }
                 sections[known as usize] = (offset, len);
                 present[known as usize] = true;
@@ -4818,6 +5043,8 @@ fn parse_header_v3(
         leg_attrs_revision,
         cch_metric_columns,
         portal_bound_columns,
+        turn_revision,
+        turn_metrics,
         root_checksum_hex: root.to_hex().to_string(),
         identity_hash_hex: identity.finalize().to_hex().to_string(),
     })
@@ -4951,6 +5178,9 @@ pub struct Sections<'g> {
     /// leaving bounds, checked at open. Read through [`Self::portal_bounds`].
     pub portal_bound: &'g [f32],
     pub portal_bound_columns: u32,
+    /// The stored turn metrics ([`Section::TurnRank`] and the four after
+    /// it), checked at open; empty without them.
+    pub turns: crate::turn_metric::StoredTurns<'g>,
     /// [`Section::SegmentElevation`]: three words per shared info, empty
     /// without the `elevation` group. Read through
     /// [`Self::segment_elevation`].
@@ -5297,7 +5527,7 @@ pub(crate) fn ascending<T: PartialOrd + Sync>(values: &[T]) -> bool {
 
 /// Whether `values` are distinct and below `limit`, checked in parallel
 /// against a bitset of the values seen.
-fn distinct_below(values: &[u32], limit: usize) -> bool {
+pub(crate) fn distinct_below(values: &[u32], limit: usize) -> bool {
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     let seen: Vec<AtomicU64> = (0..limit.div_ceil(64))
@@ -6141,16 +6371,18 @@ pub trait SectionBytes {
     fn bytes(&self) -> &[u8];
 }
 
+/// The bytes of `values`.
+fn pod_bytes<T: Pod>(values: &[T]) -> &[u8] {
+    // SAFETY: `Pod` types have no padding and any value is a valid byte
+    // sequence on the (little-endian) target.
+    unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+    }
+}
+
 impl<T: Pod> SectionBytes for Vec<T> {
     fn bytes(&self) -> &[u8] {
-        // SAFETY: `Pod` types have no padding and any value is a valid byte
-        // sequence on the (little-endian) target.
-        unsafe {
-            std::slice::from_raw_parts(
-                self.as_ptr().cast::<u8>(),
-                std::mem::size_of_val(self.as_slice()),
-            )
-        }
+        pod_bytes(self)
     }
 }
 

@@ -46,7 +46,7 @@ use osm_pbf_ingest::{
 };
 pub use package_build::{
     ContainerOptions, ContainerReport, ContainerRule, PackageBuildOptions, PackageBuildReport,
-    StoredPotential, StoredPotentialSet, StoredPotentials,
+    StoredPotential, StoredPotentialSet, StoredPotentials, StoredTurnMetrics,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;

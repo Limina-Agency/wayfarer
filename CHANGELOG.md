@@ -9,6 +9,26 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **A package can store turn metrics, for large matrices without preparing
+  them.** `wayfarer compile --stored-turn-metrics wheeled`
+  (`CompileRequest.storedTurnMetrics`) appends the car's customized turn CCH
+  to the package, and the engine reads it in place: matrices of 500 cells
+  or more are answered from it, as after `prepare_turn_potentials`, which
+  on Poland takes 38 s and 10.5 GiB. Poland opens in 1.0 s instead of
+  0.45; a 300 x 300 car matrix takes 62 s the first time, nearly all of it
+  finding the metric's triangles (4.8 GiB at the peak, 2.3 kept), and 4.3 s
+  after that. On Małopolskie the first takes 2.5 s, against 32 s cell by
+  cell. A metric about doubles the package (Poland 2.4 to 4.6 GiB) and needs
+  memory to build (7.8 GiB there). `on_foot` stores the walking routes'
+  metric instead, which shortens long walks. The sections (640 to 644) are
+  outside the dataset hash, engines of earlier versions skip them, and
+  `verify` checks them against the package's turns. Off by default
+  (`docs/design/stored-turn-metrics.md`).
+- **Car routes stay on the node potentials after `prepare_turn_potentials`.**
+  The turn potentials settle fewer edges but cost more than they save: on
+  Poland the median car search takes 8 ms on the node potentials and 12 ms
+  on the turn ones. The routes are the same. Walking and cycling routes
+  still use them.
 - **Preparing turn potentials takes a third less memory.**
   `prepare_turn_potentials` customizes the turn CCH by pushing each node's
   triangles up instead of pulling them from below, so it no longer lists
