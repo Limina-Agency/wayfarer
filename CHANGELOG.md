@@ -90,6 +90,16 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   27.2 s instead of 31.4 s, for 1.4 s more in the partition's locate pass
   and 8 MB more in `DIR`.
 
+- **`wayfarer split` writes a bundle's inputs two to three times as fast.**
+  Each container's input is written from its own part of the temporary file,
+  which now holds its ways' node ids too, instead of decoding the extract's
+  packed ways again for every container: ways in id order are spread over a
+  continent, so each container used to decode nearly all of them. Finding
+  each way's containers no longer looks its nodes up among the road node ids
+  either. The inputs are byte-identical. On Poland's kept roads, 4 cores, the
+  split into 21 containers takes 7.7 s instead of 16.2 s, and into 422
+  containers 17.7 s instead of 51.4 s.
+
 - **The compiler reads PBF with `osm-pbf-ingest` 0.8.0** (from 0.5.0), which
   adds `changes::split_pbf`, `extract::extract_pbf`, batched node lookups
   (`NodeLocationStore::get_many`), `PrepareOptions::keep_relations` and
