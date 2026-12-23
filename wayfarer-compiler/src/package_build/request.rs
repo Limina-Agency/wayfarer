@@ -54,6 +54,9 @@ pub(crate) struct RequestBuildInput<'a> {
     pub attribute_groups: AttributeGroups,
 }
 
+/// An attribute class of the graph that no shared info of the package has.
+pub(crate) const NO_PACKAGE_CLASS: u32 = u32::MAX;
+
 /// Built request sections, ready for the writer.
 #[derive(Default)]
 pub(crate) struct RequestSections {
@@ -76,6 +79,9 @@ pub(crate) struct RequestSections {
     component_sizes: Vec<u32>,
     shared_id_gaps: Vec<u64>,
     shared_attr_class: Vec<u32>,
+    /// Per attribute class of the graph, the package's ([`NO_PACKAGE_CLASS`]
+    /// for one it doesn't use); not written.
+    package_class_of: Vec<u32>,
     class_bytes: Vec<u8>,
     string_bytes: Vec<u8>,
     opposing_edge: Vec<u32>,
@@ -135,9 +141,10 @@ impl RequestSections {
         self.default_component
     }
 
-    /// The attribute class of each shared info.
-    pub(crate) fn shared_attr_class(&self) -> &[u32] {
-        &self.shared_attr_class
+    /// The package's attribute class of each class of the graph
+    /// ([`NO_PACKAGE_CLASS`] for one no shared info of the package has).
+    pub(crate) fn package_class_of(&self) -> &[u32] {
+        &self.package_class_of
     }
 
     pub(crate) fn class_count(&self) -> usize {
@@ -551,14 +558,14 @@ pub(crate) fn build_request_sections(
         ..StringsAndClasses::default()
     };
     let mut shared_attr_class = Vec::with_capacity(shared_count);
-    let mut package_class_of = vec![u32::MAX; input.shared_infos.class_count()];
+    let mut package_class_of = vec![NO_PACKAGE_CLASS; input.shared_infos.class_count()];
     let mut conditional_shared = Vec::new();
     let mut conditional_start = vec![0u32];
     let mut conditional_pool = Vec::new();
     for shared in 0..shared_count {
         let info = shared_info(shared);
         let mut class = package_class_of[info.class as usize];
-        if class == u32::MAX {
+        if class == NO_PACKAGE_CLASS {
             // `attrs` has no id, way id or geometry. Routing reads no road
             // hierarchy (since 2026-10-08), so none is stored.
             let mut stripped = info.attrs.clone();
@@ -569,10 +576,11 @@ pub(crate) fn build_request_sections(
             let leg = codec::to_vec(&stripped).map_err(|error| {
                 RoutingPackageError::Unsupported(format!("shared info encoding: {error}"))
             })?;
-            class = table.class(ClassKey {
+            let key = ClassKey {
                 attrs: SharedAttrs::from_info(info.attrs),
                 leg,
-            })?;
+            };
+            class = table.class(key, stripped)?;
             package_class_of[info.class as usize] = class;
         }
         shared_attr_class.push(class);
@@ -757,6 +765,7 @@ pub(crate) fn build_request_sections(
         component_sizes,
         shared_id_gaps,
         shared_attr_class,
+        package_class_of,
         class_start,
         class_bytes: table.class_bytes,
         string_start,

@@ -1128,8 +1128,12 @@ impl StringsAndClasses {
     }
 
     /// Encodes a class as `[varint correlation length][correlation part]
-    /// [leg part]`.
-    pub fn class(&mut self, key: ClassKey) -> Result<u32, RoutingPackageError> {
+    /// [leg part]`; `info` is what `key.leg` encodes.
+    pub fn class(
+        &mut self,
+        key: ClassKey,
+        info: SharedEdgeInfo,
+    ) -> Result<u32, RoutingPackageError> {
         if let Some(id) = self.classes.get(&key) {
             return Ok(*id);
         }
@@ -1155,25 +1159,21 @@ impl StringsAndClasses {
         put_varint(&mut self.class_bytes, bytes.len() as u64);
         self.class_bytes.extend_from_slice(&bytes);
         // The leg part with its strings interned.
-        let leg = crate::codec::from_slice::<SharedEdgeInfo>(&key.leg)
-            .ok()
-            .and_then(|info| {
-                let attrs = LegAttrs::from_info(info, &mut |value| self.string(value));
-                let mut bytes = crate::codec::to_vec(&attrs).ok()?;
-                if let Some(revision) = self.leg_revision {
-                    // An older revision's record is a prefix of this one's.
-                    let fields = *LEG_ATTRS_FIELDS.get(revision as usize)?;
-                    let (_, rest) =
-                        crate::codec::take_struct_prefix::<LegAttrs>(&bytes, fields).ok()?;
-                    bytes.truncate(bytes.len() - rest.len());
-                }
-                Some(bytes)
-            })
-            .ok_or_else(|| {
-                RoutingPackageError::Unsupported(
-                    "a shared info could not be encoded for legs".into(),
-                )
-            })?;
+        let attrs = LegAttrs::from_info(info, &mut |value| self.string(value));
+        let encode = || {
+            let mut bytes = crate::codec::to_vec(&attrs).ok()?;
+            if let Some(revision) = self.leg_revision {
+                // An older revision's record is a prefix of this one's.
+                let fields = *LEG_ATTRS_FIELDS.get(revision as usize)?;
+                let (_, rest) =
+                    crate::codec::take_struct_prefix::<LegAttrs>(&bytes, fields).ok()?;
+                bytes.truncate(bytes.len() - rest.len());
+            }
+            Some(bytes)
+        };
+        let leg = encode().ok_or_else(|| {
+            RoutingPackageError::Unsupported("a shared info could not be encoded for legs".into())
+        })?;
         self.class_bytes.extend_from_slice(&leg);
         self.class_start.push(self.class_bytes.len() as u64);
         self.classes.insert(key, id);
