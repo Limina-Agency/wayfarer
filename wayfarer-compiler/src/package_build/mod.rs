@@ -2820,7 +2820,6 @@ impl Write for ProgressFile<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
-    #[allow(deprecated)]
     #[test]
     fn opposing_edges_pair_as_the_road_graph_does() {
         for graph in [curved_graph(), compact_layout_graph(), grid_graph(5)] {
@@ -2835,6 +2834,7 @@ mod tests {
         }
     }
 
+    #[allow(deprecated)]
     #[test]
     fn stored_potentials_are_a_set_of_columns() {
         use MobilityProfile::{Default, OnFoot, Tracked, Wheeled};
