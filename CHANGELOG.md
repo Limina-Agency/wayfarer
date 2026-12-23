@@ -124,7 +124,7 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   of 7.9 s. Without it, 20 x 400 drives within 30 minutes take 1.8 s instead
   of 4.7 s.
 - **Fixed: a matrix with a cut-off could report a reachable cell as
-  `beyond_limit`.** A row whose only way on was a penalised road (a track, a
+  `beyond_limit` or `unreachable`.** A row whose only way on was a penalised road (a track, a
   destination-only street) stopped there and took every target left for
   beyond the cut-off. It affected matrices with a cut-off and more than 300
   targets by vehicle, or 16 on foot: 4 of 80,000 cells in a 200 x 400 matrix
@@ -137,11 +137,12 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   on Poland takes 38 s and 10.5 GiB. Poland opens in 1.0 s instead of
   0.45; a 300 x 300 car matrix takes 12 s the first time, most of it
   finding the metric's triangles, and 0.6 s after that. On Małopolskie the
-  first takes 1.9 s, against 32 s cell by cell. A metric about doubles the package (Poland 2.4 to 4.6 GiB) and needs
-  memory to build (7.8 GiB there). `on_foot` stores the walking routes'
-  metric instead, which shortens long walks. The sections (640 to 644) are
-  outside the dataset hash, engines of earlier versions skip them, and
-  `verify` checks them against the package's turns. Off by default
+  first takes 1.9 s, against 32 s cell by cell. A metric about doubles the
+  package (Poland 2.4 to 4.6 GiB) and needs memory to build (7.8 GiB there).
+  `on_foot` stores the walking routes' metric instead, which shortens long
+  walks. The sections (640 to 644) are outside the dataset hash, engines of
+  earlier versions skip them, and `verify` checks them against the package's
+  turns. Off by default
   (`docs/design/stored-turn-metrics.md`).
 - **Car routes stay on the node potentials after `prepare_turn_potentials`.**
   The turn potentials settle fewer edges but cost more than they save: on
