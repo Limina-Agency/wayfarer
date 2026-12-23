@@ -498,22 +498,6 @@ impl CchTopology {
         Some((topology, stats))
     }
 
-    /// A topology built from another graph than the package's node graph
-    /// (the turn graph, see `package::turn_cch`), holding the
-    /// customization arrays it was built with for good.
-    pub(crate) fn from_built(arcs: CchArcs, arrays: CustomizationArrays) -> Self {
-        Self {
-            arcs,
-            customization: Mutex::new(Some(Arc::new(arrays))),
-            keep_customization: true,
-        }
-    }
-
-    /// Bytes of heap: arcs and customization arrays.
-    pub(crate) fn heap_size(&self) -> usize {
-        self.heap_bytes()
-    }
-
     /// [`Self::build`] the way it was first written: from the node graph,
     /// with per-node upward lists that a node's parent inherits. Kept to check
     /// that `build` gives the same arrays.
@@ -2126,17 +2110,30 @@ impl DirectedArcs {
             total += count;
             first.push(total);
         }
-        let mut head = Vec::with_capacity(total as usize);
-        let mut weight = Vec::with_capacity(total as usize);
-        for x in 0..n {
-            let arcs = topology.up(x);
-            for (y, w) in topology.up_head[arcs.clone()].iter().zip(&weights[arcs]) {
-                if w.is_finite() {
-                    head.push(*y);
-                    weight.push(*w);
-                }
-            }
+        let (mut head, mut weight) = (vec![0u32; total as usize], vec![0f32; total as usize]);
+        // Chunks of ranks, each with its part of the arrays.
+        const CHUNK: usize = 1 << 13;
+        let mut chunks = Vec::with_capacity(n.div_ceil(CHUNK));
+        let (mut heads, mut finite) = (head.as_mut_slice(), weight.as_mut_slice());
+        for start in (0..n).step_by(CHUNK) {
+            let ranks = start..(start + CHUNK).min(n);
+            let len = (first[ranks.end] - first[ranks.start]) as usize;
+            let (head_part, head_rest) = heads.split_at_mut(len);
+            let (weight_part, weight_rest) = finite.split_at_mut(len);
+            (heads, finite) = (head_rest, weight_rest);
+            chunks.push((ranks, head_part, weight_part));
         }
+        chunks.into_par_iter().for_each(|(ranks, heads, finite)| {
+            let arcs =
+                topology.first_up[ranks.start] as usize..topology.first_up[ranks.end] as usize;
+            let kept = topology.up_head[arcs.clone()]
+                .iter()
+                .zip(&weights[arcs])
+                .filter(|(_, w)| w.is_finite());
+            for ((y, w), (head, weight)) in kept.zip(heads.iter_mut().zip(finite)) {
+                (*head, *weight) = (*y, *w);
+            }
+        });
         Self {
             first,
             head,
@@ -2165,20 +2162,23 @@ pub(crate) struct CompactMetric {
 }
 
 impl CompactMetric {
-    /// `metric` on `topology` without its infinite arcs; `rank` and `parent`
-    /// are the topology's order and elimination tree (shared by the
-    /// metrics of one topology).
+    /// The metric of `up_weights` and `down_weights` on `topology` without its
+    /// infinite arcs; `rank` and `parent` are the topology's order and
+    /// elimination tree (shared by the metrics of one topology). One
+    /// direction at a time, so that the first's weights are freed before
+    /// the second's arcs take memory.
     pub(crate) fn new(
         topology: &CchArcs,
-        metric: &CchMetric,
+        up_weights: Vec<f32>,
+        down_weights: Vec<f32>,
         rank: Arc<Vec<u32>>,
         node: Arc<Vec<u32>>,
         parent: Arc<Vec<u32>>,
     ) -> Self {
-        let (up, down) = rayon::join(
-            || DirectedArcs::of(topology, &metric.up),
-            || DirectedArcs::of(topology, &metric.down),
-        );
+        let up = DirectedArcs::of(topology, &up_weights);
+        drop(up_weights);
+        let down = DirectedArcs::of(topology, &down_weights);
+        drop(down_weights);
         Self {
             rank,
             node,

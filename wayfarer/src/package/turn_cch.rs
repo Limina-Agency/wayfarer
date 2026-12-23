@@ -43,10 +43,11 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
-use wayfarer_package::cch::{CchArcs, CchGraph, CustomizationArrays};
+use wayfarer_package::cch::{CchArcs, CchGraph};
+use wayfarer_package::cch_push::{TreeLevels, customize_pushing};
 use wayfarer_package::turn_cch::{DerivedOrder, TurnGraph, derived_ranks};
 
-use super::cch::{CchTopology, CompactMetric, StoredMetric};
+use super::cch::{CompactMetric, StoredMetric};
 use super::turn_matrix::Unpacking;
 use super::{SearchGraph, Sections};
 
@@ -88,21 +89,25 @@ pub(crate) struct TurnMetricKey {
     pub masked: bool,
 }
 
+/// The turn graph's arcs and its nodes by elimination-tree level: what a
+/// customization needs.
+pub(crate) struct TurnTopology {
+    arcs: CchArcs,
+    levels: TreeLevels,
+}
+
 /// The turn graph's order and elimination tree, and its metrics, customized
-/// on first use. The topology (arcs and customization arrays) is built for
-/// a customization and dropped after it unless kept (see
-/// [`TurnPotentials::keep_topology`]): the metrics keep only their finite
-/// arcs ([`CompactMetric`]), a fraction of the topology.
+/// on first use. The topology is built for a customization and dropped after
+/// it unless kept (see [`TurnPotentials::keep_topology`]): the metrics keep
+/// only their finite arcs ([`CompactMetric`]), a fraction of the topology.
 pub(crate) struct TurnPotentials {
-    /// Per package edge, where its turns start (the turn graph's CSR).
-    first_turn: Vec<u32>,
     /// Package edge → rank.
     rank: Arc<Vec<u32>>,
     /// Rank → package edge.
     node: Arc<Vec<u32>>,
     /// By rank, the elimination-tree parent.
     parent: Arc<Vec<u32>>,
-    topology: Mutex<Option<Arc<CchTopology>>>,
+    topology: Mutex<Option<Arc<TurnTopology>>>,
     keep_topology: bool,
     stats: TurnPotentialStats,
     metrics: Mutex<Vec<(TurnMetricKey, Arc<StoredMetric<TurnMetricData>>)>>,
@@ -111,24 +116,23 @@ pub(crate) struct TurnPotentials {
 impl TurnPotentials {
     /// The turn graph of `g` in the order derived from its node order;
     /// `None` without a node order, or when the turns or the arcs outgrow
-    /// 32-bit (31-bit) ids. `keep_topology`: keep the arcs and the
-    /// customization arrays for later customizations.
+    /// 32-bit (31-bit) ids. `keep_topology`: keep the arcs for later
+    /// customizations.
     pub(crate) fn build(g: &Sections<'_>, keep_topology: bool) -> Option<Self> {
         let (topology, mut stats) = Self::build_topology(g)?;
-        let n = topology.node_count();
+        let arcs = &topology.arcs;
+        let n = arcs.node_count();
         let rank = (0..n as u32)
             .into_par_iter()
-            .map(|e| topology.order.rank(e))
+            .map(|e| arcs.order.rank(e))
             .collect::<Vec<_>>();
-        let parent = (0..n).into_par_iter().map(|x| topology.parent(x)).collect();
+        let parent = (0..n).into_par_iter().map(|x| arcs.parent(x)).collect();
         let mut node = vec![0u32; n];
         for (e, r) in rank.iter().enumerate() {
             node[*r as usize] = e as u32;
         }
-        let first_turn = wayfarer_package::turn_cch::turn_offsets(&node_graph(g))?;
         stats.vertex_count = n;
         Some(Self {
-            first_turn,
             rank: Arc::new(rank),
             node: Arc::new(node),
             parent: Arc::new(parent),
@@ -139,8 +143,8 @@ impl TurnPotentials {
         })
     }
 
-    /// The topology and its customization arrays.
-    fn build_topology(g: &Sections<'_>) -> Option<(CchTopology, TurnPotentialStats)> {
+    /// The topology, and its statistics.
+    fn build_topology(g: &Sections<'_>) -> Option<(TurnTopology, TurnPotentialStats)> {
         #[cfg(test)]
         wayfarer_package::cch::use_small_batches();
         let started = crate::clock::Stopwatch::start();
@@ -156,21 +160,23 @@ impl TurnPotentials {
         let order_ms = started.elapsed_ms();
         let arcs = CchArcs::build(&turns.graph(), Some(&ranks))?;
         drop(ranks);
-        let arrays = CustomizationArrays::build(&turns.graph(), &arcs)?;
+        let turn_count = turns.arc_target.len();
+        drop(turns);
+        let levels = TreeLevels::of(&arcs);
         let stats = TurnPotentialStats {
             vertex_count: g.edge_count,
-            turn_count: turns.arc_target.len(),
+            turn_count,
             arc_count: arcs.arc_count(),
-            elimination_tree_height: arrays.level_count(),
+            elimination_tree_height: levels.count(),
             order_ms,
             topology_ms: started.elapsed_ms() - order_ms,
             ..Default::default()
         };
-        Some((CchTopology::from_built(arcs, arrays), stats))
+        Some((TurnTopology { arcs, levels }, stats))
     }
 
     /// The topology, built again if it was dropped.
-    fn topology(&self, g: &Sections<'_>) -> Option<Arc<CchTopology>> {
+    fn topology(&self, g: &Sections<'_>) -> Option<Arc<TurnTopology>> {
         let mut held = self.topology.lock().ok()?;
         if held.is_none() {
             *held = Some(Arc::new(Self::build_topology(g)?.0));
@@ -196,7 +202,7 @@ impl TurnPotentials {
 
     /// Keeps the topology while the returned handle lives, so that several
     /// customizations in a row build it once.
-    pub(crate) fn hold_topology(&self, g: &Sections<'_>) -> Option<Arc<CchTopology>> {
+    pub(crate) fn hold_topology(&self, g: &Sections<'_>) -> Option<Arc<TurnTopology>> {
         self.topology(g)
     }
 
@@ -220,14 +226,20 @@ impl TurnPotentials {
             let topology = self.topology(g)?;
             slot.get_or_build(|| {
                 let base = base_costs(g, key);
-                let weights = self.turn_weights(g, &base, key.profile_bit, key.transitions);
-                let metric = topology.customize(g, &weights);
-                drop(weights);
+                let (up, down) = customize_pushing(&topology.arcs, &topology.levels, |e, add| {
+                    let head = g.edge_target[e as usize] as usize;
+                    for f in g.first_out[head]..g.first_out[head + 1] {
+                        let weight = turn_weight(g, &base, key.profile_bit, key.transitions, e, f);
+                        add(f, weight);
+                    }
+                })
+                .expect("the topology of the package's turns");
                 TurnMetricData {
                     base,
                     compact: CompactMetric::new(
-                        &topology,
-                        &metric,
+                        &topology.arcs,
+                        up,
+                        down,
                         self.rank.clone(),
                         self.node.clone(),
                         self.parent.clone(),
@@ -241,53 +253,19 @@ impl TurnPotentials {
         Some(TurnMetric { slot, key })
     }
 
-    /// Per turn, its weight: `turn(e, f) + cost(f)` rounded down to f32,
-    /// infinite for a banned turn or onto an unusable edge.
-    pub(crate) fn turn_weights(
-        &self,
-        g: &SearchGraph<'_>,
-        cost: &[f32],
-        profile_bit: u16,
-        transitions: Option<crate::transitions::Transitions>,
-    ) -> Vec<f32> {
-        let mut weights = vec![f32::INFINITY; *self.first_turn.last().unwrap_or(&0) as usize];
-        const CHUNK: usize = 1 << 13;
-        let m = g.edge_count;
-        let first = &self.first_turn;
-        let mut chunks = Vec::new();
-        let mut rest = weights.as_mut_slice();
-        let mut start = 0;
-        while start < m {
-            let end = (start + CHUNK).min(m);
-            let (chunk, tail) = rest.split_at_mut((first[end] - first[start]) as usize);
-            chunks.push((start, end, chunk));
-            rest = tail;
-            start = end;
-        }
-        chunks.into_par_iter().for_each(|(start, end, chunk)| {
-            let mut at = 0;
-            for e in start..end {
-                let head = g.edge_target[e] as usize;
-                for f in g.first_out[head]..g.first_out[head + 1] {
-                    chunk[at] = turn_weight(g, cost, profile_bit, transitions, e as u32, f);
-                    at += 1;
-                }
-            }
-        });
-        weights
-    }
-
     /// Statistics: the topology's, and the metrics customized so far.
     pub(crate) fn stats(&self) -> TurnPotentialStats {
         let mut stats = self.stats.clone();
-        stats.heap_bytes =
-            (self.first_turn.len() + self.rank.len() + self.node.len() + self.parent.len()) * 4
-                + self
-                    .topology
-                    .lock()
-                    .ok()
-                    .and_then(|held| held.as_ref().map(|t| t.heap_size()))
-                    .unwrap_or(0);
+        stats.heap_bytes = (self.rank.len() + self.node.len() + self.parent.len()) * 4
+            + self
+                .topology
+                .lock()
+                .ok()
+                .and_then(|held| {
+                    held.as_ref()
+                        .map(|t| t.arcs.heap_bytes() + t.levels.heap_bytes())
+                })
+                .unwrap_or(0);
         if let Ok(metrics) = self.metrics.lock() {
             for (_, slot) in metrics.iter() {
                 if let Some((data, ms)) = slot.built() {
@@ -307,7 +285,8 @@ impl TurnPotentials {
     }
 }
 
-/// The weight of turn `e → f` (see [`TurnPotentials::turn_weights`]).
+/// The weight of turn `e → f`: `turn(e, f) + cost(f)` rounded down to f32,
+/// infinite for a banned turn or onto an unusable edge.
 #[inline]
 pub(crate) fn turn_weight(
     g: &SearchGraph<'_>,

@@ -9,6 +9,14 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Preparing turn potentials takes a third less memory.**
+  `prepare_turn_potentials` customizes the turn CCH by pushing each node's
+  triangles up instead of pulling them from below, so it no longer lists
+  every arc downward too, nor computes every turn's weight ahead, and it
+  compacts a metric one direction at a time. The metrics are the same bits.
+  Preparing car routes peaks at 794 MiB instead of 1,199 on Małopolskie and
+  at 2.9 GiB instead of 4.3 on Czechia (11.3 s instead of 14.3 s, 4 cores);
+  Poland, which ran past 12.5 GiB, peaks at 10.2 GiB and takes 38 s.
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from

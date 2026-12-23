@@ -274,7 +274,9 @@ TURN_BOX=12.09,48.55,18.86,51.06 TURN_ANON_LIMIT_MIB=12800 \
   target/release/examples/turn_cch_memory czechia.mrt wheeled 200 1000
 ```
 
-Measured on main 9569119 (2026-12-14), 4 cores (Xeon 2.1 GHz), 15.7 GiB
+Measured on main 9569119 (2026-12-14) and, for "topology alone", "car" and
+"car and foot", with the pushing customization that followed it
+(2026-12-23), 4 cores (Xeon 2.1 GHz), 15.7 GiB
 of which 13.35 GiB usable (the container's memory cgroup); openstreetmap.fr
 extracts of 2026-12-13 (Małopolskie: the gates' 2026-11-18 extract). Memory
 is the live heap in MiB, process totals with the node potentials included,
@@ -290,10 +292,10 @@ not counting the mapped package file; anonymous resident memory runs 5 to
 
 | Package | Node potentials | Topology alone, peak | Car: peak / kept | Car and foot: peak / kept | Car matrix 1,000 x 1,000: peak / kept after |
 |---|---|---|---|---|---|
-| Małopolskie | 74 | 638 | 1,199 / 443 | 1,857 / 1,101 | 1,321 / 856 |
-| Czechia | 255 | 2,243 | 4,435 / 1,673 | 6,912 / 4,150 | 3,786 / 2,658 |
-| Poland | 917 | 8,246 | stopped past 12.5 GiB; projected 16.1 GiB / 6.0 GiB | projected 25 GiB / 15 GiB | projected 13 GiB / 9.3 GiB |
-| Germany | 2,139 | stopped past 12.5 GiB; projected 18 GiB | projected 36 GiB / 13.5 GiB | projected 56 GiB / 34 GiB | projected 30 GiB / 21 GiB |
+| Małopolskie | 74 | 542 | 794 / 433 | 1,408 / 1,091 | 1,321 / 856 |
+| Czechia | 255 | 1,915 | 2,934 / 1,647 | 5,277 / 4,129 | 3,786 / 2,658 |
+| Poland | 918 | 8,246 (before) | 10,495 / 5,621 | projected 19 GiB / 15 GiB | projected 13 GiB / 9.3 GiB |
+| Germany | 2,139 | stopped past 12.5 GiB; projected 18 GiB | projected 23 GiB / 13 GiB | projected 42 GiB / 34 GiB | projected 30 GiB / 21 GiB |
 
 "Car" is `prepare_turn_potentials(&[Wheeled])`, which customizes two
 metrics (routes' and strict matrix passes'); "car and foot" adds `OnFoot`'s
@@ -302,11 +304,11 @@ the compact metrics stay. The matrix's "kept after" adds the metric's
 unpacking (triangles), built by the first large matrix and kept.
 
 Memory follows the arc count, at the same bytes per arc on all three
-packages measured: the topology takes 15.8 to 16.8 bytes per arc at its
-peak; preparing the car profile peaks 33.5 bytes per arc above the node
-potentials and keeps 11.2; car and foot peak at 53 and keep 31; the
-unpacking keeps 7 to 10 more and a matrix peaks 16 to 24 above what is kept
-before it.
+packages measured: the topology alone peaks 13 to 14 bytes per arc above
+the node potentials; preparing the car profile peaks 21 above them (33.5
+before the pushing customization) and keeps 10 to 11; car and foot peak at
+40 (53 before) and keep 31; the unpacking keeps 7 to 10 more and a matrix
+peaks 16 to 24 above what is kept before it.
 The arcs grow faster than the edges (13.7 per edge on Małopolskie, 17.3 on
 Czechia, 17.8 on Poland, about 6 per turn at country scale); the
 projections above take Poland's measured arcs, and 18 per edge (1.1 B
@@ -314,29 +316,29 @@ arcs) for Germany, which stays under the 31-bit arc ids (2.1 B, about
 120 M edges).
 
 Per package edge at country scale, with the mapped file (about 90 bytes
-per edge) and allocator slack, preparing the car profile needs about 750
-bytes of memory per edge and car and foot about 1,100; serving afterwards
+per edge) and allocator slack, preparing the car profile needs about 550
+bytes of memory per edge and car and foot about 900; serving afterwards
 needs about 230 per edge for the car profile, 360 once a large matrix has
 run. So on one machine:
 
 | RAM | Car prepare fits | Car and foot fits |
 |---|---|---|
-| 8 GB | up to about 9 M edges (Czechia) | up to about 6 M edges |
-| 16 GB | up to about 20 M edges (not Poland) | up to about 14 M edges |
-| 32 GB | up to about 40 M edges (Poland) | up to about 28 M edges (Poland, barely) |
-| 64 GB | up to about 80 M edges (Germany) | up to about 56 M edges (not Germany) |
+| 8 GB | up to about 13 M edges (Czechia) | up to about 8 M edges (Czechia) |
+| 16 GB | up to about 27 M edges (Poland, barely) | up to about 17 M edges |
+| 32 GB | up to about 55 M edges (Poland) | up to about 34 M edges (Poland) |
+| 64 GB | up to about 110 M edges (Germany) | up to about 68 M edges (Germany) |
 
-The peak is the preparation, not the serving: the topology (16 bytes per
-arc) and each metric's full customization (8 bytes per arc) are held
-together, about three times what stays. Persisted compact metrics would
+The peak is the preparation, not the serving: the topology (about 5
+bytes per arc) and a metric's full customization (8 bytes per arc) are held
+beside the finished metrics, about twice what stays for the car profile. Persisted compact metrics would
 skip both: Poland would serve car routes in about 6 GiB (13 GiB at a large
 matrix's peak) and Germany in about 13.5 GiB (30 GiB). One accounting gap remains:
 `RoutingPackage::memory_stats` does not count the turn CCH (its
 `potential_bytes` are the node potentials' alone).
 `TurnPotentialStats::heap_bytes` includes the matrix's unpacking once built.
 
-Times (quiet, 4 threads): preparing the car profile takes 3.9 s on
-Małopolskie and 16.7 s on Czechia (the topology alone 16.3 s on Poland);
+Times (quiet, 4 threads): preparing the car profile takes 2.7 s on
+Małopolskie, 11.3 s on Czechia and 38 s on Poland;
 car route searches take 2.8 / 6.4 ms (p50 / p95) on Małopolskie and
 6.8 / 20.9 ms on Czechia; the 1,000 x 1,000 car matrix takes 11 s on
 Małopolskie and 87 s on Czechia.
