@@ -52,6 +52,7 @@ pub mod pace;
 mod policy;
 mod speed;
 mod vehicles;
+mod walking;
 
 pub use classes::*;
 pub use conditional::*;
@@ -61,6 +62,7 @@ pub use options::*;
 pub use policy::*;
 pub use speed::*;
 pub use vehicles::*;
+pub use walking::*;
 
 /// Phase 0 time metric: legacy turn/transition penalties were expressed in the
 /// distance cost domain (meter-equivalents, since the old base edge cost equaled

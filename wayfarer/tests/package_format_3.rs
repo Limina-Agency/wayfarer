@@ -4081,6 +4081,16 @@ fn a_bundle_routes_across_containers_as_the_plain_package() {
     ));
 }
 
+/// The route's cost explained edge by edge adds up to what the search paid.
+fn explained(route: &wayfarer::RouteResult) {
+    let explained = route.cost_summary.total_cost;
+    assert!(
+        (explained - route.cost).abs() <= 1e-3 * route.cost,
+        "{explained} explained of {}",
+        route.cost
+    );
+}
+
 /// On a package with elevation the bicycle and the truck read grades: on
 /// a plane rising northward, a ride north takes longer than on the same
 /// roads without heights and a ride south less; `useHills` prices climbs
@@ -4135,6 +4145,8 @@ fn bicycles_and_trucks_read_grades_where_the_package_has_elevation() {
         ascent - descent > 100.0 && ascent - descent < 160.0,
         "{ascent} {descent}"
     );
+    explained(&climb);
+    explained(&descent_route);
     let back = descent_route.elevation.unwrap();
     assert!(back.descent_m - back.ascent_m > 100.0, "{back:?}");
     let wayfarer::RouteSegment::Routed(leg) = &climb.segments[0] else {
@@ -4184,4 +4196,158 @@ fn bicycles_and_trucks_read_grades_where_the_package_has_elevation() {
     let mut request = up(truck);
     request.options.costing.truck.max_grade_pct = Some(8.0);
     assert!(flat.route(request).is_err());
+}
+
+/// On a package with elevation walkers read slopes: on a plane rising
+/// northward, a walk north takes longer than the walk back over the same
+/// ways, both take at least their flat time, matrices and isochrones agree
+/// with routes, and the network export gives the times routes use. Vehicles
+/// without a hill model are unchanged.
+#[test]
+fn walkers_read_slopes_where_the_package_has_elevation() {
+    let engine = |bytes: &[u8]| {
+        RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(bytes).unwrap()))
+    };
+    let (hilly, flat) = (engine(&monaco_with_elevation().0), engine(&monaco().1));
+    assert!(hilly.package().has_elevation() && !flat.package().has_elevation());
+    let points = points();
+    // 2.1 km apart, the second 130 m higher.
+    let (south, north) = (points[1], points[4]);
+    let route = |engine: &RoutingEngine, from, to, profile| {
+        engine
+            .route(RouteRequest::new(from, to, profile))
+            .unwrap_or_else(|failure| panic!("{:?}", failure.error))
+    };
+    for profile in [MobilityProfile::OnFoot, MobilityProfile::Legged] {
+        let (up, down) = (
+            route(&hilly, south, north, profile),
+            route(&hilly, north, south, profile),
+        );
+        let flat_up = route(&flat, south, north, profile);
+        assert!(
+            up.duration_s > 1.03 * down.duration_s,
+            "{} s up, {} s down",
+            up.duration_s,
+            down.duration_s
+        );
+        assert!(
+            up.duration_s > 1.03 * flat_up.duration_s,
+            "{} s up, {} s flat",
+            up.duration_s,
+            flat_up.duration_s
+        );
+        assert!(up.elevation.unwrap().ascent_m > 100.0);
+        explained(&up);
+        explained(&down);
+        let recost = up.recosts.iter().find(|recost| recost.profile == profile);
+        let recost = recost.and_then(|recost| recost.duration_s).unwrap();
+        assert!(
+            (recost - up.duration_s).abs() <= 1e-3 * up.duration_s,
+            "recosted {recost} s, routed {} s",
+            up.duration_s
+        );
+
+        let mut request = RouteMatrixRequest::new(points.clone(), points.clone(), profile);
+        request.options.max_correlation_distance_m = RouteRequest::new(south, north, profile)
+            .options
+            .max_correlation_distance_m;
+        let hills = hilly.matrix(request.clone());
+        let mut compared = 0;
+        for (cell, flat) in hills.cells.iter().zip(&flat.matrix(request).cells) {
+            let (Some(cost), Some(flat_cost)) = (cell.cost, flat.cost) else {
+                assert_eq!(cell.cost.is_some(), flat.cost.is_some());
+                continue;
+            };
+            // Between the same two edges a slope only adds. (The search may
+            // end on another of a point's snap candidates, whose distance
+            // from the point it prices but does not report.)
+            if cell.edge_ids.first() == flat.edge_ids.first()
+                && cell.edge_ids.last() == flat.edge_ids.last()
+            {
+                assert!(cost >= flat_cost - 1e-3, "{cost}, {flat_cost} flat");
+                compared += 1;
+            }
+            if cell.source_index != cell.target_index {
+                let (from, to) = (points[cell.source_index], points[cell.target_index]);
+                let route = route(&hilly, from, to, profile);
+                assert!(
+                    (route.cost - cost).abs() <= 1e-3 * cost.max(1.0),
+                    "route {}, cell {cost}",
+                    route.cost
+                );
+            }
+        }
+        assert!(compared > 20, "{compared}");
+    }
+    let wheeled = |engine| route(engine, south, north, MobilityProfile::Wheeled);
+    assert_eq!(wheeled(&hilly).cost, wheeled(&flat).cost);
+
+    // The export: the ids are the same in both packages.
+    let request =
+        wayfarer::network::NetworkExportRequest::new().with_profile(MobilityProfile::OnFoot);
+    let edges = |engine: &RoutingEngine| {
+        engine
+            .network_edges(&request)
+            .unwrap()
+            .map(|edge| {
+                // Steps are climbing already, and a ferry does not climb.
+                let flat = edge.ferry || edge.highway.as_deref() == Some("steps");
+                let climb = edge.elevation.filter(|_| !flat);
+                (edge.edge_id, (edge.profiles[0].duration_s, climb))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (on_hills, on_flat) = (edges(&hilly), edges(&flat));
+    let mut slower = 0;
+    for (id, (duration, elevation)) in &on_hills {
+        let (Some(duration), Some(flat)) = (duration, on_flat[id].0) else {
+            assert_eq!(duration.is_some(), on_flat[id].0.is_some());
+            continue;
+        };
+        assert!(*duration >= flat, "edge {id}: {duration} s, {flat} s flat");
+        if elevation.is_some_and(|elevation| elevation.grade_pct > 4.0) {
+            assert!(*duration > flat, "edge {id} climbs for nothing");
+            slower += 1;
+        }
+    }
+    assert!(slower > 100, "{slower}");
+    // A route's time is that of its edges.
+    let walked = route(&hilly, south, north, MobilityProfile::OnFoot);
+    let wayfarer::RouteSegment::Routed(leg) = &walked.segments[0] else {
+        panic!("a routed leg")
+    };
+    let inner = &leg.edge_ids[1..leg.edge_ids.len() - 1];
+    let exported = inner.iter().filter_map(|id| on_hills[id].0).sum::<f64>();
+    assert!(
+        exported < walked.duration_s && exported > 0.9 * walked.duration_s,
+        "{exported} s over the inner edges of {} s",
+        walked.duration_s
+    );
+}
+
+/// A bundle of containers with elevation walks as the plain package with
+/// elevation does: the flat portal bounds and stored metric still bound the
+/// slope-aware costs.
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn a_bundle_with_elevation_walks_as_the_plain_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let terrain = dir.path().join("monaco.wtr");
+    std::fs::write(&terrain, rising_terrain().write()).unwrap();
+    let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+    let containers = [0, 1].map(|side| {
+        let output = dir.path().join(format!("container-{side}.mrt"));
+        let request = CompileRequest::new(&pbf, &output)
+            .attribute_groups(AttributeGroups::ELEVATION)
+            .terrain(&terrain)
+            .container(monaco_container(dir.path(), side));
+        compile(&request, &CancelToken::new(), |_| {}).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        Arc::new(RoutingPackage::from_bytes(&bytes).unwrap())
+    });
+    let bundle = wayfarer::regions::Bundle::new(containers.to_vec()).unwrap();
+    let plain = Arc::new(RoutingPackage::from_bytes(&monaco_with_elevation().0).unwrap());
+    let (routed, crossing, _) = bundle_route_parity(&bundle, &plain, 120);
+    assert!(routed >= 60, "{routed} routes");
+    assert!(crossing >= 15, "{crossing} routes crossed containers");
 }

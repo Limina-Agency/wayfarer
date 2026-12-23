@@ -22,6 +22,14 @@
 //! edges at a time, computed when a search first reads it, so a first
 //! request costs only the pages it touches.
 //!
+//! Walking costs read slopes on a package with elevation, where the stored
+//! on-foot column, costed before the heights are sampled, is flat. A slope
+//! only adds time ([`walking_time_factor`]), so the flat column bounds the
+//! slope-aware one, which is read a page at a time in the same way, under
+//! default options too ([`RoutingPackage::stored_costs_hold`]).
+//!
+//! [`walking_time_factor`]: wayfarer_costing::walking_time_factor
+//!
 //! CCH potentials stay lower bounds by scaling: with `r = min_e derived_e /
 //! base_e` over the edges the derived column can use, every derived path
 //! costs at least `r` times its base-column cost, so `r` times a potential of
@@ -543,6 +551,21 @@ impl ColumnHandle {
         view.edge_cost[column * view.edge_count + edge as usize].is_finite()
     }
 
+    /// The stored column this column is, or costs every edge at least as much
+    /// as with no margin (walking slopes on the flat column): what is
+    /// precomputed on that column (its metric, a container's portal bounds)
+    /// bounds this one unscaled.
+    #[cfg(feature = "experimental-regions")]
+    pub(crate) fn bounding_stored_column(&self) -> Option<usize> {
+        match self {
+            Self::Stored { column, .. } => Some(*column),
+            Self::Derived(derived) => match derived.potential {
+                Some((PotentialBase::Stored(column), 1.0)) => Some(column),
+                _ => None,
+            },
+        }
+    }
+
     /// The piece kinds the route search may walk with on this column (see
     /// [`ColumnMarks`]), if the package has them.
     pub(crate) fn piece_kinds<'a>(
@@ -671,10 +694,19 @@ pub(super) fn bound_profile(profile: MobilityProfile) -> MobilityProfile {
 }
 
 impl RoutingPackage {
+    /// Whether the stored column of `profile`, if there is one, holds what
+    /// the profile costs under default options: not in a package of an older
+    /// costing model, nor for a walking profile in one with elevation, whose
+    /// stored costs are flat (see the module docs).
+    pub(crate) fn stored_costs_hold(&self, profile: MobilityProfile) -> bool {
+        let walks = matches!(profile, MobilityProfile::OnFoot | MobilityProfile::Legged);
+        !self.recost && !(walks && self.has_elevation())
+    }
+
     /// The cost column for `profile` under `costing` (and the destination-only
     /// policy): the stored column when the options are the defaults it was
-    /// built with (and the package's costing model is this build's), else a
-    /// derived column from the LRU, derived on a miss.
+    /// built with (and they are what the profile costs, see
+    /// [`Self::stored_costs_hold`]), else a derived column from the LRU, derived on a miss.
     /// Every profile and option set has a column.
     #[cfg(test)]
     pub(crate) fn request_column(
@@ -710,7 +742,7 @@ impl RoutingPackage {
         };
         if allow_destination_only
             && sar.is_none()
-            && !self.recost
+            && self.stored_costs_hold(profile)
             && costing == RouteCostingOptions::default().normalized()
             && let Some(column) = self.file().column_for(profile)
         {
@@ -728,14 +760,15 @@ impl RoutingPackage {
         // denying them.
         let masked = (!allow_destination_only
             && sar.is_none()
-            && !self.recost
+            && self.stored_costs_hold(profile)
             && costing == RouteCostingOptions::default().normalized())
         .then(|| self.file().column_for(profile))
         .flatten();
         let bound_column = self.file().column_for(bound_profile(profile));
         // The profile's own stored column, of this build's costing model,
         // when it is also the bounding one: its costs are the profile's under
-        // default options, which the costing algebra relates to `key`'s.
+        // default options (without slopes, which only add to them), which the
+        // costing algebra relates to `key`'s.
         let own = (!self.recost && sar.is_none())
             .then(|| self.file().column_for(profile))
             .flatten()
@@ -773,22 +806,23 @@ impl RoutingPackage {
             sar: None,
         };
         let derived = derive_column(&view, key, self.file().column_for(bound_profile(profile)));
-        let stored = (key.costing == RouteCostingOptions::default().normalized())
-            .then(|| self.file().column_for(profile))
-            .flatten()
-            .map(|column| {
-                let range = column * view.edge_count..(column + 1) * view.edge_count;
-                let differs = |stored: &[f32], derived: &[f32]| {
-                    stored
-                        .iter()
-                        .zip(derived)
-                        .filter(|(a, b)| a.to_bits() != b.to_bits())
-                        .count()
-                };
-                let (cost, duration) = derived.owned_values();
-                differs(&view.edge_cost[range.clone()], cost)
-                    + differs(&view.edge_duration[range], duration)
-            });
+        let stored = (key.costing == RouteCostingOptions::default().normalized()
+            && self.stored_costs_hold(profile))
+        .then(|| self.file().column_for(profile))
+        .flatten()
+        .map(|column| {
+            let range = column * view.edge_count..(column + 1) * view.edge_count;
+            let differs = |stored: &[f32], derived: &[f32]| {
+                stored
+                    .iter()
+                    .zip(derived)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count()
+            };
+            let (cost, duration) = derived.owned_values();
+            differs(&view.edge_cost[range.clone()], cost)
+                + differs(&view.edge_duration[range], duration)
+        });
         Some(DerivedColumnProbe {
             build_ms: derived.build_ms,
             potential_factor: derived.potential.map(|(_, factor)| factor),
@@ -871,7 +905,10 @@ impl SearchGraph<'_> {
         }
         .with_elevation(
             if profile_mask
-                & (wayfarer_package::MobilityMode::BICYCLE | wayfarer_package::MobilityMode::TRUCK)
+                & (wayfarer_package::MobilityMode::BICYCLE
+                    | wayfarer_package::MobilityMode::TRUCK
+                    | wayfarer_package::MobilityMode::ON_FOOT
+                    | wayfarer_package::MobilityMode::LEGGED)
                 != 0
             {
                 self.edge_elevation(index)
@@ -942,7 +979,8 @@ pub(super) fn derive_column(
 
 /// A profile's stored column when it is also the column bounding the
 /// profile's derived columns, and of this build's costing model: its costs
-/// are the profile's under default options.
+/// are the profile's under default options (for a walking profile in a
+/// package with elevation, before slopes, which only add to them).
 #[derive(Clone, Copy)]
 pub(super) struct OwnColumn {
     pub(super) column: usize,
@@ -1037,7 +1075,12 @@ pub(super) fn derive_column_from(
         _ => None,
     };
     if let Some((ratio, own)) = quick {
-        let factor = ratio * FACTOR_MARGIN;
+        // The default options unmasked: the stored costs, or slopes on them,
+        // which multiply an edge's time by at least 1 before the rounding
+        // both share. No edge costs less than the stored column's, so its
+        // bounds hold unscaled.
+        let exact = masked.is_none() && key.costing == RouteCostingOptions::default().normalized();
+        let factor = if exact { 1.0 } else { ratio * FACTOR_MARGIN };
         let (values, heuristic_cost_per_m) = match masked {
             // The stored costs on fewer edges: the stored factor holds.
             Some(column) => (

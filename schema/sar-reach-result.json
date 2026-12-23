@@ -741,7 +741,7 @@
           "$ref": "#/$defs/PersonFactors"
         },
         "slopeApplied": {
-          "description": "Whether slope entered the pace (false until packages carry heights).",
+          "description": "Whether slope entered the pace: the package has elevation (compiled\nwith `--attributes elevation`) and the profile walks.",
           "type": "boolean"
         },
         "source": {

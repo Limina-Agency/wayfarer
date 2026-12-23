@@ -34,6 +34,7 @@ mod sar_stage0;
 mod sar_stage1;
 mod sar_stage2;
 mod search_core_fixes;
+mod walking_slopes;
 mod walks;
 
 use derived_columns::{ALL_TEST_PROFILES, isochrone_limits};
@@ -233,6 +234,11 @@ impl Fixture {
 }
 
 fn persist(graph: &RoadGraph, path: &Path) -> Fixture {
+    persist_with(graph, path, &crate::test_support::test_options())
+}
+
+/// [`persist`] with the package options `options`.
+fn persist_with(graph: &RoadGraph, path: &Path, options: &PackageBuildOptions) -> Fixture {
     let bytes = serialize_road_graph(graph).unwrap();
     let container = inspect_road_graph_container(&bytes).unwrap();
     let manifest = build_road_graph_manifest_with_quality(
@@ -240,13 +246,7 @@ fn persist(graph: &RoadGraph, path: &Path) -> Fixture {
         &container,
         RoadGraphQualityManifest::default(),
     );
-    wayfarer_compiler::package_build::write_package(
-        graph,
-        Some(&manifest),
-        path,
-        &crate::test_support::test_options(),
-    )
-    .unwrap();
+    wayfarer_compiler::package_build::write_package(graph, Some(&manifest), path, options).unwrap();
     Fixture {
         graph: Arc::new(graph.clone()),
         package: Arc::new(RoutingPackage::open(path).unwrap()),

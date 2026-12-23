@@ -69,6 +69,44 @@ fn engine() -> RoutingEngine {
     RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(&bytes).unwrap()))
 }
 
+/// The grid on a plane rising `rise_dm` a post (about 31 m) northward.
+fn sloped_engine(rise_dm: i32) -> RoutingEngine {
+    use wayfarer_terrain::lattice::{BLOCK_POSTS, BlockId, Spacing};
+    let blocks = (-1..3)
+        .flat_map(|bi| (-1..3).map(move |bj| BlockId { bi, bj }))
+        .collect::<Vec<_>>();
+    let dm = blocks
+        .iter()
+        .flat_map(|block| {
+            (0..BLOCK_POSTS).map(|post| 2_000 + rise_dm * (block.i0() + (post / 64) as i64) as i32)
+        })
+        .collect::<Vec<_>>();
+    let count = dm.len();
+    let terrain = wayfarer_terrain::terrain::Terrain::new(
+        Spacing::new(120).unwrap(),
+        blocks,
+        dm,
+        vec![0; count],
+        vec![0; count],
+        vec![0; count],
+        vec![0; count],
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plane.wtr");
+    std::fs::write(&path, terrain.write()).unwrap();
+    let (bytes, _) = wayfarer_compiler::package_build::package_bytes(
+        &grid(),
+        &wayfarer_compiler::package_build::PackageBuildOptions {
+            attribute_groups: wayfarer_compiler::AttributeGroups::ELEVATION,
+            terrain: Some(path),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(&bytes).unwrap()))
+}
+
 fn point(row: f64, col: f64) -> GeoPoint {
     GeoPoint::new(row * STEP, col * STEP)
 }
@@ -225,6 +263,55 @@ fn team_pace_model_and_explicit_factors() {
     let reach = predict_reach(&engine, &explicit).unwrap();
     assert_eq!(reach.pace.source, None);
     assert!((reach.areas[0].contour_s - 900.0 / 1.03).abs() < 1e-6);
+}
+
+/// On a package with elevation the reach reads slopes: on a plane rising
+/// northward people get less far north than east, and less far than on the
+/// flat, while the pace model's ratio to the engine stays that of the flat
+/// speeds (both sides of it read the slopes).
+#[test]
+fn reach_reads_slopes_where_the_package_has_elevation() {
+    // 60 dm in 31 m: 19 %.
+    let (flat, sloped) = (engine(), sloped_engine(60));
+    let request = reach_request(20.0);
+    let base = predict_reach(&flat, &request).unwrap();
+    let reach = predict_reach(&sloped, &request).unwrap();
+    assert!(!base.pace.slope_applied && reach.pace.slope_applied);
+    let ratio = reach.pace.network_ratio.unwrap() / base.pace.network_ratio.unwrap();
+    assert!((ratio - 1.0).abs() < 0.02, "{ratio}");
+    let (typical, flat_typical) = (&reach.areas[1], &base.areas[1]);
+    assert!(
+        typical.edge_count < flat_typical.edge_count,
+        "{} on the slope, {} flat",
+        typical.edge_count,
+        flat_typical.edge_count
+    );
+    // How far the typical person gets from the centre, in grid steps.
+    let extent = |engine: &RoutingEngine, reach: &ReachResult, north: bool| {
+        reach.areas[1]
+            .edge_ids
+            .iter()
+            .flat_map(|id| {
+                let record = engine.route_graph_view().edge_by_id(*id).unwrap();
+                record.shared_info.geometry.clone()
+            })
+            .map(|(lat, lng)| if north { lat } else { lng } / STEP - CENTRE as f64)
+            .fold(0.0, f64::max)
+    };
+    let (north, east) = (
+        extent(&sloped, &reach, true),
+        extent(&sloped, &reach, false),
+    );
+    assert!(north < east, "{north} steps north, {east} east");
+
+    // Another walking profile takes the curve's factors, not the flat ones.
+    let mut legged = request;
+    legged.profile = wayfarer::MobilityProfile::Legged;
+    let on_flat = predict_reach(&flat, &legged).unwrap();
+    let on_slope = predict_reach(&sloped, &legged).unwrap();
+    assert_eq!(on_flat.pace.person_factors, PersonFactors::FLAT_PACE);
+    assert!(on_slope.pace.slope_applied);
+    assert!(on_slope.pace.person_factors.p90 < PersonFactors::FLAT_PACE.p90);
 }
 
 #[test]

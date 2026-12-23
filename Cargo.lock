@@ -1533,6 +1533,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "wayfarer",
  "wayfarer-compiler",
@@ -1540,6 +1541,7 @@ dependencies = [
  "wayfarer-package",
  "wayfarer-road-graph",
  "wayfarer-service",
+ "wayfarer-terrain",
 ]
 
 [[package]]

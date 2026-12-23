@@ -118,11 +118,12 @@ overlap 0.97.
   milliseconds: 24–28 ms for 340–460 km across Poland, 42–43 ms for 570 km
   across Germany (`wayfarer/examples/open_memory.rs` measures open and first
   routes).
-- **Climbs are costed for bicycles and trucks only.** A package can store
-  climb, descent and grades per segment (`--attributes elevation`), and the
-  bicycle and truck profiles read them; the other profiles, on foot
-  included, ignore elevation, and OSM `incline` tags are stored but not
-  costed. A host that cares can add cost overlays.
+- **Climbs are costed on foot, for bicycles and for trucks, in packages with
+  elevation.** A package can store climb, descent and grades per segment
+  (`--attributes elevation`), and the walking, bicycle and truck profiles
+  read them. `Wheeled`, `Tracked` and `Emergency` ignore elevation, and OSM
+  `incline` tags are stored but not costed. A host that cares can add cost
+  overlays.
 - **SAR is for vehicles.** The SAR relaxations apply to the `Default`,
   `Wheeled`, `Tracked` and `Emergency` profiles, not `OnFoot` or `Legged`.
 - **Packages are compiled whole**: no incremental updates and no live
@@ -212,8 +213,12 @@ about 3 % to a package (7.7 MB on Małopolskie) and about 2 s to the compile,
 and `info` names the terrain it came from. The bicycle and truck profiles
 read it: climbs slow them and descents speed them up (by rider power, or by
 truck weight and engine power), `costing.bicycle.useHills` prices climbs
-beyond their time, `maxGradePct` closes steeper roads, and routes report
-their total ascent and descent (`elevation`).
+beyond their time and `maxGradePct` closes steeper roads. On foot and for
+legged robots, climbs and steep descents take longer, on a slope curve
+fitted to 2,945 km of GPS tracks: 15 % longer up a 10 % grade, 44 % longer
+up 20 %, 23 % longer down 20 %. Nothing in the request turns it on or off,
+and no stretch takes less than its flat time. Routes report their total
+ascent and descent (`elevation`).
 
 ## GIS files in and out
 

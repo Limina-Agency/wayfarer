@@ -303,7 +303,7 @@ wayfarer.compile_terrain(
 )
 engine.raster_points(huts, 120, bbox, profile="on_foot", terrain="tatra.wtr")
 wayfarer.compile("malopolskie.osm.pbf", "routing.mrt",
-                 attribute_groups=["elevation"], terrain="tatra.wtr")  # grades for bikes and trucks
+                 attribute_groups=["elevation"], terrain="tatra.wtr")  # slopes for walkers, bikes and trucks
 ```
 
 ## The road network as GIS layers

@@ -75,7 +75,6 @@ use crate::package::SearchGraph;
 use crate::package::cch::{
     CchMetric, CchPotential, CchTopology, POTENTIAL_MARGIN, PotentialScratch,
 };
-use crate::package::columns::{ColumnHandle, PotentialBase};
 use crate::package::search::analysis::resolve_location;
 use crate::package::search::{
     SearchCounters, SearchOutcome, SearchPath, SearchQuery, approach_costs, run as run_package,
@@ -812,10 +811,9 @@ impl Bundle {
                 None,
             );
             let view = region.package.view();
-            let stored = match (&handle, handle.column(&view).potential) {
-                (ColumnHandle::Stored { .. }, Some((PotentialBase::Stored(stored), _))) => stored,
-                _ => return Err(SeamError::UnsupportedProfile.into()),
-            };
+            let stored = handle
+                .bounding_stored_column()
+                .ok_or(SeamError::UnsupportedProfile)?;
             if *column.get_or_insert(stored) != stored {
                 return Err(SeamError::UnsupportedProfile.into());
             }
@@ -1075,13 +1073,9 @@ impl Bundle {
         for (at, (handle, view)) in handles.iter().zip(&views).enumerate() {
             let side = bundle_search::Side::new(view, handle, profile);
             let potentials = view.cch.ok_or(SeamError::NoPotentials)?;
-            let stored = match (handle, side.column.potential) {
-                (ColumnHandle::Stored { .. }, Some((PotentialBase::Stored(stored), _))) => {
-                    Some(stored)
-                }
-                _ => None,
-            };
-            let stored = stored.ok_or(SeamError::UnsupportedProfile)?;
+            let stored = handle
+                .bounding_stored_column()
+                .ok_or(SeamError::UnsupportedProfile)?;
             if *column.get_or_insert(stored) != stored {
                 return Err(SeamError::UnsupportedProfile.into());
             }

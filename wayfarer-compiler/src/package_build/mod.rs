@@ -806,7 +806,8 @@ fn build_package_from(
     }
     // The engine derives bicycle and truck costs with grades on a package
     // with elevation; a stored column, costed before the heights are
-    // sampled, would not match them.
+    // sampled, would not match them. The on-foot column would not either,
+    // but the engine reads it as a lower bound: slopes only slow a walker.
     if options
         .attribute_groups
         .contains(AttributeGroups::ELEVATION)

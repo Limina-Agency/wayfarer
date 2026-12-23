@@ -931,7 +931,7 @@ Sub-lanes run independently of each other.
 |---|---|---|---|
 | FEAT-T0 | Incline costing scaffold on OSM `incline` (format 2, opt-in), plumbing for T2; `incline_percent` in edge attributes. `inclinePercent` in edge attributes since 0.4 (#71); costing open | P2 | — |
 | FEAT-T1 | DEM ingest at compile time (SRTM HGT, GeoTIFF; integer sampling), per-segment climb, descent and Tobler factor (about 6 % of the package). Reader and sampler behind `experimental-elevation` first (the terrain lane's reader, `exp/terrain-reader`); storage in format 4 | P1 | format 4 for storage |
-| FEAT-T2 | Elevation costing on foot (Tobler) for `OnFoot` and `Legged` (costing model 2 only in packages with elevation); elevation profile in results | P1 | FEAT-T1 |
+| FEAT-T2 | Elevation costing on foot for `OnFoot` and `Legged` in packages with elevation: **done** with the E4 slope curve (15 % median error on 522 measured walks, against 18 to 20 % for Tobler) and costing model 1, since stored costs stay flat and bound it; elevation profile in results open | P1 | FEAT-T1 |
 | FEAT-T3 | Vehicle grade costing | P2 | FEAT-T1 |
 | FEAT-T4 | Coarse DEM grid (3″, global lattice) in the package for off-network legs | P1 | FEAT-T1, REG-3, REG-11 |
 | FEAT-T5 | Height lookup query on the DEM grid | P2 | FEAT-T4 |

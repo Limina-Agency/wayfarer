@@ -35,3 +35,6 @@ wayfarer-service = { workspace = true }
 wayfarer-road-graph = { workspace = true, features = ["snapshot"] }
 # Builds the test packages. Path only (no version), so publishing drops it.
 wayfarer-compiler = { path = "../wayfarer-compiler" }
+# Synthetic heights for the test packages with elevation.
+tempfile = "3"
+wayfarer-terrain = { workspace = true }
