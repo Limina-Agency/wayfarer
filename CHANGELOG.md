@@ -9,6 +9,17 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Fixed: a route no longer waits for a matrix running beside it.** On the
+  desktop memory profile matrices searched their cells on rayon's global
+  pool, to which routes hand small jobs too (alternatives, the recosts of a
+  long route): a route asked for while a matrix ran could wait until the
+  matrix had no cells left to start. Matrices now have a pool of their own,
+  one per process and as large as the global one. On Małopolskie, 4 clients
+  asking for routes next to one asking for 100x100 matrices see a p99 of
+  77 ms instead of 11.7 s. A matrix called from a rayon thread still runs
+  in that thread's pool, so hosts bound its threads as before. New harness:
+  the `concurrent_queries` example.
+
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from
