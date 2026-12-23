@@ -228,6 +228,25 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   Preparing car routes peaks at 794 MiB instead of 1,199 on Małopolskie and
   at 2.9 GiB instead of 4.3 on Czechia (11.3 s instead of 14.3 s, 4 cores);
   Poland, which ran past 12.5 GiB, peaks at 10.2 GiB and takes 38 s.
+- **Travel-time rasters are 2.3 to 3.1 times as fast, and isochrone polygons
+  1.6 to 2.2 times.** The results are the same to the bit. A raster's road
+  pieces go into a packed tree in Hilbert order, sixteen boxes to a node,
+  instead of an R-tree, and a cell's search starts from the piece that won
+  the cell before it. A road travelled both ways is decoded and cut once
+  (`wayfarer_package::format::ShapeReader` reads the shapes of consecutive
+  roads without starting over at each). Polygons draw in small copies of
+  the grid that are merged, so threads no longer wait for each other's
+  rows, and measure a grid node's distance once, not once per road near it.
+  Contours that hold one another draw only what each adds to the one before.
+  On Małopolskie, 4 cores, a raster from 20 facilities takes 250 ms on foot
+  (781) and 592 ms by car (1,374), most of it now the search; an isochrone
+  with a polygon 138 ms on foot (260) and 453 ms by car (742), and with four
+  contours 195 ms (419) and 594 ms (1,115). A wide `spreadM` gains the most:
+  1,000 m on a 30 m grid takes 0.29 s on foot instead of 5.2 s. Rasters
+  need a little less memory. Polygons need more, 40 to 175 MB in these
+  runs, for the shapes they keep, the copies and, with several contours,
+  a second grid. All three are bounded.
+
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from
