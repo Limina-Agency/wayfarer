@@ -122,21 +122,46 @@ impl RoadGraph {
             self.shared_edge_infos.classes(),
             0,
             country_code.as_deref(),
-            &mut load_fact,
+            &|way_id, _| Some(way_id as u64),
+            &mut |way_id| load_fact(way_id as i64),
         )?);
         self.finish_way_facts(merged, country_code.as_deref(), load_fact)
     }
 
     /// [`Self::refresh_shared_edge_way_facts_with`] across threads, with the
-    /// same result. The infos are split into runs that end at a way boundary,
-    /// so each way's facts are still loaded once; each run collects its
-    /// attribute classes, and the runs' classes are merged in run order, so
-    /// classes are numbered by first use whatever the thread count. Runs go a
-    /// batch of one per thread at a time, merged before the next batch, so
-    /// only one batch's run-local classes are held beside the merged ones.
+    /// same result.
     pub fn refresh_shared_edge_way_facts_par_with<F, E>(&mut self, load_fact: F) -> Result<(), E>
     where
         F: Fn(i64) -> Result<Option<RoadWayFacts>, E> + Sync,
+        E: Send,
+    {
+        self.refresh_shared_edge_way_facts_by_key(
+            |way_id, _| Some(way_id as u64),
+            |way_id| load_fact(way_id as i64),
+        )
+    }
+
+    /// [`Self::refresh_shared_edge_way_facts_par_with`] for facts many ways
+    /// share: `key_of` gives a way's key (`None` for a way without facts), and
+    /// ways of one key have the facts `load_fact` gives for it (their way id
+    /// aside, which is not read), so those are loaded and applied once.
+    /// `key_of` also gets a place to remember where it found the last way, 0 at
+    /// first: ways are asked for in the infos' order.
+    ///
+    /// The infos are split into runs that end at a way boundary; each run
+    /// collects its attribute classes, and the runs' classes are merged in run
+    /// order, so classes are numbered by first use whatever the thread count.
+    /// Runs go a batch of one per thread at a time, merged before the next
+    /// batch, so only one batch's run-local classes are held beside the merged
+    /// ones.
+    pub fn refresh_shared_edge_way_facts_by_key<K, F, E>(
+        &mut self,
+        key_of: K,
+        load_fact: F,
+    ) -> Result<(), E>
+    where
+        K: Fn(i64, &mut usize) -> Option<u64> + Sync,
+        F: Fn(u64) -> Result<Option<RoadWayFacts>, E> + Sync,
         E: Send,
     {
         let country_code = self.country_code.clone();
@@ -163,7 +188,8 @@ impl RoadGraph {
                         classes,
                         range.start,
                         country_code.as_deref(),
-                        &mut |way_id| load_fact(way_id),
+                        &key_of,
+                        &mut |key| load_fact(key),
                     )
                 })
                 .collect::<Result<Vec<_>, E>>()?;
@@ -171,7 +197,9 @@ impl RoadGraph {
                 merged.push(run);
             }
         }
-        self.finish_way_facts(merged, country_code.as_deref(), load_fact)
+        self.finish_way_facts(merged, country_code.as_deref(), |way_id| {
+            key_of(way_id, &mut 0).map_or(Ok(None), &load_fact)
+        })
     }
 
     /// Applies the lineage fallback to the infos whose own way had no facts,
@@ -227,7 +255,7 @@ impl RoadGraph {
     pub fn refresh_route_membership_metadata_with(&mut self, relations: &WayRelationAttributes) {
         // Only road routes name the corridor a way belongs to: bus, hiking or
         // cycle routes would earn their ways the same-corridor turn discount.
-        let mut route_refs_by_way = HashMap::<i64, BTreeSet<String>>::new();
+        let mut route_refs_by_way = FxHashMap::<i64, BTreeSet<String>>::default();
         for membership in self
             .route_memberships
             .iter()
@@ -254,22 +282,53 @@ impl RoadGraph {
         // With one info per id, an info's lineage is its own, so the table of
         // every info's lineage (about 16 bytes a lineage way, sorted) is only
         // built for any other numbering.
-        let info_ids = SharedInfoIndex::new(&self.shared_edge_infos);
-        let (used, lineage) = if info_ids.is_dense() {
-            (used_infos(self, &info_ids, |_| true), None)
-        } else {
-            (Vec::new(), Some(SharedInfoLineage::new(self, |_| true)))
-        };
-        drop(info_ids);
+        let lineage = (!SharedInfoIndex::new(&self.shared_edge_infos).is_dense())
+            .then(|| SharedInfoLineage::new(self, |_| true));
+        // The infos some edge uses, for the first info with other ways in its
+        // lineage: few have any.
+        let mut used = None;
+        // An info of a class without such attributes whose ways are in no
+        // relation has nothing to change: most are.
+        let related_ways = relations
+            .way_ids()
+            .chain(route_refs_by_way.keys().copied())
+            .collect::<FxHashSet<_>>();
+        let classes = self.shared_edge_infos.classes();
+        let unrelated_classes = (0..classes.len() as u32)
+            .map(|class| {
+                let attrs = classes.get(class);
+                attrs.route_refs.is_empty()
+                    && attrs.bicycle_network == 0
+                    && attrs.lane_connectivity.is_empty()
+            })
+            .collect::<Vec<_>>();
         // A class gets each distinct set of relation attributes once.
         let mut changed = FxHashMap::<(u32, RelationDerived), u32>::default();
         for info_index in 0..self.shared_edge_infos.len() {
             let info = self.shared_edge_infos.at(info_index);
             let lineage_ids = match &lineage {
                 Some(lineage) => lineage.way_ids(info.shared_edge_info_id),
-                None if used.get(info_index) == Some(&true) => info.source_lineage_ids,
-                None => &[],
+                None if info.source_lineage_ids == [info.osm_way_id] => &[],
+                None => {
+                    let used = used.get_or_insert_with(|| {
+                        let info_ids = SharedInfoIndex::new(&self.shared_edge_infos);
+                        used_infos(self, &info_ids, |_| true)
+                    });
+                    if used[info_index] {
+                        info.source_lineage_ids
+                    } else {
+                        &[]
+                    }
+                }
             };
+            if unrelated_classes[info.class as usize]
+                && !related_ways.contains(&info.osm_way_id)
+                && !lineage_ids
+                    .iter()
+                    .any(|way_id| related_ways.contains(way_id))
+            {
+                continue;
+            }
             let mut route_refs = BTreeSet::new();
             let mut bicycle_network = 0;
             let mut lane_connectivity = Vec::new();
@@ -326,23 +385,29 @@ impl RoadGraph {
 
     fn refresh_edge_access_masks(&mut self) {
         let info_index = SharedInfoIndex::new(&self.shared_edge_infos);
-        let infos = self.shared_edge_infos.iter().collect::<Vec<_>>();
+        // A class gives each edge of a direction the same masks.
+        let classes = self.shared_edge_infos.classes();
+        let class_masks = (0..classes.len() as u32)
+            .map(|class| {
+                let info = classes.get(class);
+                let (forward, reverse) = (info.osm_forward_mode_mask, info.osm_reverse_mode_mask);
+                (
+                    forward,
+                    reverse,
+                    edge_mobility_mode_mask(forward, info, TraversalDirection::Forward),
+                    edge_mobility_mode_mask(reverse, info, TraversalDirection::Backward),
+                )
+            })
+            .collect::<Vec<_>>();
+        let infos = self.shared_edge_infos.edges();
         for edge in 0..self.graph.edge_count() {
-            if let Some(info) = info_index
-                .get(self.graph.edge_shared_info_id(edge))
-                .map(|info_position| &infos[info_position].attrs)
-            {
-                let (forward_mask, reverse_mask) =
-                    (info.osm_forward_mode_mask, info.osm_reverse_mode_mask);
-                let direction = self.graph.edge_traversal_direction(edge);
-                let mobility_mode_mask = edge_mobility_mode_mask(
-                    match direction {
-                        TraversalDirection::Forward => forward_mask,
-                        TraversalDirection::Backward => reverse_mask,
-                    },
-                    info,
-                    direction,
-                );
+            if let Some(info) = info_index.get(self.graph.edge_shared_info_id(edge)) {
+                let (forward_mask, reverse_mask, forward_mobility, reverse_mobility) =
+                    class_masks[infos[info].class as usize];
+                let mobility_mode_mask = match self.graph.edge_traversal_direction(edge) {
+                    TraversalDirection::Forward => forward_mobility,
+                    TraversalDirection::Backward => reverse_mobility,
+                };
                 self.graph.set_edge_mode_masks(
                     edge,
                     forward_mask,
@@ -401,6 +466,12 @@ impl WayRelationAttributes {
             bicycle_networks,
             lane_connectivity,
         }
+    }
+
+    /// Every way with some attribute; one may repeat.
+    fn way_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        let bicycle_networks = self.bicycle_networks.iter().map(|(way_id, _)| *way_id);
+        bicycle_networks.chain(self.lane_connectivity.iter().map(|row| row.from_way_id))
     }
 
     pub fn bicycle_network(&self, way_id: i64) -> u8 {
@@ -483,6 +554,7 @@ fn used_infos(
     used
 }
 
+#[cfg(feature = "snapshot")]
 pub(crate) fn shared_edge_info<'a>(
     graph: &'a RoadGraph,
     info_index_by_id: &SharedInfoIndex,
@@ -506,6 +578,7 @@ pub struct SharedInfoIndex {
 
 impl SharedInfoIndex {
     pub fn new(infos: &SharedEdgeInfos) -> Self {
+        let infos = infos.edges();
         let dense = infos
             .iter()
             .enumerate()
@@ -663,48 +736,64 @@ impl MergedWayFacts {
 }
 
 /// Applies each way's facts to its infos in `edges` (which start at info
-/// `offset`). A way's infos are consecutive, so its facts are loaded once,
-/// and applied once per distinct class among its infos.
+/// `offset`), once per distinct class and key ([`RoadGraph::refresh_shared_edge_way_facts_by_key`]).
 fn way_facts_run<E>(
     edges: &[SharedEdge],
     old: &SharedInfoClasses,
     offset: usize,
     country_code: Option<&str>,
-    load_fact: &mut dyn FnMut(i64) -> Result<Option<RoadWayFacts>, E>,
+    key_of: &dyn Fn(i64, &mut usize) -> Option<u64>,
+    load_fact: &mut dyn FnMut(u64) -> Result<Option<RoadWayFacts>, E>,
 ) -> Result<WayFactsRun, E> {
+    /// A class with a key's facts applied, or itself when the key has none.
+    #[derive(Clone, Copy)]
+    struct Applied {
+        class: u32,
+        has_facts: bool,
+    }
     // Interned so the run's classes share one allocation per distinct string.
     let mut interner = TagInterner::new();
     let mut classes = SharedInfoClasses::default();
     let mut classes_of = Vec::with_capacity(edges.len());
     let mut without_own_facts = Vec::new();
-    let mut loaded = None::<(i64, Option<RoadWayFacts>)>;
-    // Old class to run class, for the current way.
-    let mut applied = Vec::<(u32, u32)>::new();
+    let mut near = 0;
+    let mut applied = FxHashMap::<(Option<u64>, u32), Applied>::default();
+    // The last edge's: a way's infos follow each other.
+    let mut last = None::<(i64, Option<u64>, u32, Applied)>;
     for (at, edge) in edges.iter().enumerate() {
-        if loaded
-            .as_ref()
-            .is_none_or(|(way_id, _)| *way_id != edge.osm_way_id)
-        {
-            loaded = Some((edge.osm_way_id, load_fact(edge.osm_way_id)?));
-            applied.clear();
-        }
-        let fact = loaded.as_ref().and_then(|(_, fact)| fact.as_ref());
-        if fact.is_none() {
-            without_own_facts.push(offset + at);
-        }
-        let class = match applied.iter().find(|(from, _)| *from == edge.class) {
-            Some((_, to)) => *to,
-            None => {
-                let mut attrs = old.get(edge.class).clone();
-                if let Some(fact) = fact {
-                    apply_way_facts(&mut attrs, fact, country_code, &mut interner);
-                }
-                let to = classes.intern(attrs);
-                applied.push((edge.class, to));
+        let of_way = last.filter(|(way_id, ..)| *way_id == edge.osm_way_id);
+        let to = match of_way {
+            Some((_, _, class, to)) if class == edge.class => to,
+            _ => {
+                let key = match of_way {
+                    Some((_, key, ..)) => key,
+                    None => key_of(edge.osm_way_id, &mut near),
+                };
+                let to = match applied.entry((key, edge.class)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let fact = match key {
+                            Some(key) => load_fact(key)?,
+                            None => None,
+                        };
+                        let mut attrs = old.get(edge.class).clone();
+                        if let Some(fact) = &fact {
+                            apply_way_facts(&mut attrs, fact, country_code, &mut interner);
+                        }
+                        *entry.insert(Applied {
+                            class: classes.intern(attrs),
+                            has_facts: fact.is_some(),
+                        })
+                    }
+                };
+                last = Some((edge.osm_way_id, key, edge.class, to));
                 to
             }
         };
-        classes_of.push(class);
+        if !to.has_facts {
+            without_own_facts.push(offset + at);
+        }
+        classes_of.push(to.class);
     }
     Ok(WayFactsRun {
         classes,

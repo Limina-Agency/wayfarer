@@ -876,6 +876,16 @@ fn build_package_from(
     if implied_ids && !order::has_package_order_ids(&graph) {
         order::renumber_in_package_order(&mut graph)?;
     }
+    // What the package doesn't read goes before the graph is reordered, so
+    // that it isn't reordered with it.
+    graph.graph.release_node_columns(&[
+        NodeColumn::EdgeCounts,
+        NodeColumn::Junction,
+        NodeColumn::RoundaboutEntryCount,
+    ]);
+    graph
+        .graph
+        .release_edge_columns(&[EdgeColumn::BaseCost, EdgeColumn::OsmModeMasks]);
     // Format 3 numbers nodes by CCH rank (`docs/design/format-3.md`, section
     // 8): the cell-major order of the graph in package order, then the graph
     // renumbered by it, so that every dissection cell is one range of node
@@ -973,16 +983,7 @@ fn build_package_from(
     if !implied_ids {
         network.release_node_columns(&[NodeColumn::SourceNodeId]);
     }
-    network.release_node_columns(&[
-        NodeColumn::EdgeCounts,
-        NodeColumn::Junction,
-        NodeColumn::RoundaboutEntryCount,
-    ]);
-    network.release_edge_columns(&[
-        EdgeColumn::BaseCost,
-        EdgeColumn::OsmModeMasks,
-        EdgeColumn::SegmentIndex,
-    ]);
+    network.release_edge_columns(&[EdgeColumn::SegmentIndex]);
 
     // Nodes: the endpoints of edges, ordered along a Hilbert curve over the world
     // lattice (see `package_node_key`), then by node id: after

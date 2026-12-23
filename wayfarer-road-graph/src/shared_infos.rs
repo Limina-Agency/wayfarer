@@ -132,7 +132,9 @@ pub struct SharedInfoClasses {
     #[allow(clippy::vec_box)]
     classes: Vec<Box<SharedEdgeInfo>>,
     /// Class content hash to the newest class with that hash; `next` chains
-    /// the older ones (`u32::MAX` ends a chain).
+    /// the older ones (`u32::MAX` ends a chain). They cover the first
+    /// `next.len()` classes: all of them, or none after the classes moved
+    /// ([`Self::reindex`]).
     by_hash: FxHashMap<u64, u32>,
     next: Vec<u32>,
 }
@@ -159,11 +161,25 @@ impl SharedInfoClasses {
         }
     }
 
-    /// Rebuilds the hash chains for the classes in their current order, as
-    /// interning them in that order would (the classes are distinct).
+    /// Forgets the hash chains, after the classes moved: the next lookup
+    /// rebuilds them. A graph's classes move a few times after the last one is
+    /// added, and hashing them reads every attribute.
+    fn drop_index(&mut self) {
+        self.by_hash = FxHashMap::default();
+        self.next = Vec::new();
+    }
+
+    /// Rebuilds the hash chains, if they were dropped, for the classes in
+    /// their current order, as interning them in that order would (the classes
+    /// are distinct).
     fn reindex(&mut self) {
+        if self.next.len() == self.classes.len() {
+            return;
+        }
         self.by_hash.clear();
         self.next.clear();
+        self.by_hash.reserve(self.classes.len());
+        self.next.reserve(self.classes.len());
         for (class, attrs) in self.classes.iter().enumerate() {
             let head = self
                 .by_hash
@@ -171,8 +187,6 @@ impl SharedInfoClasses {
                 .unwrap_or(u32::MAX);
             self.next.push(head);
         }
-        self.by_hash.shrink_to_fit();
-        self.next.shrink_to_fit();
     }
 
     /// The classes' attribute sets, by number.
@@ -184,6 +198,7 @@ impl SharedInfoClasses {
     /// The class of `attrs` (its id, way id and geometry are dropped), added
     /// if new.
     pub fn intern(&mut self, mut attrs: SharedEdgeInfo) -> u32 {
+        self.reindex();
         strip_segment_fields(&mut attrs);
         let hash = class_hash(&attrs);
         match self.find(hash, &attrs) {
@@ -195,6 +210,7 @@ impl SharedInfoClasses {
     /// [`Self::intern`] for attributes already boxed: a new class keeps the
     /// box.
     pub(crate) fn intern_boxed(&mut self, mut attrs: Box<SharedEdgeInfo>) -> u32 {
+        self.reindex();
         strip_segment_fields(&mut attrs);
         let hash = class_hash(&attrs);
         match self.find(hash, &attrs) {
@@ -261,6 +277,25 @@ impl SharedInfoBatch {
             }
             self.points.push(fixed);
         }
+        self.edges.push(SharedEdge {
+            shared_edge_info_id,
+            osm_way_id,
+            class: key,
+            geometry_end: pool_index(self.points.len()),
+        });
+        self.edges.len() - 1
+    }
+
+    /// [`Self::push`] of points that are all the `f64`s of their E7 pairs,
+    /// given as those.
+    pub(crate) fn push_fixed(
+        &mut self,
+        shared_edge_info_id: u64,
+        osm_way_id: i64,
+        geometry: &[(i32, i32)],
+        key: u32,
+    ) -> usize {
+        self.points.extend_from_slice(geometry);
         self.edges.push(SharedEdge {
             shared_edge_info_id,
             osm_way_id,
@@ -609,16 +644,11 @@ impl SharedEdgeInfos {
     /// classes in order too.
     pub fn reorder(&mut self, order: &[u32], first_id: u64) {
         assert_eq!(order.len(), self.edges.len(), "not a permutation");
-        let mut seen = vec![false; order.len()];
-        for old in order {
-            let seen = &mut seen[*old as usize];
-            assert!(!*seen, "not a permutation");
-            *seen = true;
-        }
-        drop(seen);
-        let mut new_at = vec![0u32; order.len()];
+        let mut new_at = vec![u32::MAX; order.len()];
         for (new, old) in order.iter().enumerate() {
-            new_at[*old as usize] = new as u32;
+            let new_at = &mut new_at[*old as usize];
+            assert_eq!(*new_at, u32::MAX, "not a permutation");
+            *new_at = new as u32;
         }
         let mut points = Vec::with_capacity(self.points.len());
         let mut exact_points = Vec::with_capacity(self.exact_points.len());
@@ -626,15 +656,17 @@ impl SharedEdgeInfos {
         for (new, old) in order.iter().enumerate() {
             let old = *old as usize;
             let range = self.geometry_range(old);
-            let exact_start = self
-                .exact_points
-                .partition_point(|(at, _)| (*at as usize) < range.start);
-            for (at, point) in self.exact_points[exact_start..]
-                .iter()
-                .take_while(|(at, _)| (*at as usize) < range.end)
-            {
-                let moved = points.len() + (*at as usize - range.start);
-                exact_points.push((pool_index(moved), *point));
+            if !self.exact_points.is_empty() {
+                let exact_start = self
+                    .exact_points
+                    .partition_point(|(at, _)| (*at as usize) < range.start);
+                for (at, point) in self.exact_points[exact_start..]
+                    .iter()
+                    .take_while(|(at, _)| (*at as usize) < range.end)
+                {
+                    let moved = points.len() + (*at as usize - range.start);
+                    exact_points.push((pool_index(moved), *point));
+                }
             }
             points.extend_from_slice(&self.points[range]);
             edges.push(SharedEdge {
@@ -644,10 +676,12 @@ impl SharedEdgeInfos {
             });
         }
         let extras = std::mem::take(&mut self.extras);
-        for (new, old) in order.iter().enumerate() {
-            let word = extras.get(*old as usize / 64).copied().unwrap_or(0);
-            if word >> (old % 64) & 1 != 0 {
-                self.mark_extra(new);
+        for (word, bits) in extras.into_iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let old = word * 64 + bits.trailing_zeros() as usize;
+                self.mark_extra(new_at[old] as usize);
+                bits &= bits - 1;
             }
         }
         self.edges = edges;
@@ -738,7 +772,7 @@ impl SharedEdgeInfos {
         }
         classes.truncate(used as usize);
         classes.shrink_to_fit();
-        self.classes.reindex();
+        self.classes.drop_index();
     }
 
     /// Every info whole, in order (for snapshots and tests).
