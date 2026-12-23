@@ -153,6 +153,21 @@ impl LayerPoints {
         }
     }
 
+    /// The blocks across the pool, each with its index and its points' places
+    /// among the layer's.
+    pub(crate) fn into_blocks(
+        self,
+    ) -> impl IndexedParallelIterator<Item = (usize, Range<usize>, Vec<RawPoint>)> {
+        let offsets = self.offsets;
+        self.blocks
+            .into_par_iter()
+            .enumerate()
+            .map(move |(block, points)| {
+                let start = offsets[block * BLOCK_LINES] as usize;
+                (block, start..start + points.len(), points)
+            })
+    }
+
     /// Frees the points of the lines from `line` on, the first of a block.
     pub(crate) fn free_from(&mut self, line: usize) {
         debug_assert_eq!(line % BLOCK_LINES, 0, "whole blocks are freed");

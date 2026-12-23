@@ -71,7 +71,7 @@ impl SharedLineNetworkBuilder {
     /// to [`finish`](Self::finish), without deriving render products. For
     /// consumers such as the routing compiler that would discard them.
     pub fn finish_topology_only(self) -> SharedLineNetwork {
-        self.finish_inner(&mut |_| {}, false, false).0
+        self.finish_inner(&mut |_| {}, false, EdgeSink::Topology)
     }
 
     /// Build topology only, as [`finish_topology_only`](Self::finish_topology_only)
@@ -81,7 +81,7 @@ impl SharedLineNetworkBuilder {
     /// vector of them all stays allocated, or is copied as it shrinks, until
     /// the last edge is taken.
     pub fn finish_topology_batches(self) -> (SharedLineNetwork, Vec<Vec<SharedTopologyEdge>>) {
-        self.finish_inner(&mut |_| {}, false, true)
+        self.finish_topology_batches_with_observer(&mut |_| {})
     }
 
     /// [`finish_topology_batches`](Self::finish_topology_batches), reporting a
@@ -91,7 +91,23 @@ impl SharedLineNetworkBuilder {
         self,
         observer: &mut dyn FnMut(&str),
     ) -> (SharedLineNetwork, Vec<Vec<SharedTopologyEdge>>) {
-        self.finish_inner(observer, false, true)
+        let mut batches = Vec::new();
+        let network = self.finish_inner(observer, false, EdgeSink::Batches(&mut batches));
+        (network, batches)
+    }
+
+    /// Build topology only, as [`finish_topology_only`](Self::finish_topology_only)
+    /// does, with its edges and nodes in a compact form instead of in
+    /// `topology` (left empty): a few flat vectors rather than several
+    /// allocations an edge. The observer is called as by
+    /// [`finish_with_observer`](Self::finish_with_observer).
+    pub fn finish_segment_runs(
+        self,
+        observer: &mut dyn FnMut(&str),
+    ) -> (SharedLineNetwork, SegmentRuns) {
+        let mut runs = SegmentRuns::default();
+        let network = self.finish_inner(observer, false, EdgeSink::Runs(&mut runs));
+        (network, runs)
     }
 
     /// Build the network, reporting a named checkpoint at each internal phase.
@@ -101,22 +117,22 @@ impl SharedLineNetworkBuilder {
     /// and the render products derived from it. A caller with allocation
     /// counters can attribute the peak to a phase instead of to the call.
     pub fn finish_with_observer(self, observer: &mut dyn FnMut(&str)) -> SharedLineNetwork {
-        self.finish_inner(observer, true, false).0
+        self.finish_inner(observer, true, EdgeSink::Topology)
     }
 
     pub fn finish_topology_only_with_observer(
         self,
         observer: &mut dyn FnMut(&str),
     ) -> SharedLineNetwork {
-        self.finish_inner(observer, false, false).0
+        self.finish_inner(observer, false, EdgeSink::Topology)
     }
 
     fn finish_inner(
         mut self,
         observer: &mut dyn FnMut(&str),
         render_products: bool,
-        batched: bool,
-    ) -> (SharedLineNetwork, Vec<Vec<SharedTopologyEdge>>) {
+        mut edges: EdgeSink<'_>,
+    ) -> SharedLineNetwork {
         // Layer processing order decides topology id assignment; do not reorder.
         // Equal inputs keep their push order (the index breaks ties), as the
         // stable `sort_by` this replaces kept them. Sorting keys and permuting
@@ -168,7 +184,6 @@ impl SharedLineNetworkBuilder {
         debug_assert!(self.inputs.is_empty());
 
         observer("inputs_bucketed");
-        let mut batches = Vec::new();
         for layer_inputs in buckets {
             if layer_inputs.is_empty() {
                 continue;
@@ -178,14 +193,22 @@ impl SharedLineNetworkBuilder {
                 layer_inputs,
                 observer,
                 render_products,
-                batched.then_some(&mut batches),
+                edges.reborrow(),
             );
         }
 
         observer("layers_appended");
-        network.stats.topology_nodes = network.topology.nodes.len();
-        network.stats.topology_edges =
-            network.topology.edges.len() + batches.iter().map(Vec::len).sum::<usize>();
+        (network.stats.topology_nodes, network.stats.topology_edges) = match &edges {
+            EdgeSink::Topology => (network.topology.nodes.len(), network.topology.edges.len()),
+            EdgeSink::Batches(batches) => (
+                network.topology.nodes.len(),
+                batches.iter().map(Vec::len).sum(),
+            ),
+            EdgeSink::Runs(runs) => (
+                runs.node_source_ids.len(),
+                runs.runs.iter().map(|run| run.segments.len()).sum(),
+            ),
+        };
         network.stats.render_lines = network.render.render_lines.len();
         network.render.render_lines.sort_by(|left, right| {
             (
@@ -205,7 +228,7 @@ impl SharedLineNetworkBuilder {
                     right.end_node,
                 ))
         });
-        (network, batches)
+        network
     }
 }
 

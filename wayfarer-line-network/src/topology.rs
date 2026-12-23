@@ -89,10 +89,10 @@ pub(crate) fn append_layer_network(
     inputs: Vec<SharedLineInput>,
     observer: &mut dyn FnMut(&str),
     render_products: bool,
-    batches: Option<&mut Vec<Vec<SharedTopologyEdge>>>,
+    sink: EdgeSink<'_>,
 ) {
     assert!(
-        !(render_products && batches.is_some()),
+        !render_products || matches!(sink, EdgeSink::Topology),
         "render products read the topology's own edges"
     );
     let layer = inputs.first().map(|input| input.layer);
@@ -118,6 +118,16 @@ pub(crate) fn append_layer_network(
     drop(planes);
     let anchors = LayerAnchors::new(&points, &first_of_node);
     let (anchor_nodes, node_points) = number_anchor_nodes(&points, first_of_node, &anchors);
+
+    let batches = match sink {
+        EdgeSink::Topology => None,
+        EdgeSink::Batches(batches) => Some(batches),
+        EdgeSink::Runs(runs) => {
+            runs.append(lines, points, &anchors, &anchor_nodes, &node_points);
+            observer(&format!("{layer_name}_topology_edges"));
+            return;
+        }
+    };
 
     // Edges go straight into the topology, which is sized once for them, or,
     // when `batches` takes them, into one vector per batch of lines below. Edge
@@ -237,6 +247,85 @@ pub(crate) fn append_layer_network(
     network.stats = stats;
     network.render.render_lines.extend(render_lines);
     observer(&format!("{layer_name}_render_products"));
+}
+
+/// Where [`append_layer_network`] puts a layer's edges.
+pub(crate) enum EdgeSink<'a> {
+    /// The network's topology.
+    Topology,
+    /// A vector per batch of lines.
+    Batches(&'a mut Vec<Vec<SharedTopologyEdge>>),
+    /// The compact form, nodes too: the network keeps neither.
+    Runs(&'a mut SegmentRuns),
+}
+
+impl EdgeSink<'_> {
+    pub(crate) fn reborrow(&mut self) -> EdgeSink<'_> {
+        match self {
+            Self::Topology => EdgeSink::Topology,
+            Self::Batches(batches) => EdgeSink::Batches(batches),
+            Self::Runs(runs) => EdgeSink::Runs(runs),
+        }
+    }
+}
+
+impl SegmentRuns {
+    /// Appends a layer's lines, their edges a run for each of the points'
+    /// blocks, and its nodes. Each block is freed as its run is written.
+    fn append(
+        &mut self,
+        mut lines: Vec<SharedLineInput>,
+        points: LayerPoints,
+        anchors: &LayerAnchors,
+        anchor_nodes: &[u32],
+        node_points: &[RawPoint],
+    ) {
+        let first_line = self.lines.len();
+        let node_offset = self.node_source_ids.len() as u32;
+        let line_count = lines.len();
+        self.runs
+            .par_extend(points.into_blocks().map(|(block, range, points)| {
+                let block_lines = block * BLOCK_LINES..((block + 1) * BLOCK_LINES).min(line_count);
+                let edges =
+                    anchors.edge_offset(block_lines.start)..anchors.edge_offset(block_lines.end);
+                let mut run = SegmentRun {
+                    first_line: first_line + block_lines.start,
+                    line_ends: Vec::with_capacity(block_lines.len()),
+                    segments: Vec::with_capacity(edges.len()),
+                    // An edge has a point more than it adds to its line.
+                    points: Vec::with_capacity(points.len() + edges.len()),
+                };
+                for line in block_lines {
+                    let anchor_range = anchors.range(line);
+                    let line_anchors = anchors.points[anchor_range.clone()]
+                        .windows(2)
+                        .zip(anchor_nodes[anchor_range].windows(2));
+                    for (ends, nodes) in line_anchors {
+                        let place = |end: u32| end as usize - range.start;
+                        let stretch = &points[place(ends[0])..=place(ends[1])];
+                        simplified_indices(
+                            stretch.len(),
+                            |index| stretch[index].key(),
+                            |index| run.points.push(stretch[index].position.into()),
+                        );
+                        run.segments.push(RunSegment {
+                            start_node: nodes[0] + node_offset,
+                            end_node: nodes[1] + node_offset,
+                            points_end: run.points.len() as u32,
+                        });
+                    }
+                    run.line_ends.push(run.segments.len() as u32);
+                }
+                run
+            }));
+        self.node_source_ids
+            .par_extend(node_points.par_iter().map(RawPoint::source_node_id));
+        if self.lines.is_empty() {
+            self.lines = lines;
+        } else {
+            self.lines.append(&mut lines);
+        }
+    }
 }
 
 /// The plane each line lies in, as a small id, so a snapped position is told

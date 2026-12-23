@@ -343,7 +343,7 @@ pub(crate) fn number_anchor_nodes(
     anchors: &LayerAnchors,
 ) -> (Vec<u32>, Vec<RawPoint>) {
     let mut node_of_anchor = Vec::with_capacity(anchors.points.len());
-    let mut node_points = Vec::new();
+    let mut node_points = Vec::with_capacity(anchors.points.len());
     for line in 0..points.line_count() {
         let (start, line_points) = (points.range(line).start, points.line(line));
         for &anchor in &anchors.points[anchors.range(line)] {

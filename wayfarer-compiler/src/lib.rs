@@ -56,9 +56,11 @@ use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use wayfarer_line_network::{
-    DirectionalAccessModel, RoadRoutingAttrs, SharedLineInput, SharedLineLayer, SharedLineNetwork,
-    SharedLineNetworkBuilder, SharedLineTopology, SharedTopologyEdge,
+    DirectionalAccessModel, RoadRoutingAttrs, SegmentRuns, SharedLineInput, SharedLineLayer,
+    SharedLineNetwork, SharedLineNetworkBuilder,
 };
+#[cfg(test)]
+use wayfarer_line_network::{RunSegment, SegmentRun};
 use wayfarer_package::{codec, math};
 use wayfarer_road_graph::{
     DirectionalAccess, EnhanceOptions, Hazmat, NodeBarrierTags, ROAD_GRAPH_SNAPSHOT_VERSION,
@@ -743,11 +745,9 @@ impl Drop for EncodedWayFacts {
 }
 
 struct CollectedRoadInputs {
-    /// The line network, its topology's edges taken out into
-    /// `topology_edges`.
+    /// The line network, its topology in `segments`.
     network: SharedLineNetwork,
-    /// The topology's edges, in edge id order, a batch at a time.
-    topology_edges: Vec<Vec<SharedTopologyEdge>>,
+    segments: SegmentRuns,
     turn_restrictions: Vec<RoadTurnRestriction>,
     route_memberships: CollectedRouteMemberships,
     barrier_node_tags: HashMap<i64, NodeBarrierTags>,
@@ -981,14 +981,14 @@ impl UnfinishedRoadInputs {
         // Routing consumes topology only: render products belong exclusively
         // to vector compilation and are never derived here.
         #[cfg(not(feature = "benchmark-profiling"))]
-        let (network, topology_edges) = self.builder.finish_topology_batches();
+        let (network, segments) = self.builder.finish_segment_runs(&mut |_| {});
         #[cfg(feature = "benchmark-profiling")]
-        let (network, topology_edges) = self
+        let (network, segments) = self
             .builder
-            .finish_topology_batches_with_observer(&mut |name| profiling::checkpoint(name));
+            .finish_segment_runs(&mut |name| profiling::checkpoint(name));
         Ok(CollectedRoadInputs {
             network,
-            topology_edges,
+            segments,
             turn_restrictions: self.turn_restrictions,
             route_memberships: self.route_memberships,
             barrier_node_tags: self.barrier_node_tags,
@@ -1470,7 +1470,7 @@ fn build_road_graph(
 ) -> Result<RoadGraphCompileResult, CompileError> {
     let CollectedRoadInputs {
         network,
-        topology_edges,
+        segments,
         turn_restrictions,
         route_memberships,
         barrier_node_tags,
@@ -1480,96 +1480,79 @@ fn build_road_graph(
     } = inputs;
     let phase = Phase::start("topology_to_graph_builder");
     let topology_repair_report = topology_repair_report(&network);
-    let SharedLineTopology { nodes, edges } = network.topology;
-    debug_assert!(edges.is_empty(), "the edges come in batches");
-    #[cfg_attr(not(test), allow(unused_mut))]
-    let mut topology_edges = topology_edges;
-    match segment_order {
-        SegmentOrder::Topology => {}
+    drop(network);
+    let segments = match segment_order {
+        SegmentOrder::Topology => segments,
         #[cfg(test)]
-        SegmentOrder::Shuffled(seed) => {
-            let mut edges = topology_edges.into_iter().flatten().collect::<Vec<_>>();
-            // Fisher–Yates with a splitmix64 stream.
-            let mut state = seed;
-            let mut next = || {
-                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = state;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^ (z >> 31)
-            };
-            for index in (1..edges.len()).rev() {
-                edges.swap(index, (next() % (index as u64 + 1)) as usize);
-            }
-            topology_edges = vec![edges];
-        }
-    }
-    // Topology node ids are small and dense, so they index a vector; a later
-    // node with the same id wins, as a collected map's insert did.
-    let mut node_source_ids = Vec::<Option<Option<i64>>>::new();
-    for node in &nodes {
-        let slot = node.id as usize;
-        if node_source_ids.len() <= slot {
-            node_source_ids.resize(slot + 1, None);
-        }
-        node_source_ids[slot] = Some(node.source_node_id);
-    }
-    let source_node_id_of = |node_id: u32| {
-        node_source_ids
-            .get(node_id as usize)
-            .copied()
-            .flatten()
-            .flatten()
+        SegmentOrder::Shuffled(seed) => shuffled_segments(&segments, seed),
     };
+    let SegmentRuns {
+        lines,
+        runs,
+        node_source_ids,
+    } = segments;
     let mut builder =
         RoadGraphBuilder::new(graph_id).with_country_code(country_code.map(str::to_string));
     let mut tags = TagInterner::new();
-    drop(nodes);
-    // A segment's way attributes come from its tag list and routing values,
-    // both shared handles (`SharedLineNetworkBuilder` interns them), so each
-    // distinct pair becomes a builder template once. The handles are kept
-    // with their template so their addresses stay theirs.
-    let mut templates = FxHashMap::<(usize, usize), (WayTemplate, SegmentHandles)>::default();
-    let mut rows_written = 0;
-    // The road segments (as `SharedLineTopology::road_segments` picks them),
-    // consumed a batch at a time: each is freed as the builder grows.
-    for mut batch in topology_edges {
-        batch.retain(|edge| edge.layer == SharedLineLayer::Roads && edge.routing.is_some());
-        let segment_templates = batch
-            .iter()
-            .map(|segment| {
-                let routing = segment.routing.as_ref().expect("a road segment's routing");
+    // A segment's way attributes come from its line's tag list and routing
+    // values, both shared handles (`SharedLineNetworkBuilder` interns them,
+    // and the lines keep them while their addresses are keys), so each
+    // distinct pair becomes a builder template once. Lines of other layers,
+    // or without routing values, have none.
+    let mut templates = FxHashMap::<(usize, usize), WayTemplate>::default();
+    let line_templates = lines
+        .iter()
+        .map(|line| {
+            let routing = line.routing.as_ref()?;
+            (line.layer == SharedLineLayer::Roads).then(|| {
                 let key = (
-                    Arc::as_ptr(&segment.attrs) as *const () as usize,
+                    Arc::as_ptr(&line.attrs) as *const () as usize,
                     Arc::as_ptr(routing) as usize,
                 );
-                let (template, _) = templates.entry(key).or_insert_with(|| {
-                    let template = builder.way_template(segment_way_template(
-                        &segment.attrs,
-                        routing,
-                        &mut tags,
-                    ));
-                    (template, (Arc::clone(&segment.attrs), Arc::clone(routing)))
-                });
-                *template
+                *templates.entry(key).or_insert_with(|| {
+                    builder.way_template(segment_way_template(&line.attrs, routing, &mut tags))
+                })
             })
-            .collect::<Vec<_>>();
-        rows_written += batch.len();
-        builder.push_segment_ways(batch.len(), |index| {
-            let segment = &batch[index];
-            SegmentWay {
-                template: segment_templates[index],
-                osm_way_id: segment.feature_id,
-                points: &segment.geometry,
-                start_source_node_id: source_node_id_of(segment.start_node),
-                end_source_node_id: source_node_id_of(segment.end_node),
-                source_lineage_ids: &segment.source_lineage_ids,
-            }
-        });
-        // Freed across the pool.
-        batch.into_par_iter().for_each(drop);
-    }
+        })
+        .collect::<Vec<_>>();
     drop(templates);
+    let rows_written = runs
+        .iter()
+        .flat_map(|run| {
+            let starts = std::iter::once(&0).chain(&run.line_ends);
+            run.line_ends
+                .iter()
+                .zip(starts)
+                .zip(&line_templates[run.first_line..])
+        })
+        .filter(|(_, template)| template.is_some())
+        .map(|((end, start), _)| (end - start) as usize)
+        .sum();
+    let runs = runs
+        .into_iter()
+        .map(|run| (run.segments.len(), run))
+        .collect();
+    builder.push_segment_runs(runs, |run, push| {
+        let mut segments = run.segments.iter();
+        let mut line_start = 0;
+        for (line, &line_end) in (run.first_line..).zip(&run.line_ends) {
+            let input = &lines[line];
+            for segment in segments.by_ref().take((line_end - line_start) as usize) {
+                push(SegmentWay {
+                    template: line_templates[line],
+                    osm_way_id: input.feature_id,
+                    points_end: segment.points_end,
+                    start_source_node_id: node_source_ids[segment.start_node as usize],
+                    end_source_node_id: node_source_ids[segment.end_node as usize],
+                    source_lineage_ids: &input.source_lineage_ids,
+                });
+            }
+            line_start = line_end;
+        }
+        run.points
+    });
+    lines.into_par_iter().for_each(drop);
+    drop(line_templates);
     drop(node_source_ids);
     drop(phase);
 
@@ -1643,6 +1626,52 @@ fn build_road_graph(
         raw_turn_restriction_count,
         route_membership_count,
     })
+}
+
+/// `segments` with the edges in a pseudo-random order, each a line of its own.
+#[cfg(test)]
+fn shuffled_segments(segments: &SegmentRuns, seed: u64) -> SegmentRuns {
+    // Each edge as its line, its nodes and its points.
+    let mut edges = Vec::new();
+    for run in &segments.runs {
+        let (mut line, mut points_start) = (0, 0);
+        for (at, segment) in run.segments.iter().enumerate() {
+            while run.line_ends[line] as usize <= at {
+                line += 1;
+            }
+            let points = points_start..segment.points_end as usize;
+            points_start = points.end;
+            edges.push((run.first_line + line, *segment, &run.points[points]));
+        }
+    }
+    // Fisher–Yates with a splitmix64 stream.
+    let mut state = seed;
+    let mut next = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    for index in (1..edges.len()).rev() {
+        edges.swap(index, (next() % (index as u64 + 1)) as usize);
+    }
+    let mut shuffled = SegmentRuns {
+        node_source_ids: segments.node_source_ids.clone(),
+        ..Default::default()
+    };
+    let mut run = SegmentRun::default();
+    for (line, segment, points) in edges {
+        shuffled.lines.push(segments.lines[line].clone());
+        run.points.extend_from_slice(points);
+        run.segments.push(RunSegment {
+            points_end: run.points.len() as u32,
+            ..segment
+        });
+        run.line_ends.push(run.segments.len() as u32);
+    }
+    shuffled.runs.push(run);
+    shuffled
 }
 
 /// The road graph build's checkpoints, in order (the worker protocol's
@@ -2105,10 +2134,6 @@ fn directional_access_from_tags(tags: &WayTags<'_>) -> DirectionalAccess {
 fn tag_owned(tags: &impl PbfTagLookup, key: &str) -> Option<String> {
     tags.tag(key).map(ToString::to_string)
 }
-
-/// The handles a segment's way template is derived from (see
-/// [`segment_way_template`]).
-type SegmentHandles = (Arc<[(String, String)]>, Arc<RoadRoutingAttrs>);
 
 /// A road segment's way attributes, from its topology attributes and routing
 /// values: the [`RoutableWay`] the builder takes as a template, without the
