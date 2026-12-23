@@ -46,6 +46,7 @@
 use std::cell::RefCell;
 
 use std::ops::Deref;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use rayon::prelude::*;
@@ -59,6 +60,10 @@ pub(crate) use wayfarer_package::turn_metric::DirectedArcs;
 use wayfarer_package::cch_order::is_permutation;
 use wayfarer_package::turn_cch::TurnStates;
 
+mod plateaus;
+
+use self::plateaus::Tables;
+pub(crate) use self::plateaus::via_plateaus;
 use super::Sections;
 use super::columns::MetricKey;
 use super::paged::PagedSlots;
@@ -108,6 +113,12 @@ pub(crate) struct CchTopology {
 /// One customized metric, with the hierarchy its searches walk.
 pub(crate) struct CchMetric {
     arcs: MetricArcs,
+    /// What [`via_plateaus`] reads instead of the whole network, once two
+    /// queries have asked for them. Without `keep_tables`, never.
+    tables: OnceLock<Tables>,
+    keep_tables: bool,
+    /// The queries that found no `tables`.
+    without_tables: AtomicU32,
     /// Unique in the process, so that a potential's memo can name the
     /// metric it was computed on (see [`PotentialScratch`]).
     id: u64,
@@ -127,9 +138,12 @@ enum MetricArcs {
 }
 
 impl CchMetric {
-    fn new(arcs: MetricArcs) -> Self {
+    fn new(arcs: MetricArcs, keep_tables: bool) -> Self {
         Self {
             arcs,
+            tables: OnceLock::new(),
+            keep_tables,
+            without_tables: AtomicU32::new(0),
             id: NEXT_METRIC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
@@ -160,13 +174,14 @@ impl CchMetric {
         }
     }
 
-    /// Bytes of heap the weights hold (none when stored), the topology left
-    /// out.
+    /// Bytes of heap the weights hold (none when stored) and what
+    /// [`via_plateaus`] keeps with the metric, the topology left out.
     fn heap_bytes(&self) -> usize {
-        match &self.arcs {
+        let weights = match &self.arcs {
             MetricArcs::Topology { up, down, .. } => up.heap_bytes() + down.heap_bytes(),
             MetricArcs::Search(_) => 0,
-        }
+        };
+        weights + self.tables.get().map_or(0, Tables::heap_bytes)
     }
 
     /// Whether the metric is on stored search arcs.
@@ -365,18 +380,24 @@ impl CchPotentials {
             // SAFETY: the package outlives its potentials (see
             // `CchTopology::build`).
             let arcs = unsafe { arcs.extend_lifetime() };
-            return Some(CchMetric::new(MetricArcs::Search(arcs)));
+            return Some(CchMetric::new(
+                MetricArcs::Search(arcs),
+                self.keep_customization,
+            ));
         }
         let (up, down) = g.stored_cch_metric(column)?;
         let topology = self.topology(g)?;
         topology.first_up.is_stored().then(|| {
             // SAFETY: as above.
             let (up, down) = unsafe { (CchArray::stored(up), CchArray::stored(down)) };
-            CchMetric::new(MetricArcs::Topology {
-                topology: topology.clone(),
-                up,
-                down,
-            })
+            CchMetric::new(
+                MetricArcs::Topology {
+                    topology: topology.clone(),
+                    up,
+                    down,
+                },
+                self.keep_customization,
+            )
         })
     }
 
@@ -885,11 +906,14 @@ impl CchTopology {
     /// infinite = unusable); see [`wayfarer_package::cch::customize`].
     pub(crate) fn customize(self: &Arc<Self>, g: &Sections<'_>, cost: &[f32]) -> CchMetric {
         let (up, down) = self.customize_weights(g, cost);
-        CchMetric::new(MetricArcs::Topology {
-            topology: self.clone(),
-            up: CchArray::Built(up),
-            down: CchArray::Built(down),
-        })
+        CchMetric::new(
+            MetricArcs::Topology {
+                topology: self.clone(),
+                up: CchArray::Built(up),
+                down: CchArray::Built(down),
+            },
+            self.keep_customization,
+        )
     }
 
     /// [`Self::customize`]'s weights, up and down.
@@ -1813,9 +1837,6 @@ fn sweep_down(distance: &mut [[f32; 2]], arcs: impl Fn(usize, &mut dyn FnMut(u32
 /// Single-edge via candidates after the plateaus (see [`via_plateaus`]).
 const VIA_FALLBACK_EDGES: usize = 24;
 
-/// Ranks per task of the plateau scan.
-const PLATEAU_SCAN_CHUNK: usize = 16_384;
-
 /// A via edge for an alternative route: the middle of a plateau, a stretch
 /// of edges on both the shortest-path tree from the origin and the one to
 /// the destination (Bader et al.), so that the route through it is locally
@@ -1827,160 +1848,6 @@ pub(crate) struct ViaCandidate {
     pub cost: f64,
     /// The plateau's length (metric units).
     pub plateau: f64,
-}
-
-/// The two node-level trees of [`via_plateaus`] (by rank: distance from the
-/// source, distance to the target) and its cost bound, kept for
-/// [`via_singles`].
-pub(crate) struct ViaTrees {
-    distance: Vec<[f32; 2]>,
-    bound: f32,
-}
-
-/// Via candidates between nodes `source` and `target` on `metric` (customized
-/// from per-edge `costs`), using none of the `excluded` edges, whose route
-/// costs at most `max_ratio * D` (`D` the shortest distance): the plateaus
-/// at least `min_plateau * D` long, longest first. For short detours a
-/// plateau cannot catch (both trees may leave a short branch at its ends),
-/// [`via_singles`] lists single edges from the returned trees, which are
-/// `None` when the target cannot be reached.
-pub(crate) fn via_plateaus(
-    g: &Sections<'_>,
-    metric: &CchMetric,
-    costs: &[f32],
-    source: u32,
-    target: u32,
-    max_ratio: f64,
-    min_plateau: f64,
-    excluded: &rustc_hash::FxHashSet<u32>,
-) -> (Vec<ViaCandidate>, Option<ViaTrees>) {
-    let distance = metric.both_to_all(source, target);
-    let rank = |v: u32| metric.rank(v) as usize;
-    let total = f64::from(distance[rank(target)][0]);
-    if !total.is_finite() || total <= 0.0 {
-        return (Vec::new(), None);
-    }
-    let bound = (max_ratio * total) as f32;
-    let plateau = plateau_edges(g, metric, costs, &distance, bound);
-    let candidates = plateau_chains(metric, &plateau, &distance, total, min_plateau, excluded);
-    (candidates, Some(ViaTrees { distance, bound }))
-}
-
-/// Plateau edges: (tail, edge, head) on both trees, at most one out of each
-/// tail (its first), by the tail's rank.
-fn plateau_edges(
-    g: &Sections<'_>,
-    metric: &CchMetric,
-    costs: &[f32],
-    distance: &[[f32; 2]],
-    bound: f32,
-) -> Vec<(u32, u32, u32)> {
-    let rank = |v: u32| metric.rank(v) as usize;
-    // f32 sums along the sweeps: equal within a few ulps of the distance.
-    let tolerance = |value: f32| 1e-5 * value.max(1.0) + 1e-5;
-    let inside = |from: f32, to: f32| from + to <= bound;
-    let n = g.node_count;
-    (0..n.div_ceil(PLATEAU_SCAN_CHUNK))
-        .into_par_iter()
-        .map(|chunk| {
-            let ranks = chunk * PLATEAU_SCAN_CHUNK..((chunk + 1) * PLATEAU_SCAN_CHUNK).min(n);
-            let mut found = Vec::new();
-            for (ru, [from_u, to_u]) in ranks.clone().zip(&distance[ranks]) {
-                if !inside(*from_u, *to_u) {
-                    continue;
-                }
-                let u = metric.node(ru as u32);
-                for e in g.first_out[u as usize]..g.first_out[u as usize + 1] {
-                    let w = g.edge_target[e as usize];
-                    let c = costs[e as usize];
-                    if w == u || !c.is_finite() {
-                        continue;
-                    }
-                    let [from_w, to_w] = distance[rank(w)];
-                    if !inside(from_w, to_w) {
-                        continue;
-                    }
-                    let on_from = (from_u + c - from_w).abs() <= tolerance(from_w);
-                    let on_to = (to_w + c - to_u).abs() <= tolerance(*to_u);
-                    if on_from && on_to {
-                        found.push((u, e, w));
-                        break;
-                    }
-                }
-            }
-            found
-        })
-        .collect::<Vec<_>>()
-        .concat()
-}
-
-/// The plateaus among `plateau`'s edges (chains of them, each started at a
-/// tail no plateau edge enters, in `plateau`'s order) at least `min_plateau
-/// * total` long and on none of the `excluded` edges, longest first.
-fn plateau_chains(
-    metric: &CchMetric,
-    plateau: &[(u32, u32, u32)],
-    distance: &[[f32; 2]],
-    total: f64,
-    min_plateau: f64,
-    excluded: &rustc_hash::FxHashSet<u32>,
-) -> Vec<ViaCandidate> {
-    let rank = |v: u32| metric.rank(v) as usize;
-    let n = metric.node_count();
-    // By the tail's rank: its plateau edge's index in `plateau`, plus one
-    // (0: none); a tail has at most one.
-    let mut next = vec![0u32; n];
-    let mut heads = Bits::new(n);
-    for (index, (u, _, w)) in plateau.iter().enumerate() {
-        next[rank(*u)] = index as u32 + 1;
-        heads.insert(rank(*w));
-    }
-    let from = |r: usize| distance[r][0];
-    let mut seen = Bits::new(n);
-    let mut candidates = Vec::new();
-    let mut chain = Vec::new();
-    for (start, _, _) in plateau {
-        let rs = rank(*start);
-        if heads.contains(rs) || !seen.insert(rs) {
-            continue;
-        }
-        // (edge, rank of its head) along the chain.
-        chain.clear();
-        let mut last = rs;
-        while next[last] != 0 {
-            let (_, edge, head) = plateau[next[last] as usize - 1];
-            let rh = rank(head);
-            chain.push((edge, rh));
-            if !seen.insert(rh) {
-                break;
-            }
-            last = rh;
-        }
-        if chain.iter().any(|(edge, _)| excluded.contains(edge)) {
-            continue;
-        }
-        let length = f64::from(from(last) - from(rs));
-        if length < min_plateau * total {
-            continue;
-        }
-        let middle = f64::from(from(rs)) + length / 2.0;
-        let edge = chain
-            .iter()
-            .find(|(_, rh)| f64::from(from(*rh)) >= middle)
-            .map_or(chain[0].0, |(edge, _)| *edge);
-        candidates.push(ViaCandidate {
-            edge,
-            cost: f64::from(distance[rs][0] + distance[rs][1]),
-            plateau: length,
-        });
-    }
-    candidates.sort_by(|a, b| {
-        b.plateau
-            .total_cmp(&a.plateau)
-            .then(a.cost.total_cmp(&b.cost))
-            .then(a.edge.cmp(&b.edge))
-    });
-    candidates
 }
 
 /// A fixed-size bit set.
@@ -2001,6 +1868,10 @@ impl Bits {
         self.0[index >> 6] |= 1 << (index & 63);
         fresh
     }
+
+    fn heap_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<u64>()
+    }
 }
 
 /// The single-edge via candidates that follow [`via_plateaus`]' plateaus: up
@@ -2011,12 +1882,18 @@ pub(crate) fn via_singles(
     g: &Sections<'_>,
     metric: &CchMetric,
     costs: &[f32],
-    trees: &ViaTrees,
+    source: u32,
+    target: u32,
+    max_ratio: f64,
     excluded: &rustc_hash::FxHashSet<u32>,
 ) -> Vec<ViaCandidate> {
-    let (distance, bound, rank) = (&trees.distance, trees.bound, |v: u32| {
-        metric.rank(v) as usize
-    });
+    let distance = &metric.both_to_all(source, target);
+    let rank = |v: u32| metric.rank(v) as usize;
+    let total = f64::from(distance[rank(target)][0]);
+    if !total.is_finite() || total <= 0.0 {
+        return Vec::new();
+    }
+    let bound = (max_ratio * total) as f32;
     let mut singles = (0..g.node_count)
         .into_par_iter()
         .filter(|r| distance[*r][0] + distance[*r][1] <= bound)

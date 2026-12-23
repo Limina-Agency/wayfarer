@@ -9,6 +9,24 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Routes with alternatives take a third of the time on large packages.**
+  Finding them swept the whole network, for the paths from the start and
+  those to the target. Now only the parts a long enough shared stretch can
+  cross are swept, on every core of the query. Routes are the same. With
+  two alternatives on Poland, 4 cores, the median is 71 ms instead of 221
+  and 4 clients get 20 routes a second instead of 10; on Małopolskie 18 ms
+  instead of 27, and 83 a second instead of 66. The tables this needs are
+  made by the second such request on a profile, which takes about 1.2 s
+  longer on Poland, and add about 90 to 120 MiB to the peak there. The first
+  request, and every one on the mobile memory profile, sweeps the network as
+  before.
+- **`wayfarer-server` answers more requests a second, for more memory.** It
+  allocates with mimalloc (feature `mimalloc`, on by default) and makes room
+  for the whole answer before writing it. On Małopolskie with 4 clients,
+  `/v1/route` answers 403 requests a second instead of 364 and the OSRM
+  endpoint 914 instead of 786, at a peak of about 590 and 545 MiB instead of
+  470 and 400. Build with `--no-default-features` for the system's
+  allocator. New harness: the `concurrent_bundle` example.
 - **Packages store what searches read of the CCH, not the whole of it, and
   for walking too.** A package stored the CCH topology and the drive
   metric. It now stores each column's search arcs (`CchSearchArcs`,

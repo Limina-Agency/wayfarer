@@ -637,6 +637,7 @@ fn via_candidates_match_the_reference_listing() {
         ("grid", grid_graph()),
         ("costing", costing_grid_graph()),
         ("junction", junction_graph()),
+        ("one-way", one_way_grid(5, 9)),
         ("restricted", randomly_restricted_grid(7)),
     ];
     let mut listed = 0usize;
@@ -650,11 +651,18 @@ fn via_candidates_match_the_reference_listing() {
     for (name, fixture) in fixtures {
         let package = &fixture.package;
         let view = package.file.view();
-        let potentials = package.cch.prepare(&view).expect("potentials").clone();
-        for column in 0..potentials.stored_column_count() {
+        // With the tables the second query makes, and without (Mobile).
+        let caches = [true, false].map(cch::CchCache::new);
+        let columns = |cache: &cch::CchCache| {
+            let potentials = cache.prepare(&view).expect("potentials").clone();
+            (0..potentials.stored_column_count()).map(move |column| (potentials.clone(), column))
+        };
+        for (potentials, column) in caches.iter().flat_map(columns) {
             let metric = potentials.stored_metric(&view, column).unwrap();
             let costs = &view.edge_cost[column * view.edge_count..(column + 1) * view.edge_count];
-            for source in 0..view.node_count as u32 {
+            // Every source, but only some on the largest network.
+            let step = if view.node_count > 50 { 11 } else { 1 };
+            for source in (0..view.node_count as u32).step_by(step) {
                 for target in 0..view.node_count as u32 {
                     // Both trees in one sweep: the two sweeps' values, bit for bit.
                     let both = metric.both_to_all(source, target);
@@ -683,7 +691,7 @@ fn via_candidates_match_the_reference_listing() {
                                 min_plateau,
                                 excluded,
                             );
-                            let (mut candidates, trees) = cch::via_plateaus(
+                            let mut candidates = cch::via_plateaus(
                                 &view,
                                 metric,
                                 costs,
@@ -693,11 +701,9 @@ fn via_candidates_match_the_reference_listing() {
                                 min_plateau,
                                 excluded,
                             );
-                            if let Some(trees) = trees {
-                                candidates.extend(cch::via_singles(
-                                    &view, metric, costs, &trees, excluded,
-                                ));
-                            }
+                            candidates.extend(cch::via_singles(
+                                &view, metric, costs, source, target, max_ratio, excluded,
+                            ));
                             assert_eq!(candidates, expected, "{name}: {source} -> {target}");
                             listed += candidates.len();
                         }

@@ -22,8 +22,15 @@ doc = false
 [lints]
 workspace = true
 
+[features]
+default = ["mimalloc"]
+# The binary's allocator: a route's answer is many small allocations, which
+# the platform's malloc takes longer over, and more so on several threads.
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
+mimalloc = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 wayfarer = { workspace = true }
