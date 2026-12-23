@@ -76,7 +76,7 @@ use crate::types::{
 
 pub mod geotiff;
 mod index;
-mod keys;
+pub(crate) mod keys;
 #[cfg(feature = "terrain")]
 mod terrain;
 mod tree;
