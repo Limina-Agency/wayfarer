@@ -173,8 +173,10 @@ class Engine(_NativeEngine):
     """An open routing package and the engine over it.
 
     ``Engine(path, *, memory_profile="desktop", memory_budget_bytes=None,
-    trust_token=None, warm_up=False)`` opens the package (memory-mapped, so
-    cheap). Each request method takes the request as a dict (or JSON text)
+    matrix_preparation_bytes=None, trust_token=None, warm_up=False)`` opens
+    the package (memory-mapped, so cheap). A large matrix prepares itself
+    where that is faster, in at most ``matrix_preparation_bytes`` of memory
+    (2 GiB on ``"desktop"``, none on ``"mobile"``; 0: never). Each request method takes the request as a dict (or JSON text)
     in the shape of ``schema/`` and returns the result as a dict; ``timeout``
     (seconds) and ``cancel`` (a :class:`CancelToken`) stop it with
     :class:`DeadlineExceededError` or :class:`CancelledError`, and on the
