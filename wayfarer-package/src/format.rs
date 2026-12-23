@@ -6305,6 +6305,25 @@ impl<'g> Sections<'g> {
     /// Shared info `shared`'s shape in its stored direction, its first point
     /// at node `from` and its last at `to` (the edge's nodes, in shape order).
     pub fn shared_shape(&self, shared: u32, from: u32, to: u32, out: &mut Vec<GeoPoint>) {
+        self.shape_from(
+            shared,
+            &mut (0, 0),
+            || (self.node_e7(from), self.node_e7(to)),
+            out,
+        );
+    }
+
+    /// [`Self::shared_shape`] with the ends' positions given, which only a
+    /// polyline in `ShapeBytes` reads. `next` is a shape and where it starts
+    /// in its block's bytes, such as the one after the shape last read: a
+    /// later shape of the block is looked for from there.
+    fn shape_from(
+        &self,
+        shared: u32,
+        next: &mut (usize, usize),
+        ends: impl FnOnce() -> ((i32, i32), (i32, i32)),
+        out: &mut Vec<GeoPoint>,
+    ) {
         out.clear();
         if let Some(points) = self.exact_shape(shared) {
             out.extend(
@@ -6326,15 +6345,23 @@ impl<'g> Sections<'g> {
             return;
         };
         // The shapes before it in its block.
-        let mut at = 0;
-        for _ in 0..shared % SHAPE_START_STRIDE {
+        let first = block * SHAPE_START_STRIDE;
+        let (shape, mut at) = match *next {
+            // The first shape of a block starts it, wherever the shape
+            // before it ended in its own block.
+            (shape, at) if first < shape && shape <= shared => (shape, at),
+            _ => (first, 0),
+        };
+        for _ in shape..shared {
             match skip_shape(bytes, at) {
                 Some(next) => at = next,
                 None => return,
             }
         }
-        let decoded = skip_shape(bytes, at).and_then(|next| {
-            decode_shape(&bytes[at..next], self.node_e7(from), self.node_e7(to), out)
+        let decoded = skip_shape(bytes, at).and_then(|end| {
+            *next = (shared + 1, end);
+            let (from, to) = ends();
+            decode_shape(&bytes[at..end], from, to, out)
         });
         if decoded.is_none() {
             out.clear();
@@ -6358,6 +6385,49 @@ impl<'g> Sections<'g> {
         if reversed {
             out.reverse();
         }
+    }
+}
+
+/// Reads the shapes of many roads, as [`Sections::shared_shape`] reads one.
+///
+/// Roads near each other in shared info order share nodes and blocks of
+/// shapes: the reader keeps the positions of recent nodes (two arctangents
+/// each in a package that stores unit vectors only) and where the last shape
+/// ended, so reading in that order looks for each shape from the one before.
+pub struct ShapeReader<'v, 'g> {
+    sections: &'v Sections<'g>,
+    /// Recent nodes and their positions, each at its index modulo the
+    /// length; `u32::MAX` is no node.
+    nodes: Vec<(u32, (i32, i32))>,
+    next: (usize, usize),
+}
+
+impl<'v, 'g> ShapeReader<'v, 'g> {
+    const NODES: usize = 1_024;
+
+    pub fn new(sections: &'v Sections<'g>) -> Self {
+        Self {
+            sections,
+            nodes: vec![(u32::MAX, (0, 0)); Self::NODES],
+            next: (0, 0),
+        }
+    }
+
+    /// [`Sections::shared_shape`].
+    pub fn shared_shape(&mut self, shared: u32, from: u32, to: u32, out: &mut Vec<GeoPoint>) {
+        let Self {
+            sections,
+            nodes,
+            next,
+        } = self;
+        let mut position = |node: u32| {
+            let kept = &mut nodes[node as usize % Self::NODES];
+            if kept.0 != node {
+                *kept = (node, sections.node_e7(node));
+            }
+            kept.1
+        };
+        sections.shape_from(shared, next, || (position(from), position(to)), out);
     }
 }
 
