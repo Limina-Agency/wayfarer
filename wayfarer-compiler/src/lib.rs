@@ -1047,15 +1047,17 @@ fn collect_way(
     let tags = WayTags::new(&way.tags);
     let facts = (tags.contains_key("highway") || is_ferry_line(&tags))
         .then(|| road_way_facts_from_tags(way.way_id, &tags));
-    let encode = |facts: Option<RoadWayFacts>| {
+    // By reference: the facts are about 1 KB.
+    let encode = |facts: &Option<RoadWayFacts>| {
         facts
-            .map(|facts| encode_way_facts(way.way_id, &facts))
+            .as_ref()
+            .map(|facts| encode_way_facts(way.way_id, facts))
             .transpose()
     };
     if !is_routable_line(&tags, way.is_closed) {
         return Ok(CollectedWay {
             way_id: way.way_id,
-            encoded_facts: encode(facts)?,
+            encoded_facts: encode(&facts)?,
             unplaced: None,
             exit_node: None,
         });
@@ -1067,16 +1069,18 @@ fn collect_way(
         .as_ref()
         .filter(|facts| facts.is_ferry)
         .and_then(|_| tags.get("duration").and_then(osm_duration_s));
-    let (encoded_facts, ferry) = match (facts, ferry_duration_s) {
-        (Some(facts), Some(duration_s)) => (
+    let (encoded_facts, ferry) = match ferry_duration_s {
+        None => (encode(&facts)?, None),
+        Some(duration_s) => (
             None,
-            Some(Box::new(PendingFerry {
-                facts,
-                duration_s,
-                slot: usize::MAX,
-            })),
+            facts.map(|facts| {
+                Box::new(PendingFerry {
+                    facts,
+                    duration_s,
+                    slot: usize::MAX,
+                })
+            }),
         ),
-        (facts, _) => (encode(facts)?, None),
     };
     let exit_node = encoded_facts
         .as_ref()
@@ -1206,30 +1210,60 @@ impl NodeRefs {
     /// The sorted distinct node IDs of `lines`, and where their nodes are
     /// among them.
     fn of(lines: &[SharedLineInput]) -> (Vec<i64>, Self) {
-        let total = lines
-            .iter()
-            .map(|line| line.node_chain.len())
-            .sum::<usize>();
-        u32::try_from(total).expect("the lines' nodes are counted in u32");
         let mut starts = Vec::with_capacity(lines.len() + 1);
-        let mut refs = Vec::with_capacity(total);
+        let mut total = 0;
+        let (mut lowest, mut highest) = (i64::MAX, i64::MIN);
+        starts.push(0);
         for line in lines {
-            let start = refs.len() as u32;
-            starts.push(start);
-            refs.extend((start..).zip(&line.node_chain).map(|(at, &id)| (id, at)));
+            total += line.node_chain.len();
+            starts.push(u32::try_from(total).expect("the lines' nodes are counted in u32"));
+            for &id in &line.node_chain {
+                lowest = lowest.min(id);
+                highest = highest.max(id);
+            }
         }
-        starts.push(total as u32);
-        refs.par_sort_unstable_by_key(|&(id, _)| id);
-        let mut node_ids = Vec::<i64>::with_capacity(total);
-        let mut places = vec![0; total];
-        for (id, at) in refs {
+        let refs = lines
+            .iter()
+            .flat_map(|line| &line.node_chain)
+            .copied()
+            .zip(0u32..);
+        let mut found = Self {
+            places: vec![0; total],
+            starts,
+        };
+        // An ID, from the lowest, and the node's index fit in one word unless
+        // the lines have billions of nodes, and sort faster than as a pair.
+        let index_bits = usize::BITS - total.leading_zeros();
+        let id_bits = u64::BITS - highest.max(lowest).abs_diff(lowest).leading_zeros();
+        let node_ids = if id_bits + index_bits <= u64::BITS {
+            let mut words = Vec::with_capacity(total);
+            words.extend(refs.map(|(id, at)| id.abs_diff(lowest) << index_bits | u64::from(at)));
+            words.par_sort_unstable();
+            let index = (1u64 << index_bits) - 1;
+            found.number(words.into_iter().map(|word| {
+                let id = lowest.wrapping_add_unsigned(word >> index_bits);
+                (id, (word & index) as u32)
+            }))
+        } else {
+            let mut refs = refs.collect::<Vec<_>>();
+            refs.par_sort_unstable();
+            found.number(refs.into_iter())
+        };
+        (node_ids, found)
+    }
+
+    /// Sets the places of nodes given sorted by ID, each with its index, and
+    /// returns the distinct IDs.
+    fn number(&mut self, sorted: impl Iterator<Item = (i64, u32)>) -> Vec<i64> {
+        let mut node_ids = Vec::with_capacity(self.places.len());
+        for (id, at) in sorted {
             if node_ids.last() != Some(&id) {
                 node_ids.push(id);
             }
-            places[at as usize] = node_ids.len() as u32 - 1;
+            self.places[at as usize] = node_ids.len() as u32 - 1;
         }
         node_ids.shrink_to_fit();
-        (node_ids, Self { places, starts })
+        node_ids
     }
 
     fn of_line(&self, line: usize) -> &[u32] {
@@ -3933,6 +3967,38 @@ mod tests {
         assert!(route_at(Some(1_778_803_200_000)).is_err());
         assert!(route_at(Some(1_782_892_800_000)).is_ok());
         assert!(route_at(None).is_ok());
+    }
+
+    /// Whether an ID and an index sort as one word or as a pair.
+    #[test]
+    fn node_refs_place_every_node_among_the_distinct_ids() {
+        for far in [40, 1 << 33, i64::MAX] {
+            let chains = [vec![7, -3, 7], vec![], vec![far, 12, -3], vec![i64::MIN]];
+            let lines = chains.clone().map(|node_chain| SharedLineInput {
+                feature_id: 1,
+                layer: SharedLineLayer::Roads,
+                geometry: Vec::new(),
+                node_chain,
+                source_lineage_ids: Vec::new(),
+                attrs: Arc::default(),
+                compile_inputs: Arc::default(),
+                min_zoom: 0,
+                max_zoom: 14,
+                sort_order: 0,
+                routing: None,
+            });
+            let (ids, refs) = NodeRefs::of(&lines[..3]);
+            assert_eq!(ids, [-3, 7, 12, far]);
+            for (line, chain) in chains[..3].iter().enumerate() {
+                let found = refs.of_line(line).iter().map(|&place| ids[place as usize]);
+                assert_eq!(&found.collect::<Vec<_>>(), chain);
+            }
+            let (ids, refs) = NodeRefs::of(&lines);
+            assert_eq!(ids[0], i64::MIN);
+            assert_eq!(refs.of_line(3), [0]);
+            assert_eq!(refs.of_line(0), [2, 1, 2]);
+        }
+        assert!(NodeRefs::of(&[]).0.is_empty());
     }
 
     #[test]
