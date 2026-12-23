@@ -95,3 +95,7 @@ required-features = ["terrain", "reference"]
 [[example]]
 name = "seam_parity"
 required-features = ["experimental-regions"]
+
+[[example]]
+name = "concurrent_bundle"
+required-features = ["experimental-regions"]
