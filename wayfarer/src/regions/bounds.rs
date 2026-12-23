@@ -43,7 +43,8 @@ use wayfarer_package::turn_cost::{add_floor, turn_floor};
 
 use super::seam::VirtualSeam;
 use crate::package::cch::{
-    CchMetric, CchPotential, CchTopology, GateDistances, POTENTIAL_MARGIN, PotentialScratch,
+    CchMetric, CchPotential, CchTopology, GateDistances, MetricCosts, POTENTIAL_MARGIN,
+    PotentialScratch,
 };
 
 /// Offsets are lowered by this share against rounding (see the module docs).
@@ -98,14 +99,14 @@ impl RegionBounds {
         topology: &Arc<CchTopology>,
         g: &Sections<'_>,
         seam: &VirtualSeam,
-        costs: &[f32],
+        costs: MetricCosts<'_>,
     ) -> Self {
         let started = crate::clock::Stopwatch::start();
         let metric = |region: u8| {
             let restricted = (0..g.edge_count)
                 .map(|edge| {
                     if seam.inside(edge as u32, g.edge_target[edge], region) {
-                        costs[edge]
+                        costs.cost(edge as u32)
                     } else {
                         f32::INFINITY
                     }
@@ -119,9 +120,9 @@ impl RegionBounds {
         let mut portal_arcs = Vec::new();
         for edge in 0..g.edge_count as u32 {
             let target = g.edge_target[edge as usize];
-            if seam.is_portal(edge, target) && costs[edge as usize].is_finite() {
+            if seam.is_portal(edge, target) && costs.cost(edge).is_finite() {
                 // As in the regions' metrics.
-                let cost = add_floor(costs[edge as usize], turn_floor(g, edge));
+                let cost = add_floor(costs.cost(edge), turn_floor(g, edge));
                 portal_arcs.push((seam.source(edge), target, f64::from(cost)));
             }
         }

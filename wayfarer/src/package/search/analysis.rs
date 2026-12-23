@@ -1618,9 +1618,11 @@ fn matrix_row_with(
     // Goal-directed: A* on a bound to the closest still-open target.
     // A target is settled once the queue's priority reaches its best finish
     // (every later finish costs at least that much); the potential is then
-    // rebuilt over the remaining targets and the queue re-keyed. Raising a
-    // consistent potential mid-search keeps settled labels exact, so the last,
-    // most expensive target gets a focused search rather than a flood.
+    // rebuilt over the remaining targets and the queue re-keyed, so the last,
+    // most expensive target gets a focused search rather than a flood. None of
+    // this needs consistent potentials, which those that count turn floors
+    // are not: a label that improves is queued again, however often its edge was expanded, so
+    // the queue holds a label of every open target's best path until it ends.
     // Each candidate's node counts at what its finish adds there: the rest
     // of its edge and its approach cost (the least of them per node).
     let target_node = |candidate: &MatrixTargetCandidate| {

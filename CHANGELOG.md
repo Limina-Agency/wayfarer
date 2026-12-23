@@ -253,6 +253,23 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   Preparing car routes peaks at 794 MiB instead of 1,199 on Małopolskie and
   at 2.9 GiB instead of 4.3 on Czechia (11.3 s instead of 14.3 s, 4 cores);
   Poland, which ran past 12.5 GiB, peaks at 10.2 GiB and takes 38 s.
+- **Walks in packages with elevation are searched with the hills in mind.**
+  Their searches were bounded by the walking costs without slopes, and tried
+  every way round a range before crossing it. In a package with elevation the
+  walking column's stored search arcs now weigh its costs with slopes
+  (`docs/design/stored-potentials.md` section 11). Routes, matrices and
+  isochrones are the same. Alternatives to a walk are now looked for among
+  the costs with slopes, so some differ on hills; there are as many.
+  On Małopolskie, 4 cores, twelve walks of about 100 km take 63 ms instead of
+  365, and twelve of 40 km 53 ms instead of 110, as without elevation; a
+  walking matrix of 10 by 10 takes 0.22 s instead of 0.49 and one from 1
+  point to 60 0.10 s instead of 0.57, and later ones are 2 to 3 times as
+  fast. Those packages grow by 1.6 %, as climbing and descending an edge cost
+  different times. A package with elevation and no stored walking arcs
+  customizes these bounds on its first walk, as it did the flat ones. Bundles
+  still bound walks with the flat costs. `RoutingPackage::verify` checks the
+  arcs. New in `wayfarer-costing`: `slopes`; new in `wayfarer-package`:
+  `Sections::stored_slope_arcs`.
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from

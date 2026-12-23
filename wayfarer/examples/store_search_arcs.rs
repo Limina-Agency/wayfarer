@@ -3,6 +3,10 @@
 //! with them. For packages compiled before the engine stored them, or under
 //! another revision of the turn costs they count. `OUT` may be `IN`.
 //!
+//! The arcs weigh the stored costs, which have no slopes. In a package with
+//! elevation name `wheeled` alone: the engine then builds the walking bounds
+//! with slopes on the first walk, and would keep to stored flat ones.
+//!
 //! ```sh
 //! cargo run --release -p wayfarer --example store_search_arcs -- \
 //!     in.mrt out.mrt all|wheeled[,on_foot,...]

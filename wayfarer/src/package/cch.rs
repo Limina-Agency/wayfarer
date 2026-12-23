@@ -44,6 +44,7 @@
 //!    search arcs the walks follow the arcs instead of the elimination tree,
 //!    which reaches fewer nodes.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use std::ops::Deref;
@@ -52,6 +53,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use wayfarer_costing::slopes::{WALKING_PROFILES, WALKING_SLOPE_REVISION, WalkingCosts};
+use wayfarer_package::MobilityProfile;
 pub(crate) use wayfarer_package::cch::CustomizationArrays;
 use wayfarer_package::cch::{CchArcs, CchArray, CchGraph, NO_NODE};
 use wayfarer_package::search_arcs::SearchArcs;
@@ -243,11 +246,40 @@ pub(crate) struct CchPotentials {
     node_count: usize,
     /// The topology's part of [`Self::stats`], once it is built.
     topology_stats: OnceLock<PotentialStats>,
+    /// The metrics of the walking profiles' costs with slopes, in
+    /// [`WALKING_PROFILES`]' order (see [`Self::slope_metric`]).
+    slopes: [StoredMetric; WALKING_PROFILES.len()],
     /// Metrics of profiles' own costs (`columns::metric_costs`), customized
     /// on first use, least recently used first.
     own: Mutex<Vec<(MetricKey, Arc<OwnMetric>)>>,
     /// The own metrics being customized.
     own_builds: Builds<MetricKey>,
+}
+
+/// The per-edge costs a metric was customized from.
+#[derive(Clone, Copy)]
+pub(crate) enum MetricCosts<'a> {
+    Stored(&'a [f32]),
+    /// Costed when asked for: [`CchPotentials::slope_metric`]'s.
+    Walking(WalkingCosts<'a>),
+}
+
+impl<'a> MetricCosts<'a> {
+    #[inline]
+    pub(crate) fn cost(&self, edge: u32) -> f32 {
+        match self {
+            Self::Stored(costs) => costs[edge as usize],
+            Self::Walking(costs) => costs.cost(edge),
+        }
+    }
+
+    /// Every edge's cost.
+    pub(crate) fn all(&self) -> Cow<'a, [f32]> {
+        match self {
+            Self::Stored(costs) => Cow::Borrowed(costs),
+            Self::Walking(costs) => Cow::Owned(costs.all()),
+        }
+    }
 }
 
 /// Own metrics kept customized (see [`CchPotentials::own_metric`]).
@@ -385,6 +417,49 @@ impl CchPotentials {
         Some(metric.get_or_build(|| build_shared(|| topology.customize(g, cost))))
     }
 
+    /// Whether the walking profiles' searches on this package are bounded
+    /// with slopes ([`Self::slope_metric`]): it has heights, so that their
+    /// stored costs are flat, and doesn't store potentials of those flat
+    /// costs (a container does, as its portal bounds are flat too), which
+    /// bound less but take no time to build.
+    pub(crate) fn bounds_slopes(g: &Sections<'_>) -> bool {
+        !g.si_elevation.is_empty()
+            && g.profiles
+                .column(MobilityProfile::OnFoot)
+                .is_none_or(|column| {
+                    g.stored_search_arcs(column).is_none() && g.stored_cch_metric(column).is_none()
+                })
+    }
+
+    /// The metric of the costs with slopes ([`WalkingCosts`]) of walking
+    /// `profile`: the package's own, else customized on first use. Only for
+    /// a package of this build's costing model.
+    pub(crate) fn slope_metric(
+        &self,
+        g: &Sections<'_>,
+        profile: MobilityProfile,
+    ) -> Option<&CchMetric> {
+        let index = WALKING_PROFILES.iter().position(|p| *p == profile)?;
+        let metric = &self.slopes[index];
+        if let Some((metric, _)) = metric.built() {
+            return Some(metric);
+        }
+        let stored = g
+            .profiles
+            .column(profile)
+            .and_then(|column| g.stored_slope_arcs(column, WALKING_SLOPE_REVISION));
+        if let Some(arcs) = stored {
+            // SAFETY: as in `metric_in_package`.
+            let arcs = unsafe { arcs.extend_lifetime() };
+            let stored = CchMetric::new(MetricArcs::Search(arcs), true, self.keep_customization);
+            return Some(&metric.ready.get_or_init(|| (stored, 0.0)).0);
+        }
+        let topology = self.topology(g)?;
+        Some(metric.get_or_build(|| {
+            build_shared(|| topology.customize(g, &WalkingCosts::new(g, profile).all()))
+        }))
+    }
+
     /// The metric the package stores for `column`: its search arcs, else its
     /// weights when it stores the topology they are on.
     fn metric_in_package(&self, g: &Sections<'_>, column: usize) -> Option<CchMetric> {
@@ -422,7 +497,8 @@ impl CchPotentials {
         if let Some((Some(topology), _)) = self.topology.built() {
             stats.heap_bytes = topology.heap_bytes();
         }
-        for (metric, ms) in self.metrics.iter().filter_map(StoredMetric::built) {
+        let metrics = self.metrics.iter().chain(&self.slopes);
+        for (metric, ms) in metrics.filter_map(StoredMetric::built) {
             stats.column_count += 1;
             stats.customize_ms += ms;
             stats.heap_bytes += metric.heap_bytes();
@@ -542,15 +618,28 @@ impl CchCache {
             .as_ref()
     }
 
-    /// [`Self::prepare`], with every stored column's metric customized.
-    pub(crate) fn prepare_all(&self, g: &Sections<'_>) -> Option<&Arc<CchPotentials>> {
+    /// [`Self::prepare`], with every stored column's metric customized, or
+    /// with `slopes` the walking profiles' with slopes where they are
+    /// bounded with them ([`CchPotentials::bounds_slopes`]).
+    pub(crate) fn prepare_all(
+        &self,
+        g: &Sections<'_>,
+        slopes: bool,
+    ) -> Option<&Arc<CchPotentials>> {
         let potentials = self.prepare(g)?;
         // Columns customize side by side: each one's narrow top keeps few
         // threads busy.
         (0..potentials.stored_column_count())
             .into_par_iter()
             .for_each(|column| {
-                potentials.stored_metric(g, column);
+                let walking = WALKING_PROFILES
+                    .into_iter()
+                    .find(|profile| g.profiles.column(*profile) == Some(column))
+                    .filter(|_| slopes && CchPotentials::bounds_slopes(g));
+                match walking {
+                    Some(profile) => potentials.slope_metric(g, profile),
+                    None => potentials.stored_metric(g, column),
+                };
             });
         Some(potentials)
     }
@@ -565,6 +654,7 @@ impl CchPotentials {
             metrics: (0..columns).map(|_| StoredMetric::default()).collect(),
             node_count: g.node_count,
             topology_stats: OnceLock::new(),
+            slopes: Default::default(),
             own: Mutex::new(Vec::new()),
             own_builds: Builds::default(),
         };
@@ -1865,7 +1955,7 @@ impl Bits {
 pub(crate) fn via_singles(
     g: &Sections<'_>,
     metric: &CchMetric,
-    costs: &[f32],
+    costs: MetricCosts<'_>,
     source: u32,
     target: u32,
     max_ratio: f64,
@@ -1885,7 +1975,7 @@ pub(crate) fn via_singles(
             let u = metric.node(ru as u32);
             (g.first_out[u as usize]..g.first_out[u as usize + 1]).filter_map(move |e| {
                 let w = g.edge_target[e as usize];
-                let c = costs[e as usize];
+                let c = costs.cost(e);
                 if w == u || !c.is_finite() || excluded.contains(&e) {
                     return None;
                 }

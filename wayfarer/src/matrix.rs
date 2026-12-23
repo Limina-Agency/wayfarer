@@ -994,6 +994,7 @@ impl RoutingEngine {
         // cap made each cell search a hundred times as long.
         let far_from_potentials = match column.potential {
             Some((PotentialBase::Stored(stored), _)) => !column.is_stored(&view, stored),
+            Some((PotentialBase::Slopes(_), factor)) => factor < 1.0,
             Some((PotentialBase::Metric(_), _)) | None => false,
         } || cost_overrides.len()
             > unblocked.len() + view.edge_count / REQUEST_METRIC_OVERRIDE_SHARE;
@@ -2292,8 +2293,11 @@ fn turn_matrix_plan(
     metric: impl FnOnce(TurnMetricKey) -> Option<TurnMetric>,
 ) -> Option<TurnMetric> {
     use crate::package::columns::masks;
-    let (PotentialBase::Stored(stored_column), _) = column.potential? else {
-        return None;
+    let stored_column = match column.potential?.0 {
+        PotentialBase::Stored(column) => column,
+        // Slopes only add to the stored costs.
+        PotentialBase::Slopes(profile) => view.profiles.column(profile)?,
+        PotentialBase::Metric(_) => return None,
     };
     let stored = view
         .edge_cost

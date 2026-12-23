@@ -844,7 +844,7 @@ pub fn portal_bounds(view: &Sections<'_>) -> Option<(u32, Vec<f32>)> {
     let mut columns = 0u32;
     let mut bounds = Vec::new();
     for column in 0..32 {
-        if (view.cch_metric_columns | view.cch_search_columns) & (1 << column) == 0 {
+        if (view.cch_metric_columns | view.flat_search_columns()) & (1 << column) == 0 {
             continue;
         }
         let distances = cch_distances(view, column, &sources, &targets)?;

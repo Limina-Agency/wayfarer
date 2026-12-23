@@ -302,6 +302,21 @@ in one or two cache lines. The module's docs give the exact layout.
 columns of search arcs take less space than the topology and one metric
 did.
 
+**Walking with slopes.** In a package with elevation a walker's costs are the
+stored ones with slopes on them, and bounds of the stored, flat ones say
+nothing of the hills. There the walking columns' arcs weigh the costs with
+slopes instead (`wayfarer_costing::slopes`), with the turn floors of section
+12 on top as for every column, and the top 8 bits of the section's `param`
+name the slopes' revision (`WALKING_SLOPE_REVISION`, 0 for flat arcs). An
+engine of another slope revision skips the walking columns' arcs and still
+reads the car's. It customizes that metric on the first walk, as any engine
+does on a package with elevation that stores no walking arcs. One with flat
+walking arcs (a container, whose portal bounds are flat too) keeps to those.
+On Małopolska the walking arcs grow from 27.8 to 31.6 MB (the package by 1.6
+%): a climb and its descent cost different times, so few arcs have equal
+weights both ways. Twelve walks of about 100 km take 63 ms instead of 365 with
+flat bounds, as without elevation. Matrices on the turn CCH don't read them.
+
 **What still needs the topology.** Customizing: a column without search arcs,
 the own costs of `Tracked`, `Emergency` and SAR routes, and a request metric
 of a large matrix. The engine then builds it, once per package, unless the
@@ -311,10 +326,11 @@ package stores it (`--stored-potentials wheeled,on_foot,topology`).
 nodes' ends ascend and make whole arcs, heads strictly ascend above their
 node and below the node count, so that every search ends, and weights are
 not negative or NaN. `verify` builds the hierarchy, customizes and prunes
-each column, and compares the bytes. The arcs are derived data as before,
-neither REQUIRED nor IDENTITY: an older engine skips the section and builds
-its potentials on first use. Their section hash covers them, not the cell
-directory's cell hashes.
+each column, and compares the bytes (`RoutingPackage::verify` for the arcs
+with slopes: the package crate doesn't know the costing). The arcs are
+derived data as before, neither REQUIRED nor IDENTITY: an older engine skips
+the section and builds its potentials on first use. Their section hash covers
+them, not the cell directory's cell hashes.
 
 ## 12. Turn floors
 
@@ -350,10 +366,12 @@ takes the floors at a node back out of its bounds.
 
 **Revision.** The floors depend on the turn cost model, which the package
 doesn't otherwise record. Sections whose values count them (`CchSearchArcs`,
-`PortalBound`) carry `TURN_FLOOR_REVISION` in the high 16 bits of their
-`param`. A reader skips a section of another revision and builds its
-potentials on first use. A change to the turn costs must raise the revision.
+`PortalBound`) carry `TURN_FLOOR_REVISION` in bits 16 to 23 of their
+`param`, below the slopes' revision (section 11). A reader skips a section of
+another floor revision whole, whatever its slopes, and builds its potentials
+on first use. A change to the turn costs must raise the revision.
 `examples/store_search_arcs` adds current sections to a package that has none
-or older ones, without the extract.
+or older ones, without the extract. The walking arcs it writes are flat: a
+package with elevation is better compiled again, or given the car's alone.
 
 `CchMetric` (324) holds plain weights as before.

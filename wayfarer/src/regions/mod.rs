@@ -340,7 +340,7 @@ impl SeamRouter {
                                 .ok_or(SeamError::NoPotentials)?,
                             &plain.view,
                             &self.seam,
-                            plan.metric.costs(),
+                            plan.metric.costs(&plain.view),
                         ));
                         if let Ok(mut cache) = self.bounds.lock() {
                             cache.entry(plain.stored).or_insert_with(|| built.clone());

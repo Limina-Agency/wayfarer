@@ -151,6 +151,61 @@ fn walking_columns_add_slopes_to_the_stored_ones() {
     }
 }
 
+/// Walks on a package with the CCH order are bounded with slopes: by the
+/// costs of the slope-aware column, and the stored arcs give the least costs
+/// that customizing them does.
+#[test]
+fn walks_are_bounded_with_slopes() {
+    use wayfarer_costing::slopes::{WALKING_SLOPE_REVISION, WalkingCosts};
+    let dir = tempdir().unwrap();
+    let graph = persist_on_hills(&costing_grid_graph(), &dir.path().join("hills.mrt")).graph;
+    let package = write_on_hills(&graph, &dir.path().join("cch.mrt"), true).package;
+    let view = package.view();
+    assert!(cch::CchPotentials::bounds_slopes(&view));
+    let foot = view.profiles.column(MobilityProfile::OnFoot).unwrap();
+    assert!(
+        view.stored_slope_arcs(foot, WALKING_SLOPE_REVISION)
+            .is_some()
+    );
+    let potentials = view.cch.unwrap();
+    let topology = potentials.topology(&view).unwrap();
+    let profile = MobilityProfile::OnFoot;
+    for (options, costing) in costing_option_sets() {
+        for allow_destination_only in [true, false] {
+            let context = format!("{options} {allow_destination_only}");
+            let handle = package.request_column(profile, &costing, allow_destination_only);
+            let column = handle.column(&view);
+            let Some((columns::PotentialBase::Slopes(bound), factor)) = column.potential else {
+                // Options that lower costs far below the default ones.
+                assert_ne!(costing, Default::default(), "{context}");
+                continue;
+            };
+            assert_eq!(bound, profile, "{context}");
+            let base = WalkingCosts::new(&view, bound);
+            let mut tight = 0;
+            for edge in 0..view.edge_count as u32 {
+                let (cost, base) = (f64::from(column.cost(edge)), f64::from(base.cost(edge)));
+                assert!(cost >= factor * base, "{context}: edge {edge}");
+                tight += usize::from(cost.is_finite() && cost <= base * (1.0 + 1e-5));
+            }
+            if costing == Default::default() {
+                assert!(tight > 20, "{context}: {tight}");
+            }
+        }
+    }
+    let metric = potentials.slope_metric(&view, profile).unwrap();
+    let built = topology.customize(&view, &WalkingCosts::new(&view, profile).all());
+    for node in 0..view.node_count as u32 {
+        for reversed in [false, true] {
+            let bits = |metric: &cch::CchMetric| {
+                let costs = metric.one_to_all(node, reversed);
+                costs.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            assert_eq!(bits(metric), bits(&built), "node {node}");
+        }
+    }
+}
+
 /// The way a walker goes matters: an edge that climbs takes another time
 /// than its twin, which descends.
 #[test]

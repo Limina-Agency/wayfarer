@@ -414,16 +414,19 @@ impl RoutingPackage {
     }
 
     /// Checks a package file end to end (see [`PackageFile::verify`]), and
-    /// that stored turn metrics are the ones its turns give.
+    /// that stored turn metrics are the ones its turns give, and stored
+    /// arcs of walking costs with slopes the ones its costs give.
     pub fn verify(path: &Path) -> Result<RoutingPackageVerification, RoutingPackageError> {
         let verified = PackageFile::verify(path)?;
-        // The turn metrics count turn costs, which the package crate doesn't
-        // know. What an open checks was just checked.
+        // The turn metrics count turn costs, and those arcs the walking
+        // profiles' costs, which the package crate doesn't know. What an open checks was just checked.
         let validation = verified
             .trust_token
             .clone()
             .map_or(PackageValidation::Full, PackageValidation::Trusted);
-        wayfarer_costing::turns::check_stored(&PackageFile::open_with(path, &validation)?)?;
+        let file = PackageFile::open_with(path, &validation)?;
+        wayfarer_costing::turns::check_stored(&file)?;
+        wayfarer_costing::slopes::check_stored(&file)?;
         Ok(verified)
     }
 
@@ -662,7 +665,7 @@ impl RoutingPackage {
     pub fn prepare_potentials(&self) -> Option<cch::PotentialStats> {
         let sections = self.file.view();
         self.cch
-            .prepare_all(&sections)
+            .prepare_all(&sections, !self.recost)
             .map(|potentials| potentials.stats())
     }
 
