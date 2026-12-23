@@ -12,9 +12,10 @@
 //! how the max flow is found: the nodes the sources reach in the residual
 //! graph of *any* maximum flow are the same set (the minimal min cut). So
 //! the flow runs on the cell with its source and sink blocks contracted to
-//! one node each, by shortest augmenting paths with distance labels (ISAP),
-//! which repairs labels locally instead of searching the whole cell once
-//! per augmenting path as Dinic does on these graphs (one path per phase).
+//! one node each and its nodes renumbered along the way the searches go, in
+//! rounds of depth-first searches guided by the distance to the sinks, each
+//! of which finds many augmenting paths where a phase of Dinic finds about
+//! one on these graphs (`inertial_cut`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -111,10 +112,63 @@ struct Dissection<'a> {
     local: Vec<AtomicU32>,
     next_cell: AtomicU32,
     top_separator: AtomicU32,
+    /// Cells left whole ([`cell_major_order_down_to`]).
+    whole: Option<WholeCells>,
     /// Asked before each cell of [`STOP_CHECK_CELL`] nodes or more; once it
     /// returns true the dissection gives up.
     stop: &'a (dyn Fn() -> bool + Sync),
     stopped: AtomicBool,
+}
+
+/// Which cells a dissection leaves whole: those weighing at most `up_to`.
+struct WholeCells {
+    /// Per core node, its weight and that of the nodes of degree ≤ 2 whose
+    /// place in the tree it decides. The ones between two core nodes count
+    /// at both, so a cell's sum is never below what the cell ends up with.
+    weight: Vec<u64>,
+    up_to: u64,
+}
+
+impl WholeCells {
+    fn new(
+        node_weight: &dyn Fn(u32) -> u64,
+        up_to: u64,
+        node_count: usize,
+        chains: &[u32],
+        chain_neighbours: &[[u32; 2]],
+    ) -> Self {
+        let mut weight: Vec<u64> = (0..node_count as u32).map(node_weight).collect();
+        let mut chain = vec![false; node_count];
+        for node in chains {
+            chain[*node as usize] = true;
+        }
+        // In elimination order: a node's neighbours then are core nodes or
+        // eliminated later. Nodes of degree ≤ 2 joined to each other all go
+        // to one cell, so each hands its weight on to a later one, and the
+        // last to the one or two core nodes they lie between.
+        for (node, neighbours) in chains.iter().zip(chain_neighbours) {
+            let carried = std::mem::take(&mut weight[*node as usize]);
+            let later = |at: &&u32| **at != NO_NODE && chain[**at as usize];
+            match neighbours.iter().find(later) {
+                Some(next) => weight[*next as usize] += carried,
+                None => {
+                    for end in neighbours.iter().filter(|at| **at != NO_NODE) {
+                        weight[*end as usize] += carried;
+                    }
+                }
+            }
+        }
+        Self { weight, up_to }
+    }
+
+    fn holds(&self, nodes: &[u32]) -> bool {
+        let mut left = self.up_to;
+        nodes.iter().all(|node| {
+            let rest = left.checked_sub(self.weight[*node as usize]);
+            left = rest.unwrap_or(0);
+            rest.is_some()
+        })
+    }
 }
 
 /// A cell of the nested dissection: its subcells (the parts its separator
@@ -263,6 +317,12 @@ impl Dissection<'_> {
             self.stopped.store(true, Ordering::Relaxed);
             return Cell::default();
         }
+        if self.whole.as_ref().is_some_and(|whole| whole.holds(&nodes)) {
+            return Cell {
+                children: Vec::new(),
+                separator: nodes,
+            };
+        }
         if nodes.len() <= LEAF_CELL {
             let id = self.claim(&nodes);
             let lg = self.local_graph(&nodes, id);
@@ -383,57 +443,103 @@ fn quarter_sides(n: usize, key: impl Fn(usize) -> i128) -> Vec<u8> {
     side
 }
 
-/// A cell's flow network: the nodes of `side` 0 keep their local order as
-/// `0..k`, the sources (`side` 1) are contracted to `k` and the sinks (2) to
-/// `k + 1`; one arc pair per cell edge between different images (parallel
-/// arcs to the terminals kept), with twins.
+/// A cell's flow network: the nodes of `side` 0 as `0..k`, the sources
+/// (`side` 1) are contracted to `k` and the sinks (2) to `k + 1`; one arc
+/// pair per cell edge between different images (parallel arcs to the
+/// terminals kept), with twins.
+///
+/// The nodes are numbered in breadth-first order from the sinks, so that the
+/// searches of [`inertial_cut`] find a node's neighbours near it in memory: a
+/// cell lists its nodes by id, which leaves a big one's scattered. The
+/// minimum cut doesn't depend on the numbers.
 struct FlowNetwork {
     image: Vec<u32>,
     first: Vec<u32>,
     head: Vec<u32>,
     twin: Vec<u32>,
+    /// Each node's distance to the sinks, on ways clear of the sources (the
+    /// node count when there is none).
+    distance: Vec<u32>,
 }
 
 impl FlowNetwork {
     fn new(lg: &LocalGraph, side: &[u8]) -> Self {
         let n = side.len();
-        let middle = side.iter().filter(|s| **s == 0).count() as u32;
-        let mut image = vec![0u32; n];
-        let mut next = 0u32;
-        for (u, s) in side.iter().enumerate() {
-            image[u] = match s {
-                0 => {
-                    next += 1;
-                    next - 1
-                }
-                1 => middle,
-                _ => middle + 1,
-            };
-        }
-        let count = middle as usize + 2;
-        // Each cell edge once (u < v), unless both ends are the same terminal.
-        let image_ref = &image;
-        let edges = || {
-            (0..n).flat_map(move |u| {
-                (lg.first[u]..lg.first[u + 1]).filter_map(move |a| {
-                    let v = lg.head[a as usize] as usize;
-                    let (iu, iv) = (image_ref[u], image_ref[v]);
-                    (v > u && !(iu == iv && iu >= middle)).then_some((iu, iv))
-                })
+        let middle = side.iter().filter(|s| **s == 0).count();
+        let count = middle + 2;
+        let (source, sink) = (middle as u32, middle as u32 + 1);
+        let neighbours =
+            |u: u32| &lg.head[lg.first[u as usize] as usize..lg.first[u as usize + 1] as usize];
+        let mut image: Vec<u32> = side
+            .iter()
+            .map(|s| match s {
+                0 => NO_NODE,
+                1 => source,
+                _ => sink,
             })
-        };
-        let mut first = vec![0u32; count + 1];
-        for (iu, iv) in edges() {
-            first[iu as usize + 1] += 1;
-            first[iv as usize + 1] += 1;
+            .collect();
+        let mut distance = vec![count as u32; count];
+        distance[sink as usize] = 0;
+        // The middle nodes in the order they are numbered, and the cell
+        // edges between a source and a sink.
+        let mut nodes: Vec<u32> = Vec::with_capacity(middle);
+        let mut direct = 0u32;
+        for u in (0..n as u32).filter(|u| side[*u as usize] == 2) {
+            for v in neighbours(u) {
+                let at = &mut image[*v as usize];
+                if *at == NO_NODE {
+                    *at = nodes.len() as u32;
+                    distance[nodes.len()] = 1;
+                    nodes.push(*v);
+                } else if *at == source {
+                    direct += 1;
+                }
+            }
         }
-        for i in 0..count {
-            first[i + 1] += first[i];
+        let mut cursor = 0;
+        while cursor < nodes.len() {
+            for v in neighbours(nodes[cursor]) {
+                let at = &mut image[*v as usize];
+                if *at == NO_NODE {
+                    *at = nodes.len() as u32;
+                    distance[nodes.len()] = distance[cursor] + 1;
+                    nodes.push(*v);
+                }
+            }
+            cursor += 1;
         }
+        // The ones only the sources reach.
+        for (u, at) in image.iter_mut().enumerate() {
+            if *at == NO_NODE {
+                *at = nodes.len() as u32;
+                nodes.push(u as u32);
+            }
+        }
+        // Every cell edge of a middle node is an arc of its own; the
+        // terminals' arcs go last, where each grows as they are found.
+        let mut first = Vec::with_capacity(count + 1);
+        let mut arcs = 0u32;
+        for u in &nodes {
+            first.push(arcs);
+            arcs += neighbours(*u).len() as u32;
+        }
+        let mut to_terminal = [direct; 2];
+        for u in &nodes {
+            for v in neighbours(*u) {
+                if let Some(terminal) = image[*v as usize].checked_sub(source) {
+                    to_terminal[terminal as usize] += 1;
+                }
+            }
+        }
+        for terminal in to_terminal {
+            first.push(arcs);
+            arcs += terminal;
+        }
+        first.push(arcs);
         let mut fill = first.clone();
-        let mut head = vec![0u32; first[count] as usize];
-        let mut twin = vec![0u32; head.len()];
-        for (iu, iv) in edges() {
+        let mut head = vec![0u32; arcs as usize];
+        let mut twin = vec![0u32; arcs as usize];
+        let mut join = |iu: u32, iv: u32| {
             let (p, q) = (fill[iu as usize], fill[iv as usize]);
             fill[iu as usize] += 1;
             fill[iv as usize] += 1;
@@ -441,12 +547,24 @@ impl FlowNetwork {
             head[q as usize] = iu;
             twin[p as usize] = q;
             twin[q as usize] = p;
+        };
+        for (iu, u) in nodes.iter().enumerate() {
+            for v in neighbours(*u) {
+                let iv = image[*v as usize];
+                if iv > iu as u32 {
+                    join(iu as u32, iv);
+                }
+            }
+        }
+        for _ in 0..direct {
+            join(source, sink);
         }
         Self {
             image,
             first,
             head,
             twin,
+            distance,
         }
     }
 
@@ -459,120 +577,81 @@ impl FlowNetwork {
 /// the node separator: the smaller endpoint side of the cut edges, where the
 /// source side is what the sources reach in the residual graph.
 ///
-/// The flow is ISAP on the [`FlowNetwork`]: exact distance labels to the sink
-/// from a reverse search, advance along admissible arcs, relabel on a dead
-/// end, stop at a gap; the labels are recomputed exactly whenever the work
-/// since the last search exceeds half the network, which keeps local
-/// relabelling from climbing one level at a time.
+/// The flow on the [`FlowNetwork`] is found in rounds. Each measures every
+/// node's distance to the sinks in the residual graph, then searches from
+/// the sources depth first, always to the unvisited neighbour nearest the
+/// sinks, and sends a unit along every path that arrives. A node the search
+/// backs out of is left alone for the rest of the round; the nodes of a path
+/// that arrived may serve another. Unlike a blocking flow's, the paths need
+/// not be shortest, so a round finds many where Dinic finds about one on
+/// these graphs, and about ten rounds do on the biggest cells. The round
+/// that finds none has visited what the sources reach.
 fn inertial_cut(lg: &LocalGraph, side: &[u8]) -> Vec<u32> {
-    let net = FlowNetwork::new(lg, side);
+    let mut net = FlowNetwork::new(lg, side);
+    let mut distance = std::mem::take(&mut net.distance);
     let count = net.first.len() - 1;
     let (s, t) = (count - 2, count - 1);
-    let none = count as u32;
     // Flow on each arc in its own direction: -1, 0 or 1 (twin = -flow).
     let mut flow = vec![0i8; net.head.len()];
-    let mut label = vec![none; count];
-    let mut at_label = vec![0u32; count + 1];
-    let mut current = vec![0u32; count];
-    let mut queue = Vec::with_capacity(count);
+    let mut reach = vec![false; count];
+    let mut queue: Vec<u32> = Vec::new();
     let mut path: Vec<u32> = Vec::new();
-    let relabel_all =
-        |flow: &[i8], label: &mut [u32], at_label: &mut [u32], queue: &mut Vec<u32>| {
-            label.fill(none);
-            at_label.fill(0);
-            queue.clear();
-            label[t] = 0;
-            queue.push(t as u32);
-            let mut cursor = 0;
-            while cursor < queue.len() {
-                let v = queue[cursor] as usize;
-                cursor += 1;
-                for a in net.arcs(v) {
-                    let w = net.head[a as usize] as usize;
-                    if label[w] == none && flow[net.twin[a as usize] as usize] < 1 {
-                        label[w] = label[v] + 1;
-                        queue.push(w as u32);
+    loop {
+        reach.fill(false);
+        reach[s] = true;
+        let mut found = false;
+        for from in net.arcs(s) {
+            let mut next = Some(from)
+                .filter(|a| flow[*a as usize] < 1 && !reach[net.head[*a as usize] as usize]);
+            // The path so far, and the arc to go on by: `None` steps back.
+            loop {
+                let u = match next {
+                    Some(arc) => {
+                        path.push(arc);
+                        net.head[arc as usize] as usize
                     }
+                    None => {
+                        path.pop();
+                        match path.last() {
+                            Some(arc) => net.head[*arc as usize] as usize,
+                            None => break,
+                        }
+                    }
+                };
+                if u == t {
+                    for arc in path.drain(..) {
+                        flow[arc as usize] += 1;
+                        flow[net.twin[arc as usize] as usize] -= 1;
+                        reach[net.head[arc as usize] as usize] = false;
+                    }
+                    found = true;
+                    break;
                 }
+                reach[u] = true;
+                next = net
+                    .arcs(u)
+                    .filter(|a| flow[*a as usize] < 1 && !reach[net.head[*a as usize] as usize])
+                    .min_by_key(|a| distance[net.head[*a as usize] as usize]);
             }
-            for l in label.iter() {
-                at_label[*l as usize] += 1;
-            }
-        };
-    relabel_all(&flow, &mut label, &mut at_label, &mut queue);
-    current.copy_from_slice(&net.first[..count]);
-    let budget = (net.head.len() + count) as u64 / 2;
-    let mut work = 0u64;
-    let mut u = s;
-    while label[s] < none {
-        let end = net.first[u + 1];
-        let mut a = current[u];
-        while a < end {
-            let v = net.head[a as usize] as usize;
-            if flow[a as usize] < 1 && label[u] == label[v] + 1 {
-                break;
-            }
-            a += 1;
         }
-        work += u64::from(a - current[u]);
-        current[u] = a;
-        if a < end {
-            path.push(a);
-            u = net.head[a as usize] as usize;
-            if u == t {
-                for arc in &path {
-                    flow[*arc as usize] += 1;
-                    flow[net.twin[*arc as usize] as usize] -= 1;
-                }
-                path.clear();
-                u = s;
-            }
-            continue;
-        }
-        // Dead end: relabel u to one more than its lowest residual neighbour.
-        let lowest = net
-            .arcs(u)
-            .filter(|a| flow[*a as usize] < 1)
-            .map(|a| label[net.head[a as usize] as usize])
-            .min()
-            .map_or(none, |l| (l + 1).min(none));
-        work += u64::from(end - net.first[u]);
-        let old = label[u] as usize;
-        at_label[old] -= 1;
-        if at_label[old] == 0 {
-            // A gap: no node is `old` away from the sink any more, so u and
-            // everything labelled higher (the source among them: labels
-            // fall by one along the path) cannot reach it.
+        if !found {
             break;
         }
-        label[u] = lowest;
-        at_label[lowest as usize] += 1;
-        current[u] = net.first[u];
-        if let Some(arc) = path.pop() {
-            u = net.head[net.twin[arc as usize] as usize] as usize;
-        }
-        if work > budget {
-            work = 0;
-            relabel_all(&flow, &mut label, &mut at_label, &mut queue);
-            current.copy_from_slice(&net.first[..count]);
-            path.clear();
-            u = s;
-        }
-    }
-    // Source side: reachable from the sources in the residual graph.
-    let mut reach = vec![false; count];
-    queue.clear();
-    reach[s] = true;
-    queue.push(s as u32);
-    let mut cursor = 0;
-    while cursor < queue.len() {
-        let x = queue[cursor] as usize;
-        cursor += 1;
-        for a in net.arcs(x) {
-            let v = net.head[a as usize] as usize;
-            if !reach[v] && flow[a as usize] < 1 {
-                reach[v] = true;
-                queue.push(v as u32);
+        distance.fill(count as u32);
+        distance[t] = 0;
+        queue.clear();
+        queue.push(t as u32);
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let v = queue[cursor] as usize;
+            cursor += 1;
+            for a in net.arcs(v) {
+                let w = net.head[a as usize] as usize;
+                // The twin's flow, from w to v, is below 1.
+                if distance[w] == count as u32 && flow[a as usize] > -1 {
+                    distance[w] = distance[v] + 1;
+                    queue.push(w as u32);
+                }
             }
         }
     }
@@ -734,7 +813,7 @@ pub fn elimination_order_until(
         root,
         stats,
         ..
-    } = dissect(graph, xyz_fixed, stop)?;
+    } = dissect(graph, xyz_fixed, None, stop)?;
     root.flatten(&mut chains);
     debug_assert_eq!(chains.len(), graph.first.len().saturating_sub(1));
     Some((chains, stats))
@@ -868,13 +947,43 @@ pub fn cell_major_order_until(
     xyz_fixed: &[i32],
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<(Vec<u32>, Vec<CellTreeEntry>, OrderStats)> {
+    cell_major_order(graph, xyz_fixed, None, stop)
+}
+
+/// The top of [`cell_major_order_until`]'s dissection tree, for a caller
+/// that only cuts the graph into cells weighing (the sum of their nodes'
+/// `weight`) at most `up_to`: every heavier cell is dissected as it is
+/// there, with the same children holding the same nodes, and a cell that
+/// weighs no more may be left whole, a leaf of the tree with its nodes in
+/// no particular order. Most of a dissection's work lies below that. Not an
+/// elimination order.
+pub fn cell_major_order_down_to(
+    graph: &NodeGraph,
+    xyz_fixed: &[i32],
+    weight: &dyn Fn(u32) -> u64,
+    up_to: u64,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<(Vec<u32>, Vec<CellTreeEntry>)> {
+    cell_major_order(graph, xyz_fixed, Some((weight, up_to)), stop)
+        .map(|(order, tree, _)| (order, tree))
+}
+
+/// The nodes' weights and the most a cell left whole weighs.
+type Whole<'a> = (&'a dyn Fn(u32) -> u64, u64);
+
+fn cell_major_order(
+    graph: &NodeGraph,
+    xyz_fixed: &[i32],
+    whole: Option<Whole<'_>>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<(Vec<u32>, Vec<CellTreeEntry>, OrderStats)> {
     let n = graph.first.len().saturating_sub(1);
     let Dissected {
         chains,
         chain_neighbours,
         root,
         stats,
-    } = dissect(graph, xyz_fixed, stop)?;
+    } = dissect(graph, xyz_fixed, whole, stop)?;
     // The tree in an arena, in pre-order: each cell's parent, depth,
     // children and separator.
     struct Node {
@@ -993,6 +1102,7 @@ struct Dissected {
 fn dissect(
     graph: &NodeGraph,
     xyz_fixed: &[i32],
+    whole: Option<Whole<'_>>,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<Dissected> {
     if stop() {
@@ -1085,6 +1195,8 @@ fn dissect(
         local: (0..n).map(|_| AtomicU32::new(0)).collect(),
         next_cell: AtomicU32::new(0),
         top_separator: AtomicU32::new(0),
+        whole: whole
+            .map(|(weight, up_to)| WholeCells::new(weight, up_to, n, &order, &chain_neighbours)),
         stop,
         stopped: AtomicBool::new(false),
     };
@@ -1350,6 +1462,144 @@ mod tests {
         let (order, tree, _) = cell_major_order_until(&graph, &xyz, &|| false).unwrap();
         assert_eq!((order.len(), tree.len()), (2, 0));
         assert!(cell_major_order_until(&graph, &xyz, &|| true).is_none());
+    }
+
+    /// Dissecting only down to the cells a cut keeps whole cuts the graph
+    /// into the same containers as the whole dissection, from fewer cells.
+    #[test]
+    fn a_dissection_down_to_a_weight_cuts_the_same_containers() {
+        use crate::container_map::{DissectedGraph, PartitionReport, partition_graph};
+        let mut left_whole = 0;
+        for (side, seed) in [(12, 1), (30, 7), (45, 99)] {
+            let (graph, xyz) = ragged(side, seed);
+            let weight = |node: u32| u64::from(node * 7 % 5);
+            let total: u64 = (0..graph.node_count() as u32).map(weight).sum();
+            let (order, tree, _) = cell_major_order_until(&graph, &xyz, &|| false).unwrap();
+            for up_to in [1, 40, 150, total / 9, total / 2, total] {
+                let cut = |order: &[u32], tree: &[CellTreeEntry]| {
+                    let mut report = PartitionReport::default();
+                    let cut = partition_graph(
+                        &DissectedGraph {
+                            graph: &graph,
+                            tree,
+                            order: Some(order),
+                            edges: &weight,
+                            position: &|node| (node as i32 * 1000, 0),
+                            synthetic: &|_| false,
+                            glue: &[],
+                        },
+                        up_to,
+                        &mut report,
+                    );
+                    (cut, report.cells, report.filled_nodes, report.merged)
+                };
+                let (top_order, top) =
+                    cell_major_order_down_to(&graph, &xyz, &weight, up_to, &|| false).unwrap();
+                assert!(is_permutation(&ranks(&top_order)));
+                assert!(is_cell_tree(&top, graph.node_count()));
+                assert_eq!(cut(&top_order, &top), cut(&order, &tree), "up to {up_to}");
+                assert!(top.len() <= tree.len());
+                left_whole += tree.len() - top.len();
+                // Every cell too heavy to keep whole is dissected alike.
+                let heavy = |order: &[u32], tree: &[CellTreeEntry]| -> Vec<Vec<u32>> {
+                    tree.iter()
+                        .map(|entry| {
+                            let range = entry.first_rank as usize..entry.end_rank as usize;
+                            let mut nodes = order[range].to_vec();
+                            nodes.sort_unstable();
+                            nodes
+                        })
+                        .filter(|nodes| nodes.iter().copied().map(weight).sum::<u64>() > up_to)
+                        .collect()
+                };
+                assert_eq!(heavy(&top_order, &top), heavy(&order, &tree));
+            }
+            assert!(
+                cell_major_order_down_to(&graph, &xyz, &weight, 40, &|| true).is_none(),
+                "stopped"
+            );
+        }
+        assert!(left_whole > 30, "{left_whole}");
+    }
+
+    /// The cut's source side is the one plain breadth-first augmenting paths
+    /// on the cell itself, nothing contracted, leave.
+    #[test]
+    fn an_inertial_cut_is_a_plain_maximum_flows() {
+        let mut cut_nodes = 0;
+        for (size, seed) in [(6, 3), (12, 1), (30, 7), (45, 99)] {
+            let (graph, xyz) = ragged(size, seed);
+            let n = graph.node_count();
+            let (x, y) = coordinates(&xyz);
+            for (dx, dy) in [(1, 0), (0, 1), (1, 1), (1, -1)] {
+                let key = |at: usize| i128::from(x[at]) * dx + i128::from(y[at]) * dy;
+                let side = quarter_sides(n, key);
+                let lg = LocalGraph {
+                    first: graph.first.clone(),
+                    head: graph.head.clone(),
+                };
+                let twin = |u: usize, a: usize| {
+                    let v = lg.head[a] as usize;
+                    let at = graph.neighbours(v as u32).binary_search(&(u as u32));
+                    lg.first[v] as usize + at.unwrap()
+                };
+                let mut flow = vec![0i8; lg.head.len()];
+                let reach = loop {
+                    let mut from = vec![usize::MAX; n];
+                    let mut queue: Vec<usize> = (0..n).filter(|u| side[*u] == 1).collect();
+                    for u in &queue {
+                        from[*u] = usize::MAX - 1;
+                    }
+                    let mut end = None;
+                    let mut cursor = 0;
+                    while cursor < queue.len() && end.is_none() {
+                        let u = queue[cursor];
+                        cursor += 1;
+                        for (at, v) in graph.neighbours(u as u32).iter().enumerate() {
+                            let (a, v) = (lg.first[u] as usize + at, *v as usize);
+                            if from[v] == usize::MAX && flow[a] < 1 {
+                                from[v] = twin(u, a);
+                                queue.push(v);
+                                if side[v] == 2 {
+                                    end = Some(v);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let Some(mut at) = end else {
+                        break from
+                            .iter()
+                            .map(|from| *from != usize::MAX)
+                            .collect::<Vec<_>>();
+                    };
+                    while from[at] != usize::MAX - 1 {
+                        let back = from[at];
+                        flow[back] -= 1;
+                        flow[twin(at, back)] += 1;
+                        at = lg.head[back] as usize;
+                    }
+                };
+                let ends = |own: bool| -> Vec<u32> {
+                    (0..n as u32)
+                        .filter(|u| reach[*u as usize] == own)
+                        .filter(|u| {
+                            let mut next = graph.neighbours(*u).iter();
+                            next.any(|v| reach[*v as usize] != own)
+                        })
+                        .collect()
+                };
+                let (inner, outer) = (ends(true), ends(false));
+                let expected = if inner.len() <= outer.len() {
+                    inner
+                } else {
+                    outer
+                };
+                cut_nodes += expected.len();
+                assert_eq!(inertial_cut(&lg, &side), expected, "{size} {dx} {dy}");
+            }
+        }
+        assert!(cut_nodes > 50, "{cut_nodes}");
     }
 
     #[test]
