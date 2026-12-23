@@ -148,6 +148,19 @@ instead of 113.0 in 791 major faults instead of 967, and without it
 (`MADV_RANDOM`, what it needs) 14.2 MiB instead of 19.8, 265 ms instead of
 315.
 
+Poland as a bundle of 20 containers (`partition`'s default), whose packages
+stored the topology and both metrics before; 60 drives and 100 walks between
+random nodes warm, the least of 5 passes in two alternating runs, and 15
+drives cold, every container dropped from the page cache before each:
+
+| | before | after |
+|---|---:|---:|
+| packages | 3,356 MB | 2,651 MB |
+| warm drive, mean | 16.9–17.9 ms | 12.5–16.2 ms |
+| warm walk, mean | 3.4–3.5 ms | 3.1–3.3 ms |
+| cold drive | 258 ms, 151.5 MiB read | 172 ms, 90.2 MiB read |
+| cold drive, no read-ahead | 464 ms, 29.9 MiB read | 230 ms, 15.9 MiB read |
+
 ### Requests on Małopolskie
 
 `nightly.sh` with `REGION=malopolskie`: the gate passes (324 cases, every
