@@ -1,18 +1,19 @@
 //! Plateaus for alternative routes ([`via_plateaus`]), found without
 //! sweeping the whole network for both shortest-path trees.
 //!
-//! The network is cut into cells, small elimination subtrees, and the few
-//! percent of nodes between them, the upper ones. A path enters a cell only
-//! through the nodes its root has arcs to, so the distances at those, which
-//! a sweep over the upper nodes gives, bound the ones in the cell:
+//! The network is cut into blocks, which are elimination subtrees, and those
+//! into cells, smaller subtrees. The few nodes in no block are the top ones. A
+//! path enters a block or a cell only through the nodes its root has arcs to,
+//! so the distances at those, which are swept first, bound the ones inside:
 //!
-//! - A cell all of them are past the cost bound at has no route in it.
+//! - A part all of them are past the cost bound at has no route in it.
 //! - Distances from the source grow by at least the shortest length wanted
 //!   along each plateau, so one of its edges crosses a multiple of that
-//!   length. Only the cells where the distances can reach across one are
+//!   length. Only the parts where the distances can reach across one are
 //!   looked through for such edges. The others are swept only when a plateau
 //!   followed from one of the edges leads into them.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -26,6 +27,9 @@ use crate::query_pool::pooled_search_states;
 /// The most nodes in a cell. Tests cut their small networks up too.
 const CELL_NODES: u32 = if cfg!(test) { 4 } else { 256 };
 
+/// The most nodes in a block.
+const BLOCK_NODES: u32 = if cfg!(test) { 9 } else { 8192 };
+
 /// How much farther than the cost bound a node is swept, relative to it:
 /// more than f32 sums along the sweeps differ by.
 const BOUND_SLACK: f64 = 1e-4;
@@ -36,13 +40,14 @@ const KEPT_DISTANCES: usize = 4;
 /// The nodes tried for one that reaches most of the network.
 const HUB_ATTEMPTS: usize = 16;
 
-/// Cells per task of the sweep.
-const SWEEP_CHUNK: usize = 512;
+/// How many times [`tree_tolerance`] an arc's ends may be off its weight and
+/// the arc still be looked at as on a tree.
+const ARC_TOLERANCES: f32 = 4.0;
 
 const UNREACHED: [f32; 2] = [f32::INFINITY; 2];
 
 /// The distances from the source to a node and from it to the target. The
-/// cells are swept on several threads, each writing its own cells' and
+/// blocks are swept on several threads, each writing its own blocks' and
 /// reading those above, which are written before.
 struct Pair([AtomicU32; 2]);
 
@@ -109,7 +114,8 @@ pub(crate) fn via_plateaus(
             .pooled()
             .unwrap_or_else(|| Pair::unreached(topology.arcs.node_count())),
         above_end: Bits::new(topology.arcs.node_count()),
-        settled: Vec::with_capacity(cells.count()),
+        blocks: Vec::with_capacity(cells.blocks.len()),
+        cells_settled: vec![false; cells.count()],
         swept: Vec::new(),
         // A topology that gives up its customization arrays is short of
         // memory for these too.
@@ -167,14 +173,21 @@ fn tree_tolerance(value: f32) -> f32 {
     1e-5 * value.max(1.0) + 1e-5
 }
 
-/// The cells of a [`CchTopology`].
+/// The blocks and cells of a [`CchTopology`].
 pub(super) struct Cells {
-    /// The nodes in no cell: ranks, ascending.
-    upper: Vec<u32>,
+    /// The nodes in no block: ranks, ascending.
+    top: Vec<u32>,
+    /// By rank, whether it is in no block.
+    is_top: Bits,
     /// By rank, whether it is in no cell.
     is_upper: Bits,
-    /// The cells' nodes, one cell's after the other, by descending root:
-    /// ranks, ascending, so that a cell's last is its root.
+    /// The blocks, by descending root.
+    blocks: Vec<Block>,
+    /// The blocks' nodes in no cell, one block's after the other: ranks,
+    /// ascending.
+    block_nodes: Vec<u32>,
+    /// The cells' nodes, one cell's after the other, block by block: ranks,
+    /// ascending, so that a cell's last is its root.
     nodes: Vec<u32>,
     /// By cell, where its nodes start in `nodes`, and a last entry.
     starts: Vec<u32>,
@@ -183,6 +196,35 @@ pub(super) struct Cells {
     hubs: Vec<u32>,
     /// Distances by rank, all [`UNREACHED`], for the next queries.
     distances: Mutex<Vec<Vec<Pair>>>,
+}
+
+/// The elimination subtree of `root`.
+struct Block {
+    root: u32,
+    /// Its nodes in no cell, in [`Cells::block_nodes`].
+    nodes: Range<u32>,
+    /// Its cells, by descending root.
+    cells: Range<u32>,
+}
+
+/// The largest subtrees of at most `most` nodes: their roots, descending,
+/// and per rank the index of its own ([`NO_NODE`]: in none).
+fn subtrees(topology: &CchTopology, size: &[u32], most: u32) -> (Vec<u32>, Vec<u32>) {
+    let mut roots = Vec::new();
+    let mut of = vec![NO_NODE; size.len()];
+    for x in (0..size.len()).rev() {
+        if size[x] > most {
+            continue;
+        }
+        let parent = topology.parent(x);
+        of[x] = if parent == NO_NODE || size[parent as usize] > most {
+            roots.push(x as u32);
+            roots.len() as u32 - 1
+        } else {
+            of[parent as usize]
+        };
+    }
+    (roots, of)
 }
 
 impl Cells {
@@ -211,37 +253,65 @@ impl Cells {
             .take(HUB_ATTEMPTS)
             .map(|x| x as u32)
             .collect();
-        // Per rank, its cell, given from the root down.
-        let mut cell_of = vec![NO_NODE; n];
-        let mut is_upper = Bits::new(n);
-        let (mut upper, mut starts) = (Vec::new(), vec![0u32]);
-        for x in (0..n).rev() {
-            if size[x] > CELL_NODES {
-                upper.push(x as u32);
-                is_upper.insert(x);
-                continue;
-            }
-            let parent = topology.parent(x);
-            cell_of[x] = if parent == NO_NODE || is_upper.contains(parent as usize) {
-                starts.push(starts[starts.len() - 1] + size[x]);
-                starts.len() as u32 - 2
-            } else {
-                cell_of[parent as usize]
-            };
+
+        let (block_roots, block_of) = subtrees(topology, &size, BLOCK_NODES);
+        let (cell_roots, cell_of) = subtrees(topology, &size, CELL_NODES);
+        // Number the cells block by block, by descending root in each.
+        let mut order = (0..cell_roots.len() as u32).collect::<Vec<_>>();
+        order.sort_by_key(|cell| block_of[cell_roots[*cell as usize] as usize]);
+        let mut number = vec![0u32; order.len()];
+        let mut starts = vec![0u32];
+        let mut cells_in = vec![0u32; block_roots.len()];
+        for (at, cell) in order.iter().enumerate() {
+            let root = cell_roots[*cell as usize] as usize;
+            number[*cell as usize] = at as u32;
+            starts.push(starts[at] + size[root]);
+            cells_in[block_of[root] as usize] += 1;
         }
-        upper.reverse();
-        let mut nodes = vec![0u32; n - upper.len()];
-        let mut next = starts.clone();
-        for (x, cell) in cell_of.iter().enumerate() {
-            if *cell != NO_NODE {
-                let next = &mut next[*cell as usize];
-                nodes[*next as usize] = x as u32;
-                *next += 1;
+        let (mut top, mut is_top, mut is_upper) = (Vec::new(), Bits::new(n), Bits::new(n));
+        let mut nodes_in = vec![0u32; block_roots.len()];
+        for x in 0..n {
+            if block_of[x] == NO_NODE {
+                top.push(x as u32);
+                is_top.insert(x);
+                is_upper.insert(x);
+            } else if cell_of[x] == NO_NODE {
+                nodes_in[block_of[x] as usize] += 1;
+                is_upper.insert(x);
             }
+        }
+        let (mut node, mut cell) = (0, 0);
+        let blocks = (block_roots.iter().zip(nodes_in.iter().zip(&cells_in)))
+            .map(|(root, (nodes, cells))| {
+                let block = Block {
+                    root: *root,
+                    nodes: node..node + nodes,
+                    cells: cell..cell + cells,
+                };
+                (node, cell) = (block.nodes.end, block.cells.end);
+                block
+            })
+            .collect::<Vec<_>>();
+        let mut block_nodes = vec![0u32; node as usize];
+        let mut nodes = vec![0u32; n - top.len() - block_nodes.len()];
+        let mut next_in_block = blocks.iter().map(|b| b.nodes.start).collect::<Vec<_>>();
+        let mut next_in_cell = starts.clone();
+        for x in (0..n).filter(|x| block_of[*x] != NO_NODE) {
+            let (next, nodes) = if cell_of[x] == NO_NODE {
+                (&mut next_in_block[block_of[x] as usize], &mut block_nodes)
+            } else {
+                let cell = number[cell_of[x] as usize];
+                (&mut next_in_cell[cell as usize], &mut nodes)
+            };
+            nodes[*next as usize] = x as u32;
+            *next += 1;
         }
         Self {
-            upper,
+            top,
+            is_top,
             is_upper,
+            blocks,
+            block_nodes,
             nodes,
             starts,
             hubs,
@@ -261,9 +331,21 @@ impl Cells {
         self.nodes[self.starts[cell + 1] as usize - 1]
     }
 
-    /// The cell whose root is rank `root`.
-    fn with_root(&self, root: u32) -> usize {
-        self.starts[1..].partition_point(|end| self.nodes[*end as usize - 1] > root)
+    fn block_nodes_of(&self, block: usize) -> &[u32] {
+        let nodes = &self.blocks[block].nodes;
+        &self.block_nodes[nodes.start as usize..nodes.end as usize]
+    }
+
+    /// The block whose root is rank `root`.
+    fn block_with_root(&self, root: u32) -> usize {
+        self.blocks.partition_point(|block| block.root > root)
+    }
+
+    /// The cell of `block` whose root is rank `root`.
+    fn cell_with_root(&self, block: usize, root: u32) -> usize {
+        let cells = &self.blocks[block].cells;
+        let ends = &self.starts[cells.start as usize + 1..=cells.end as usize];
+        cells.start as usize + ends.partition_point(|end| self.nodes[*end as usize - 1] > root)
     }
 
     fn pooled(&self) -> Option<Vec<Pair>> {
@@ -281,7 +363,13 @@ impl Cells {
             .iter()
             .map(|distance| distance.capacity() * size_of::<Pair>())
             .sum::<usize>();
-        (self.upper.capacity() + self.nodes.capacity() + self.starts.capacity()) * size_of::<u32>()
+        (self.top.capacity()
+            + self.block_nodes.capacity()
+            + self.nodes.capacity()
+            + self.starts.capacity())
+            * size_of::<u32>()
+            + self.blocks.capacity() * size_of::<Block>()
+            + self.is_top.heap_bytes()
             + self.is_upper.heap_bytes()
             + distances
     }
@@ -293,11 +381,15 @@ pub(super) struct Limits {
     /// By rank, the cost of the costliest edge out of it, rounded up: the
     /// upper half of an `f32`.
     costliest_out: Vec<u16>,
+    /// The same of the edges into it.
+    costliest_in: Vec<u16>,
     /// The ranks that nearly every node reaches. Some have no way in.
     reachable: Bits,
     /// By cell, the distance on paths inside it from the reachable nodes a
     /// path enters it through to the node farthest from all of them.
     depths: Vec<f32>,
+    /// The same by block, or somewhat more.
+    block_depths: Vec<f32>,
 }
 
 impl Limits {
@@ -309,22 +401,28 @@ impl Limits {
         costs: &[f32],
     ) -> Self {
         let n = topology.arcs.node_count();
-        let costliest_out = (0..n)
+        let costliest = |costs: &mut dyn Iterator<Item = f32>| {
+            let cost = costs.filter(|cost| cost.is_finite()).fold(0.0, f32::max);
+            (cost.to_bits().saturating_add(0xffff) >> 16) as u16
+        };
+        let (costliest_out, costliest_in) = (0..n)
             .into_par_iter()
             .map(|rank| {
                 let node = topology.order.node(rank as u32) as usize;
-                let edges = g.first_out[node] as usize..g.first_out[node + 1] as usize;
-                let costliest = costs[edges]
-                    .iter()
-                    .copied()
-                    .filter(|cost| cost.is_finite())
-                    .fold(0.0, f32::max);
-                (costliest.to_bits().saturating_add(0xffff) >> 16) as u16
+                let out = g.first_out[node] as usize..g.first_out[node + 1] as usize;
+                let into = g.in_edges(node);
+                let mut into = into.into_iter().map(|(edge, _)| costs[edge as usize]);
+                (
+                    costliest(&mut costs[out].iter().copied()),
+                    costliest(&mut into),
+                )
             })
-            .collect();
+            .unzip();
         let reachable = reachable(topology, metric, &cells.hubs);
-        let depth_of = |distance: &mut Vec<f32>, cell: usize| {
-            let nodes = cells.nodes_of(cell);
+        // How far the farthest of `nodes` is, those of the subtree of `root`
+        // or of its part above the cells. Leaves their distances in
+        // `distance`.
+        let depth_of = |nodes: &[u32], root: u32, distance: &mut Vec<f32>| {
             distance.clear();
             distance.resize(nodes.len(), f32::INFINITY);
             let mut depth = 0.0_f32;
@@ -335,7 +433,7 @@ impl Limits {
                     .iter()
                     .zip(&metric.down[arcs])
                 {
-                    let above = if *y <= nodes[nodes.len() - 1] {
+                    let above = if *y <= root {
                         nodes
                             .binary_search(y)
                             .map_or(f32::INFINITY, |y| distance[y])
@@ -354,12 +452,41 @@ impl Limits {
         };
         let depths = (0..cells.count())
             .into_par_iter()
-            .map_init(Vec::new, depth_of)
+            .map_init(Vec::new, |distance, cell| {
+                depth_of(cells.nodes_of(cell), cells.root_of(cell), distance)
+            })
+            .collect::<Vec<_>>();
+        let block_depth = |distance: &mut Vec<f32>, block: usize| {
+            let (nodes, root) = (cells.block_nodes_of(block), cells.blocks[block].root);
+            let mut depth = depth_of(nodes, root, distance);
+            for cell in cells.blocks[block].cells.clone() {
+                // As far as the farthest node above it, and on from there.
+                let cell_root = cells.root_of(cell as usize) as usize;
+                let above = topology.first_up[cell_root] as usize
+                    ..topology.first_up[cell_root + 1] as usize;
+                let farthest = topology.up_head[above]
+                    .iter()
+                    .filter(|y| **y <= root && reachable.contains(**y as usize))
+                    .map(|y| {
+                        nodes
+                            .binary_search(y)
+                            .map_or(f32::INFINITY, |y| distance[y])
+                    })
+                    .fold(0.0, f32::max);
+                depth = depth.max(farthest + depths[cell as usize]);
+            }
+            depth
+        };
+        let block_depths = (0..cells.blocks.len())
+            .into_par_iter()
+            .map_init(Vec::new, block_depth)
             .collect();
         Self {
             costliest_out,
+            costliest_in,
             reachable,
             depths,
+            block_depths,
         }
     }
 
@@ -369,10 +496,16 @@ impl Limits {
         f32::from_bits(u32::from(self.costliest_out[rank as usize]) << 16)
     }
 
+    /// At least the cost of any edge into rank `rank`.
+    #[inline]
+    fn costliest_in(&self, rank: u32) -> f32 {
+        f32::from_bits(u32::from(self.costliest_in[rank as usize]) << 16)
+    }
+
     pub(super) fn heap_bytes(&self) -> usize {
-        self.costliest_out.capacity() * size_of::<u16>()
+        (self.costliest_out.capacity() + self.costliest_in.capacity()) * size_of::<u16>()
             + self.reachable.heap_bytes()
-            + self.depths.capacity() * size_of::<f32>()
+            + (self.depths.capacity() + self.block_depths.capacity()) * size_of::<f32>()
     }
 }
 
@@ -427,7 +560,14 @@ impl Grid {
     /// The gap between two multiples that `distance` is in.
     #[inline]
     fn gap(&self, distance: f32) -> Gap {
-        // With a step of 0, one that ends before it starts.
+        if self.step <= 0.0 {
+            // No distance is in it, and every edge crosses out of it.
+            return Gap {
+                start: f32::INFINITY,
+                end: 0.0,
+                reach: 0.0,
+            };
+        }
         let below = (distance * self.per_step) as u32 as f32;
         let end = (below + 1.0) * self.step;
         Gap {
@@ -446,13 +586,13 @@ struct Gap {
     reach: f32,
 }
 
-/// The nodes an edge out of which can cross a [`Grid`].
+/// The nodes found that a plateau edge across a [`Grid`] can leave.
 struct Crossings<'a> {
     limits: &'a Limits,
     grid: Grid,
     /// The gap the last node visited was in: mostly the next one's too.
     gap: Gap,
-    nodes: Vec<u32>,
+    tails: Vec<u32>,
 }
 
 impl<'a> Crossings<'a> {
@@ -461,28 +601,59 @@ impl<'a> Crossings<'a> {
             limits,
             grid,
             gap: grid.gap(0.0),
-            nodes: Vec::new(),
+            tails: Vec::new(),
         }
     }
 
+    /// Lists the tails of the plateau edges across the grid between rank `x`
+    /// and the ones above it. Every edge joins a node to one above it, with
+    /// an arc as long as the edge if that is on a shortest path.
     #[inline]
-    fn visit(&mut self, x: u32, from: f32) {
+    fn visit(&mut self, x: u32, at: [f32; 2], sweep: &Sweep<'_>, distance: &[Pair]) {
+        let [from, _] = at;
         if !(self.gap.start <= from && from < self.gap.end) {
             self.gap = self.grid.gap(from);
         }
-        if from + self.limits.costliest_out(x) >= self.gap.reach {
-            self.nodes.push(x);
+        // Few nodes have an edge long enough.
+        let slack = ARC_TOLERANCES * tree_tolerance(from);
+        if from + self.limits.costliest_out(x) >= self.gap.reach
+            || from - self.limits.costliest_in(x) <= self.gap.start + slack
+        {
+            self.search_arcs(x, at, sweep, distance);
+        }
+    }
+
+    fn search_arcs(&mut self, x: u32, [from, to]: [f32; 2], sweep: &Sweep<'_>, distance: &[Pair]) {
+        let slack = ARC_TOLERANCES * tree_tolerance(from.max(to));
+        let near = |a: f32, b: f32| (a - b).abs() <= slack;
+        let arcs = sweep.arcs(x);
+        for ((y, down), up) in sweep.up_head[arcs.clone()]
+            .iter()
+            .zip(&sweep.down[arcs.clone()])
+            .zip(&sweep.up[arcs])
+        {
+            let [from_y, to_y] = distance[*y as usize].get();
+            if near(from + *up, from_y) && near(to_y + *up, to) && from_y >= self.gap.reach {
+                self.tails.push(x);
+            }
+            if near(from_y + *down, from)
+                && near(to + *down, to_y)
+                && from >= self.grid.gap(from_y).reach
+            {
+                self.tails.push(*y);
+            }
         }
     }
 }
 
-/// What the sweep did with a cell.
+/// What the sweep did with a block or a cell.
 #[derive(Clone, Copy, PartialEq)]
-enum Cell {
+enum Part {
     /// It has no route within the bound.
     Past,
     /// No edge in it crosses the grid: it is swept if a plateau leads there.
     Open,
+    /// Swept, but for the cells of a block, which are parts of their own.
     Swept,
 }
 
@@ -497,17 +668,21 @@ struct Sweep<'a> {
 }
 
 impl<'a> Sweep<'a> {
+    #[inline]
+    fn arcs(&self, x: u32) -> Range<usize> {
+        self.first_up[x as usize] as usize..self.first_up[x as usize + 1] as usize
+    }
+
     /// The higher ranks `x` has arcs to, its parent first.
     fn above(&self, x: u32) -> &'a [u32] {
-        let x = x as usize;
-        &self.up_head[self.first_up[x] as usize..self.first_up[x + 1] as usize]
+        &self.up_head[self.arcs(x)]
     }
 
     /// Lowers the distances of rank `x` to those through its upward
     /// neighbours, and returns them.
     #[inline]
     fn settle(&self, x: u32, distance: &[Pair]) -> [f32; 2] {
-        let arcs = self.first_up[x as usize] as usize..self.first_up[x as usize + 1] as usize;
+        let arcs = self.arcs(x);
         let heads = &self.up_head[arcs.clone()];
         let (down, up) = (&self.down[arcs.clone()], &self.up[arcs]);
         let [mut from, mut to] = distance[x as usize].get();
@@ -538,89 +713,97 @@ impl<'a> Sweep<'a> {
 
 /// The shortest-path trees from a source and to a target, within a cost
 /// bound: PHAST for both at once, the elimination-tree search up from each
-/// end, then a sweep down the ranks, the upper nodes first and the cells as
-/// they are needed.
+/// end, then a sweep down the ranks, the top nodes first and the blocks
+/// and cells as they are needed.
 struct Trees<'t> {
     cells: &'t Cells,
     sweep: Sweep<'t>,
     bound: f32,
     /// By rank, the distances from the source and to the target:
-    /// [`UNREACHED`] in the cells not swept, but for the two searches up.
+    /// [`UNREACHED`] in the parts not swept, but for the two searches up.
     distance: Vec<Pair>,
     /// The ranks the two searches up reached: those with an end in their
     /// subtree.
     above_end: Bits,
-    /// By cell, whether it was swept, or need not be.
-    settled: Vec<bool>,
+    blocks: Vec<Part>,
+    /// By cell, whether it was swept, or need not be. Means nothing in a
+    /// block past the bound.
+    cells_settled: Vec<bool>,
+    /// The cells swept.
     swept: Vec<u32>,
     /// How many distance arrays to keep for later queries.
     kept: usize,
 }
 
 impl Trees<'_> {
-    /// Sweeps the upper nodes, and the cells an edge can cross the `grid`
-    /// in. The nodes within the bound such an edge can leave.
+    /// Sweeps the top nodes, and the parts an edge can cross the `grid` in.
+    /// The nodes a plateau edge across it can leave.
     fn sweep_crossings(&mut self, limits: &Limits, grid: Grid) -> Vec<u32> {
         let cells = self.cells;
         let mut crossings = Crossings::new(limits, grid);
-        // The upper nodes whose subtrees are past the bound.
-        let mut past = Bits::new(self.distance.len());
-        let in_past = |x: u32, past: &Bits| {
-            let parent = self.sweep.above(x).first();
-            parent.is_some_and(|parent| past.contains(*parent as usize))
-        };
-        for x in cells.upper.iter().rev() {
-            if in_past(*x, &past) || (!self.settle(*x, &mut crossings) && self.is_past(*x)) {
-                past.insert(*x as usize);
-            }
+        for x in cells.top.iter().rev() {
+            self.settle(*x, &mut crossings);
         }
-        // What becomes of each cell, and the crossings in some of them.
-        let sweep_cells = |chunk: usize| {
-            let end = ((chunk + 1) * SWEEP_CHUNK).min(cells.count());
+        // What to do with the subtree of `root`.
+        let part = |root: u32, depth: f32| {
+            if self.is_past(root) {
+                Part::Past
+            } else if self.is_between(root, limits, depth, grid) {
+                Part::Open
+            } else {
+                Part::Swept
+            }
+        };
+        let sweep_block = |index: usize| {
+            let block = &cells.blocks[index];
+            let block_part = part(block.root, limits.block_depths[index]);
+            if block_part != Part::Swept {
+                return (block_part, Vec::new(), Vec::new());
+            }
             let mut crossings = Crossings::new(limits, grid);
-            let sweep_cell = |cell: usize| {
-                let root = cells.root_of(cell);
-                if in_past(root, &past) || self.is_past(root) {
-                    return Cell::Past;
-                }
-                if self.is_between(root, limits, limits.depths[cell], grid) {
-                    return Cell::Open;
-                }
-                for x in cells.nodes_of(cell).iter().rev() {
-                    self.settle(*x, &mut crossings);
-                }
-                Cell::Swept
-            };
-            let cells = (chunk * SWEEP_CHUNK..end).map(sweep_cell);
-            (cells.collect::<Vec<_>>(), crossings.nodes)
-        };
-        let chunks = (0..cells.count().div_ceil(SWEEP_CHUNK))
-            .into_par_iter()
-            .map(sweep_cells)
-            .collect::<Vec<_>>();
-        let mut nodes = crossings.nodes;
-        for (cells, crossings) in chunks {
-            for cell in cells {
-                if cell == Cell::Swept {
-                    self.swept.push(self.settled.len() as u32);
-                }
-                self.settled.push(cell != Cell::Open);
+            for x in cells.block_nodes_of(index).iter().rev() {
+                self.settle(*x, &mut crossings);
             }
-            nodes.extend(crossings);
+            let mut cell_parts = Vec::with_capacity(block.cells.len());
+            for cell in block.cells.clone().map(|cell| cell as usize) {
+                let cell_part = part(cells.root_of(cell), limits.depths[cell]);
+                cell_parts.push(cell_part);
+                if cell_part == Part::Swept {
+                    for x in cells.nodes_of(cell).iter().rev() {
+                        self.settle(*x, &mut crossings);
+                    }
+                }
+            }
+            (block_part, cell_parts, crossings.tails)
+        };
+        // A task each: most have little to do, and some a lot.
+        let blocks = (0..cells.blocks.len())
+            .into_par_iter()
+            .with_max_len(1)
+            .map(sweep_block)
+            .collect::<Vec<_>>();
+        let mut tails = crossings.tails;
+        for (block, (block_part, cell_parts, crossings)) in cells.blocks.iter().zip(blocks) {
+            self.blocks.push(block_part);
+            for (cell, cell_part) in block.cells.clone().zip(cell_parts) {
+                if cell_part == Part::Swept {
+                    self.swept.push(cell);
+                }
+                self.cells_settled[cell as usize] = cell_part != Part::Open;
+            }
+            tails.extend(crossings);
         }
-        nodes
+        tails
     }
 
-    /// Settles rank `x`, and lists it if an edge out of it can cross the
-    /// grid. Whether it is within the bound.
+    /// Settles rank `x`, and lists the plateau edges across the grid between
+    /// it and the ones above it.
     #[inline]
-    fn settle(&self, x: u32, crossings: &mut Crossings<'_>) -> bool {
+    fn settle(&self, x: u32, crossings: &mut Crossings<'_>) {
         let [from, to] = self.sweep.settle(x, &self.distance);
-        let inside = from + to <= self.bound;
-        if inside {
-            crossings.visit(x, from);
+        if from + to <= self.bound {
+            crossings.visit(x, [from, to], &self.sweep, &self.distance);
         }
-        inside
     }
 
     /// Whether the subtree of `root` is past the bound: neither end is in it,
@@ -633,8 +816,8 @@ impl Trees<'_> {
         !self.above_end.contains(root as usize) && !self.sweep.above(root).iter().any(inside)
     }
 
-    /// Whether all distances from the source in a cell `depth` deep are in
-    /// one gap of the `grid`. False if they may not be.
+    /// Whether all distances from the source in the subtree of `root`, `depth`
+    /// deep, are in one gap of the `grid`. False if they may not be.
     fn is_between(&self, root: u32, limits: &Limits, depth: f32, grid: Grid) -> bool {
         if self.above_end.contains(root as usize) {
             return false;
@@ -662,29 +845,42 @@ impl Trees<'_> {
         if distance != UNREACHED {
             return distance;
         }
-        self.sweep_cell_of(rank);
+        self.sweep_part_of(rank);
         self.distance[rank as usize].get()
     }
 
-    /// Sweeps the cell rank `rank` is in, if it is in one not settled yet.
+    /// Sweeps the block and the cell rank `rank` is in, if they are not yet.
     #[cold]
-    fn sweep_cell_of(&mut self, rank: u32) {
-        let is_upper = |rank: u32| self.cells.is_upper.contains(rank as usize);
-        if is_upper(rank) {
+    fn sweep_part_of(&mut self, rank: u32) {
+        let (cells, sweep) = (self.cells, self.sweep);
+        // The highest rank up the tree from `rank` that is not in `above`.
+        let root_below = |mut rank: u32, above: &Bits| {
+            while let Some(parent) = sweep.above(rank).first()
+                && !above.contains(*parent as usize)
+            {
+                rank = *parent;
+            }
+            rank
+        };
+        if cells.is_top.contains(rank as usize) {
             return;
         }
-        let mut root = rank;
-        while let Some(parent) = self.sweep.above(root).first()
-            && !is_upper(*parent)
-        {
-            root = *parent;
+        let block = cells.block_with_root(root_below(rank, &cells.is_top));
+        if self.blocks[block] == Part::Open {
+            self.blocks[block] = Part::Swept;
+            for x in cells.block_nodes_of(block).iter().rev() {
+                sweep.settle(*x, &self.distance);
+            }
         }
-        let cell = self.cells.with_root(root);
-        if std::mem::replace(&mut self.settled[cell], true) {
+        if self.blocks[block] == Part::Past || cells.is_upper.contains(rank as usize) {
             return;
         }
-        for x in self.cells.nodes_of(cell).iter().rev() {
-            self.sweep.settle(*x, &self.distance);
+        let cell = cells.cell_with_root(block, root_below(rank, &cells.is_upper));
+        if std::mem::replace(&mut self.cells_settled[cell], true) {
+            return;
+        }
+        for x in cells.nodes_of(cell).iter().rev() {
+            sweep.settle(*x, &self.distance);
         }
         self.swept.push(cell as u32);
     }
@@ -696,9 +892,13 @@ impl Drop for Trees<'_> {
             return;
         }
         let distance = std::mem::take(&mut self.distance);
+        let blocks = self.blocks.iter().enumerate();
+        let blocks = blocks
+            .filter(|(_, part)| **part == Part::Swept)
+            .flat_map(|(block, _)| self.cells.block_nodes_of(block));
         let swept = self.swept.iter();
         let swept = swept.flat_map(|cell| self.cells.nodes_of(*cell as usize));
-        for rank in self.cells.upper.iter().chain(swept) {
+        for rank in self.cells.top.iter().chain(blocks).chain(swept) {
             distance[*rank as usize].set(UNREACHED);
         }
         let mut pool = self
