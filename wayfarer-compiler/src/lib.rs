@@ -75,6 +75,7 @@ mod job;
 mod profiling;
 mod route_memberships;
 mod time_zones;
+mod way_tags;
 
 pub use api::{
     CompileError, CompileProgress, CompileRequest, CompileResult, ContainerSpec, MemoryProfile,
@@ -86,6 +87,7 @@ pub use wayfarer_package::{AttributeGroups, CancelToken, MobilityProfile};
 use job::{Job, ProgressFn};
 use profiling::Phase;
 use route_memberships::CollectedRouteMemberships;
+use way_tags::{WayAttributePool, WayAttributes, WayTags};
 
 /// The road-graph half of a compile, as `api` resolves it from a
 /// [`CompileRequest`].
@@ -492,6 +494,8 @@ pub(crate) struct OsmRoadNetworkCollector {
     /// The last way batch, collected but not yet appended: see
     /// [`on_way_batch`](Pass2Sink::on_way_batch).
     collected: Vec<Result<CollectedWay, String>>,
+    /// The attributes the ways collected so far share.
+    attributes: WayAttributePool,
     /// Ferries whose `duration` becomes their speed once their length is
     /// known, with the position of their line in `builder`.
     ferries: Vec<(usize, Box<PendingFerry>)>,
@@ -934,16 +938,21 @@ impl Pass2Sink for OsmRoadNetworkCollector {
         // The batch before this one is appended while this one is collected
         // across the pool, so the appends don't hold the decode workers up.
         let previous = std::mem::take(&mut self.collected);
+        let attributes = std::mem::take(&mut self.attributes);
         let (collected, appended) = rayon::join(
             || {
                 batch
                     .ways
                     .into_par_iter()
-                    .map(collect_way)
+                    .map_init(
+                        || attributes.take(),
+                        |taken, way| collect_way(way, &mut taken.attributes),
+                    )
                     .collect::<Vec<_>>()
             },
             || self.append(previous),
         );
+        self.attributes = attributes;
         self.collected = collected;
         appended
     }
@@ -1025,15 +1034,19 @@ struct CollectedWay {
     exit_node: Option<i64>,
 }
 
-fn collect_way(way: osm_pbf_ingest::NormalizedWay) -> Result<CollectedWay, String> {
-    let facts = (way.tags.contains_key("highway") || is_ferry_line(&way.tags))
-        .then(|| road_way_facts_from_tags(way.way_id, &way.tags));
+fn collect_way(
+    way: osm_pbf_ingest::NormalizedWay,
+    attributes: &mut WayAttributes,
+) -> Result<CollectedWay, String> {
+    let tags = WayTags::new(&way.tags);
+    let facts = (tags.contains_key("highway") || is_ferry_line(&tags))
+        .then(|| road_way_facts_from_tags(way.way_id, &tags));
     let encode = |facts: Option<RoadWayFacts>| {
         facts
             .map(|facts| encode_way_facts(way.way_id, &facts))
             .transpose()
     };
-    if !is_routable_line(&way.tags, way.is_closed) {
+    if !is_routable_line(&tags, way.is_closed) {
         return Ok(CollectedWay {
             way_id: way.way_id,
             encoded_facts: encode(facts)?,
@@ -1047,7 +1060,7 @@ fn collect_way(way: osm_pbf_ingest::NormalizedWay) -> Result<CollectedWay, Strin
     let ferry_duration_s = facts
         .as_ref()
         .filter(|facts| facts.is_ferry)
-        .and_then(|_| way.tags.get("duration").and_then(osm_duration_s));
+        .and_then(|_| tags.get("duration").and_then(osm_duration_s));
     let (encoded_facts, ferry) = match (facts, ferry_duration_s) {
         (Some(facts), Some(duration_s)) => (
             None,
@@ -1061,10 +1074,10 @@ fn collect_way(way: osm_pbf_ingest::NormalizedWay) -> Result<CollectedWay, Strin
     };
     let exit_node = encoded_facts
         .as_ref()
-        .and_then(|_| link_departure_node(&way.tags, &way.node_ids));
-    let road_class = road_class(&way.tags);
-    let attrs = routing_topology_attrs(&way.tags, road_class);
-    let routing = road_routing_attrs(&way.tags, road_class);
+        .and_then(|_| link_departure_node(&tags, &way.node_ids));
+    let road_class = road_class(&tags);
+    let attrs = attributes.topology(&tags, road_class);
+    let routing = attributes.routing(&tags, road_class);
     Ok(CollectedWay {
         way_id: way.way_id,
         encoded_facts,
@@ -1080,7 +1093,7 @@ fn collect_way(way: osm_pbf_ingest::NormalizedWay) -> Result<CollectedWay, Strin
                 min_zoom: road_min_zoom(road_class),
                 max_zoom: 14,
                 sort_order: road_sort_order(road_class),
-                routing: Some(Arc::new(routing)),
+                routing: Some(routing),
             },
             ferry,
         }),
@@ -1164,8 +1177,11 @@ fn apply_junction_exits(
 }
 
 fn encode_way_facts(way_id: i64, facts: &RoadWayFacts) -> Result<Vec<u8>, String> {
-    codec::to_vec(facts)
-        .map_err(|error| format!("Failed to encode way facts for way {way_id}: {error}"))
+    // Room for most ways' facts: some hundred bytes, mostly absent fields.
+    let mut encoded = Vec::with_capacity(192);
+    codec::to_writer(&mut encoded, facts)
+        .map_err(|error| format!("Failed to encode way facts for way {way_id}: {error}"))?;
+    Ok(encoded)
 }
 
 /// Gives a line its nodes' positions as its geometry. A node the file does not
@@ -1771,7 +1787,7 @@ fn barrier_node_tags_from_tags(tags: &Tags) -> Option<NodeBarrierTags> {
     })
 }
 
-fn road_way_facts_from_tags(way_id: i64, tags: &Tags) -> RoadWayFacts {
+fn road_way_facts_from_tags(way_id: i64, tags: &WayTags<'_>) -> RoadWayFacts {
     let highway = tag_owned(tags, "highway");
     RoadWayFacts {
         osm_way_id: way_id,
@@ -1886,7 +1902,7 @@ fn road_way_facts_from_tags(way_id: i64, tags: &Tags) -> RoadWayFacts {
 /// with the time of day, so with no schedule to follow it is closed, as OSRM
 /// closes it; `oneway=alternating` (one lane, directions taking turns) is
 /// passable both ways and stays two-way.
-fn directional_access_from_tags(tags: &Tags) -> DirectionalAccess {
+fn directional_access_from_tags(tags: &WayTags<'_>) -> DirectionalAccess {
     match tags.get("oneway") {
         Some("yes" | "true" | "1") => DirectionalAccess::Forward,
         Some("-1" | "reverse") => DirectionalAccess::Backward,
@@ -1901,8 +1917,9 @@ fn directional_access_from_tags(tags: &Tags) -> DirectionalAccess {
     }
 }
 
-fn tag_owned(tags: &Tags, key: &str) -> Option<String> {
-    tags.get(key).map(ToString::to_string)
+#[inline(always)]
+fn tag_owned(tags: &impl PbfTagLookup, key: &str) -> Option<String> {
+    tags.tag(key).map(ToString::to_string)
 }
 
 /// The handles a segment's way template is derived from (see
@@ -2039,12 +2056,6 @@ trait TagLookup {
     fn value(&self, key: &str) -> Option<&str>;
 }
 
-impl TagLookup for Tags {
-    fn value(&self, key: &str) -> Option<&str> {
-        self.get(key)
-    }
-}
-
 /// A topology segment's sorted attribute pairs. Lookups take the last pair
 /// for a key, matching the previous `HashMap` collection (last insert wins).
 struct SegmentAttrs<'a>(&'a [(String, String)]);
@@ -2065,6 +2076,7 @@ impl TagLookup for HashMap<String, String> {
     }
 }
 
+#[inline(always)]
 fn tag_is_present(tags: &impl TagLookup, key: &str) -> bool {
     tags.value(key)
         .is_some_and(|value| !value.is_empty() && value != "no")
@@ -2085,7 +2097,7 @@ fn tag_is_gate(tags: &impl TagLookup) -> bool {
 /// `key=value` for every `*:conditional` tag, sorted and deduplicated, e.g.
 /// `access:conditional=no @ (Mo-Fr 07:00-09:00)`. The value keeps its
 /// condition so costing can evaluate it at the request's time.
-fn conditional_restrictions_from_tags(tags: &Tags) -> Vec<String> {
+fn conditional_restrictions_from_tags(tags: &WayTags<'_>) -> Vec<String> {
     let mut values = tags
         .iter()
         .filter_map(|(key, value)| {
@@ -2103,7 +2115,7 @@ fn conditional_restrictions_from_tags(tags: &Tags) -> Vec<String> {
 /// Highways, ferries and shuttle trains, but not the outlines of highway
 /// areas, except pedestrian squares: the graph walks their outline and
 /// synthesizes paths across them.
-fn is_routable_line(tags: &Tags, is_closed: bool) -> bool {
+fn is_routable_line(tags: &WayTags<'_>, is_closed: bool) -> bool {
     if is_ferry_line(tags) && !tags.contains_key("highway") {
         return true;
     }
@@ -2164,7 +2176,7 @@ fn haversine_m(from: (f64, f64), to: (f64, f64)) -> f64 {
     math::haversine_m(from, to, wayfarer_package::format::EARTH_RADIUS_M)
 }
 
-fn road_class(tags: &Tags) -> &'static str {
+fn road_class(tags: &WayTags<'_>) -> &'static str {
     match tags.get("highway") {
         Some("motorway" | "motorway_link") => "motorway",
         Some("trunk" | "trunk_link") => "trunk",
@@ -2217,80 +2229,6 @@ fn road_sort_order(class: &str) -> u8 {
         "pedestrian" => 102,
         "steps" => 101,
         _ => 80,
-    }
-}
-
-/// The way tags the topology and the graph builder read before the way facts
-/// are applied: the plane tags, which keep crossing repair from joining a
-/// bridge or tunnel to the road it passes over or under, and the tags the
-/// builder derives mode masks and pedestrian squares from, so a way is kept
-/// or dropped on the same tags its facts carry.
-const TOPOLOGY_TAG_KEYS: &[&str] = &[
-    "area",
-    "bicycle",
-    "foot",
-    "highway",
-    "layer",
-    "motor_vehicle",
-    "motorcar",
-    "motorroad",
-    "oneway:bicycle",
-    "oneway:foot",
-    "route",
-    "vehicle",
-];
-
-// These are topology keys, not a vector-tile schema. `class` preserves stable
-// ordering while the source store remains authoritative for complete way tags.
-fn routing_topology_attrs(tags: &Tags, class: &str) -> Arc<[(String, String)]> {
-    let mut attrs = vec![
-        ("class".to_string(), class.to_string()),
-        ("osm_type".to_string(), "way".to_string()),
-    ];
-    if class == "service" {
-        attrs.push((
-            "subclass".to_string(),
-            tags.get("service")
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "service".to_string()),
-        ));
-    }
-    for key in TOPOLOGY_TAG_KEYS {
-        if let Some(value) = tags.get(key) {
-            attrs.push((key.to_string(), value.to_string()));
-        }
-    }
-    // `bridge=no`, `tunnel=no` and `ford=no` are the surface.
-    for key in ["bridge", "tunnel", "ford"] {
-        if let Some(value) = tags
-            .value(key)
-            .filter(|value| !value.is_empty() && *value != "no")
-        {
-            attrs.push((key.to_string(), value.to_string()));
-        }
-    }
-    attrs.into()
-}
-
-fn road_routing_attrs(tags: &Tags, road_class: &str) -> RoadRoutingAttrs {
-    RoadRoutingAttrs {
-        road_class: road_class.to_string(),
-        directional_access: match directional_access_from_tags(tags) {
-            DirectionalAccess::Both => DirectionalAccessModel::Both,
-            DirectionalAccess::Forward => DirectionalAccessModel::Forward,
-            DirectionalAccess::Backward => DirectionalAccessModel::Backward,
-            DirectionalAccess::Closed => DirectionalAccessModel::Closed,
-        },
-        access: tags.get("access").map(ToString::to_string),
-        surface: tags.get("surface").map(ToString::to_string),
-        tracktype: tags.get("tracktype").map(ToString::to_string),
-        smoothness: tags.get("smoothness").map(ToString::to_string),
-        has_ford: tag_is_present(tags, "ford"),
-        has_tunnel: tag_is_present(tags, "tunnel"),
-        access_restricted: matches!(
-            tags.get("access"),
-            Some("private" | "no" | "permit" | "customers" | "military")
-        ),
     }
 }
 
@@ -3925,7 +3863,7 @@ mod tests {
         tags.insert("access:conditional", "no @ (Mo-Fr 07:00-09:00)");
         tags.insert("maxspeed", "50");
         tags.insert("empty:conditional", " ");
-        let facts = road_way_facts_from_tags(7, &tags);
+        let facts = road_way_facts_from_tags(7, &WayTags::new(&tags));
         assert_eq!(
             facts.conditional_restrictions,
             [
@@ -3952,7 +3890,7 @@ mod tests {
         ] {
             tags.insert(key, value);
         }
-        let facts = road_way_facts_from_tags(7, &tags);
+        let facts = road_way_facts_from_tags(7, &WayTags::new(&tags));
         assert_eq!(
             facts.hazmat_denied,
             Hazmat::ALL | Hazmat::WATER | Hazmat::ADR_C
@@ -3962,7 +3900,7 @@ mod tests {
         assert_eq!(facts.hgv.as_deref(), Some("designated"));
         assert_eq!(facts.cycleway_right.as_deref(), Some("lane"));
         tags.insert("payment:telepass", "yes");
-        assert!(!road_way_facts_from_tags(7, &tags).is_toll_cash_only);
+        assert!(!road_way_facts_from_tags(7, &WayTags::new(&tags)).is_toll_cash_only);
     }
 
     #[test]
@@ -3970,20 +3908,20 @@ mod tests {
         let mut tags = Tags::new();
         tags.insert("highway", "service");
         tags.insert("area", "yes");
-        assert!(!is_routable_line(&tags, true));
-        assert!(is_routable_line(&tags, false));
+        assert!(!is_routable_line(&WayTags::new(&tags), true));
+        assert!(is_routable_line(&WayTags::new(&tags), false));
         tags.insert("highway", "pedestrian");
-        assert!(is_routable_line(&tags, true));
+        assert!(is_routable_line(&WayTags::new(&tags), true));
         tags.insert("area:highway", "pedestrian");
-        assert!(!is_routable_line(&tags, true));
+        assert!(!is_routable_line(&WayTags::new(&tags), true));
     }
 
     #[test]
     fn folds_link_classes_for_graph_hierarchy() {
         let mut tags = Tags::new();
         tags.insert("highway", "motorway_link");
-        assert_eq!(road_class(&tags), "motorway");
-        assert_eq!(road_sort_order(road_class(&tags)), 240);
+        assert_eq!(road_class(&WayTags::new(&tags)), "motorway");
+        assert_eq!(road_sort_order(road_class(&WayTags::new(&tags))), 240);
     }
 
     /// The package compiled from `pbf` with the road segments reaching the
