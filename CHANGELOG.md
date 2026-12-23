@@ -9,6 +9,22 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Added: `QueryPool`, for hosts that answer many queries at once.** It
+  runs a fixed number of queries together, each on threads of its own, lets
+  a bounded number wait in the order they came and refuses the rest
+  (`QueryPoolBusy`). A query's parallel work no longer shares rayon's
+  global pool with every other query's, and a package keeps one search
+  state per worker. One pool serves any number of engines; answers don't
+  change. On Małopolskie with 4 cores, 16 clients asking for routes with
+  two alternatives see a p99 of 0.55 s instead of 3.4 s at a peak of
+  557 MiB instead of 1,034; 16 asking for plain routes 83 ms instead of
+  159 ms at 426 MiB instead of 785. `wayfarer-server` answers everything
+  but matrices and trips on one, with a worker per `--threads`.
+- **Queries that need the same new cost column or metric at once build it
+  once.** Each used to build a copy, and all but one were thrown away.
+  Eight first routes of a tracked vehicle asked for together take 0.7 s
+  instead of 3 s and 490 MiB instead of 620.
+
 - **Fixed: a route no longer waits for a matrix running beside it.** On the
   desktop memory profile matrices searched their cells on rayon's global
   pool, to which routes hand small jobs too (alternatives, the recosts of a

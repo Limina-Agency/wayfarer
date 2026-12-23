@@ -683,8 +683,12 @@ impl RoutingPackage {
             state.trim();
         }
         state.release_pages_over(self.memory.kept_search_page_bytes());
+        let kept = self
+            .memory
+            .pooled_search_states()
+            .max(crate::query_pool::pooled_search_states());
         if let Ok(mut pool) = self.state_pool.lock()
-            && pool.len() < self.memory.pooled_search_states()
+            && pool.len() < kept
         {
             pool.push(state);
         }

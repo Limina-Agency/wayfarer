@@ -14,6 +14,9 @@
 //!
 //! - `LOAD_ALTERNATIVES=<n>`: alternatives per route (default 0);
 //! - `LOAD_MATRIX=<n>`: another client asks for n x n matrices all along;
+//! - `LOAD_WORKERS=<n>`: the routes go through a `QueryPool` of n workers,
+//!   and a client's latency counts its wait for one (default: each client
+//!   calls the engine itself);
 //! - `LOAD_BOX=min_lng,min_lat,max_lng,max_lat`: where points are drawn
 //!   (default: all of Malopolskie).
 
@@ -22,8 +25,8 @@ use std::time::Instant;
 
 use wayfarer::internals::Correlator;
 use wayfarer::{
-    CorrelationPolicy, GeoPoint, MobilityProfile, RouteAlternatives, RouteMatrixRequest,
-    RouteOptions, RouteRequest, RoutingEngine,
+    CorrelationPolicy, GeoPoint, MobilityProfile, QueryPool, QueryPoolOptions, RouteAlternatives,
+    RouteMatrixRequest, RouteOptions, RouteRequest, RoutingEngine,
 };
 
 const REGION_BOX: [f64; 4] = [19.20, 49.25, 21.30, 50.45];
@@ -114,6 +117,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => REGION_BOX,
     };
 
+    let pool = match variable::<usize>("LOAD_WORKERS") {
+        Some(workers) => Some(QueryPool::new(
+            QueryPoolOptions::default()
+                .with_workers(workers)
+                .with_max_waiting(clients),
+        )?),
+        None => None,
+    };
     let engine = RoutingEngine::open(path.as_ref())?;
     engine.package().prefetch();
     let points = road_points(&engine, area, queries + 1 + 2 * matrix);
@@ -122,7 +133,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut request =
             RouteRequest::through([ends[index], ends[index + 1]], MobilityProfile::Wheeled);
         request.options.alternatives.requested_alternative_count = alternatives;
-        engine.route(request)
+        match &pool {
+            Some(pool) => pool
+                .run(|| engine.route(request))
+                .expect("the queue holds every client"),
+            None => engine.route(request),
+        }
     };
     // Every lazy structure is built before the clock starts.
     for index in 0..queries.min(20) {
@@ -181,6 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "queries": queries,
             "alternatives": alternatives,
             "matrix": matrix,
+            "workers": pool.as_ref().map(|_| variable::<usize>("LOAD_WORKERS")),
             "elapsedS": elapsed,
             "routesPerS": queries as f64 / elapsed,
             "p50Ms": percentile(0.5),

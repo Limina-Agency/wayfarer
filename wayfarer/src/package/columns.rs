@@ -48,6 +48,7 @@ use super::{RoutingPackage, SearchGraph, chord_m, road_type_from_rank};
 use crate::costing::{
     CostingPolicy, EdgeCostClasses, EdgeCostDecision, EdgeCostFlags, EdgeCostInputs, JunctionDelay,
 };
+use crate::query_pool::{Builds, build_shared};
 use crate::types::{MobilityProfile, RouteCostingOptions, RouteOptions};
 use wayfarer_package::RoadType;
 use wayfarer_package::format::{ColumnPieceKinds, PieceKind, PieceKinds};
@@ -575,6 +576,11 @@ pub(crate) struct DerivedColumnCache {
     entries: Mutex<Vec<(ColumnKey, Arc<DerivedColumn>)>>,
     /// Columns kept (each is 8 bytes per edge, ~20 MB regionally).
     capacity: usize,
+    /// The columns being derived.
+    builds: Builds<ColumnKey>,
+    /// Columns derived so far.
+    #[cfg(test)]
+    pub(super) derived: AtomicUsize,
 }
 
 impl DerivedColumnCache {
@@ -582,6 +588,9 @@ impl DerivedColumnCache {
         Self {
             entries: Mutex::new(Vec::new()),
             capacity,
+            builds: Builds::default(),
+            #[cfg(test)]
+            derived: Default::default(),
         }
     }
 
@@ -723,6 +732,14 @@ impl RoutingPackage {
         if let Some(column) = self.derived_columns.get(&key) {
             return ColumnHandle::Derived(column);
         }
+        let turn = self.derived_columns.builds.turn(key);
+        if turn.is_some()
+            && let Some(column) = self.derived_columns.get(&key)
+        {
+            return ColumnHandle::Derived(column);
+        }
+        #[cfg(test)]
+        self.derived_columns.derived.fetch_add(1, Ordering::Relaxed);
         // The strict column of a stored column's options is that column
         // without its destination-only edges: the costing differs only in
         // denying them.
@@ -744,7 +761,7 @@ impl RoutingPackage {
                 column,
                 heuristic_cost_per_m: self.file().heuristic_cost_per_m(profile),
             });
-        let derived = derive_column_from(&view, key, bound_column, masked, own);
+        let derived = build_shared(|| derive_column_from(&view, key, bound_column, masked, own));
         if crate::debug::trace() {
             eprintln!(
                 "compact: derived {:?} column in {:.1} ms (potentials {:?}, k={:.4})",
