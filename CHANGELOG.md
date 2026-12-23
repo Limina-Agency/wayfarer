@@ -228,6 +228,14 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   Preparing car routes peaks at 794 MiB instead of 1,199 on Małopolskie and
   at 2.9 GiB instead of 4.3 on Czechia (11.3 s instead of 14.3 s, 4 cores);
   Poland, which ran past 12.5 GiB, peaks at 10.2 GiB and takes 38 s.
+- **Isochrones take about half the time.** The results are the same to the
+  bit. The expansion keeps one record per edge it reaches, where it kept
+  several tables, queues its labels in buckets of cost instead of a heap, in
+  the same order, and asks for the memory it is about to read. On
+  Małopolskie, 4 cores, an hour's drive around Kraków takes 0.50 s instead
+  of 0.97 and a three-hour walk 0.21 s instead of 0.37; 36 cases on foot,
+  off-road and by car are 1.3 to 2.2 times as fast, most of them 1.6 to 2.0.
+  Reverse isochrones take 0.31 s by car (0.49) and 0.08 s on foot (0.14).
 - **Travel-time rasters are 2.3 to 3.1 times as fast, and isochrone polygons
   1.6 to 2.2 times.** The results are the same to the bit. A raster's road
   pieces go into a packed tree in Hilbert order, sixteen boxes to a node,
