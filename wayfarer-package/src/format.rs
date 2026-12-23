@@ -3151,6 +3151,16 @@ impl PackageFile {
         let header = parse_header(bytes, bytes.len(), |offset, len| {
             Ok(bytes[offset..offset + len].to_vec())
         })?;
+        Self::from_parsed(storage, header, validate)
+    }
+
+    /// The package whose sections lie in `storage` where `header` says.
+    fn from_parsed(
+        storage: Storage,
+        header: ParsedHeader,
+        validate: bool,
+    ) -> Result<Self, RoutingPackageError> {
+        let bytes = storage.bytes();
         let section_bytes = |section: Section| {
             let (offset, len) = header.sections[section as usize];
             &bytes[offset..offset + len]
@@ -6522,8 +6532,9 @@ impl<T: Pod> SectionBytes for Vec<T> {
 enum SectionData {
     /// The typed vector, moved in.
     Memory(Box<dyn SectionBytes + Send + Sync>),
-    /// Written to the writer's spill file at `offset` when it was put, and
-    /// hashed then.
+    /// Written to the writer's spill file at `offset` (aligned as in a
+    /// package, so that it can be read in place) when it was put, and hashed
+    /// then.
     Spilled {
         offset: u64,
         len: usize,
@@ -6554,6 +6565,9 @@ pub struct PackageWriter {
     /// [`Section::CchMetric`]'s columns (its `param`), set by
     /// [`Self::put_cch_metric`].
     cch_metric_columns: u32,
+    /// [`Section::PortalBound`]'s columns (its `param`), set by
+    /// [`Self::put_portal_bounds`].
+    portal_bound_columns: u32,
     /// The header's counts, set by [`Self::set_header`].
     counts: Option<PackageCounts>,
     /// The attribute-class record revision the request sections were
@@ -6655,6 +6669,7 @@ impl PackageWriter {
             nodes_by_rank: false,
             sections: (0..SECTION_COUNT).map(|_| None).collect(),
             cch_metric_columns: 0,
+            portal_bound_columns: 0,
             counts: None,
             leg_attrs_revision: LEG_ATTRS_REVISION,
             slot_profiles: FORMAT_3_SLOT_PROFILES.to_vec(),
@@ -6762,7 +6777,12 @@ impl PackageWriter {
             let put = self.sections[section as usize].is_some();
             // The stored CCH sections, by rank.
             return match section {
-                Section::SegmentElevation => put,
+                Section::SegmentElevation
+                | Section::RegionNeighbours
+                | Section::NodeOwner
+                | Section::PortalEdge
+                | Section::PortalRef
+                | Section::PortalBound => put,
                 _ => self.nodes_by_rank && put,
             };
         }
@@ -6788,12 +6808,13 @@ impl PackageWriter {
         if !held {
             return;
         }
+        self.sealed.take();
         let Some((file, end)) = &mut self.spill else {
             self.sections[section as usize] = Some(SectionData::Memory(Box::new(data)));
             return;
         };
         let bytes = data.bytes();
-        let offset = *end;
+        let offset = end.next_multiple_of(SECTION_ALIGN as u64);
         if self.spill_error.is_none() {
             use std::io::{Seek, SeekFrom};
             let written = file
@@ -6803,7 +6824,7 @@ impl PackageWriter {
                 self.spill_error = Some(error);
             }
         }
-        *end += bytes.len() as u64;
+        *end = offset + bytes.len() as u64;
         let hash = *hash_section(bytes).as_bytes();
         self.sections[section as usize] = Some(SectionData::Spilled {
             offset,
@@ -6972,23 +6993,24 @@ impl PackageWriter {
         if self.format != PackageFormat::V3 || !self.nodes_by_rank || levels.is_empty() {
             return Ok(false);
         }
-        let tree = self
-            .read_all(Section::CchCellTree)?
+        if let Some(error) = &self.spill_error {
+            return Err(std::io::Error::new(error.kind(), error.to_string()));
+        }
+        let spill = match &self.spill {
+            Some((file, _)) => Some(map_spill(file)?),
+            None => None,
+        };
+        let read_all = |section| self.bytes_in(spill.as_ref(), section);
+        let tree = read_all(Section::CchCellTree)?
             .as_chunks::<{ crate::cch_order::CELL_TREE_ENTRY_BYTES }>()
             .0
             .iter()
             .map(crate::cch_order::CellTreeEntry::from_bytes)
             .collect::<Vec<_>>();
-        let first_out = u32s(&self.read_all(Section::NodeFirstOut)?);
-        let edge_shared_info = u32s(&self.read_all(Section::EdgeSharedInfo)?);
-        let first_up = self
-            .read_all(Section::CchFirstUp)?
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|bytes| u64::from_le_bytes(*bytes))
-            .collect::<Vec<_>>();
-        let shape_start = u64s(&self.read_all(Section::ShapeStart64)?);
+        let first_out = u32s(read_all(Section::NodeFirstOut)?);
+        let edge_shared_info = u32s(read_all(Section::EdgeSharedInfo)?);
+        let first_up = u64s(read_all(Section::CchFirstUp)?);
+        let shape_start = u64s(read_all(Section::ShapeStart64)?);
         let inputs = DirectoryInputs {
             tree: &tree,
             totals: CellTotals {
@@ -7001,6 +7023,7 @@ impl PackageWriter {
             edge_shared_info: &edge_shared_info,
             first_up: &first_up,
         };
+        let shapes = read_all(Section::ShapeBytes)?;
         let shape_of = |shared: u64| -> std::io::Result<u64> {
             let invalid = || std::io::Error::other("a shape start is out of bounds");
             let block = shared as usize / SHAPE_START_STRIDE;
@@ -7008,10 +7031,12 @@ impl PackageWriter {
                 *shape_start.get(block).ok_or_else(invalid)?,
                 *shape_start.get(block + 1).ok_or_else(invalid)?,
             );
-            let bytes = self.read_range(Section::ShapeBytes, start as usize..end as usize)?;
+            let bytes = shapes
+                .get(start as usize..end as usize)
+                .ok_or_else(invalid)?;
             let mut at = 0;
             for _ in 0..shared as usize % SHAPE_START_STRIDE {
-                at = skip_shape(&bytes, at).ok_or_else(invalid)?;
+                at = skip_shape(bytes, at).ok_or_else(invalid)?;
             }
             Ok(start + at as u64)
         };
@@ -7020,9 +7045,21 @@ impl PackageWriter {
             levels,
             shape_of,
             |section| self.section_len(section as usize),
-            |section, range| self.read_range(section, range),
+            |section, range| {
+                read_all(section)?
+                    .get(range)
+                    .map(Cow::Borrowed)
+                    .ok_or_else(|| std::io::Error::other("a section range is out of bounds"))
+            },
         )?;
-        drop((tree, first_out, edge_shared_info, first_up, shape_start));
+        drop((
+            tree,
+            first_out,
+            edge_shared_info,
+            first_up,
+            shape_start,
+            spill,
+        ));
         let Some(directory) = directory else {
             return Ok(false);
         };
@@ -7030,33 +7067,86 @@ impl PackageWriter {
         Ok(true)
     }
 
-    /// A section's bytes `range`: borrowed when it is in memory, read from
-    /// the spill file when it was spilled (empty when it was not put).
-    fn read_range(&self, section: Section, range: Range<usize>) -> std::io::Result<Cow<'_, [u8]>> {
-        match (&self.sections[section as usize], &self.spill) {
-            (Some(SectionData::Spilled { offset, len, .. }), Some((file, _))) => {
-                use std::io::{Read, Seek, SeekFrom};
-                if range.start > range.end || range.end > *len {
-                    return Err(std::io::Error::other("a section range is out of bounds"));
-                }
-                let mut file = file;
-                file.seek(SeekFrom::Start(offset + range.start as u64))?;
-                let mut bytes = vec![0u8; range.len()];
-                file.read_exact(&mut bytes)?;
-                Ok(Cow::Owned(bytes))
-            }
-            _ => self
-                .section_bytes(section as usize)
-                .unwrap_or_default()
-                .get(range)
-                .map(Cow::Borrowed)
-                .ok_or_else(|| std::io::Error::other("a section range is out of bounds")),
-        }
+    /// Puts the sections of a region with stubs: the region info replaced by
+    /// `seam`'s, and its stubs, portals and neighbours. Format 3 only.
+    pub fn put_seam(&mut self, seam: &crate::region::Seam) {
+        self.put(Section::RegionInfo, seam.region.to_bytes().to_vec());
+        self.put(
+            Section::RegionNeighbours,
+            seam.neighbours
+                .iter()
+                .flat_map(|neighbour| neighbour.to_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        self.put(Section::NodeOwner, seam.node_owner.clone());
+        self.put(
+            Section::PortalEdge,
+            seam.portal_edges
+                .iter()
+                .flat_map(|portal| portal.to_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        self.put(
+            Section::PortalRef,
+            seam.portal_refs
+                .iter()
+                .flat_map(|reference| reference.to_bytes())
+                .collect::<Vec<u8>>(),
+        );
     }
 
-    /// A section's bytes (see [`Self::read_range`]).
-    fn read_all(&self, section: Section) -> std::io::Result<Cow<'_, [u8]>> {
-        self.read_range(section, 0..self.section_len(section as usize))
+    /// Puts the portal bounds of the cost columns in `columns` (a bitmask,
+    /// its [`Section::PortalBound`] `param`), as
+    /// [`crate::region::portal_bounds`] gives them.
+    pub fn put_portal_bounds(&mut self, columns: u32, bounds: Vec<f32>) {
+        self.portal_bound_columns = columns;
+        self.put(Section::PortalBound, bounds);
+    }
+
+    /// The package put so far, to read (every section that isn't optional
+    /// must have been put): what the sections put after it are derived from.
+    /// A spilling writer's sections are read in place from the spill file;
+    /// one in memory encodes itself. The sections are this process's own and
+    /// are not checked: open the written file for that.
+    pub fn read_back(&self) -> Result<PackageFile, RoutingPackageError> {
+        if let Some(error) = &self.spill_error {
+            return Err(std::io::Error::new(error.kind(), error.to_string()).into());
+        }
+        let Some((spill, _)) = &self.spill else {
+            let mut bytes = PackageBytes::zeroed(self.byte_len());
+            self.write_to(&mut bytes.as_mut_slice())?;
+            return PackageFile::from_storage(Storage::Owned(bytes), false);
+        };
+        let sealed = self.sealed();
+        let mut header = parse_header(&sealed.header, sealed.byte_len, |_, _| {
+            Ok(sealed.table.clone())
+        })?;
+        for (section, _) in &sealed.order {
+            // The header's offsets are the written file's.
+            if let Some(SectionData::Spilled { offset, len, .. }) =
+                &self.sections[*section as usize]
+            {
+                header.sections[*section as usize] = (*offset as usize, *len);
+            }
+        }
+        let map = map_spill(spill)?;
+        PackageFile::from_parsed(Storage::Mapped(map), header, false)
+    }
+
+    /// A section's bytes, in memory or in the spill file mapped as `spill`
+    /// (empty when it was not put).
+    fn bytes_in<'s>(
+        &'s self,
+        spill: Option<&'s Mmap>,
+        section: Section,
+    ) -> std::io::Result<&'s [u8]> {
+        match (&self.sections[section as usize], spill) {
+            (Some(SectionData::Spilled { offset, len, .. }), Some(map)) => map
+                .get(*offset as usize..)
+                .and_then(|bytes| bytes.get(..*len))
+                .ok_or_else(|| std::io::Error::other("the spill file is too short")),
+            _ => Ok(self.section_bytes(section as usize).unwrap_or_default()),
+        }
     }
 
     /// The revision of the attribute-class records put
@@ -7070,6 +7160,7 @@ impl PackageWriter {
     fn param(&self, section: Section) -> u32 {
         match section {
             Section::CchMetric => self.cch_metric_columns,
+            Section::PortalBound => self.portal_bound_columns,
             Section::AttrClassBytes => self.leg_attrs_revision,
             _ => section.format_3_param(),
         }
@@ -7273,6 +7364,13 @@ impl PackageWriter {
             .expect("writing to a Vec cannot fail");
         out
     }
+}
+
+/// A writer's spill file, to read the sections put so far in place.
+fn map_spill(spill: &File) -> std::io::Result<Mmap> {
+    // SAFETY: the file is the writer's own scratch file, and only grows,
+    // past the sections it holds now.
+    unsafe { Mmap::map(spill) }
 }
 
 /// Little-endian u32s of `bytes` (a trailing partial value is dropped).

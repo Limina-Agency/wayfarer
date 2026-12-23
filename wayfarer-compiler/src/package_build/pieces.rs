@@ -84,63 +84,71 @@ pub(crate) fn piece_bits(input: &PieceInput<'_>, column_count: usize) -> PieceBi
     bits
 }
 
-/// The distinct neighbours of `node` over usable edges in either direction,
-/// itself excluded, into `out` (sorted).
-fn neighbours(input: &PieceInput<'_>, usable: &[bool], node: usize, out: &mut Vec<u32>) {
-    out.clear();
-    for edge in input.first_out[node]..input.first_out[node + 1] {
-        if usable[edge as usize] {
-            out.push(input.edge_target[edge as usize]);
-        }
-    }
-    for slot in input.first_in[node]..input.first_in[node + 1] {
-        let edge = input.in_edges[slot as usize];
-        if usable[edge as usize] {
-            out.push(input.edge_source[edge as usize]);
-        }
-    }
-    out.retain(|next| *next as usize != node);
-    out.sort_unstable();
-    out.dedup();
-}
-
-/// Whether `node`'s own usable edges allow turning round only by a U-turn:
-/// no self-loop, and one segment, at most one edge per direction, to each
-/// neighbour.
-fn turns_by_u_turn(
-    input: &PieceInput<'_>,
-    usable: &[bool],
-    node: usize,
-    scratch: &mut Vec<Link>,
-) -> bool {
-    scratch.clear();
-    for edge in input.first_out[node]..input.first_out[node + 1] {
-        let edge = edge as usize;
-        if usable[edge] {
-            let target = input.edge_target[edge];
-            if target as usize == node {
-                return false;
-            }
-            scratch.push((target, true, input.edge_shared_info[edge]));
-        }
-    }
-    for slot in input.first_in[node]..input.first_in[node + 1] {
-        let edge = input.in_edges[slot as usize] as usize;
-        if usable[edge] {
-            scratch.push((input.edge_source[edge], false, input.edge_shared_info[edge]));
-        }
-    }
-    scratch.sort_unstable();
-    scratch.chunk_by(|a, b| a.0 == b.0).all(|links| {
-        let outgoing = links.iter().filter(|link| link.1).count();
-        outgoing <= 1
-            && links.len() - outgoing <= 1
-            && links.iter().all(|link| link.2 == links[0].2)
-    })
-}
-
 /// A usable edge at a node: (other node, outgoing, shared info).
 type Link = (u32, bool, u32);
+
+/// The undirected simple graph of a column's usable arcs.
+struct UsableGraph {
+    /// `heads[first[node]..first[node + 1]]`: the distinct neighbours of
+    /// `node`, itself excluded, ascending.
+    first: Vec<u32>,
+    heads: Vec<u32>,
+    /// Whether the node's own usable edges allow turning round only by a
+    /// U-turn: no self-loop, and one segment, at most one edge per
+    /// direction, to each neighbour.
+    turns_by_u_turn: Vec<bool>,
+}
+
+impl UsableGraph {
+    fn build(input: &PieceInput<'_>, usable: &[bool]) -> Self {
+        let n = input.node_count;
+        let mut graph = Self {
+            first: Vec::with_capacity(n + 1),
+            // Most edges run both ways between their nodes.
+            heads: Vec::with_capacity(input.edge_count + input.edge_count / 8),
+            turns_by_u_turn: Vec::with_capacity(n),
+        };
+        graph.first.push(0);
+        let mut links = Vec::<Link>::new();
+        for node in 0..n {
+            links.clear();
+            for edge in input.first_out[node]..input.first_out[node + 1] {
+                let edge = edge as usize;
+                if usable[edge] {
+                    links.push((input.edge_target[edge], true, input.edge_shared_info[edge]));
+                }
+            }
+            for edge in
+                &input.in_edges[input.first_in[node] as usize..input.first_in[node + 1] as usize]
+            {
+                let edge = *edge as usize;
+                if usable[edge] {
+                    links.push((input.edge_source[edge], false, input.edge_shared_info[edge]));
+                }
+            }
+            links.sort_unstable();
+            let mut by_u_turn = true;
+            for links in links.chunk_by(|a, b| a.0 == b.0) {
+                if links[0].0 as usize == node {
+                    by_u_turn = false;
+                    continue;
+                }
+                graph.heads.push(links[0].0);
+                let outgoing = links.iter().filter(|link| link.1).count();
+                by_u_turn &= outgoing <= 1
+                    && links.len() - outgoing <= 1
+                    && links.iter().all(|link| link.2 == links[0].2);
+            }
+            graph.turns_by_u_turn.push(by_u_turn);
+            graph.first.push(graph.heads.len() as u32);
+        }
+        graph
+    }
+
+    fn neighbours(&self, node: u32) -> &[u32] {
+        &self.heads[self.first[node as usize] as usize..self.first[node as usize + 1] as usize]
+    }
+}
 
 /// Per node: (marked chain node, marked tree node).
 fn classify(input: &PieceInput<'_>, costs: &[f32]) -> (Vec<bool>, Vec<bool>) {
@@ -149,14 +157,14 @@ fn classify(input: &PieceInput<'_>, costs: &[f32]) -> (Vec<bool>, Vec<bool>) {
         .iter()
         .map(|cost| cost.is_finite() && *cost >= 0.0)
         .collect::<Vec<_>>();
-    let mut scratch = Vec::new();
+    let graph = UsableGraph::build(input, &usable);
+    drop(usable);
     // Peel to the 2-core, noting each peeled node's parent: its one
     // neighbour left when it was peeled (towards the core).
-    let mut degree = (0..n)
-        .map(|node| {
-            neighbours(input, &usable, node, &mut scratch);
-            scratch.len() as u32
-        })
+    let mut degree = graph
+        .first
+        .windows(2)
+        .map(|ends| ends[1] - ends[0])
         .collect::<Vec<_>>();
     let mut core = vec![true; n];
     let mut parent = vec![NONE; n];
@@ -170,8 +178,7 @@ fn classify(input: &PieceInput<'_>, costs: &[f32]) -> (Vec<bool>, Vec<bool>) {
         }
         core[node as usize] = false;
         peeled.push(node);
-        neighbours(input, &usable, node as usize, &mut scratch);
-        for next in &scratch {
+        for next in graph.neighbours(node) {
             let next = *next as usize;
             if core[next] {
                 parent[node as usize] = next as u32;
@@ -190,9 +197,8 @@ fn classify(input: &PieceInput<'_>, costs: &[f32]) -> (Vec<bool>, Vec<bool>) {
     // A node is unmarked when it, or a node of the trees below it, is a
     // restriction's via node or can turn round without a U-turn. Trees
     // were peeled leaves first, so children come before their parents.
-    let mut links = Vec::new();
     let mut unmarked = (0..n)
-        .map(|node| input.restricted[node] || !turns_by_u_turn(input, &usable, node, &mut links))
+        .map(|node| input.restricted[node] || !graph.turns_by_u_turn[node])
         .collect::<Vec<_>>();
     for node in &peeled {
         let node = *node as usize;
@@ -219,10 +225,9 @@ fn classify(input: &PieceInput<'_>, costs: &[f32]) -> (Vec<bool>, Vec<bool>) {
         let mut anchored = false;
         let mut at = 0;
         while at < members.len() {
-            let node = members[at] as usize;
+            let node = members[at];
             at += 1;
-            neighbours(input, &usable, node, &mut scratch);
-            for next in &scratch {
+            for next in graph.neighbours(node) {
                 let next = *next as usize;
                 if junction[next] {
                     anchored = true;

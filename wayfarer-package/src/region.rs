@@ -14,7 +14,7 @@
 use crate::cch_order::NO_PARENT;
 use crate::format::{
     PORTAL_ENTERING, PackageFile, PortalEdge, PortalRef, REGION_HAS_NODE_OWNER, RegionInfo,
-    RegionNeighbour, RoutingPackageError, Section, Sections, cut_rule, to_e7,
+    RegionNeighbour, RoutingPackageError, Section, Sections, cut_rule,
 };
 use crate::raw::{RawPackage, RawSection};
 
@@ -59,9 +59,20 @@ pub fn seam(
 /// stub's owner; each neighbour's counts are filled in.
 pub fn seam_with_owners(
     view: &Sections<'_>,
+    region: RegionInfo,
+    owner: &[Option<u16>],
+    neighbours: Vec<RegionNeighbour>,
+) -> Seam {
+    seam_with_positions(view, region, owner, neighbours, &|node| view.node_e7(node))
+}
+
+/// [`seam_with_owners`] with each node's position in E7 from `position`.
+pub(crate) fn seam_with_positions(
+    view: &Sections<'_>,
     mut region: RegionInfo,
     owner: &[Option<u16>],
     mut neighbours: Vec<RegionNeighbour>,
+    position: &dyn Fn(u32) -> (i32, i32),
 ) -> Seam {
     assert_eq!(owner.len(), view.node_count);
     let mut stubs = vec![0u64; view.node_count.div_ceil(64)];
@@ -96,10 +107,7 @@ pub fn seam_with_owners(
     }
     let extent = (0..view.node_count as u32)
         .filter(|node| owner[*node as usize].is_none())
-        .map(|node| {
-            let (lat, lng) = view.node_lat_lng(node);
-            (to_e7(lat), to_e7(lng))
-        })
+        .map(position)
         .fold(None, |extent: Option<[i32; 4]>, (lat, lng)| {
             Some(match extent {
                 None => [lat, lng, lat, lng],
@@ -706,9 +714,10 @@ fn band_min_cut(
 /// than the column without turn costs, so lower bounds on route costs.
 ///
 /// An up-down shortest path meets at a common elimination-tree ancestor, so
-/// each target's search up its ancestors (along the down weights) is
-/// bucketed at every ancestor, and each source's search up its ancestors
-/// (along the up weights) scans the buckets it meets.
+/// each source's search up its ancestors (along the up weights) meets each
+/// target's (along the down weights) at the ancestors they share. Sources and
+/// targets are searched [`LANES`] at a time: portals next to each other share
+/// most of their ancestors.
 pub fn cch_distances(
     view: &Sections<'_>,
     column: usize,
@@ -721,77 +730,115 @@ pub fn cch_distances(
     if view.cch_first_up.len() != view.node_count + 1 {
         return None;
     }
-    let mut buckets = rustc_hash::FxHashMap::<u32, Vec<(u32, f64)>>::default();
-    let mut space = Vec::new();
-    for (index, target) in targets.iter().enumerate() {
-        elimination_search(view, *target, down, &mut space);
-        for (ancestor, distance) in &space {
-            if distance.is_finite() {
-                buckets
-                    .entry(*ancestor)
-                    .or_default()
-                    .push((index as u32, *distance));
-            }
-        }
-    }
+    let to_targets: Vec<EliminationSearch> = targets
+        .par_chunks(LANES)
+        .map(|targets| EliminationSearch::run(view, targets, down))
+        .collect();
     let rows: Vec<Vec<f64>> = sources
-        .par_iter()
-        .map_init(Vec::new, |space, source| {
-            let mut row = vec![f64::INFINITY; targets.len()];
-            elimination_search(view, *source, up, space);
-            for (ancestor, distance) in space.iter() {
-                if !distance.is_finite() {
-                    continue;
-                }
-                for (index, rest) in buckets.get(ancestor).into_iter().flatten() {
-                    let value = distance + rest;
-                    if value < row[*index as usize] {
-                        row[*index as usize] = value;
-                    }
+        .par_chunks(LANES)
+        .map(|sources| {
+            let from_sources = EliminationSearch::run(view, sources, up);
+            let mut rows = vec![0.0; sources.len() * targets.len()];
+            for (batch, to_targets) in to_targets.iter().enumerate() {
+                let least = from_sources.meet(to_targets);
+                let first = batch * LANES;
+                let count = LANES.min(targets.len() - first);
+                for (row, least) in rows.chunks_exact_mut(targets.len()).zip(&least) {
+                    row[first..first + count].copy_from_slice(&least[..count]);
                 }
             }
-            row
+            rows
         })
         .collect();
     Some(rows.concat())
 }
 
-/// The search from `node` up its elimination-tree ancestors, in rank order:
-/// (ancestor, distance) into `out`, with `weights[arc]` the cost of each
-/// upward arc in the direction searched. Every upward arc of a node on the
-/// path leads to a later node on it.
-fn elimination_search(view: &Sections<'_>, node: u32, weights: &[f32], out: &mut Vec<(u32, f64)>) {
-    let first_up = view.cch_first_up;
-    let up_head = view.cch_up_head;
-    let parent = |x: u32| {
-        let arcs = first_up[x as usize] as usize..first_up[x as usize + 1] as usize;
-        (!arcs.is_empty()).then(|| up_head[arcs.start])
-    };
-    out.clear();
-    let mut x = Some(node);
-    while let Some(ancestor) = x {
-        out.push((ancestor, f64::INFINITY));
-        x = parent(ancestor);
-    }
-    out[0].1 = 0.0;
-    for i in 0..out.len() {
-        let (x, dx) = out[i];
-        if !dx.is_finite() {
-            continue;
+/// Nodes searched together in [`cch_distances`].
+const LANES: usize = 8;
+
+/// The searches from up to [`LANES`] nodes up their elimination-tree
+/// ancestors.
+struct EliminationSearch {
+    /// Every ancestor of one of the nodes (themselves included), in rank
+    /// order.
+    ancestors: Vec<u32>,
+    /// By ancestor, its distance from (or to) each node: `f64::INFINITY` for
+    /// none, and for a node it is no ancestor of.
+    distances: Vec<[f64; LANES]>,
+}
+
+impl EliminationSearch {
+    /// With `weights[arc]` the cost of each upward arc in the direction
+    /// searched. Every upward arc of an ancestor leads to a later one.
+    fn run(view: &Sections<'_>, nodes: &[u32], weights: &[f32]) -> Self {
+        use std::cmp::Reverse;
+        let first_up = view.cch_first_up;
+        let up_head = view.cch_up_head;
+        let arcs = |x: u32| first_up[x as usize] as usize..first_up[x as usize + 1] as usize;
+        let mut ancestors = Vec::new();
+        // The paths' lowest unvisited nodes: paths that meet go on as one.
+        let mut next: std::collections::BinaryHeap<_> =
+            nodes.iter().copied().map(Reverse).collect();
+        while let Some(Reverse(x)) = next.pop() {
+            if ancestors.last() == Some(&x) {
+                continue;
+            }
+            ancestors.push(x);
+            // An ancestor's parent is its lowest upward neighbour.
+            next.extend(up_head[arcs(x)].first().copied().map(Reverse));
         }
-        let arcs = first_up[x as usize] as usize..first_up[x as usize + 1] as usize;
-        // The path is in rank order, and so are a node's upward arcs.
-        let mut j = i + 1;
-        for (head, weight) in up_head[arcs.clone()].iter().zip(&weights[arcs]) {
-            while out[j].0 < *head {
+        let mut distances = vec![[f64::INFINITY; LANES]; ancestors.len()];
+        for (lane, node) in nodes.iter().enumerate() {
+            let at = ancestors.binary_search(node).expect("its own ancestor");
+            distances[at][lane] = 0.0;
+        }
+        for (i, x) in ancestors.iter().enumerate() {
+            let from = distances[i];
+            // The ancestors are in rank order, and so are a node's arcs.
+            let mut j = i + 1;
+            for (head, weight) in up_head[arcs(*x)].iter().zip(&weights[arcs(*x)]) {
+                while ancestors[j] < *head {
+                    j += 1;
+                }
+                let weight = f64::from(*weight);
+                for (to, from) in distances[j].iter_mut().zip(&from) {
+                    *to = least(from + weight, *to);
+                }
+            }
+        }
+        Self {
+            ancestors,
+            distances,
+        }
+    }
+
+    /// The least sum of both searches' distances at an ancestor they share:
+    /// by this one's node, then by `other`'s.
+    fn meet(&self, other: &Self) -> [[f64; LANES]; LANES] {
+        let mut result = [[f64::INFINITY; LANES]; LANES];
+        let mut j = 0;
+        for (ancestor, from) in self.ancestors.iter().zip(&self.distances) {
+            while j < other.ancestors.len() && other.ancestors[j] < *ancestor {
                 j += 1;
             }
-            let value = dx + f64::from(*weight);
-            if value < out[j].1 {
-                out[j].1 = value;
+            if other.ancestors.get(j) != Some(ancestor) {
+                continue;
+            }
+            let to = other.distances[j];
+            for (row, from) in result.iter_mut().zip(from) {
+                for (value, to) in row.iter_mut().zip(&to) {
+                    *value = least(from + to, *value);
+                }
             }
         }
+        result
     }
+}
+
+/// The lesser of two distances (neither is NaN).
+#[inline(always)]
+fn least(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
 }
 
 /// The largest f32 at or below `value`.
@@ -813,11 +860,21 @@ fn round_down(value: f64) -> f32 {
 /// through matching portals of neighbouring regions count each crossing
 /// once. `None` without portals or stored metrics.
 pub fn portal_bounds(view: &Sections<'_>) -> Option<(u32, Vec<f32>)> {
-    let (entering, leaving) = view.portal_sides();
-    if entering.is_empty() && leaving.is_empty() {
+    let portals: Vec<PortalEdge> = (0..view.portal_edge_count())
+        .map(|index| view.portal_edge(index))
+        .collect();
+    portal_bounds_of(view, &portals)
+}
+
+/// [`portal_bounds`] of the portal edges `portals` (in
+/// [`Section::PortalEdge`] order), which `view` need not hold yet.
+pub fn portal_bounds_of(view: &Sections<'_>, portals: &[PortalEdge]) -> Option<(u32, Vec<f32>)> {
+    if portals.is_empty() {
         return None;
     }
-    let source = |index: &u32| view.edge_source(view.portal_edge(*index as usize).edge as usize);
+    let (entering, leaving): (Vec<&PortalEdge>, Vec<&PortalEdge>) =
+        portals.iter().partition(|portal| portal.entering());
+    let source = |portal: &&PortalEdge| view.edge_source(portal.edge as usize);
     let sources: Vec<u32> = entering.iter().map(source).collect();
     let targets: Vec<u32> = leaving.iter().map(source).collect();
     let mut columns = 0u32;
