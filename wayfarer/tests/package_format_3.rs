@@ -3813,7 +3813,46 @@ fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
     let memory = mixed.memory();
     assert_eq!((memory.state_bytes, memory.containers_held), (0, 0));
     drop(mixed);
+    stored_landmarks_route_the_same(&report.manifest, &plain);
     a_damaged_container_fails_its_routes(&report.manifest, &verified.trust_tokens());
+}
+
+/// Landmarks stored once are read by later opens, which route the same; a
+/// file that is damaged, or of another bundle, is passed over.
+#[cfg(feature = "experimental-regions")]
+fn stored_landmarks_route_the_same(manifest: &Path, plain: &Arc<RoutingPackage>) {
+    use wayfarer::regions::Bundle;
+
+    let profiles = [MobilityProfile::Wheeled, MobilityProfile::OnFoot];
+    let measured = Bundle::open(manifest).unwrap();
+    let expected = bundle_route_parity(&measured, plain, 80);
+    let paths = profiles.map(|profile| measured.store_landmarks(profile).unwrap());
+    let stored = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+    let bytes = measured.memory().landmark_bytes;
+    assert!(bytes > 0 && paths[0] != paths[1]);
+
+    let read = Bundle::open(manifest).unwrap();
+    assert_eq!(read.memory().landmark_bytes, 0);
+    assert_eq!(bundle_route_parity(&read, plain, 80), expected);
+    assert_eq!(read.memory().landmark_bytes, bytes);
+    // Measured or read, the landmarks are the same bytes, and so again when
+    // the file there is another column's or cut short.
+    std::fs::write(&paths[0], &stored[1]).unwrap();
+    std::fs::write(&paths[1], &stored[1][..stored[1].len() / 2]).unwrap();
+    let again = Bundle::open(manifest).unwrap();
+    assert_eq!(bundle_route_parity(&again, plain, 80), expected);
+    for ((profile, path), bytes) in profiles.iter().zip(&paths).zip(&stored) {
+        for bundle in [&read, &again] {
+            assert_eq!(&bundle.store_landmarks(*profile).unwrap(), path);
+            assert_eq!(&std::fs::read(path).unwrap(), bytes);
+        }
+    }
+    // Without a manifest there is nowhere to store them.
+    let packages = (0..read.region_count())
+        .map(|region| read.package(region).clone())
+        .collect();
+    let bundle = Bundle::new(packages).unwrap();
+    assert!(bundle.store_landmarks(MobilityProfile::Wheeled).is_err());
 }
 
 /// A trusted bundle open leaves each package's checks to the first route

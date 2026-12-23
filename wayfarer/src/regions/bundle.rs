@@ -53,7 +53,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -61,6 +61,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use wayfarer_package::bundle::Manifest;
+use wayfarer_package::bundle_landmarks::{self, StoredLandmarks};
 use wayfarer_package::format::{
     GRID_BLOCK_CELLS, PackageValidation, PortalRef, RoutingPackageError,
     RoutingPackageVerification, ValidationMode, grid_block_key, lattice_cell,
@@ -109,6 +110,11 @@ const ACTIVE_LANDMARKS: usize = 4;
 /// States tried for one that reaches most of the overlay, to choose the
 /// landmarks from.
 const START_ATTEMPTS: usize = 8;
+
+/// How [`Bundle::choose_landmarks`] chooses and measures: raise it with any
+/// change that gives other landmarks or distances, so that files written
+/// before are measured again ([`Bundle::store_landmarks`]).
+const LANDMARK_RULE: u32 = 1;
 
 /// The landmarks' bounds are lowered by this share against rounding.
 const HEURISTIC_MARGIN: f64 = 1.0 - 1e-9;
@@ -470,8 +476,11 @@ pub struct Bundle {
     state_region: Vec<u32>,
     /// The overlay's labels and heaps, pooled.
     overlay: Mutex<Vec<OverlayLabels>>,
-    /// By column: the overlay's landmarks, chosen on first use.
+    /// By column: the overlay's landmarks, read or chosen on first use.
     landmarks: Box<[OnceLock<Landmarks>]>,
+    /// The manifest the bundle opened from, which its stored landmarks sit
+    /// beside ([`Self::store_landmarks`]).
+    manifest: Option<PathBuf>,
     /// Which containers' request grids cover each grid block, made on the
     /// first snap ([`Self::containers_near`]).
     snap_index: OnceLock<SnapIndex>,
@@ -706,6 +715,7 @@ impl Bundle {
             state_region,
             overlay: Mutex::new(Vec::new()),
             landmarks: (0..32).map(|_| OnceLock::new()).collect(),
+            manifest: None,
             snap_index: OnceLock::new(),
         })
     }
@@ -751,7 +761,8 @@ impl Bundle {
                 Ok(Arc::new(package))
             })
             .collect::<Result<Vec<_>, BundleError>>()?;
-        let bundle = Self::new(packages)?;
+        let mut bundle = Self::new(packages)?;
+        bundle.manifest = Some(manifest.to_path_buf());
         for (region, entry) in bundle.regions.iter().zip(&parsed.regions) {
             if hex(&region.region_id) != entry.region_id {
                 return Err(BundleError::Manifest(format!(
@@ -847,12 +858,51 @@ impl Bundle {
         memory
     }
 
-    /// Chooses the overlay's landmarks for `profile`'s column now, rather
-    /// than on the column's first route, and returns how long that took in
-    /// milliseconds (zero if they were chosen before). They take a few
-    /// whole-bundle Dijkstras over the overlay.
+    /// Reads or chooses the overlay's landmarks for `profile`'s column now,
+    /// rather than on the column's first route, and returns how long that
+    /// took in milliseconds (zero if they were there before). Choosing them
+    /// takes a few whole-bundle Dijkstras over the overlay; those
+    /// [`Self::store_landmarks`] stored are read instead.
     pub fn prepare_overlay(&self, profile: MobilityProfile) -> Result<f64, BundleError> {
+        let (column, bounds) = self.overlay_column(profile)?;
+        if self.landmarks[column].get().is_some() {
+            return Ok(0.0);
+        }
+        Ok(self.landmarks(column, &bounds).build_ms)
+    }
+
+    /// Stores the overlay's landmarks for `profile`'s column in a file
+    /// beside the manifest the bundle opened from
+    /// ([`bundle_landmarks::path`], 16 bytes per overlay state and landmark:
+    /// 18 MB for Europe's 297 containers), so that later opens read them on
+    /// the column's first route instead of choosing them, and returns its
+    /// path. Meant to run once, after [`Self::verify`]. Routes are the same
+    /// either way. A file measured on other packages (one container
+    /// rebuilt, say) or damaged is ignored.
+    pub fn store_landmarks(&self, profile: MobilityProfile) -> Result<PathBuf, BundleError> {
+        let Some(manifest) = &self.manifest else {
+            return Err(BundleError::Manifest(
+                "the bundle was not opened from a manifest to store landmarks beside".into(),
+            ));
+        };
+        let (column, bounds) = self.overlay_column(profile)?;
+        let landmarks = self.landmarks(column, &bounds);
+        let path = bundle_landmarks::path(manifest, column);
+        landmarks
+            .distances
+            .write(&path, &self.landmark_key(column), self.state_region.len())
+            .map_err(RoutingPackageError::Io)?;
+        Ok(path)
+    }
+
+    /// The column `profile`'s plain routes use, the same in every
+    /// container, and each container's portal bounds for it.
+    fn overlay_column(
+        &self,
+        profile: MobilityProfile,
+    ) -> Result<(usize, Vec<&[f32]>), BundleError> {
         let mut column = None;
+        let mut bounds = Vec::with_capacity(self.regions.len());
         for (at, region) in self.regions.iter().enumerate() {
             let handle = region.package.request_column_sar(
                 profile,
@@ -868,30 +918,29 @@ impl Bundle {
             if *column.get_or_insert(stored) != stored {
                 return Err(SeamError::UnsupportedProfile.into());
             }
-            if view.portal_bounds(stored).is_none() {
-                return Err(BundleError::NoBounds {
+            bounds.push(region.package.file().view().portal_bounds(stored).ok_or(
+                BundleError::NoBounds {
                     region: at,
                     column: stored,
-                });
-            }
+                },
+            )?);
         }
-        let column = column.expect("a region");
-        if self.landmarks[column].get().is_some() {
-            return Ok(0.0);
-        }
-        let bounds = self
-            .regions
-            .iter()
-            .map(|region| {
-                region
-                    .package
-                    .file()
-                    .view()
-                    .portal_bounds(column)
-                    .expect("checked")
-            })
-            .collect::<Vec<_>>();
-        Ok(self.landmarks(column, &bounds).build_ms)
+        Ok((column.expect("a region"), bounds))
+    }
+
+    /// What `column`'s stored landmarks must have been measured on.
+    fn landmark_key(&self, column: usize) -> [u8; 32] {
+        bundle_landmarks::key(
+            column,
+            LANDMARK_RULE,
+            self.regions.iter().map(|region| {
+                (
+                    &region.region_id,
+                    region.package.content_hash(),
+                    region.entering.len(),
+                )
+            }),
+        )
     }
 
     /// Container `region`'s package. A trusted open leaves the checks of
@@ -1727,9 +1776,24 @@ impl Bundle {
     }
 
     /// The overlay's landmarks for `column` (`bounds`: each container's
-    /// portal bounds for it), chosen and measured on first use.
+    /// portal bounds for it), on first use read from the file
+    /// [`Self::store_landmarks`] wrote, or without one chosen and measured.
     fn landmarks(&self, column: usize, bounds: &[&[f32]]) -> &Landmarks {
-        self.landmarks[column].get_or_init(|| self.choose_landmarks(column, bounds))
+        self.landmarks[column].get_or_init(|| {
+            self.stored_landmarks(column)
+                .unwrap_or_else(|| self.choose_landmarks(column, bounds))
+        })
+    }
+
+    fn stored_landmarks(&self, column: usize) -> Option<Landmarks> {
+        let started = crate::clock::Stopwatch::start();
+        let path = bundle_landmarks::path(self.manifest.as_deref()?, column);
+        let states = self.state_region.len();
+        let distances = StoredLandmarks::read(&path, &self.landmark_key(column), states)?;
+        Some(Landmarks {
+            distances,
+            build_ms: started.elapsed_ms(),
+        })
     }
 
     /// [`LANDMARK_COUNT`] states, each as far over the overlay from the
@@ -1801,9 +1865,11 @@ impl Bundle {
             next = farthest(&nearest);
         }
         Landmarks {
-            count: chosen.len(),
-            from: from_rows.concat().into_boxed_slice(),
-            to: to_rows.concat().into_boxed_slice(),
+            distances: StoredLandmarks {
+                count: chosen.len(),
+                from: from_rows.concat().into_boxed_slice(),
+                to: to_rows.concat().into_boxed_slice(),
+            },
             build_ms: started.elapsed_ms(),
         }
     }
@@ -1864,30 +1930,31 @@ struct OverlayCounts {
 /// t) >= d(L, t) - d(L, s)`. Those bounds are consistent, so they guide the
 /// overlay's A*s towards the other end of a route.
 pub(super) struct Landmarks {
-    /// Landmarks.
-    count: usize,
-    /// By landmark, one per state: from the landmark to the state.
-    from: Box<[f64]>,
-    /// By landmark, one per state: from the state to the landmark.
-    to: Box<[f64]>,
-    /// Choosing and measuring them, milliseconds.
+    distances: StoredLandmarks,
+    /// Choosing and measuring them, or reading them, milliseconds.
     build_ms: f64,
 }
 
 impl Landmarks {
     fn bytes(&self) -> usize {
-        (self.from.len() + self.to.len()) * size_of::<f64>()
+        (self.distances.from.len() + self.distances.to.len()) * size_of::<f64>()
+    }
+
+    /// Landmarks.
+    fn count(&self) -> usize {
+        self.distances.count
     }
 
     /// States.
     fn states(&self) -> usize {
-        self.from.len() / self.count.max(1)
+        self.distances.from.len() / self.count().max(1)
     }
 
     /// Landmark `l`'s distances from it and to it, by state.
     fn rows(&self, l: usize) -> (&[f64], &[f64]) {
         let n = self.states();
-        (&self.from[l * n..(l + 1) * n], &self.to[l * n..(l + 1) * n])
+        let row = l * n..(l + 1) * n;
+        (&self.distances.from[row.clone()], &self.distances.to[row])
     }
 }
 
@@ -1924,8 +1991,8 @@ impl LandmarkBound {
         towards: bool,
         probes: &[u32],
     ) -> Self {
-        let mut terms = Vec::with_capacity(landmarks.count);
-        for l in 0..landmarks.count {
+        let mut terms = Vec::with_capacity(landmarks.count());
+        for l in 0..landmarks.count() {
             let (from, to) = landmarks.rows(l);
             let (mut with_to, mut with_from) = if towards {
                 (f64::NEG_INFINITY, f64::INFINITY)
@@ -2384,9 +2451,11 @@ mod tests {
     fn landmarks() -> Landmarks {
         const INF: f64 = f64::INFINITY;
         Landmarks {
-            count: 2,
-            from: vec![0.0, 5.0, 8.0, INF, 10.0, 15.0, 0.0, INF].into_boxed_slice(),
-            to: vec![0.0, 13.0, 10.0, INF, 8.0, 3.0, 0.0, INF].into_boxed_slice(),
+            distances: StoredLandmarks {
+                count: 2,
+                from: vec![0.0, 5.0, 8.0, INF, 10.0, 15.0, 0.0, INF].into_boxed_slice(),
+                to: vec![0.0, 13.0, 10.0, INF, 8.0, 3.0, 0.0, INF].into_boxed_slice(),
+            },
             build_ms: 0.0,
         }
     }

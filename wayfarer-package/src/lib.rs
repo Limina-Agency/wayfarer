@@ -69,6 +69,8 @@
 pub mod barrier;
 pub mod boundary;
 pub mod bundle;
+#[doc(hidden)]
+pub mod bundle_landmarks;
 mod cancel;
 pub mod cch;
 pub mod cch_order;
