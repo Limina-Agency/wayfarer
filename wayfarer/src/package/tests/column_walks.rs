@@ -140,7 +140,8 @@ pub(super) fn turn_potential_engine(fixture: &Fixture, path: &Path) -> RoutingEn
     let stats = package
         .prepare_turn_potentials(&ALL_TEST_PROFILES)
         .expect("turn potentials");
-    assert_eq!(stats.vertex_count, package.counts().edge_count);
+    // Its edges, and copies for restrictions of several turns.
+    assert!(stats.vertex_count >= package.counts().edge_count);
     assert!(stats.metric_count > 0);
     RoutingEngine::from_package(Arc::new(package))
 }

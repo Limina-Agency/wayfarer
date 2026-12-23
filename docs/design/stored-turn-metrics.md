@@ -14,6 +14,11 @@ takes 38 s, peaks at 10.5 GiB and keeps 5.6. What a query reads is the
 finished metric's usable arcs, about half of all arcs in the two directions
 together. A package can store those.
 
+A matrix that is worth it also prepares its metric itself
+(`RoutingPackage::set_matrix_preparation_limit`: by default within 2 GiB on
+desktop, about 5 million edges). A stored metric saves that too, and is the
+way to fast matrices on a package past the limit.
+
 ## 2. What is stored
 
 One metric per profile named, the one its requests gain from
@@ -29,17 +34,27 @@ Not a vehicle's routes: with turn-aware bounds a car search settles fewer
 edges (Poland: 2,804 against 3,902 at the median) but takes longer, 12
 against 8 ms, so the engine bounds vehicles' routes with the node potentials
 even when a turn metric is there. Nor the metric of a matrix's second pass
-(the few cells no strict path reaches): on Małopolskie a matrix takes the
-same time without it.
+(the few cells no strict path reaches): a matrix with enough of them to pay
+for it builds it within its limit, and otherwise searches them cell by cell.
+
+The turn graph's vertices are the package's edges and, for the vehicles'
+restrictions of several turns (via ways), copies of edges
+(`wayfarer_package::turn_cch::TurnStates`): an edge has one copy per
+restriction a path can be part of the way through on it, and the turn that
+would complete the restriction is left out at the copy. So a vehicle's
+metric keeps every turn restriction. Restrictions that bind only walkers or
+cyclists have no copies: routes read their potentials edge by edge, which
+needs one vertex an edge to stay consistent. Małopolskie's 2.57 M edges get
+250 copies.
 
 Five sections, format 3 only, u32 or f32 elements
 (`docs/design/format-3.md`, section 6):
 
 | Id | Section | Length | `param` |
 |---|---|---|---|
-| 640 | `TurnRank` | edges | the turn costs' revision |
-| 641 | `TurnParent` | edges | the metrics' bits |
-| 642 | `TurnArcFirst` | 2 × metrics × (edges + 1) | the metrics' bits |
+| 640 | `TurnRank` | vertices | the turn costs' revision |
+| 641 | `TurnParent` | vertices | the metrics' bits |
+| 642 | `TurnArcFirst` | 2 × metrics × (vertices + 1) | the metrics' bits |
 | 643 | `TurnArcHead` | usable arcs | the metrics' bits |
 | 644 | `TurnArcWeight` | usable arcs | the metrics' bits |
 
@@ -47,9 +62,11 @@ A metric's bit is 2 × its profile's slot, plus 1 for a strict matrix pass's.
 Heads and weights lie metric by metric in bit order, up then down, and each
 rank's arcs are where `TurnArcFirst` says within its direction.
 
-Left out, because it is derived in one pass when needed: the edge of each
-rank. Also left out: a matrix's triangles (`Unpacking`), which the first
-large matrix finds and keeps (section 6).
+Vertices are the edges in order, then the copies. Left out, because they
+are derived in one pass when needed: the copies, which follow from the
+package's restrictions, and the edge of each rank. Also left out: the
+triangles a matrix unpacks its paths with (`Triangles`), which it finds a
+vertex at a time as its paths need them.
 
 ## 3. Turn costs and their revision
 
@@ -59,7 +76,10 @@ moved to `wayfarer_costing::turns`, which both the compiler and the engine
 use. `TURN_COST_REVISION` names their values and `TurnRank` records it; an
 engine of another revision leaves the stored metrics alone, and a host can
 still have it build its own. A test pins a hash of every turn cost to the
-revision, so a change to them can't go without a new one.
+revision, so a change to them can't go without a new one. The revision also
+names the turn graph's vertices: 2 added the copies of section 2, so
+metrics stored by revision 1 are not used, and the package has to be
+compiled (or run through `store_turn_metrics`) again to have them.
 
 The edge costs in the metric are the package's stored column, so a package
 of an older costing model is no special case: the engine scales the metric
@@ -100,21 +120,22 @@ to a package already compiled.
 
 ## 6. Measured
 
-The car's metric:
+The car's metric, 4 cores. Małopolskie and Poland are at revision 2, where a
+matrix finds triangles as its paths need them; Czechia is from revision 1,
+where the first matrix found them all:
 
 | | Małopolskie | Czechia | Poland |
 |---|---|---|---|
-| Package without / with | 220 / 390 MiB | 693 / 1,358 MiB | 2.4 / 4.6 GiB |
-| Building it (after the compile) | 1.7 s | 6.9 s | 24 s, 7.8 GiB peak |
-| Open without / with | 0.05 / 0.1 s | 0.17 / 0.4 s | 0.45 / 1.0 s |
+| Package without / with | 204 / 374 MiB | 693 / 1,358 MiB | 2.1 / 4.3 GiB |
+| Building it (after the compile) | 2.2 s | 6.9 s | 31 s, 7.8 GiB peak |
+| Open without / with | 0.05 / 0.1 s | 0.17 / 0.4 s | 0.4 / 1.0 s |
 | Memory kept by routes | as without | as without | as without (1.05 GiB) |
-| Matrix, cell by cell | 300 × 300: 32 s | 100 × 100: 6.4 s | |
-| Matrix, first / next | 300 × 300: 2.5 s; 1,000 × 1,000: 9.3 / 7.6 s | 300 × 300: 29 / 6.5 s | 300 × 300: 62 / 4.3 s |
+| Matrix, cell by cell | 300 × 300: 39 s | 100 × 100: 6.4 s | 300 × 300: 64 s |
+| Matrix, first / next | 300 × 300: 0.6 / 0.15 s; 1,000 × 1,000: 3.8 / 1.1 s | 300 × 300: 29 / 6.5 s | 300 × 300: 3.3 / 0.5 s |
 
 Memory is the process's own (anonymous), without the mapped file, whose
-pages the system can drop. The first large matrix finds the metric's
-triangles, which take most of its time on a country and stay in memory
-(Poland: 4.8 GiB at the peak, 2.3 kept).
+pages the system can drop. The first 300 × 300 on Poland takes 2.3 GiB at
+its peak, and under 0.7 GiB stays after the next three.
 
 Walking on Czechia (its metric adds 1.2 GiB there): the median search stays
 at about 20 ms and the p95 goes from 154-200 ms to 93-149 ms (100 random
