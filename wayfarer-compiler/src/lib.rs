@@ -494,6 +494,8 @@ pub(crate) struct OsmRoadNetworkCollector {
     /// The last way batch, collected but not yet appended: see
     /// [`on_way_batch`](Pass2Sink::on_way_batch).
     collected: Vec<Result<CollectedWay, String>>,
+    /// The vector of the batch before, emptied, for the next one.
+    appended: Vec<Result<CollectedWay, String>>,
     /// The attributes the ways collected so far share.
     attributes: WayAttributePool,
     /// Ferries whose `duration` becomes their speed once their length is
@@ -681,8 +683,9 @@ impl OsmRoadNetworkCollector {
     /// Appends the last way batch, and returns the distinct node IDs of the
     /// routable ways, sorted: the nodes to locate.
     fn take_node_ids(&mut self) -> Result<Vec<i64>, String> {
-        let last = std::mem::take(&mut self.collected);
-        self.append(last)?;
+        let mut last = std::mem::take(&mut self.collected);
+        self.append(&mut last)?;
+        self.appended = Vec::new();
         let inputs = self.builder.inputs_mut();
         let total = inputs.iter().map(|input| input.node_chain.len()).sum();
         let mut node_ids = Vec::with_capacity(total);
@@ -937,9 +940,10 @@ impl Pass2Sink for OsmRoadNetworkCollector {
     fn on_way_batch(&mut self, batch: WayBatch) -> Result<(), String> {
         // The batch before this one is appended while this one is collected
         // across the pool, so the appends don't hold the decode workers up.
-        let previous = std::mem::take(&mut self.collected);
+        let mut previous = std::mem::take(&mut self.collected);
+        let mut collected = std::mem::take(&mut self.appended);
         let attributes = std::mem::take(&mut self.attributes);
-        let (collected, appended) = rayon::join(
+        let ((), appended) = rayon::join(
             || {
                 batch
                     .ways
@@ -948,12 +952,13 @@ impl Pass2Sink for OsmRoadNetworkCollector {
                         || attributes.take(),
                         |taken, way| collect_way(way, &mut taken.attributes),
                     )
-                    .collect::<Vec<_>>()
+                    .collect_into_vec(&mut collected);
             },
-            || self.append(previous),
+            || self.append(&mut previous),
         );
         self.attributes = attributes;
         self.collected = collected;
+        self.appended = previous;
         appended
     }
 
@@ -966,9 +971,9 @@ impl Pass2Sink for OsmRoadNetworkCollector {
 
 impl OsmRoadNetworkCollector {
     /// Appends one batch's ways, in order: their facts, and their lines to
-    /// the builder.
-    fn append(&mut self, collected: Vec<Result<CollectedWay, String>>) -> Result<(), String> {
-        for way in collected {
+    /// the builder. Leaves `collected` empty.
+    fn append(&mut self, collected: &mut Vec<Result<CollectedWay, String>>) -> Result<(), String> {
+        for way in collected.drain(..) {
             let way = way?;
             if !self.way_ids_unordered && self.last_way_id.is_some_and(|last| way.way_id <= last) {
                 self.start_tracking_line_facts();
@@ -1087,9 +1092,10 @@ fn collect_way(
                 layer: SharedLineLayer::Roads,
                 geometry: Vec::new(),
                 node_chain: way.node_ids,
-                source_lineage_ids: vec![way.way_id],
+                // None: the line's own way.
+                source_lineage_ids: Vec::new(),
                 attrs,
-                compile_inputs: Arc::from([]),
+                compile_inputs: Arc::default(),
                 min_zoom: road_min_zoom(road_class),
                 max_zoom: 14,
                 sort_order: road_sort_order(road_class),

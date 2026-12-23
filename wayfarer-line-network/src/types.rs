@@ -52,6 +52,7 @@ pub struct SharedLineInput {
     #[serde(default)]
     pub node_chain: Vec<i64>,
     #[serde(default)]
+    /// The features the line comes from; none stands for its own.
     pub source_lineage_ids: Vec<i64>,
     /// Shared with every other edge carrying the same tags.
     ///

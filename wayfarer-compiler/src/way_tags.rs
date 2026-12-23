@@ -13,12 +13,32 @@ pub(crate) struct WayTags<'a> {
     tags: &'a Tags,
     /// The [`key_bit`] of each key present.
     keys: u64,
+    /// The first tags, and how many. Going through them, most by the length
+    /// of their key alone, finds a key faster than the search, which compares
+    /// strings at each step.
+    first: [(&'a str, &'a str); FIRST_TAGS],
+    first_len: usize,
 }
+
+/// Few ways have more tags than this.
+const FIRST_TAGS: usize = 16;
 
 impl<'a> WayTags<'a> {
     pub(crate) fn new(tags: &'a Tags) -> Self {
-        let keys = tags.iter().fold(0, |keys, (key, _)| keys | key_bit(key));
-        Self { tags, keys }
+        let mut keys = 0;
+        let mut first = [("", ""); FIRST_TAGS];
+        for (at, tag) in tags.iter().enumerate() {
+            keys |= key_bit(tag.0);
+            if let Some(slot) = first.get_mut(at) {
+                *slot = tag;
+            }
+        }
+        Self {
+            tags,
+            keys,
+            first,
+            first_len: tags.len().min(FIRST_TAGS),
+        }
     }
 
     // Always inlined, so that a literal key's bit is a constant.
@@ -27,7 +47,16 @@ impl<'a> WayTags<'a> {
         if self.keys & key_bit(key) == 0 {
             return None;
         }
-        self.tags.get(key)
+        self.find(key)
+    }
+
+    fn find(&self, key: &str) -> Option<&'a str> {
+        let first = &self.first[..self.first_len];
+        match first.iter().find(|(present, _)| *present == key) {
+            Some((_, value)) => Some(value),
+            None if self.tags.len() > FIRST_TAGS => self.tags.get(key),
+            None => None,
+        }
     }
 
     #[inline(always)]
@@ -287,6 +316,13 @@ mod tests {
         {
             assert_eq!(way.get(key), tags.get(key), "{key}");
             assert_eq!(way.contains_key(key), tags.contains_key(key), "{key}");
+        }
+        let many = (0..2 * FIRST_TAGS)
+            .map(|at| (format!("key{at}"), at.to_string()))
+            .collect::<Tags>();
+        let way = WayTags::new(&many);
+        for key in (0..3 * FIRST_TAGS).map(|at| format!("key{at}")) {
+            assert_eq!(way.get(&key), many.get(&key), "{key}");
         }
     }
 

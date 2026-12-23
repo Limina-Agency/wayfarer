@@ -34,9 +34,6 @@ impl SharedLineNetworkBuilder {
                     routing
                 }
             });
-        if input.source_lineage_ids.is_empty() {
-            input.source_lineage_ids.push(input.feature_id);
-        }
         input.source_lineage_ids.sort_unstable();
         input.source_lineage_ids.dedup();
         self.inputs.push(input);

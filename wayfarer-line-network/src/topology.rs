@@ -314,7 +314,11 @@ fn write_line_edges(
         sort_order,
         routing,
     } = line;
-    let source_lineage_ids = Arc::<[i64]>::from(source_lineage_ids);
+    let source_lineage_ids: Arc<[i64]> = if source_lineage_ids.is_empty() {
+        Arc::new([feature_id])
+    } else {
+        source_lineage_ids.into()
+    };
     assert_eq!(
         out.len() + 1,
         anchors.len(),
