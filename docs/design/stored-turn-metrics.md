@@ -21,7 +21,7 @@ One metric per profile named, the one its requests gain from
 
 | Profile | Metric | Used by |
 |---|---|---|
-| `wheeled`, `tracked`, `truck` | that of strict matrix passes: destination-only edges unusable | matrices of 500 cells or more |
+| `wheeled`, `tracked`, `truck` | that of strict matrix passes: destination-only edges unusable | matrices of 100 cells or more |
 | `emergency` | its column as it is (it may cross destination-only roads) | the same |
 | `on_foot`, `legged`, `bicycle` | the column as it is | routes |
 

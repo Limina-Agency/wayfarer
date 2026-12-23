@@ -62,7 +62,7 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
   On Poland the topology adds about 263 MiB and each metric about 365 MiB.
 - `--stored-turn-metrics P,...`: the turn metrics the package stores, read
   in place: `none` (the default), or profiles with a stored column. A
-  vehicle profile's answers its large matrices (from 500 cells) about ten
+  vehicle profile's answers its large matrices (from 100 cells) about ten
   times faster than cell by cell, without the engine building anything
   (`prepare_turn_potentials` needs 10.5 GiB on Poland); a walking profile's
   makes its long routes faster. Single car routes don't use them. The car's

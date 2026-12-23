@@ -135,10 +135,9 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   to the package, and the engine reads it in place: matrices of 100 cells
   or more are answered from it, as after `prepare_turn_potentials`, which
   on Poland takes 38 s and 10.5 GiB. Poland opens in 1.0 s instead of
-  0.45; a 300 x 300 car matrix takes 62 s the first time, nearly all of it
-  finding the metric's triangles (4.8 GiB at the peak, 2.3 kept), and 4.3 s
-  after that. On Małopolskie the first takes 2.5 s, against 32 s cell by
-  cell. A metric about doubles the package (Poland 2.4 to 4.6 GiB) and needs
+  0.45; a 300 x 300 car matrix takes 12 s the first time, most of it
+  finding the metric's triangles, and 0.6 s after that. On Małopolskie the
+  first takes 1.9 s, against 32 s cell by cell. A metric about doubles the package (Poland 2.4 to 4.6 GiB) and needs
   memory to build (7.8 GiB there). `on_foot` stores the walking routes'
   metric instead, which shortens long walks. The sections (640 to 644) are
   outside the dataset hash, engines of earlier versions skip them, and
