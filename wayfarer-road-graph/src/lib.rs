@@ -64,7 +64,7 @@ mod enhance;
 mod geometry;
 mod graph;
 mod network;
-use network::EdgeBatch;
+use network::{EdgeBatch, NodeEnhancements};
 mod plazas;
 mod quality;
 mod report;

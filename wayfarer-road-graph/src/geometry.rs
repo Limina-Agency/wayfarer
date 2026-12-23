@@ -82,6 +82,15 @@ pub(crate) fn edge_headings_deg(
     if geometry.len() < 2 {
         return None;
     }
+    if geometry.len() == 2 {
+        // The one step is both the first and the last.
+        let (from, to) = match direction {
+            TraversalDirection::Forward => (0, 1),
+            TraversalDirection::Backward => (1, 0),
+        };
+        let heading = heading_between(geometry.at(from), geometry.at(to));
+        return Some((heading, heading));
+    }
     let start = match direction {
         TraversalDirection::Forward => heading_from_iter(
             (0..geometry.len() - 1).map(|index| (index, index + 1)),

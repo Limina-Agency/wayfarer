@@ -483,6 +483,7 @@ fn used_infos(
     used
 }
 
+#[cfg(feature = "snapshot")]
 pub(crate) fn shared_edge_info<'a>(
     graph: &'a RoadGraph,
     info_index_by_id: &SharedInfoIndex,
@@ -506,6 +507,7 @@ pub struct SharedInfoIndex {
 
 impl SharedInfoIndex {
     pub fn new(infos: &SharedEdgeInfos) -> Self {
+        let infos = infos.edges();
         let dense = infos
             .iter()
             .enumerate()

@@ -4,8 +4,6 @@
 use super::*;
 
 const ENHANCEMENT_NEAR_DUPLICATE_RADIUS_FIXED: i32 = 25;
-/// Edges whose derived values are computed (in parallel) before they are set.
-const EDGE_UPDATE_CHUNK: usize = 1 << 20;
 const ENHANCEMENT_UNSNAPPED_ENDPOINT_RADIUS_FIXED: i32 = 100;
 const ENHANCEMENT_SMALL_COMPONENT_NODE_LIMIT: usize = 10;
 pub(crate) const ENHANCEMENT_WARNING_EXAMPLE_LIMIT: usize = 32;
@@ -75,51 +73,61 @@ struct UndirectedAdjacency {
 }
 
 impl UndirectedAdjacency {
-    fn from_pairs(node_count: usize, pairs: &[(u32, u32)]) -> Self {
+    /// The neighbours over the `included` edges of `network`.
+    fn new(network: &RoadNetwork, included: &[bool]) -> Self {
+        let node_count = network.node_count();
+        let (sources, targets) = (network.sources(), network.targets());
+        // A segment's two directions follow each other and join the same
+        // pair of nodes: one of them is enough.
+        let pairs = || {
+            (0..included.len()).filter_map(|edge| {
+                let (source, target) = (sources[edge], targets[edge]);
+                let repeats = edge > 0
+                    && included[edge - 1]
+                    && (sources[edge - 1], targets[edge - 1]) == (target, source);
+                (included[edge] && !repeats).then_some((source as usize, target as usize))
+            })
+        };
         let mut offsets = vec![0u32; node_count + 1];
-        for (source, target) in pairs {
-            offsets[*source as usize + 1] += 1;
-            offsets[*target as usize + 1] += 1;
+        for (source, target) in pairs() {
+            offsets[source + 1] += 1;
+            offsets[target + 1] += 1;
         }
         for index in 0..node_count {
             offsets[index + 1] += offsets[index];
         }
         let mut neighbours = vec![0u32; offsets[node_count] as usize];
         let mut cursor = offsets.clone();
-        for (source, target) in pairs {
-            neighbours[cursor[*source as usize] as usize] = *target;
-            cursor[*source as usize] += 1;
-            neighbours[cursor[*target as usize] as usize] = *source;
-            cursor[*target as usize] += 1;
+        for (source, target) in pairs() {
+            neighbours[cursor[source] as usize] = target as u32;
+            cursor[source] += 1;
+            neighbours[cursor[target] as usize] = source as u32;
+            cursor[target] += 1;
         }
+        drop(cursor);
 
         // Sort and dedup each node's run, compacting forward so `offsets` ends
         // up describing distinct neighbours — the set semantics the previous
         // `BTreeSet` gave, without a per-node allocation.
         let mut write = 0usize;
-        let mut compacted = vec![0u32; node_count + 1];
+        let mut start = 0usize;
         for index in 0..node_count {
-            let start = offsets[index] as usize;
             let end = offsets[index + 1] as usize;
-            let run = &mut neighbours[start..end];
-            run.sort_unstable();
-            let mut read = start;
-            let run_start = write;
-            while read < end {
+            neighbours[start..end].sort_unstable();
+            for read in start..end {
                 let value = neighbours[read];
-                if read == start || neighbours[read - 1] != value {
+                if write == offsets[index] as usize || neighbours[write - 1] != value {
                     neighbours[write] = value;
                     write += 1;
                 }
-                read += 1;
             }
-            compacted[index] = run_start as u32;
-            compacted[index + 1] = write as u32;
+            offsets[index + 1] = write as u32;
+            start = end;
         }
         neighbours.truncate(write);
         neighbours.shrink_to_fit();
         Self {
-            offsets: compacted,
+            offsets,
             neighbours,
         }
     }
@@ -133,9 +141,107 @@ impl UndirectedAdjacency {
     fn degree(&self, node: usize) -> usize {
         (self.offsets[node + 1] - self.offsets[node]) as usize
     }
+}
 
-    fn len(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
+/// What enhancement's passes over the edges read of an attribute class, in a
+/// few bytes. A class is some 600 bytes behind a pointer, and each directed
+/// edge's was looked up several times.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClassFacts {
+    pub(crate) road_type: RoadType,
+    pub(crate) directional_access: DirectionalAccess,
+    /// The class's own tier, or its road type's.
+    pub(crate) hierarchy_tier: RoadHierarchyTier,
+    pub(crate) inferred_speed_kph: u16,
+    pub(crate) osm_forward_mode_mask: ModeMask,
+    pub(crate) osm_reverse_mode_mask: ModeMask,
+    /// What [`edge_mobility_mode_mask`] derives for an edge in each direction.
+    pub(crate) forward_mobility_mode_mask: ModeMask,
+    pub(crate) backward_mobility_mode_mask: ModeMask,
+    pub(crate) is_link: bool,
+    pub(crate) is_roundabout: bool,
+    pub(crate) is_service_like: bool,
+    pub(crate) missing_rich_facts: MissingRichFacts,
+}
+
+impl ClassFacts {
+    fn of(info: &SharedEdgeInfo) -> Self {
+        Self {
+            road_type: info.road_type,
+            directional_access: info.directional_access,
+            hierarchy_tier: info
+                .hierarchy_tier
+                .unwrap_or_else(|| base_hierarchy_tier(info.road_type)),
+            inferred_speed_kph: infer_speed_kph(info),
+            osm_forward_mode_mask: info.osm_forward_mode_mask,
+            osm_reverse_mode_mask: info.osm_reverse_mode_mask,
+            forward_mobility_mode_mask: edge_mobility_mode_mask(
+                info.osm_forward_mode_mask,
+                info,
+                TraversalDirection::Forward,
+            ),
+            backward_mobility_mode_mask: edge_mobility_mode_mask(
+                info.osm_reverse_mode_mask,
+                info,
+                TraversalDirection::Backward,
+            ),
+            is_link: info.is_link,
+            is_roundabout: info.is_roundabout,
+            is_service_like: info.is_service_like,
+            missing_rich_facts: MissingRichFacts::of(info),
+        }
+    }
+}
+
+/// Each edge's shared info and [`ClassFacts`].
+pub(crate) struct EdgeFacts<'a> {
+    network: &'a RoadNetwork,
+    infos: &'a [SharedEdge],
+    info_index: &'a SharedInfoIndex,
+    classes: Vec<ClassFacts>,
+}
+
+impl<'a> EdgeFacts<'a> {
+    fn new(
+        network: &'a RoadNetwork,
+        infos: &'a SharedEdgeInfos,
+        info_index: &'a SharedInfoIndex,
+    ) -> Self {
+        let classes = infos.classes();
+        Self {
+            network,
+            infos: infos.edges(),
+            info_index,
+            classes: (0..classes.len() as u32)
+                .into_par_iter()
+                .with_min_len(1024)
+                .map(|class| ClassFacts::of(classes.get(class)))
+                .collect(),
+        }
+    }
+
+    /// The position of `edge`'s shared info, if the graph has it.
+    #[inline]
+    pub(crate) fn info(&self, edge: usize) -> Option<usize> {
+        self.info_index.get(self.network.edge_shared_info_id(edge))
+    }
+
+    #[inline]
+    pub(crate) fn of_info(&self, info: usize) -> &ClassFacts {
+        &self.classes[self.infos[info].class as usize]
+    }
+
+    pub(crate) fn class_of_info(&self, info: usize) -> u32 {
+        self.infos[info].class
+    }
+
+    pub(crate) fn osm_way_id(&self, info: usize) -> i64 {
+        self.infos[info].osm_way_id
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, edge: usize) -> Option<&ClassFacts> {
+        self.info(edge).map(|info| self.of_info(info))
     }
 }
 
@@ -174,11 +280,11 @@ pub fn enhance_road_graph_with(
     }
 
     let info_index_by_id = SharedInfoIndex::new(&graph.shared_edge_infos);
+    let edge_count = graph.graph.edge_count();
+    let facts = EdgeFacts::new(&graph.graph, &graph.shared_edge_infos, &info_index_by_id);
 
-    // Endpoint pairs are collected flat and turned into a CSR adjacency after
-    // the edge walk; the per-node tallies are fixed arrays indexed by road type
-    // rather than a `BTreeMap<String, _>` per node.
-    let mut edge_pairs = Vec::<(u32, u32)>::with_capacity(graph.graph.edge_count());
+    // The per-node tallies are fixed arrays indexed by road type rather than a
+    // `BTreeMap<String, _>` per node.
     let mut incoming_counts = vec![0u32; node_count];
     let mut outgoing_counts = vec![0u32; node_count];
     let mut incident_roundabout = vec![false; node_count];
@@ -199,54 +305,43 @@ pub fn enhance_road_graph_with(
     // minor approaches, tiers and components are what they were without
     // them. Their own nodes (none of whose edges is legal) get no component.
     let mut sar_only_node = vec![false; node_count];
-    let mut legal_node = vec![false; node_count];
-    for edge in 0..graph.graph.edge_count() {
+    let mut legal_edge = Vec::with_capacity(edge_count);
+    for edge in 0..edge_count {
         let source = graph.graph.source(edge).index();
         let target = graph.graph.target(edge).index();
-        if source >= node_count || target >= node_count {
-            continue;
-        }
-        if graph.graph.edge_direction_osm_mode_mask(edge) == 0 {
+        let legal = graph.graph.edge_direction_osm_mode_mask(edge) != 0;
+        legal_edge.push(legal);
+        if !legal {
             sar_only_node[source] = true;
             sar_only_node[target] = true;
             continue;
         }
-        legal_node[source] = true;
-        legal_node[target] = true;
         outgoing_counts[source] += 1;
         incoming_counts[target] += 1;
-        edge_pairs.push((source as u32, target as u32));
-        if let Some(info) = shared_edge_info(
-            graph,
-            &info_index_by_id,
-            graph.graph.edge_shared_info_id(edge),
-        ) {
-            // `road_type_label` returns a `&'static str`; keying by it used to
-            // allocate a `String` for every directed edge in the extract.
+        if let Some(info) = facts.get(edge) {
             if options.node_road_type_counts {
-                let slot = road_type_index(info.attrs.road_type);
+                let slot = road_type_index(info.road_type);
                 outgoing_road_type_counts[source][slot] += 1;
                 incoming_road_type_counts[target][slot] += 1;
             }
-            if info.attrs.is_roundabout {
+            if info.is_roundabout {
                 incident_roundabout[source] = true;
                 incident_roundabout[target] = true;
                 outgoing_roundabout_counts[source] += 1;
                 incoming_roundabout_counts[target] += 1;
             }
-            update_highest_road_type(&mut highest_road_type[source], info.attrs.road_type);
-            update_highest_road_type(&mut highest_road_type[target], info.attrs.road_type);
+            update_highest_road_type(&mut highest_road_type[source], info.road_type);
+            update_highest_road_type(&mut highest_road_type[target], info.road_type);
         }
     }
 
-    let adjacency = UndirectedAdjacency::from_pairs(node_count, &edge_pairs);
-    drop(edge_pairs);
-    for (sar_only, legal) in sar_only_node.iter_mut().zip(&legal_node) {
-        *sar_only &= !legal;
+    let adjacency = UndirectedAdjacency::new(&graph.graph, &legal_edge);
+    drop(legal_edge);
+    for (node, sar_only) in sar_only_node.iter_mut().enumerate() {
+        *sar_only &= incoming_counts[node] == 0 && outgoing_counts[node] == 0;
     }
-    drop(legal_node);
-    let (component_ids, component_sizes, component_first_nodes) =
-        weak_component_ids(&adjacency, &sar_only_node);
+    let (component_codes, component_sizes, component_first_nodes) =
+        weak_component_codes(&adjacency, &sar_only_node);
     report.component_count = component_sizes.len();
     report.largest_component_node_count = component_sizes.iter().copied().max().unwrap_or(0);
     report.small_component_count = component_sizes
@@ -254,46 +349,49 @@ pub fn enhance_road_graph_with(
         .filter(|&&size| size < ENHANCEMENT_SMALL_COMPONENT_NODE_LIMIT)
         .count();
     report.component_size_histogram = component_size_histogram(&component_sizes);
+    // Among the largest, the last.
+    let largest_component_id = component_sizes
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, size)| **size)
+        .map(|(component_id, _)| component_id as u32);
 
     for (component_id, &size) in component_sizes.iter().enumerate() {
+        if report.warning_examples.len() == ENHANCEMENT_WARNING_EXAMPLE_LIMIT {
+            break;
+        }
         if size < ENHANCEMENT_SMALL_COMPONENT_NODE_LIMIT && component_sizes.len() > 1 {
             // The traversal records each component's lowest node index, which is
             // exactly what scanning `component_ids` for the first match used to
             // find — but without re-scanning every node per small component.
-            if let Some(node_index) = component_first_nodes.get(component_id).copied() {
-                let node = graph.graph.node(NodeIndex::new(node_index));
-                push_quality_example(
-                    &mut report.warning_examples,
-                    RoadGraphQualityExample {
-                        kind: RoadGraphQualityExampleKind::SmallComponent,
-                        message: format!("weak component {} has {} nodes", component_id, size),
-                        lat_fixed: Some(to_fixed(node.lat)),
-                        lng_fixed: Some(to_fixed(node.lng)),
-                        node_id: Some(node.id),
-                        component_id: Some(component_id as u32),
-                        ..Default::default()
-                    },
-                );
-            }
+            let node = graph
+                .graph
+                .node(NodeIndex::new(component_first_nodes[component_id]));
+            push_quality_example(
+                &mut report.warning_examples,
+                RoadGraphQualityExample {
+                    kind: RoadGraphQualityExampleKind::SmallComponent,
+                    message: format!("weak component {} has {} nodes", component_id, size),
+                    lat_fixed: Some(to_fixed(node.lat)),
+                    lng_fixed: Some(to_fixed(node.lng)),
+                    node_id: Some(node.id),
+                    component_id: Some(component_id as u32),
+                    ..Default::default()
+                },
+            );
         }
     }
 
-    for node_index in graph.graph.node_indices() {
-        let index = node_index.index();
-        let incoming = incoming_counts.get(index).copied().unwrap_or_default() as usize;
-        let outgoing = outgoing_counts.get(index).copied().unwrap_or_default() as usize;
-        let incident = incoming + outgoing;
-        let undirected_degree = if index < adjacency.len() {
-            adjacency.degree(index)
-        } else {
-            0
-        };
-        let junction_kind = if incident == 0 && sar_only_node[index] {
+    let mut junction_kinds = Vec::with_capacity(node_count);
+    for index in 0..node_count {
+        let isolated = incoming_counts[index] == 0 && outgoing_counts[index] == 0;
+        let undirected_degree = adjacency.degree(index);
+        junction_kinds.push(if isolated && sar_only_node[index] {
             RoadJunctionKind::Unknown
-        } else if incident == 0 {
+        } else if isolated {
             report.isolated_node_count += 1;
             RoadJunctionKind::Unknown
-        } else if incident_roundabout.get(index).copied().unwrap_or(false) {
+        } else if incident_roundabout[index] {
             report.roundabout_node_count += 1;
             RoadJunctionKind::Roundabout
         } else if undirected_degree <= 1 {
@@ -308,30 +406,85 @@ pub fn enhance_road_graph_with(
         } else {
             report.complex_junction_node_count += 1;
             RoadJunctionKind::Complex
-        };
-
-        let mut node = graph.graph.node(node_index);
-        node.component_id = component_ids.get(index).copied().flatten();
-        node.incoming_edge_count = saturating_u16(incoming);
-        node.outgoing_edge_count = saturating_u16(outgoing);
-        node.incident_edge_count = saturating_u16(incident);
-        node.junction_kind = junction_kind;
-        node.highest_incident_road_type = highest_road_type.get(index).copied().flatten();
-        node.roundabout_entry_count = saturating_u16(
-            incoming_roundabout_counts
-                .get(index)
-                .copied()
-                .unwrap_or_default() as usize,
-        );
-        node.roundabout_exit_count = saturating_u16(
-            outgoing_roundabout_counts
-                .get(index)
-                .copied()
-                .unwrap_or_default() as usize,
-        );
-        node.is_complex_junction = junction_kind == RoadJunctionKind::Complex;
-        graph.graph.set_node(node_index, &node);
+        });
     }
+
+    // Per-edge derivations read only the graph, so they run in parallel, a
+    // piece of the edges at a time, each writing its own part of the columns.
+    let mut derived = DerivedEdges::new(edge_count);
+    let tallies = derived
+        .pieces()
+        .map(|(first_edge, piece)| {
+            let mut tally = EdgeTally::default();
+            for (at, edge) in (first_edge..first_edge + piece.len()).enumerate() {
+                let network = &graph.graph;
+                let Some(info_at) = facts.info(edge) else {
+                    tally.missing_tiers += 1;
+                    continue;
+                };
+                let info = facts.of_info(info_at);
+                let target = network.target(edge).index();
+                let source_degree = adjacency.degree(network.source(edge).index());
+                let target_degree = adjacency.degree(target);
+                let tier =
+                    promoted_hierarchy_tier(info.hierarchy_tier, source_degree, target_degree);
+                let minor_approach = end_is_minor_approach(
+                    info,
+                    target_degree,
+                    incident_roundabout[target],
+                    highest_road_type[target],
+                );
+                let (start_heading, end_heading) = edge_headings_deg(
+                    graph.shared_edge_infos.at(info_at).geometry,
+                    network.edge_traversal_direction(edge),
+                )
+                .unwrap_or((None, None));
+                piece.start_heading[at] = heading_code(start_heading);
+                piece.end_heading[at] = heading_code(end_heading);
+                piece.inferred_speed[at] = info.inferred_speed_kph;
+                piece.tier[at] = Some(tier);
+                piece.minor_approach[at] = minor_approach;
+                tally.tiers[tier as usize] += 1;
+                tally.minor_approaches += usize::from(minor_approach);
+                tally.with_heading += usize::from(start_heading.is_some() && end_heading.is_some());
+            }
+            tally
+        })
+        .reduce(EdgeTally::default, EdgeTally::plus);
+    drop(adjacency);
+    let tier_edge_counts = tallies.tiers;
+    report.minor_approach_edge_count = tallies.minor_approaches;
+    report.edges_with_heading_count = tallies.with_heading;
+    report.hierarchy_prepared_edge_count = tier_edge_counts.iter().sum();
+    report.edges_with_inferred_speed_count = report.hierarchy_prepared_edge_count;
+    report.missing_hierarchy_tier_edge_count = tallies.missing_tiers;
+
+    // By shared-info position (an id's last position, as `info_index_by_id`
+    // answers), so the infos of one id all read the tier its last edge set.
+    let mut shared_hierarchy_updates =
+        vec![None::<RoadHierarchyTier>; graph.shared_edge_infos.len()];
+    for (edge, &tier) in derived.tier.iter().enumerate() {
+        if let Some(info) = facts.info(edge) {
+            shared_hierarchy_updates[info] = tier;
+        }
+    }
+    drop(facts);
+
+    graph.graph.set_edge_enhancements(derived);
+    graph.graph.set_node_enhancements(&NodeEnhancements {
+        component_codes: &component_codes,
+        incoming: &incoming_counts,
+        outgoing: &outgoing_counts,
+        junction_kinds: &junction_kinds,
+        highest_road_types: &highest_road_type,
+        roundabout_entries: &incoming_roundabout_counts,
+        roundabout_exits: &outgoing_roundabout_counts,
+    });
+    drop(component_codes);
+    drop(junction_kinds);
+    drop(highest_road_type);
+    drop(incoming_roundabout_counts);
+    drop(outgoing_roundabout_counts);
 
     graph.node_road_type_counts = if options.node_road_type_counts {
         incoming_road_type_counts
@@ -348,113 +501,6 @@ pub fn enhance_road_graph_with(
     drop(incoming_road_type_counts);
     drop(outgoing_road_type_counts);
 
-    // By shared-info position (an id's last position, as `info_index_by_id`
-    // answers), so the infos of one id all read the tier its last edge set.
-    let mut shared_hierarchy_updates =
-        vec![None::<RoadHierarchyTier>; graph.shared_edge_infos.len()];
-    // Edges per tier, tallied here and named once below.
-    let mut tier_edge_counts = [0usize; 4];
-    let edge_count = graph.graph.edge_count();
-    for chunk_start in (0..edge_count).step_by(EDGE_UPDATE_CHUNK) {
-        let chunk_end = (chunk_start + EDGE_UPDATE_CHUNK).min(edge_count);
-        // Per-edge derivations read only the graph, so they run in parallel;
-        // the results come back in edge order and are applied sequentially
-        // below, a chunk at a time, so they are held for one chunk only (a
-        // record of some 40 bytes per edge, over 2 GB on Germany at once).
-        let edge_updates = (chunk_start..chunk_end)
-            .into_par_iter()
-            .map(|at| {
-                let edge_index: EdgeIndex = EdgeIndex::new(at);
-                let network = &graph.graph;
-                let traversal_direction = network.edge_traversal_direction(at);
-                let info =
-                    shared_edge_info(graph, &info_index_by_id, network.edge_shared_info_id(at));
-                let source_index = network.source(at).index();
-                let target_index = network.target(at).index();
-                let source_degree = if source_index < adjacency.len() {
-                    adjacency.degree(source_index)
-                } else {
-                    0
-                };
-                let target_degree = if target_index < adjacency.len() {
-                    adjacency.degree(target_index)
-                } else {
-                    0
-                };
-                let hierarchy_tier = info.map(|info| {
-                    promoted_hierarchy_tier(
-                        info.attrs
-                            .hierarchy_tier
-                            .unwrap_or_else(|| base_hierarchy_tier(info.attrs.road_type)),
-                        source_degree,
-                        target_degree,
-                    )
-                });
-                let (start_heading, end_heading) = info
-                    .and_then(|info| edge_headings_deg(info.geometry, traversal_direction))
-                    .unwrap_or((None, None));
-                let inferred_speed = info.map(|info| infer_speed_kph(info.attrs));
-                let minor_approach = info.is_some_and(|info| {
-                    end_is_minor_approach(
-                        info.attrs,
-                        target_degree,
-                        incident_roundabout
-                            .get(target_index)
-                            .copied()
-                            .unwrap_or(false),
-                        highest_road_type.get(target_index).copied().flatten(),
-                    )
-                });
-                (
-                    edge_index,
-                    start_heading,
-                    end_heading,
-                    inferred_speed,
-                    hierarchy_tier,
-                    minor_approach,
-                )
-            })
-            .collect::<Vec<_>>();
-
-        for (
-            edge_index,
-            start_heading,
-            end_heading,
-            inferred_speed,
-            hierarchy_tier,
-            minor_approach,
-        ) in edge_updates
-        {
-            if minor_approach {
-                report.minor_approach_edge_count += 1;
-            }
-            if start_heading.is_some() && end_heading.is_some() {
-                report.edges_with_heading_count += 1;
-            }
-            if inferred_speed.is_some() {
-                report.edges_with_inferred_speed_count += 1;
-            }
-            graph.graph.set_edge_enhancement(
-                edge_index.index(),
-                start_heading,
-                end_heading,
-                inferred_speed,
-                hierarchy_tier,
-                minor_approach,
-            );
-            if let Some(tier) = hierarchy_tier {
-                report.hierarchy_prepared_edge_count += 1;
-                tier_edge_counts[tier as usize] += 1;
-                if let Some(info_index) =
-                    info_index_by_id.get(graph.graph.edge_shared_info_id(edge_index.index()))
-                {
-                    shared_hierarchy_updates[info_index] = Some(tier);
-                }
-            } else {
-                report.missing_hierarchy_tier_edge_count += 1;
-            }
-        }
-    }
     // What `increment_named_count` per edge built: the tiers seen, by name.
     for tier in [
         RoadHierarchyTier::Local,
@@ -482,19 +528,21 @@ pub fn enhance_road_graph_with(
     // it comes out compact (numbered by first use) and the old table is not
     // grown past a doubling before it is dropped. A class's last pair takes
     // its old attributes rather than a copy, so the sets are not held twice.
-    let mut pair_slots = FxHashMap::<(u32, Option<u8>), u32>::default();
+    // Pairs by class and tier (none, or one of four).
+    let mut pair_slots = vec![[u32::MAX; 5]; graph.shared_edge_infos.class_count()];
     let mut pairs = Vec::<(u32, Option<RoadHierarchyTier>)>::new();
     let mut classes_of = Vec::with_capacity(graph.shared_edge_infos.len());
-    for info in graph.shared_edge_infos.iter() {
+    for info in graph.shared_edge_infos.edges() {
         let tier_update = info_index_by_id
             .get(info.shared_edge_info_id)
             .and_then(|info_index| shared_hierarchy_updates[info_index]);
-        let key = (info.class, tier_update.map(|tier| tier as u8));
-        let slot = *pair_slots.entry(key).or_insert_with(|| {
+        let slot =
+            &mut pair_slots[info.class as usize][tier_update.map_or(0, |tier| tier as usize + 1)];
+        if *slot == u32::MAX {
+            *slot = pairs.len() as u32;
             pairs.push((info.class, tier_update));
-            pairs.len() as u32 - 1
-        });
-        classes_of.push(slot);
+        }
+        classes_of.push(*slot);
     }
     drop(pair_slots);
     drop(shared_hierarchy_updates);
@@ -534,16 +582,7 @@ pub fn enhance_road_graph_with(
         .replace_classes(finished, classes_of);
 
     let opposing = opposing_edge_indices(graph);
-    let opposing_edge_ids = opposing
-        .iter()
-        .map(|&index| (index != u32::MAX).then(|| graph.graph.edge_id(index as usize)))
-        .collect::<Vec<_>>();
-    drop(opposing);
-    for (edge, opposing_edge_id) in opposing_edge_ids.into_iter().enumerate() {
-        graph
-            .graph
-            .set_edge_opposing_edge_id(edge, opposing_edge_id);
-    }
+    graph.graph.set_opposing_edges(&opposing);
 
     // The two cluster scans only read the graph, so they run concurrently and
     // are applied in their former order.
@@ -565,43 +604,199 @@ pub fn enhance_road_graph_with(
     );
     near_duplicates.apply(&mut report);
     unsnapped_endpoints.apply(&mut report);
+    let facts = EdgeFacts::new(&graph.graph, &graph.shared_edge_infos, &info_index_by_id);
+    let out_edges = graph.graph.adjacency(Direction::Outgoing);
     add_topology_integrity_warnings(
         graph,
         &mut report,
-        &info_index_by_id,
-        &incoming_counts,
-        &outgoing_counts,
+        &facts,
+        &out_edges,
+        TopologyFacts {
+            opposing: &opposing,
+            incoming_counts: &incoming_counts,
+            outgoing_counts: &outgoing_counts,
+            largest_component_id,
+        },
     );
-    add_edge_quality_warnings(graph, &mut report, &info_index_by_id);
-    add_rich_road_fact_coverage_warnings(graph, &mut report, &info_index_by_id);
-    add_dead_end_quality_warnings(graph, &mut report, &info_index_by_id);
+    drop(opposing);
+    add_edge_quality_warnings(graph, &mut report, &facts);
+    add_rich_road_fact_coverage_warnings(graph, &mut report, &facts);
+    add_dead_end_quality_warnings(graph, &mut report, &facts);
     // Shared infos of ways closed to every mode (kept for SAR) aside.
-    report.one_way_asymmetry_count = graph
-        .shared_edge_infos
-        .iter()
-        .filter(|info| {
-            info.attrs.directional_access != DirectionalAccess::Both
-                && info.attrs.osm_forward_mode_mask | info.attrs.osm_reverse_mode_mask != 0
+    report.one_way_asymmetry_count = (0..graph.shared_edge_infos.len())
+        .filter(|&info| {
+            let info = facts.of_info(info);
+            info.directional_access != DirectionalAccess::Both
+                && info.osm_forward_mode_mask | info.osm_reverse_mode_mask != 0
         })
         .count();
-    report.shortcut_candidate_report = detect_shortcut_candidates(graph, &info_index_by_id);
+    report.shortcut_candidate_report = detect_shortcut_candidates(graph, &facts, &out_edges);
 
     report
+}
+
+/// Edges a task of the edge derivations takes.
+const EDGE_PIECE_LEN: usize = 1 << 16;
+
+/// What enhancement derives for each edge, a column per value
+/// ([`RoadNetwork::set_edge_enhancements`]).
+pub(crate) struct DerivedEdges {
+    /// [`heading_code`]s.
+    pub(crate) start_heading: Vec<u16>,
+    pub(crate) end_heading: Vec<u16>,
+    /// 0 for none: a speed is 3 or more.
+    pub(crate) inferred_speed: Vec<u16>,
+    pub(crate) tier: Vec<Option<RoadHierarchyTier>>,
+    pub(crate) minor_approach: Vec<bool>,
+}
+
+/// A run of edges' part of [`DerivedEdges`].
+struct DerivedPiece<'a> {
+    start_heading: &'a mut [u16],
+    end_heading: &'a mut [u16],
+    inferred_speed: &'a mut [u16],
+    tier: &'a mut [Option<RoadHierarchyTier>],
+    minor_approach: &'a mut [bool],
+}
+
+impl DerivedPiece<'_> {
+    fn len(&self) -> usize {
+        self.tier.len()
+    }
+}
+
+impl DerivedEdges {
+    /// For `len` edges, with nothing derived.
+    fn new(len: usize) -> Self {
+        Self {
+            start_heading: vec![0; len],
+            end_heading: vec![0; len],
+            inferred_speed: vec![0; len],
+            tier: vec![None; len],
+            minor_approach: vec![false; len],
+        }
+    }
+
+    /// The columns in runs of [`EDGE_PIECE_LEN`] edges, each with its first
+    /// edge.
+    fn pieces(&mut self) -> impl ParallelIterator<Item = (usize, DerivedPiece<'_>)> {
+        (
+            self.start_heading.par_chunks_mut(EDGE_PIECE_LEN),
+            self.end_heading.par_chunks_mut(EDGE_PIECE_LEN),
+            self.inferred_speed.par_chunks_mut(EDGE_PIECE_LEN),
+            self.tier.par_chunks_mut(EDGE_PIECE_LEN),
+            self.minor_approach.par_chunks_mut(EDGE_PIECE_LEN),
+        )
+            .into_par_iter()
+            .enumerate()
+            .map(
+                |(piece, (start_heading, end_heading, inferred_speed, tier, minor_approach))| {
+                    (
+                        piece * EDGE_PIECE_LEN,
+                        DerivedPiece {
+                            start_heading,
+                            end_heading,
+                            inferred_speed,
+                            tier,
+                            minor_approach,
+                        },
+                    )
+                },
+            )
+    }
+}
+
+/// A heading as a column holds it: 0 for none, else the heading plus one.
+fn heading_code(heading_deg: Option<u16>) -> u16 {
+    heading_deg.map_or(0, |heading_deg| heading_deg + 1)
+}
+
+/// Counts over the derived edges.
+#[derive(Default)]
+struct EdgeTally {
+    minor_approaches: usize,
+    with_heading: usize,
+    /// Edges per tier.
+    tiers: [usize; 4],
+    missing_tiers: usize,
+}
+
+impl EdgeTally {
+    fn plus(self, other: Self) -> Self {
+        Self {
+            minor_approaches: self.minor_approaches + other.minor_approaches,
+            with_heading: self.with_heading + other.with_heading,
+            tiers: std::array::from_fn(|tier| self.tiers[tier] + other.tiers[tier]),
+            missing_tiers: self.missing_tiers + other.missing_tiers,
+        }
+    }
 }
 
 /// Each directed edge's opposing edge, in edge order, as its index in the
 /// graph's edges (`u32::MAX` for none): the edge over the same shared info and
 /// segment in the other direction. A repeated key resolves to its last edge,
 /// as a map collected in edge order does.
-///
-/// The edges are found through their indices sorted by key (4 bytes an
-/// edge) rather than a map from key to edge (~40 bytes an edge).
 pub fn opposing_edge_indices(graph: &RoadGraph) -> Vec<u32> {
     opposing_edge_indices_of(&graph.graph)
 }
 
+/// Edges of one shared info [`opposing_edge_indices_of`] looks through one by
+/// one: a segment has two.
+const OPPOSING_CHAIN_LIMIT: u32 = 32;
+
 /// [`opposing_edge_indices`] of a graph's network alone.
+///
+/// The edges are found through chains of the edges of each shared info, last
+/// edge first (4 bytes a shared info and an edge). Ids too sparse for that, or
+/// an id of many edges, go by the edges sorted by key instead.
 pub fn opposing_edge_indices_of(edges: &RoadNetwork) -> Vec<u32> {
+    let edge_count = edges.edge_count();
+    let id_span = (0..edge_count)
+        .map(|edge| edges.edge_shared_info_id(edge))
+        .max()
+        .map_or(0, |last| last.saturating_add(1));
+    if id_span > 4 * edge_count as u64 + 1024 {
+        return opposing_edge_indices_by_key(edges);
+    }
+    let mut last_edge = vec![u32::MAX; id_span as usize];
+    let mut chain_len = vec![0u8; id_span as usize];
+    let mut previous = Vec::with_capacity(edge_count);
+    for edge in 0..edge_count {
+        let id = edges.edge_shared_info_id(edge) as usize;
+        if u32::from(chain_len[id]) == OPPOSING_CHAIN_LIMIT {
+            return opposing_edge_indices_by_key(edges);
+        }
+        chain_len[id] += 1;
+        previous.push(std::mem::replace(&mut last_edge[id], edge as u32));
+    }
+    drop(chain_len);
+    (0..edge_count)
+        .into_par_iter()
+        .with_min_len(OPPOSING_MIN_LEN)
+        .map(|edge| {
+            let direction = edges.edge_traversal_direction(edge);
+            let segment = edges.edge_segment_index(edge);
+            let mut at = last_edge[edges.edge_shared_info_id(edge) as usize];
+            while at != u32::MAX {
+                let other = at as usize;
+                if edges.edge_traversal_direction(other) != direction
+                    && edges.edge_segment_index(other) == segment
+                {
+                    break;
+                }
+                at = previous[other];
+            }
+            at
+        })
+        .collect()
+}
+
+/// Edges a task of [`opposing_edge_indices_of`] takes at least.
+const OPPOSING_MIN_LEN: usize = 1 << 14;
+
+/// [`opposing_edge_indices_of`] whatever the shared info ids are, through the
+/// edge indices sorted by key.
+fn opposing_edge_indices_by_key(edges: &RoadNetwork) -> Vec<u32> {
     let key = |edge: usize, direction: TraversalDirection| {
         (
             edges.edge_shared_info_id(edge),
@@ -633,58 +828,53 @@ pub fn opposing_edge_indices_of(edges: &RoadNetwork) -> Vec<u32> {
         .collect()
 }
 
-fn opposite_traversal_direction(direction: TraversalDirection) -> TraversalDirection {
+pub(crate) fn opposite_traversal_direction(direction: TraversalDirection) -> TraversalDirection {
     match direction {
         TraversalDirection::Forward => TraversalDirection::Backward,
         TraversalDirection::Backward => TraversalDirection::Forward,
     }
 }
 
-/// Weak components, their sizes, and the lowest node index in each.
+/// Each node's weak component of `adjacency` (its id plus one, 0 for none),
+/// the components' sizes, and the lowest node index in each. The `skip` nodes
+/// (SAR-only: no legal edge, so no neighbour here) get no component.
 ///
 /// The traversal visits start nodes in ascending order, so `start` is already
 /// the lowest-indexed node of the component it opens — the same node a scan of
-/// `component_ids` for the first match would return, obtained for free.
-/// Weak components of `adjacency`; the `skip` nodes (SAR-only: no legal
-/// edge, so no neighbour here) get none.
-fn weak_component_ids(
+/// the component ids for the first match would return, obtained for free.
+fn weak_component_codes(
     adjacency: &UndirectedAdjacency,
     skip: &[bool],
-) -> (Vec<Option<u32>>, Vec<usize>, Vec<usize>) {
-    let node_count = adjacency.len();
-    let mut component_ids = vec![None; node_count];
+) -> (Vec<u32>, Vec<usize>, Vec<usize>) {
+    let node_count = skip.len();
+    let mut codes = vec![0u32; node_count];
     let mut component_sizes = Vec::new();
     let mut component_first_nodes = Vec::new();
-    let mut queue = VecDeque::new();
+    let mut pending = Vec::new();
     for start in 0..node_count {
-        if component_ids[start].is_some() || skip.get(start).copied().unwrap_or(false) {
+        if codes[start] != 0 || skip[start] {
             continue;
         }
-        let component_id = component_sizes.len() as u32;
+        let code = component_sizes.len() as u32 + 1;
         let mut size = 0usize;
-        queue.clear();
-        queue.push_back(start);
-        component_ids[start] = Some(component_id);
-        while let Some(node) = queue.pop_front() {
+        pending.push(start);
+        codes[start] = code;
+        while let Some(node) = pending.pop() {
             size += 1;
             for &next in adjacency.neighbours(node) {
                 let next = next as usize;
-                if component_ids[next].is_none() {
-                    component_ids[next] = Some(component_id);
-                    queue.push_back(next);
+                if codes[next] == 0 {
+                    codes[next] = code;
+                    pending.push(next);
                 }
             }
         }
         component_sizes.push(size);
         component_first_nodes.push(start);
     }
-    (component_ids, component_sizes, component_first_nodes)
+    (codes, component_sizes, component_first_nodes)
 }
 
-/// Whether an edge of `info` yields where it ends, at a node of
-/// `target_degree` neighbours: it enters a roundabout, or a road of a higher
-/// class meets it there. A link merging onto a motorway or trunk does not
-/// yield (it has its acceleration lane).
 /// An info's hierarchy tier (`tier_update`, else its own, else its road
 /// type's), speeds and lane connectivity, as enhancement leaves them.
 fn finish_shared_info_attrs(info: &mut SharedEdgeInfo, tier_update: Option<RoadHierarchyTier>) {
@@ -709,8 +899,12 @@ fn finish_shared_info_attrs(info: &mut SharedEdgeInfo, tier_update: Option<RoadH
         || info.turn_lanes_backward.is_some();
 }
 
+/// Whether an edge of `info` yields where it ends, at a node of
+/// `target_degree` neighbours: it enters a roundabout, or a road of a higher
+/// class meets it there. A link merging onto a motorway or trunk does not
+/// yield (it has its acceleration lane).
 fn end_is_minor_approach(
-    info: &SharedEdgeInfo,
+    info: &ClassFacts,
     target_degree: usize,
     target_roundabout: bool,
     target_highest: Option<RoadType>,
@@ -794,6 +988,59 @@ pub(crate) fn component_size_histogram(
         .collect()
 }
 
-fn saturating_u16(value: usize) -> u16 {
-    value.min(u16::MAX as usize) as u16
+#[cfg(test)]
+mod enhance_tests {
+    use super::*;
+
+    #[test]
+    fn opposing_edges_by_chain_are_those_by_key() {
+        let mut graph = RoadGraph::new("opposing");
+        let nodes = [(); 3].map(|()| graph.add_node(RoadNode::default()));
+        // (shared info, segment, backward): pairs, a lone edge, repeated keys
+        // and one info over several segments.
+        let edges = [
+            (1, 0, false),
+            (1, 0, true),
+            (2, 0, false),
+            (3, 0, true),
+            (3, 1, true),
+            (3, 1, false),
+            (3, 0, false),
+            (1, 0, true),
+            (3, 0, false),
+        ];
+        for (id, segment_index, backward) in edges {
+            graph.add_edge(
+                nodes[0],
+                nodes[1],
+                RoadEdge {
+                    shared_edge_info_id: id,
+                    segment_index,
+                    traversal_direction: if backward {
+                        TraversalDirection::Backward
+                    } else {
+                        TraversalDirection::Forward
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        let none = u32::MAX;
+        let expected = [7, 0, none, 8, 5, 4, 3, 0, 3];
+        assert_eq!(opposing_edge_indices(&graph), expected);
+        assert_eq!(opposing_edge_indices_by_key(&graph.graph), expected);
+        // Sparse ids, and many edges of one info, take the sorted way.
+        graph
+            .graph
+            .update_edge(EdgeIndex::new(2), |edge| edge.shared_edge_info_id = 1 << 40);
+        assert_eq!(opposing_edge_indices(&graph), expected);
+        for _ in 0..2 * OPPOSING_CHAIN_LIMIT {
+            let edge = graph.graph.edge(EdgeIndex::new(1));
+            graph.add_edge(nodes[1], nodes[2], edge);
+        }
+        assert_eq!(
+            opposing_edge_indices(&graph)[0],
+            8 + 2 * OPPOSING_CHAIN_LIMIT
+        );
+    }
 }
