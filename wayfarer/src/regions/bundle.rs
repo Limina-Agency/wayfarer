@@ -308,7 +308,7 @@ impl RouteState {
         Self {
             scratch: views
                 .iter()
-                .map(|_| [PotentialScratch::paged(), PotentialScratch::paged()])
+                .map(|_| [PotentialScratch::default(), PotentialScratch::default()])
                 .collect(),
             search: views
                 .iter()

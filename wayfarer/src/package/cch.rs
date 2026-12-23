@@ -60,7 +60,6 @@ use wayfarer_package::cch_order::is_permutation;
 
 use super::Sections;
 use super::columns::MetricKey;
-use super::paged::PagedSlots;
 use crate::query_pool::{Builds, build_shared};
 
 #[cfg(test)]
@@ -915,23 +914,39 @@ impl CchTopology {
 // Potentials
 // -------------------------------------------------------------------------
 
-/// Per-direction query scratch, reset by epochs.
+/// Ranks per page of a scratch: small, since a query touches the ranks of
+/// a few elimination-tree paths, dense only near the top.
+const RANK_PAGE_BITS: u32 = 7;
+const RANK_PAGE: usize = 1 << RANK_PAGE_BITS;
+
+/// Pages a scratch keeps its capacity for between queries (4 MB).
+const PAGES_KEEP: usize = 1 << 11;
+
+/// Per-direction query scratch: by rank, `B` (infinite unless an ancestor of
+/// a target, see the module docs) and the memoised potential (NaN until
+/// computed).
+///
+/// Potential evaluation reads a potential for every upward arc on a node's
+/// elimination-tree path, so this is a search's hottest memory. The values
+/// lie by rank in pages, which a query allocates as it touches ranks and the
+/// next one gives back: most neighbours are runs of ranks, read in order.
+/// Page 0 is never written; every rank of an untouched page reads it.
+#[derive(Default)]
 pub(crate) struct PotentialScratch {
-    /// By rank: the node's entry in `entries`, valid only when that entry
-    /// names the rank back (a sparse set: never cleared).
-    slot: RankSlots,
-    /// The nodes this query touched: rank, `B` (infinite unless an ancestor
-    /// of a target, see the module docs) and the memoised potential (NaN
-    /// until computed).
-    entries: Vec<ScratchEntry>,
+    /// By page of ranks: its page in `b` and `pot`.
+    dir: Vec<u32>,
+    b: Vec<f64>,
+    pot: Vec<f64>,
+    /// The pages of ranks this query touched.
+    pages: Vec<u32>,
     ancestors: Vec<u32>,
     path: Vec<u32>,
     /// On search arcs, the nodes a potential is being computed for (see
     /// [`pot_on_search_arcs`]).
     open: Vec<(u32, u32, f64)>,
-    /// What `entries` were computed for, if anything: their values depend
-    /// only on it, so a potential for the same key keeps them (matrix cells
-    /// that share an endpoint).
+    /// What the values were computed for, if anything: they depend only on
+    /// it, so a potential for the same key keeps them (matrix cells that
+    /// share an endpoint).
     key: Option<MemoKey>,
 }
 
@@ -944,108 +959,29 @@ struct MemoKey {
     targets: Vec<(u32, u64)>,
 }
 
-#[derive(Clone, Copy)]
-struct ScratchEntry {
-    rank: u32,
-    b: f64,
-    pot: f64,
-}
-
-/// Entries a scratch keeps its capacity for between queries.
-const SCRATCH_KEEP: usize = 1 << 16;
-
-/// A scratch's slots by rank. Potential evaluation looks a slot up for
-/// every upward arc on a node's elimination-tree path, so the slots are its
-/// hottest memory: dense (4 bytes per rank of the package, allocated by the
-/// first query) they are a single load; paged they hold only the ranks
-/// queries touched, at a few percent of a drive's time.
-enum RankSlots {
-    Dense(Vec<u32>),
-    Paged(PagedSlots<u32>),
-}
-
-impl RankSlots {
-    #[inline]
-    fn get(&self, rank: u32) -> u32 {
-        match self {
-            Self::Dense(slots) => slots[rank as usize],
-            Self::Paged(slots) => slots.get(rank),
-        }
-    }
-
-    #[inline]
-    fn set(&mut self, rank: u32, index: u32) {
-        match self {
-            Self::Dense(slots) => slots[rank as usize] = index,
-            Self::Paged(slots) => slots.set(rank, index),
-        }
-    }
-
-    fn ensure_len(&mut self, n: usize) {
-        match self {
-            Self::Dense(slots) => {
-                if slots.len() < n {
-                    slots.resize(n, u32::MAX);
-                }
-            }
-            Self::Paged(slots) => slots.ensure_len(n),
-        }
-    }
-}
-
-impl Default for PotentialScratch {
-    /// A scratch with dense slots.
-    fn default() -> Self {
-        Self::with_slots(RankSlots::Dense(Vec::new()))
-    }
-}
-
 impl PotentialScratch {
-    /// A scratch whose slots are allocated in pages as queries touch ranks.
-    pub(crate) fn paged() -> Self {
-        Self::with_slots(RankSlots::Paged(PagedSlots::new(0, u32::MAX)))
-    }
-
-    fn with_slots(slot: RankSlots) -> Self {
-        Self {
-            slot,
-            entries: Vec::new(),
-            ancestors: Vec::new(),
-            path: Vec::new(),
-            open: Vec::new(),
-            key: None,
-        }
-    }
-
-    /// Bytes held by paged slots (dense slots are not counted: they stay for
-    /// the scratch's life).
+    /// Bytes held for the pages queries touched.
     pub(crate) fn page_bytes(&self) -> usize {
-        match &self.slot {
-            RankSlots::Dense(_) => 0,
-            RankSlots::Paged(slots) => slots.page_bytes(),
-        }
+        (self.b.capacity() + self.pot.capacity()) * size_of::<f64>()
     }
 
-    /// Frees paged slots (and with them the memo: `entries` can no longer
-    /// be found by rank).
+    /// Frees the pages (and with them the memo).
     pub(crate) fn release(&mut self) {
-        if let RankSlots::Paged(slots) = &mut self.slot {
-            slots.release();
-            self.key = None;
-        }
+        self.clear();
+        self.b = Vec::new();
+        self.pot = Vec::new();
     }
 
-    /// Bytes the scratch holds between queries: its slots (dense, or the
-    /// pages written) and the capacity of its entries and walks.
+    /// Bytes the scratch holds between queries: its directory, pages and
+    /// walks.
     #[cfg(feature = "experimental-regions")]
     pub(crate) fn held_bytes(&self) -> usize {
-        let slots = match &self.slot {
-            RankSlots::Dense(slots) => slots.capacity() * size_of::<u32>(),
-            RankSlots::Paged(slots) => slots.page_bytes(),
-        };
-        slots
-            + self.entries.capacity() * size_of::<ScratchEntry>()
-            + (self.ancestors.capacity() + self.path.capacity()) * size_of::<u32>()
+        self.page_bytes()
+            + (self.dir.capacity()
+                + self.pages.capacity()
+                + self.ancestors.capacity()
+                + self.path.capacity())
+                * size_of::<u32>()
             + self.open.capacity() * size_of::<(u32, u32, f64)>()
     }
 
@@ -1053,47 +989,128 @@ impl PotentialScratch {
     /// allocates what it touches again.
     #[cfg(feature = "experimental-regions")]
     pub(crate) fn free(&mut self) {
-        match &mut self.slot {
-            RankSlots::Dense(slots) => *slots = Vec::new(),
-            RankSlots::Paged(slots) => slots.release(),
-        }
-        self.entries = Vec::new();
-        self.ancestors = Vec::new();
-        self.path = Vec::new();
-        self.open = Vec::new();
+        *self = Self::default();
+    }
+
+    /// Forgets every value and the memo.
+    fn clear(&mut self) {
         self.key = None;
+        for page in self.pages.drain(..) {
+            self.dir[page as usize] = 0;
+        }
+        self.b.truncate(RANK_PAGE);
+        self.pot.truncate(RANK_PAGE);
+        self.ancestors.clear();
     }
 
     fn begin(&mut self, n: usize) {
-        self.key = None;
-        self.slot.ensure_len(n);
-        if self.entries.capacity() > SCRATCH_KEEP {
-            self.entries = Vec::new();
-        } else {
-            self.entries.clear();
+        self.clear();
+        if self.b.capacity() > PAGES_KEEP * RANK_PAGE {
+            self.b = Vec::new();
+            self.pot = Vec::new();
+        }
+        self.b.resize(RANK_PAGE, f64::INFINITY);
+        self.pot.resize(RANK_PAGE, f64::NAN);
+        let pages = n.div_ceil(RANK_PAGE);
+        if self.dir.len() < pages {
+            self.dir.resize(pages, 0);
         }
     }
 
+    /// Where `rank`'s values are, to read.
     #[inline]
-    fn find(&self, rank: u32) -> Option<usize> {
-        let index = self.slot.get(rank) as usize;
-        (index < self.entries.len() && self.entries[index].rank == rank).then_some(index)
+    fn at(&self, rank: u32) -> usize {
+        ((self.dir[(rank >> RANK_PAGE_BITS) as usize] as usize) << RANK_PAGE_BITS)
+            | (rank as usize & (RANK_PAGE - 1))
     }
 
-    /// The entry of `rank`, added (no `B`, no potential) if missing.
+    /// Where `rank`'s values are, to write: allocates its page.
     #[inline]
-    fn entry(&mut self, rank: u32) -> usize {
-        if let Some(index) = self.find(rank) {
-            return index;
+    fn at_mut(&mut self, rank: u32) -> usize {
+        let page = (rank >> RANK_PAGE_BITS) as usize;
+        if self.dir[page] == 0 {
+            self.allocate(page);
         }
-        let index = self.entries.len();
-        self.slot.set(rank, index as u32);
-        self.entries.push(ScratchEntry {
-            rank,
-            b: f64::INFINITY,
-            pot: f64::NAN,
-        });
-        index
+        self.at(rank)
+    }
+
+    #[cold]
+    fn allocate(&mut self, page: usize) {
+        let len = self.b.len();
+        self.dir[page] = (len >> RANK_PAGE_BITS) as u32;
+        self.pages.push(page as u32);
+        self.b.resize(len + RANK_PAGE, f64::INFINITY);
+        self.pot.resize(len + RANK_PAGE, f64::NAN);
+    }
+
+    /// Sets `B` at the targets, and lists their ancestors in rank order, by
+    /// the elimination tree's `parent`.
+    fn seed(&mut self, targets: impl Iterator<Item = (u32, f64)>, parent: impl Fn(u32) -> u32) {
+        // An ancestor is marked by an infinite potential (NaN before).
+        for (rank, initial) in targets {
+            let at = self.at_mut(rank);
+            self.b[at] = self.b[at].min(initial);
+            let mut x = rank;
+            while x != NO_NODE {
+                let at = self.at_mut(x);
+                if !self.pot[at].is_nan() {
+                    break;
+                }
+                self.pot[at] = f64::INFINITY;
+                self.ancestors.push(x);
+                x = parent(x);
+            }
+        }
+        for i in 0..self.ancestors.len() {
+            let at = self.at(self.ancestors[i]);
+            self.pot[at] = f64::NAN;
+        }
+        self.ancestors.sort_unstable();
+    }
+
+    /// Lowers `B` at the upward neighbours `heads` of a node to `bx`, the
+    /// node's own, plus their arcs' `weights`.
+    #[inline]
+    fn push(&mut self, bx: f64, heads: &[u32], weights: &[f32]) {
+        for (y, w) in heads.iter().zip(weights) {
+            let at = self.at(*y);
+            let value = bx + f64::from(*w);
+            if value < self.b[at] {
+                self.b[at] = value;
+            }
+        }
+    }
+
+    /// The nodes of `rank`'s elimination-tree path without a potential yet,
+    /// from `rank` up, into `path`.
+    #[inline]
+    fn open_path(&mut self, rank: u32, parent: impl Fn(u32) -> u32) {
+        self.path.clear();
+        let mut x = rank;
+        while x != NO_NODE && self.pot[self.at(x)].is_nan() {
+            self.path.push(x);
+            x = parent(x);
+        }
+    }
+
+    /// The least of `best` and the potentials at `heads` plus their arcs'
+    /// `weights`.
+    #[inline]
+    fn pull(&self, best: f64, heads: &[u32], weights: &[f32]) -> f64 {
+        let least = |a: f64, b: f64| if b < a { b } else { a };
+        let value = |y: u32, w: f32| f64::from(w) + self.pot[self.at(y)];
+        let mut lanes = [best; 4];
+        let ((heads4, heads), (weights4, weights)) =
+            (heads.as_chunks::<4>(), weights.as_chunks::<4>());
+        for (y, w) in heads.iter().zip(weights) {
+            lanes[0] = least(lanes[0], value(*y, *w));
+        }
+        for (y, w) in heads4.iter().zip(weights4) {
+            for lane in 0..4 {
+                lanes[lane] = least(lanes[lane], value(y[lane], w[lane]));
+            }
+        }
+        least(least(lanes[0], lanes[1]), least(lanes[2], lanes[3]))
     }
 }
 
@@ -1140,10 +1157,8 @@ impl<'a> CchPotential<'a> {
     }
 
     fn init(&self, targets: &[(u32, f64)]) {
-        let mut s = self.scratch.borrow_mut();
-        let s = &mut *s;
+        let s = &mut *self.scratch.borrow_mut();
         s.begin(self.metric.node_count());
-        s.ancestors.clear();
         match &self.metric.arcs {
             MetricArcs::Topology { topology, up, down } => {
                 init_on_topology(s, topology, if self.reversed { up } else { down }, targets);
@@ -1180,18 +1195,16 @@ impl<'a> CchPotential<'a> {
     #[inline]
     pub(crate) fn get(&self, node: u32) -> f64 {
         let r = self.metric.rank(node);
-        let mut s = self.scratch.borrow_mut();
-        let s = &mut *s;
-        let memoised = s.find(r).map(|index| s.entries[index].pot);
-        let value = match memoised {
-            Some(value) if !value.is_nan() => value,
-            _ => match &self.metric.arcs {
+        let s = &mut *self.scratch.borrow_mut();
+        let mut value = s.pot[s.at(r)];
+        if value.is_nan() {
+            value = match &self.metric.arcs {
                 MetricArcs::Topology { topology, up, down } => {
                     pot_on_topology(s, topology, if self.reversed { down } else { up }, r)
                 }
                 MetricArcs::Search(arcs) => pot_on_search_arcs(s, arcs, self.reversed, r),
-            },
-        };
+            };
+        }
         if value < f64::INFINITY {
             value * self.factor
         } else {
@@ -1219,39 +1232,20 @@ fn init_on_topology(
     toward: &[f32],
     targets: &[(u32, f64)],
 ) {
-    for (node, initial) in targets {
-        let r = t.order.rank(*node);
-        if let Some(index) = s.find(r) {
-            let b = &mut s.entries[index].b;
-            *b = b.min(*initial);
-            continue;
-        }
-        let index = s.entry(r);
-        s.entries[index].b = *initial;
-        s.ancestors.push(r);
-        let mut x = t.parent(r as usize);
-        while x != NO_NODE && s.find(x).is_none() {
-            s.entry(x);
-            s.ancestors.push(x);
-            x = t.parent(x as usize);
-        }
-    }
-    s.ancestors.sort_unstable();
+    s.seed(
+        targets
+            .iter()
+            .map(|(node, initial)| (t.order.rank(*node), *initial)),
+        |x| t.parent(x as usize),
+    );
     // B(y) = min over downward arcs (y, x) of w(y -> x) + B(x) (forward;
     // reversed: w(x -> y)).
     for i in 0..s.ancestors.len() {
         let x = s.ancestors[i];
-        let bx = s.entries[s.slot.get(x) as usize].b;
-        if !bx.is_finite() {
-            continue;
-        }
-        let arcs = t.first_up[x as usize] as usize..t.first_up[x as usize + 1] as usize;
-        for (y, w) in t.up_head[arcs.clone()].iter().zip(&toward[arcs]) {
-            let value = bx + f64::from(*w);
-            let b = &mut s.entries[s.slot.get(*y) as usize].b;
-            if value < *b {
-                *b = value;
-            }
+        let bx = s.b[s.at(x)];
+        if bx.is_finite() {
+            let arcs = t.up(x as usize);
+            s.push(bx, &t.up_head[arcs.clone()], &toward[arcs]);
         }
     }
 }
@@ -1260,34 +1254,19 @@ fn init_on_topology(
 /// memoised yet, on every arc of a topology, with `away` the weights away
 /// from `r`.
 fn pot_on_topology(s: &mut PotentialScratch, t: &CchTopology, away: &[f32], r: u32) -> f64 {
-    s.path.clear();
-    let mut x = r;
-    while x != NO_NODE {
-        let index = s.entry(x);
-        if !s.entries[index].pot.is_nan() {
-            break;
-        }
-        s.path.push(index as u32);
-        x = t.parent(x as usize);
-    }
+    s.open_path(r, |x| t.parent(x as usize));
     // pot(v) = min(B(v), min over upward arcs (v, y) of
     // w(v -> y) + pot(y)) (forward; reversed: w(y -> v)). Every
     // upward neighbour is an ancestor, memoised by now.
-    let mut best = f64::INFINITY;
+    let mut value = f64::INFINITY;
     for i in (0..s.path.len()).rev() {
-        let index = s.path[i] as usize;
-        let ScratchEntry { rank: x, b, .. } = s.entries[index];
-        best = b;
-        let arcs = t.first_up[x as usize] as usize..t.first_up[x as usize + 1] as usize;
-        for (y, w) in t.up_head[arcs.clone()].iter().zip(&away[arcs]) {
-            let value = f64::from(*w) + s.entries[s.slot.get(*y) as usize].pot;
-            if value < best {
-                best = value;
-            }
-        }
-        s.entries[index].pot = best;
+        let x = s.path[i];
+        let at = s.at_mut(x);
+        let arcs = t.up(x as usize);
+        value = s.pull(s.b[at], &t.up_head[arcs.clone()], &away[arcs]);
+        s.pot[at] = value;
     }
-    best
+    value
 }
 
 /// [`init_on_topology`] on search arcs, `down` the direction towards the
@@ -1298,35 +1277,30 @@ fn init_on_search_arcs(
     down: bool,
     targets: &[(u32, f64)],
 ) {
-    // The nodes found and not followed yet, the lowest rank first (a heap
+    // The nodes with a `B` not followed yet, the lowest rank first (a heap
     // of the ranks' complements): every arc into a node is seen before it.
     let mut found = std::collections::BinaryHeap::from(std::mem::take(&mut s.ancestors));
+    let lower = |s: &mut PotentialScratch, node: u32, value: f64| {
+        let at = s.at_mut(node);
+        let before = s.b[at];
+        if value < before {
+            s.b[at] = value;
+            if before == f64::INFINITY {
+                return true;
+            }
+        }
+        false
+    };
     for (node, initial) in targets {
-        if s.find(*node).is_none() {
+        if lower(s, *node, *initial) {
             found.push(!*node);
         }
-        let index = s.entry(*node);
-        let b = &mut s.entries[index].b;
-        *b = b.min(*initial);
     }
     while let Some(x) = found.pop() {
-        let bx = s.entries[s.slot.get(!x) as usize].b;
-        if !bx.is_finite() {
-            continue;
-        }
+        let bx = s.b[s.at(!x)];
         arcs.for_each(!x, down, |y, w| {
-            if w == f32::INFINITY {
-                return;
-            }
-            let entries = s.entries.len();
-            let index = s.entry(y);
-            if index == entries {
+            if lower(s, y, bx + f64::from(w)) {
                 found.push(!y);
-            }
-            let value = bx + f64::from(w);
-            let b = &mut s.entries[index].b;
-            if value < *b {
-                *b = value;
             }
         });
     }
@@ -1336,21 +1310,20 @@ fn init_on_search_arcs(
 /// [`pot_on_topology`] on search arcs, `down` the direction away from `r`:
 /// at every node its arcs lead up to, depth first, each arc followed once.
 fn pot_on_search_arcs(s: &mut PotentialScratch, arcs: &SearchArcs<'_>, down: bool, r: u32) -> f64 {
-    // The nodes on the way to the one being done: entry, next arc, and the
-    // least cost over the arcs before that.
+    // The nodes on the way to the one being done: the node, its next arc,
+    // and the least cost over the arcs before that.
     s.open.clear();
-    let mut index = s.entry(r);
-    let (mut next, mut best) = (0, s.entries[index].b);
+    let mut node = r;
+    let (mut next, mut best) = (0, s.b[s.at(r)]);
     loop {
         let mut above = None;
-        let stopped = arcs.walk_from(s.entries[index].rank, down, next, |y, w| {
+        let stopped = arcs.walk_from(node, down, next, |y, w| {
             if w == f32::INFINITY {
                 return true;
             }
-            let at = s.entry(y);
-            let ScratchEntry { b, pot, .. } = s.entries[at];
+            let pot = s.pot[s.at(y)];
             if pot.is_nan() {
-                above = Some((at, b));
+                above = Some(y);
                 return false;
             }
             let value = f64::from(w) + pot;
@@ -1359,16 +1332,17 @@ fn pot_on_search_arcs(s: &mut PotentialScratch, arcs: &SearchArcs<'_>, down: boo
             }
             true
         });
-        if let (Some(arc), Some((at, b))) = (stopped, above) {
-            s.open.push((index as u32, arc, best));
-            (index, next, best) = (at, 0, b);
+        if let (Some(arc), Some(y)) = (stopped, above) {
+            s.open.push((node, arc, best));
+            (node, next, best) = (y, 0, s.b[s.at(y)]);
             continue;
         }
-        s.entries[index].pot = best;
+        let at = s.at_mut(node);
+        s.pot[at] = best;
         let Some((below, arc, least)) = s.open.pop() else {
             return best;
         };
-        (index, next, best) = (below as usize, arc, least);
+        (node, next, best) = (below, arc, least);
     }
 }
 
@@ -2434,44 +2408,23 @@ impl<'a> CompactPotential<'a> {
 
     fn init(&self, targets: &[(u32, f64)]) {
         let m = self.metric;
-        let mut s = self.scratch.borrow_mut();
-        let s = &mut *s;
+        let s = &mut *self.scratch.borrow_mut();
         s.begin(m.node_count());
-        s.ancestors.clear();
-        for (node, initial) in targets {
-            let r = m.rank[*node as usize];
-            if let Some(index) = s.find(r) {
-                let b = &mut s.entries[index].b;
-                *b = b.min(*initial);
-                continue;
-            }
-            let index = s.entry(r);
-            s.entries[index].b = *initial;
-            s.ancestors.push(r);
-            let mut x = m.parent[r as usize];
-            while x != NO_NODE && s.find(x).is_none() {
-                s.entry(x);
-                s.ancestors.push(x);
-                x = m.parent[x as usize];
-            }
-        }
-        s.ancestors.sort_unstable();
+        s.seed(
+            targets
+                .iter()
+                .map(|(node, initial)| (m.rank[*node as usize], *initial)),
+            |x| m.parent[x as usize],
+        );
         // B(y) = min over downward arcs (y, x) of w(y -> x) + B(x) (forward;
         // reversed: w(x -> y)).
         let toward = if self.reversed { &m.up } else { &m.down };
         for i in 0..s.ancestors.len() {
             let x = s.ancestors[i];
-            let bx = s.entries[s.slot.get(x) as usize].b;
-            if !bx.is_finite() {
-                continue;
-            }
-            let arcs = toward.arcs(x as usize);
-            for (y, w) in toward.head[arcs.clone()].iter().zip(&toward.weight[arcs]) {
-                let value = bx + f64::from(*w);
-                let b = &mut s.entries[s.slot.get(*y) as usize].b;
-                if value < *b {
-                    *b = value;
-                }
+            let bx = s.b[s.at(x)];
+            if bx.is_finite() {
+                let arcs = toward.arcs(x as usize);
+                s.push(bx, &toward.head[arcs.clone()], &toward.weight[arcs]);
             }
         }
     }
@@ -2481,40 +2434,19 @@ impl<'a> CompactPotential<'a> {
     pub(crate) fn get(&self, node: u32) -> f64 {
         let m = self.metric;
         let r = m.rank[node as usize];
-        let mut s = self.scratch.borrow_mut();
-        let s = &mut *s;
-        let memoised = s.find(r).map(|index| s.entries[index].pot);
-        let value = match memoised {
-            Some(value) if !value.is_nan() => value,
-            _ => {
-                s.path.clear();
-                let mut x = r;
-                while x != NO_NODE {
-                    let index = s.entry(x);
-                    if !s.entries[index].pot.is_nan() {
-                        break;
-                    }
-                    s.path.push(index as u32);
-                    x = m.parent[x as usize];
-                }
-                let away = if self.reversed { &m.down } else { &m.up };
-                let mut best = f64::INFINITY;
-                for i in (0..s.path.len()).rev() {
-                    let index = s.path[i] as usize;
-                    let ScratchEntry { rank: x, b, .. } = s.entries[index];
-                    best = b;
-                    let arcs = away.arcs(x as usize);
-                    for (y, w) in away.head[arcs.clone()].iter().zip(&away.weight[arcs]) {
-                        let value = f64::from(*w) + s.entries[s.slot.get(*y) as usize].pot;
-                        if value < best {
-                            best = value;
-                        }
-                    }
-                    s.entries[index].pot = best;
-                }
-                best
+        let s = &mut *self.scratch.borrow_mut();
+        let mut value = s.pot[s.at(r)];
+        if value.is_nan() {
+            s.open_path(r, |x| m.parent[x as usize]);
+            let away = if self.reversed { &m.down } else { &m.up };
+            for i in (0..s.path.len()).rev() {
+                let x = s.path[i];
+                let at = s.at_mut(x);
+                let arcs = away.arcs(x as usize);
+                value = s.pull(s.b[at], &away.head[arcs.clone()], &away.weight[arcs]);
+                s.pot[at] = value;
             }
-        };
+        }
         if value < f64::INFINITY {
             value * self.factor
         } else {

@@ -596,11 +596,10 @@ fn cch_potentials_reuse_a_memo_only_for_the_same_query() {
     }
 }
 
-/// Paged potential slots read the same values as dense ones, and freeing
-/// the pages drops the memo: the next potential for the same query is
-/// computed again rather than read from entries no slot names any more.
+/// Freeing a scratch's pages drops its memo: the next potential for the
+/// same query is computed again rather than read from pages that are gone.
 #[test]
-fn cch_paged_potential_slots_match_dense_and_forget_on_release() {
+fn cch_potential_scratch_forgets_on_release() {
     use std::cell::RefCell;
     let dir = tempdir().unwrap();
     let fixture = persist(&costing_grid_graph(), &dir.path().join("costing.mrt"));
@@ -609,15 +608,15 @@ fn cch_paged_potential_slots_match_dense_and_forget_on_release() {
     let potentials = package.cch.prepare(&view).expect("potentials").clone();
     let metric = potentials.stored_metric(&view, 0).unwrap();
     let targets = vec![(0u32, 0.0)];
-    let paged = RefCell::new(cch::PotentialScratch::paged());
+    let kept = RefCell::new(cch::PotentialScratch::default());
     for release in [false, true, false] {
         if release {
-            paged.borrow_mut().release();
-            assert_eq!(paged.borrow().page_bytes(), 0);
+            kept.borrow_mut().release();
+            assert_eq!(kept.borrow().page_bytes(), 0);
         }
-        let dense = RefCell::new(cch::PotentialScratch::default());
-        let expected = cch::CchPotential::new(metric, &targets, false, 0.5, &dense);
-        let actual = cch::CchPotential::new(metric, &targets, false, 0.5, &paged);
+        let fresh = RefCell::new(cch::PotentialScratch::default());
+        let expected = cch::CchPotential::new(metric, &targets, false, 0.5, &fresh);
+        let actual = cch::CchPotential::new(metric, &targets, false, 0.5, &kept);
         for node in 0..view.node_count as u32 {
             assert_eq!(
                 actual.get(node).to_bits(),
@@ -625,7 +624,7 @@ fn cch_paged_potential_slots_match_dense_and_forget_on_release() {
                 "release {release}: node {node}"
             );
         }
-        assert!(paged.borrow().page_bytes() > 0);
+        assert!(kept.borrow().page_bytes() > 0);
     }
 }
 

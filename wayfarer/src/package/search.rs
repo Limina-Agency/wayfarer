@@ -662,9 +662,8 @@ struct BackwardLabel {
 }
 
 impl SearchState {
-    /// A state for a graph of these counts; `paged_ranks` pages the CCH
-    /// potential scratch's slots too (see [`PotentialScratch::paged`]).
-    pub(crate) fn new(edge_count: usize, node_count: usize, paged_ranks: bool) -> Self {
+    /// A state for a graph of these counts.
+    pub(crate) fn new(edge_count: usize, node_count: usize) -> Self {
         Self {
             edge_label: PagedSlots::new(edge_count, NO_LABEL),
             touched: Vec::new(),
@@ -681,11 +680,7 @@ impl SearchState {
             analysis_labels: Vec::new(),
             analysis_label_states: FxHashMap::default(),
             edge_aux: PagedSlots::new(edge_count, NO_LABEL),
-            cch_scratch: if paged_ranks {
-                std::array::from_fn(|_| PotentialScratch::paged())
-            } else {
-                Default::default()
-            },
+            cch_scratch: Default::default(),
         }
     }
 

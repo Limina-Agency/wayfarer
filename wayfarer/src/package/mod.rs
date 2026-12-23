@@ -101,16 +101,6 @@ impl RoutePackageMemoryProfile {
         }
     }
 
-    /// Whether search states of a package of `node_count` nodes page their
-    /// CCH potential slots as well. Dense they cost 4 bytes per node in each
-    /// of a state's (two to four) potential scratches for as long as the
-    /// state is pooled; paged they cost a few percent of a drive's time.
-    /// Desktop keeps them dense up to 4 Mi nodes (16 MiB per scratch).
-    pub(crate) fn paged_potential_slots(self, node_count: usize) -> bool {
-        const DENSE_MAX_NODES: usize = 4 << 20;
-        self == Self::Mobile || node_count > DENSE_MAX_NODES
-    }
-
     /// Derived cost columns kept in the LRU (up to 8 bytes per edge each:
     /// a paged column holds only the pages read). Mobile bounds them by its
     /// memory budget ([`Self::default_memory_budget`]) rather than by count.
@@ -707,11 +697,7 @@ impl RoutingPackage {
             .and_then(|mut pool| pool.pop())
             .unwrap_or_else(|| {
                 let counts = self.counts();
-                SearchState::new(
-                    counts.edge_count,
-                    counts.node_count,
-                    self.memory.paged_potential_slots(counts.node_count),
-                )
+                SearchState::new(counts.edge_count, counts.node_count)
             })
     }
 
