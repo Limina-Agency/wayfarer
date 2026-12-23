@@ -9,6 +9,28 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Car routes take a third of the time, on packages and bundles.** The
+  stored search arcs now count the least cost of the turns along a path
+  (`docs/design/stored-potentials.md` section 12), so searches know most of
+  what a route pays at junctions. A route search starts from the origins alone
+  and searches from the destinations too only if it runs long. Bundles
+  (`experimental-regions`) search the same way, walk through chains and dead
+  ends as packages do, and look at a narrower part of the overlay. On Poland,
+  warm:
+  - 200 car routes average 2.8 ms instead of 7.5 on the package and 6.0
+    instead of 17.1 on the bundle of 246 containers;
+  - 1,000 car routes of at most 60 km average 2.1 ms instead of 6.0 on the
+    bundle;
+  - 200 walks across the country average 59 ms instead of 152 on the
+    package and 75 instead of 217 on the bundle.
+
+  Costs are the same; of routes equally good within one part in ten
+  million another may be picked. Search arcs and
+  portal bounds of packages compiled before this are skipped, and a bundle
+  needs its bounds: compile its containers again, or add current ones with
+  `examples/store_search_arcs`. `Bundle::route_forward` and
+  `BundleQueryStats::forward_settled_count` are gone.
+
 - **Packages store what searches read of the CCH, not the whole of it, and
   for walking too.** A package stored the CCH topology and the drive
   metric. It now stores each column's search arcs (`CchSearchArcs`,

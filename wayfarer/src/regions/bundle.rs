@@ -10,8 +10,8 @@
 //! cost. Turn costs, restrictions and junction delays are taken in the
 //! container that owns the junction, which holds both edges.
 //!
-//! The search is the A* of the seam prototype (module `search`) with a
-//! container in each label. Its potential uses what the bundle stores: each
+//! The search is the package's edge-based A* with a container in each label.
+//! Its potential uses what the bundle stores: each
 //! container's own CCH and its portal bounds (`PortalBound`
 //! of `wayfarer_package`). For a set of targets, `D(s)` is a lower bound on
 //! the cost from entering portal state `s` (the source of an entering edge,
@@ -26,40 +26,41 @@
 //! It is admissible: a route from `v` either stays on nodes `C` owns, which
 //! `C`'s graph holds, or leaves through a leaving edge, and every stretch it
 //! spends in a container between crossings is bounded below by that
-//! container's bounds. It is consistent across a crossing of edge `(u, w)`:
-//! `pi_C(u) <= D(s) <= w(u, w) + pi_Q(w)`, since `D(s)` is a minimum over
-//! `Q`'s CCH distances from `u`, which `Q`'s graph reaches through the edge.
+//! container's bounds. The metrics count turn floors
+//! (`wayfarer_package::turn_cost`), a container's at the nodes it owns: the
+//! least turn onto a leaving edge belongs to the container it leaves, and is
+//! part of its portal bounds and of the last stretch above.
 //!
 //! A complex restriction can span a crossing. Its automaton state is a
 //! container's own; on a crossing the state is rebuilt in the neighbour by
 //! replaying, on the neighbour's copies, the edges since the path's state
 //! was last the root (the automaton's state depends on nothing before that).
 //!
-//! [`Bundle::route`] searches from both ends (module `bundle_bidir`), with
-//! the package search's semantics: backward labels live in the container
-//! that owns their edge's source and cross back over entering portal edges
-//! onto the neighbour's leaving copy. The backward potential mirrors the
-//! forward one: `E(s)`, a Dijkstra forwards over the bounds from the
-//! origins, bounds the cost from the origins to entering state `s`, and
-//! container `C`'s potential is one reversed CCH potential from its own
-//! origins and its entering sources at their `E`. The sides use average
-//! potentials, so the stopping test of the package search holds.
-//! Both overlay searches are A*s guided by landmarks (`Landmarks`); they
-//! stop at a radius past the route's overlay cost and cap the states they
-//! didn't settle, which keeps the potentials admissible and consistent
-//! (`Bundle::guidance`).
-//! [`Bundle::route_forward`] is the one-directional A*, kept as a reference.
+//! [`Bundle::route`] searches from the origins and, once that runs long, from
+//! the destinations too (module `bundle_search`), as the package search does:
+//! backward labels live in the container that owns their edge's source and
+//! cross back over entering portal edges onto the neighbour's leaving copy.
+//! The backward potential mirrors the forward one, and is set up when that
+//! side starts: `E(s)`, a Dijkstra forwards over the bounds from the origins,
+//! bounds the cost from the origins to entering state `s`, and container
+//! `C`'s potential is one reversed CCH potential from its own origins and its
+//! entering sources at their `E`. Each side is an A* of its own, which needs
+//! admissible potentials only: turn floors make them inconsistent.
+//!
+//! The overlay search is an A* guided by landmarks (`Landmarks`) that stops
+//! at a radius past the route's overlay cost. The potentials hold for routes
+//! within the radius; a route that turns out dearer is searched again with a
+//! larger one (`Bundle::guidance`).
 
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use wayfarer_package::bundle::Manifest;
 use wayfarer_package::bundle_landmarks::{self, StoredLandmarks};
 use wayfarer_package::format::{
@@ -68,15 +69,17 @@ use wayfarer_package::format::{
 };
 use wayfarer_package::lat_lng_envelope_for_radius;
 use wayfarer_package::request::RequestGrid;
+use wayfarer_package::turn_cost::entry_turn_floor;
 
 use super::bounds::Ordered;
-use super::{RegionEdge, SeamError, bundle_bidir, bundle_search, with_plain_query};
+use super::{RegionEdge, SeamError, bundle_search, with_plain_query};
 use crate::limits::MAX_CORRELATION_DISTANCE_M;
 use crate::package::SearchGraph;
 use crate::package::cch::{CchMetric, CchPotential, POTENTIAL_MARGIN, PotentialScratch};
 use crate::package::search::analysis::resolve_location;
 use crate::package::search::{
-    SearchCounters, SearchOutcome, SearchPath, SearchQuery, approach_costs, run as run_package,
+    SearchCounters, SearchOutcome, SearchPath, SearchQuery, approach_costs, forward_alone,
+    run as run_package, tie_window,
 };
 use crate::types::{CompactEdgeHint, CorrelatedLocation, MobilityProfile, RouteCostingOptions};
 use crate::{GeoPoint, RoutePackageMemoryProfile, RoutingEngine, RoutingPackage, SnapRequest};
@@ -87,16 +90,13 @@ const OFFSET_MARGIN: f64 = 1.0 - 1e-9;
 
 /// The overlay's radius past its estimate of the route's cost (see
 /// [`Bundle::guidance`]): this share of the estimate, plus
-/// [`RADIUS_SLACK`] in the column's metric. Any radius keeps routes exact;
-/// past it a state's bound is the landmarks' rather than the overlay's, so
-/// one under the route's cost only weakens the potentials. At 1.05 every
-/// search settled the same edges as with the overlay to 1.25 on 1,000
-/// Poland routes over 246 containers (wheeled and on foot) and 286 car
-/// routes across Europe's 297. At 1.0, 83 of 200 Poland routes settled
-/// more (all on foot), and 10 of 250 random European ones (one 4.5 times
-/// as many edges).
-const RADIUS_FACTOR: f64 = 1.05;
-const RADIUS_SLACK: f64 = 600.0;
+/// [`RADIUS_SLACK`] in the column's metric. Any radius keeps routes exact: a
+/// route that turns out dearer is searched again with a radius that covers
+/// it. On 200 car and 200 walking routes over Poland's 246 containers the
+/// estimate fell short by 0.16% in the median, and two car routes were
+/// searched twice; at 1.002 and 50, 79 of the walks were.
+const RADIUS_FACTOR: f64 = 1.005;
+const RADIUS_SLACK: f64 = 60.0;
 
 /// Landmarks the overlay chooses per column ([`Landmarks`]).
 const LANDMARK_COUNT: usize = 16;
@@ -195,9 +195,6 @@ pub struct BundleQueryStats {
     pub overlay_us: f64,
     /// The search, microseconds.
     pub search_us: f64,
-    /// Edges the two-directional search settled forwards (the rest it
-    /// settled backwards); `None` for the forward search.
-    pub forward_settled_count: Option<usize>,
     /// Labels that crossed into a neighbour.
     pub crossing_count: usize,
     /// Crossings whose restriction state was replayed in the neighbour.
@@ -296,8 +293,8 @@ pub struct BundleMemory {
 struct RouteState {
     /// Potential scratch (forward, backward), paged by rank.
     scratch: Vec<[PotentialScratch; 2]>,
-    /// The two-directional search's label slots and bound caches.
-    search: Vec<bundle_bidir::RegionState>,
+    /// The search's label slots.
+    search: Vec<bundle_search::RegionState>,
     /// By container: the route (counting `routes`) that last used it.
     last_used: Vec<u64>,
     routes: u64,
@@ -312,7 +309,7 @@ impl RouteState {
                 .collect(),
             search: views
                 .iter()
-                .map(|view| bundle_bidir::RegionState::new(view.edge_count, view.node_count))
+                .map(|view| bundle_search::RegionState::new(view.edge_count))
                 .collect(),
             last_used: vec![0; views.len()],
             routes: 0,
@@ -390,12 +387,17 @@ pub(super) struct Region {
     /// By column: the portal bounds transposed (leaving × entering), for
     /// the forward overlay's walk down a column, made on first use.
     transposed: Box<[OnceLock<Box<[f32]>>]>,
+    /// By column, made on first use: see [`Bundle::border_pieces`].
+    border_pieces: Box<[OnceLock<FxHashSet<u32>>]>,
 }
 
 /// The source nodes of a container's portal edges.
 struct PortalSources {
     entering: Vec<u32>,
     leaving: Vec<u32>,
+    /// By leaving column: the least cost of the turn onto the edge, which
+    /// the container it crosses into can't see.
+    leaving_floors: Vec<f32>,
 }
 
 impl Region {
@@ -416,8 +418,26 @@ impl Region {
             PortalSources {
                 entering: of(&self.entering),
                 leaving: of(&self.leaving),
+                leaving_floors: self
+                    .leaving
+                    .par_iter()
+                    .with_min_len(16)
+                    .map(|edge| entry_turn_floor(&view, *edge))
+                    .collect(),
             }
         })
+    }
+
+    /// By leaving column: the edge's source, the least cost of the turn onto
+    /// it, and the overlay state it crosses into, or [`NO_STATE`].
+    fn leaving_states(&self) -> impl Iterator<Item = (u32, f64, u32)> {
+        let sources = self.sources();
+        sources
+            .leaving
+            .iter()
+            .zip(&sources.leaving_floors)
+            .zip(&self.crosses_into_state)
+            .map(|((source, onto), into)| (*source, f64::from(*onto), *into))
     }
 
     fn summary(&self) -> BundleRegionSummary {
@@ -665,6 +685,7 @@ impl Bundle {
                 entering: entering.edges,
                 leaving: leaving.edges,
                 transposed: (0..32).map(|_| OnceLock::new()).collect(),
+                border_pieces: (0..32).map(|_| OnceLock::new()).collect(),
                 engine: RoutingEngine::from_package(package.clone()),
                 package,
             });
@@ -834,7 +855,7 @@ impl Bundle {
                 memory.state_fixed_bytes += state
                     .search
                     .iter()
-                    .map(bundle_bidir::RegionState::fixed_bytes)
+                    .map(bundle_search::RegionState::fixed_bytes)
                     .sum::<usize>();
             }
             memory.containers_held = held.iter().filter(|held| **held).count();
@@ -1096,6 +1117,31 @@ impl Bundle {
         Some((from, self.regions[from].leaving[column]))
     }
 
+    /// Container `region`'s nodes marked as inside a road piece (a chain or
+    /// a dead end; `wayfarer_package::format::PieceKinds`) of stored column
+    /// `column` that a portal edge touches. The container cuts such a piece
+    /// at its halo, so what its marks say doesn't hold for the bundle: a
+    /// road out of the container can look like a dead end. A piece no
+    /// portal edge touches lies in the container's own nodes, with every
+    /// edge they have.
+    pub(super) fn border_pieces(&self, region: usize, column: usize) -> &FxHashSet<u32> {
+        let here = &self.regions[region];
+        here.border_pieces[column].get_or_init(|| {
+            let view = here.package.view();
+            let Some(kinds) = view.piece_kinds.column(column) else {
+                return FxHashSet::default();
+            };
+            let cost = &view.edge_cost[column * view.edge_count..(column + 1) * view.edge_count];
+            let ends = here.entering.iter().chain(&here.leaving).flat_map(|edge| {
+                [
+                    view.edge_source(*edge as usize),
+                    view.edge_target[*edge as usize],
+                ]
+            });
+            bundle_search::piece_nodes(&view, kinds, |edge| cost[edge as usize].is_finite(), ends)
+        })
+    }
+
     /// Edge `edge` of container `from` in container `to`.
     pub(super) fn same_edge(&self, from: usize, edge: u32, to: usize) -> Option<u32> {
         find_edge(
@@ -1107,34 +1153,12 @@ impl Bundle {
 
     /// The best route from one of `origins` to one of `destinations` (each
     /// endpoint's candidates, as [`Self::snap`] gives them) for `profile`'s
-    /// stored column with the default costing, by the two-directional
-    /// search; `None`: no path.
+    /// stored column with the default costing; `None`: no path.
     pub fn route(
         &self,
         profile: MobilityProfile,
         origins: &[BundleLocation],
         destinations: &[BundleLocation],
-    ) -> Result<Option<BundlePath>, BundleError> {
-        self.route_by(profile, origins, destinations, true)
-    }
-
-    /// [`Self::route`] by the forward search alone (the first prototype,
-    /// kept for comparison).
-    pub fn route_forward(
-        &self,
-        profile: MobilityProfile,
-        origins: &[BundleLocation],
-        destinations: &[BundleLocation],
-    ) -> Result<Option<BundlePath>, BundleError> {
-        self.route_by(profile, origins, destinations, false)
-    }
-
-    fn route_by(
-        &self,
-        profile: MobilityProfile,
-        origins: &[BundleLocation],
-        destinations: &[BundleLocation],
-        bidirectional: bool,
     ) -> Result<Option<BundlePath>, BundleError> {
         for location in origins.iter().chain(destinations) {
             if location.region >= self.regions.len() {
@@ -1297,86 +1321,103 @@ impl Bundle {
             .iter()
             .map(|view| view.portal_bounds(column).expect("checked"))
             .collect::<Vec<_>>();
-        let (to_targets, from_sources, overlay) = self.guidance(
-            &guides,
-            &bounds,
-            column,
-            [&targets, &sources],
-            bidirectional,
-            [&forward_scratch, &backward_scratch],
-        );
-        let mut stats = BundleQueryStats {
-            guided_region_count: overlay.guided,
-            reached_state_count: overlay.reached,
-            ..Default::default()
-        };
-        stats.overlay_us = started.elapsed().as_secs_f64() * 1e6;
-
-        let searched = crate::clock::Stopwatch::start();
-        let (path, counters) = if bidirectional {
-            let search = bundle_bidir::Search {
-                bundle: self,
-                sides: &sides,
-                origins: &origin_locations,
-                destinations: &destination_locations,
-                origin_ends: &origin_ends,
-                destination_ends: &destination_ends,
-                forward: |region: usize, node: u32| to_targets.get(region, node),
-                backward: |region: usize, node: u32| {
-                    from_sources
-                        .as_ref()
-                        .map_or(f64::INFINITY, |from| from.get(region, node))
-                },
-            };
-            let (path, counters) = search.run(&mut state.search);
-            stats.forward_settled_count = Some(counters.settled_forward);
-            (
-                path,
-                bundle_search::Counters {
-                    settled: counters.settled,
-                    visited: counters.visited,
-                    labels: 0,
-                    crossings: counters.crossings,
-                    replayed: counters.replayed,
-                    unresolved_replays: counters.unresolved_replays,
-                    unmatched: counters.unmatched,
-                },
-            )
-        } else {
-            bundle_search::Search {
-                bundle: self,
-                sides: &sides,
-                origins: &origin_locations,
-                destinations: &destination_locations,
-                origin_ends: &origin_ends,
-                destination_ends: &destination_ends,
-                potential: |region: usize, node: u32| to_targets.get(region, node),
-            }
-            .run()
-        };
-        stats.search_us = searched.elapsed().as_secs_f64() * 1e6;
-        stats.crossing_count = counters.crossings;
-        stats.replayed_count = counters.replayed;
-        stats.unresolved_replay_count = counters.unresolved_replays;
-        stats.unmatched_crossing_count = counters.unmatched;
-        // The containers this route used: those holding an end, and those
-        // whose potential the search built (the search state marks its own).
+        let mut stats = BundleQueryStats::default();
         let mut used = targets
             .iter()
             .zip(&sources)
             .map(|(targets, sources)| !targets.is_empty() || !sources.is_empty())
             .collect::<Vec<_>>();
-        to_targets.mark_built(&mut used);
-        let overlay = to_targets.overlay.clone();
-        drop(to_targets);
-        if let Some(from_sources) = from_sources {
-            from_sources.mark_built(&mut used);
-        }
-        let mut failed = None;
-        if let Some(mut overlay) = Rc::into_inner(overlay) {
-            failed = overlay.failed.take();
-            overlay.give_back(self);
-        }
+        let mut overlay_watch = started;
+        let mut radius = None;
+        // The factor every route's cost is at least, over its cost in the
+        // column's metric.
+        let factor = guides
+            .iter()
+            .map(|guide| guide.factor)
+            .fold(f64::INFINITY, f64::min);
+        let scale = factor * POTENTIAL_MARGIN;
+        let outcome = loop {
+            let (forward, mut overlay) = self.guidance(
+                &guides,
+                &bounds,
+                column,
+                [&targets, &sources],
+                radius,
+                [&forward_scratch, &backward_scratch],
+            );
+            let starts = std::mem::take(&mut overlay.starts);
+            // The backward side's bounds, once it starts.
+            let backward = OnceCell::new();
+            stats.guided_region_count = overlay.guided;
+            stats.reached_state_count += overlay.reached;
+            stats.overlay_us += overlay_watch.elapsed().as_secs_f64() * 1e6;
+
+            let searched = crate::clock::Stopwatch::start();
+            let (path, counters) = bundle_search::Search {
+                bundle: self,
+                sides: &sides,
+                origins: &origin_locations,
+                destinations: &destination_locations,
+                origin_ends: &origin_ends,
+                destination_ends: &destination_ends,
+                column,
+                forward: |region: usize, node: u32| forward.get(region, node),
+                backward: |region: usize, node: u32| {
+                    backward
+                        .get_or_init(|| {
+                            let started = crate::clock::Stopwatch::start();
+                            let guided = self.guidance_back(
+                                &forward,
+                                &starts,
+                                overlay.radius,
+                                &bounds,
+                                column,
+                                &backward_scratch,
+                            );
+                            (guided, started.elapsed().as_secs_f64() * 1e6)
+                        })
+                        .0
+                        .0
+                        .get(region, node)
+                },
+                forward_alone: forward_alone(factor),
+            }
+            .run(&mut state.search);
+            stats.search_us += searched.elapsed().as_secs_f64() * 1e6;
+            // The containers this route used: those holding an end, and
+            // those whose potential the search built (the search state marks
+            // its own).
+            forward.mark_built(&mut used);
+            let mut failed = forward.failed.into_inner();
+            self.give_back(forward.overlay);
+            if let Some(((backward, reached), overlay_us)) = backward.into_inner() {
+                stats.reached_state_count += reached;
+                stats.overlay_us += overlay_us;
+                stats.search_us -= overlay_us;
+                backward.mark_built(&mut used);
+                failed = failed.or(backward.failed.into_inner());
+                self.give_back(backward.overlay);
+            }
+            if let Some(error) = failed {
+                break Err(error);
+            }
+            // The guidance leaves out what only routes past its radius use:
+            // the best route is found if it is within it.
+            let covered = overlay.radius * scale;
+            let found = path.as_ref().map(|path| {
+                path.cost
+                    + origin_approach[path.origin_index]
+                    + destination_approach[path.destination_index]
+            });
+            match found {
+                Some(cost) if cost + tie_window(cost) > covered => {
+                    radius = Some((cost + tie_window(cost)) / scale * (1.0 + 1e-9));
+                }
+                None if covered.is_finite() => radius = Some(f64::INFINITY),
+                _ => break Ok((path, counters)),
+            }
+            overlay_watch = crate::clock::Stopwatch::start();
+        };
         drop((forward_scratch, backward_scratch));
         state.scratch = scratch
             .into_iter()
@@ -1388,9 +1429,11 @@ impl Bundle {
         {
             pool.push(state);
         }
-        if let Some(error) = failed {
-            return Err(error.into());
-        }
+        let (path, counters) = outcome?;
+        stats.crossing_count = counters.crossings;
+        stats.replayed_count = counters.replayed;
+        stats.unresolved_replay_count = counters.unresolved_replays;
+        stats.unmatched_crossing_count = counters.unmatched;
         Ok(path.map(|path| {
             let refs = path
                 .edges
@@ -1420,49 +1463,38 @@ impl Bundle {
         }))
     }
 
-    /// Each container's potential towards the targets and, with
-    /// `bidirectional`, from the sources (`ends`: targets, sources; by
-    /// container, package nodes and their offsets in request costs), and
-    /// what the overlay did (see the module docs).
+    /// Each container's potential towards the targets (`ends`: targets,
+    /// sources; by container, package nodes and their offsets in request
+    /// costs), and what the overlay did (see the module docs).
     ///
-    /// The forward side (bounds to the targets) runs as an A* towards the
+    /// The overlay's bounds to the targets run as an A* towards the
     /// sources, its heuristic the landmarks' lower bound on the cost from
-    /// the sources ([`Landmarks`], [`LandmarkBound`]: computed for every
-    /// state in one pass per side). The first state it settles that the
-    /// sources seed gives the overlay's cost of the route (or a route
-    /// within one container, if cheaper), a lower bound on its real cost,
-    /// and the radius `R` is a share of it ([`RADIUS_FACTOR`],
-    /// [`RADIUS_SLACK`]); the side stops once its key passes `R`. The
-    /// reversed side (bounds from the sources) then runs as an A* towards
-    /// the targets to the same radius, its heuristic the forward side's
-    /// final labels. Only states
-    /// whose bounds from the sources and to the targets add up to at most
-    /// about `R` are settled: an ellipse around the route rather than the
-    /// whole bundle.
+    /// the sources ([`Landmarks`], [`LandmarkBound`]). The first state it
+    /// settles that the sources seed gives the overlay's cost of the route
+    /// (or a route within one container, if cheaper), a lower bound on its
+    /// real cost, and the radius `R` is a little more ([`RADIUS_FACTOR`],
+    /// [`RADIUS_SLACK`]) or `radius` if given; the A* stops once its key
+    /// passes `R`. So only states that lie on a route of at most about `R`
+    /// are settled: an ellipse around the route rather than the whole
+    /// bundle.
     ///
-    /// Each label `E` of a state the side didn't settle then reads as
-    /// `max(min(E, R - h), b)`, `h` its side's heuristic and `b` the
-    /// landmarks' bound on the label itself, at least zero ([`Overlay`]).
-    /// That is exact: the A* proves `E + h > R` for a state it hasn't
-    /// settled, so the label is still a lower bound, and it is consistent
-    /// over the overlay (a minimum and maximum of consistent functions:
-    /// `E`, `b`, and `R - h` with `h` consistent the other way). The
-    /// potentials made from these labels are therefore admissible and
-    /// consistent as before, and only weaker (the landmarks' bound rather
-    /// than the overlay's) for nodes off a route costing more than `R`.
-    /// Without a meeting there is no route
-    /// over the overlay and no radius: each side runs to the end without a
-    /// heuristic, so an infinite bound still proves a node useless.
-    #[allow(clippy::too_many_arguments)]
+    /// The potentials count only the portals into settled states. The A*
+    /// proves that every route through another one costs more than `R`, so
+    /// along any route within `R` the potentials are still lower bounds,
+    /// and an A* under them finds the best route if that is within `R`. The
+    /// caller checks it is, and asks again with the cost it found if not.
+    /// Without a meeting there is no route over the overlay and no radius:
+    /// it runs to the end without a heuristic, and an infinite bound proves
+    /// a node useless.
     fn guidance<'s, 'a>(
         &'s self,
         guides: &'s [Guide<'a>],
         bounds: &[&[f32]],
         column: usize,
         ends: [&[Vec<(u32, f64)>]; 2],
-        bidirectional: bool,
+        radius: Option<f64>,
         scratch: [&'s [&'a RefCell<PotentialScratch>]; 2],
-    ) -> (Guided<'s, 'a>, Option<Guided<'s, 'a>>, OverlayCounts) {
+    ) -> (Guided<'s, 'a>, OverlayCounts) {
         // Offsets in the column's metric, as `CchPotential::with_offsets`
         // takes them.
         let metric_ends = |ends: &[Vec<(u32, f64)>]| {
@@ -1482,8 +1514,9 @@ impl Bundle {
         // to it. Each starts at the CCH distance in the container that holds
         // the ends, in the column's metric, a hair low.
         let mut forward = self.take_labels();
-        let mut backward = self.take_labels();
-        let (mut forward_seeds, mut backward_seeds) = (Vec::new(), Vec::new());
+        // By state the sources reach first: the bound from them.
+        let mut starts = FxHashMap::<u32, f64>::default();
+        let mut forward_seeds = Vec::new();
         let mut direct = f64::INFINITY;
         for (at, region) in self.regions.iter().enumerate() {
             let guide = &guides[at];
@@ -1506,61 +1539,38 @@ impl Bundle {
                 // From the sources to each leaving source: the state its
                 // edge crosses into.
                 let plain = CchPotential::new(guide.metric, &from[at], true, 1.0, scratch[1][at]);
-                for (source, into) in region
-                    .sources()
-                    .leaving
-                    .iter()
-                    .zip(&region.crosses_into_state)
-                {
-                    if *into != NO_STATE {
-                        let value = plain.get(*source);
+                for (source, onto, into) in region.leaving_states() {
+                    if into != NO_STATE {
+                        let value = plain.get(source) + onto;
                         if value.is_finite() {
-                            backward.improve(*into, value);
-                            backward_seeds.push(*into);
+                            let start = starts.entry(into).or_insert(f64::INFINITY);
+                            *start = start.min(value);
                         }
                     }
                 }
             }
         }
-        let landmarks = self.landmarks(column, bounds);
-        let mut from_sources = std::mem::take(&mut forward.ahead);
-        let mut to_targets = std::mem::take(&mut backward.ahead);
-        LandmarkBound::new(
-            landmarks,
-            backward_seeds
-                .iter()
-                .map(|state| (*state, backward.label[*state as usize])),
-            false,
-            &forward_seeds,
-        )
-        .fill(landmarks, &mut from_sources);
-        LandmarkBound::new(
-            landmarks,
-            forward_seeds
-                .iter()
-                .map(|state| (*state, forward.label[*state as usize])),
-            true,
-            &backward_seeds,
-        )
-        .fill(landmarks, &mut to_targets);
-        drop((forward_seeds, backward_seeds));
-
-        // 1. The forward side as an A* towards the sources, until its key
-        // passes the radius of the best meeting so far. A state's meeting
-        // is its forward label plus the reversed side's seed there (the
-        // reversed side hasn't run yet): the least over the seeds is the
-        // overlay's cost of the route, and once the key passes a meeting no
-        // cheaper one is left (a seed's key is at most its meeting).
-        let radius_of = |meeting: f64| {
-            if meeting.is_finite() {
-                meeting * RADIUS_FACTOR + RADIUS_SLACK
-            } else {
-                f64::INFINITY
-            }
+        let radius_of = |meeting: f64| match radius {
+            Some(radius) => radius,
+            None if meeting.is_finite() => meeting * RADIUS_FACTOR + RADIUS_SLACK,
+            None => f64::INFINITY,
         };
         let mut reached = 0;
         let mut meeting = direct;
-        {
+        if radius != Some(f64::INFINITY) {
+            let landmarks = self.landmarks(column, bounds);
+            let mut from_sources = std::mem::take(&mut forward.ahead);
+            LandmarkBound::new(
+                landmarks,
+                starts.iter().map(|(state, value)| (*state, *value)),
+                false,
+                &forward_seeds,
+            )
+            .fill(landmarks, &mut from_sources);
+            // A state's meeting is its label plus the sources' bound there:
+            // the least over the states is the overlay's cost of the route,
+            // and once the key passes a meeting no cheaper one is left (a
+            // start's key is at most its meeting).
             let mut ahead = |state: usize| from_sources[state];
             forward.rekey(&mut ahead);
             loop {
@@ -1568,27 +1578,21 @@ impl Bundle {
                 if key.is_infinite() || key > radius_of(meeting) {
                     break;
                 }
-                let state = self.settle(&mut forward, &mut ahead, bounds, column, false) as usize;
+                let state = self.settle(&mut forward, &mut ahead, bounds, column, false);
                 reached += 1;
-                meeting = meeting.min(forward.label[state] + backward.label[state]);
+                if let Some(start) = starts.get(&state) {
+                    meeting = meeting.min(forward.label[state as usize] + start);
+                }
             }
+            forward.ahead = from_sources;
         }
-        let radius = radius_of(meeting);
-        if radius.is_finite() {
-            // 2. The reversed side as an A* towards the targets, to the
-            // radius, its heuristic the forward side's final labels (a
-            // consistent lower bound on the cost to the targets, at least
-            // the landmarks' bound).
-            if bidirectional {
-                let mut ahead = |state: usize| {
-                    forward_final(&forward, radius, state, &from_sources, &to_targets)
-                };
-                backward.rekey(&mut ahead);
-                reached += self.run_to(&mut backward, &mut ahead, radius, bounds, column, true);
-            }
+        let radius = if meeting.is_finite() {
+            radius_of(meeting)
         } else {
-            // No route over the overlay (or one side holds no end): each
-            // side to the end, as plain Dijkstras.
+            f64::INFINITY
+        };
+        if radius.is_infinite() {
+            // No route over the overlay: to the end, as a plain Dijkstra.
             let mut none = |_: usize| 0.0;
             forward.rekey(&mut none);
             reached += self.run_to(
@@ -1599,19 +1603,9 @@ impl Bundle {
                 column,
                 false,
             );
-            if bidirectional {
-                reached += self.run_to(
-                    &mut backward,
-                    &mut none,
-                    f64::INFINITY,
-                    bounds,
-                    column,
-                    true,
-                );
-            }
         }
-        // Containers whose forward potential holds a target or reaches one
-        // over the states the overlay settled.
+        // Containers whose potential holds a target or reaches one over the
+        // states the overlay settled.
         let guided = self
             .regions
             .iter()
@@ -1624,34 +1618,71 @@ impl Bundle {
                         .any(|into| *into != NO_STATE && forward.settled[*into as usize])
             })
             .count();
-        let overlay = Rc::new(Overlay {
-            forward,
-            backward,
-            from_sources,
-            to_targets,
-            radius,
-            failed: OnceCell::new(),
-        });
-        let built = || (0..self.regions.len()).map(|_| OnceCell::new()).collect();
-        let to_targets = Guided {
+        let potential = Guided {
             bundle: self,
             guides,
             scratch: scratch[0],
-            ends: to,
-            overlay: overlay.clone(),
+            ends: [to, from],
             reversed: false,
-            built: built(),
+            overlay: forward,
+            built: (0..self.regions.len()).map(|_| OnceCell::new()).collect(),
+            failed: OnceCell::new(),
         };
-        let from_sources = bidirectional.then(|| Guided {
-            bundle: self,
-            guides,
-            scratch: scratch[1],
-            ends: from,
-            overlay,
-            reversed: true,
-            built: built(),
-        });
-        (to_targets, from_sources, OverlayCounts { reached, guided })
+        (
+            potential,
+            OverlayCounts {
+                reached,
+                guided,
+                radius,
+                starts,
+            },
+        )
+    }
+
+    /// The potentials from the sources, given those to the targets
+    /// (`forward`) and what [`Self::guidance`] found: `starts` and `radius`.
+    /// Returns how many states the overlay settled too.
+    ///
+    /// The overlay's bounds from the sources run as an A* towards the
+    /// targets, whose heuristic is exact: the forward side settled every
+    /// state on a route within `radius`, at its bound to the targets. So
+    /// this side settles only states on such a route.
+    fn guidance_back<'s, 'a>(
+        &'s self,
+        forward: &Guided<'s, 'a>,
+        starts: &FxHashMap<u32, f64>,
+        radius: f64,
+        bounds: &[&[f32]],
+        column: usize,
+        scratch: &'s [&'a RefCell<PotentialScratch>],
+    ) -> (Guided<'s, 'a>, usize) {
+        let mut backward = self.take_labels();
+        for (state, value) in starts {
+            backward.improve(*state, *value);
+        }
+        let to_targets = &forward.overlay;
+        let mut ahead = |state: usize| {
+            if to_targets.settled[state] {
+                to_targets.label[state]
+            } else {
+                f64::INFINITY
+            }
+        };
+        backward.rekey(&mut ahead);
+        let reached = self.run_to(&mut backward, &mut ahead, radius, bounds, column, true);
+        (
+            Guided {
+                bundle: self,
+                guides: forward.guides,
+                scratch,
+                ends: forward.ends.clone(),
+                reversed: true,
+                overlay: backward,
+                built: (0..self.regions.len()).map(|_| OnceCell::new()).collect(),
+                failed: OnceCell::new(),
+            },
+            reached,
+        )
     }
 
     /// Settles states of `side` while its least key is at most `radius`;
@@ -1871,32 +1902,17 @@ impl Bundle {
     }
 }
 
-/// A side's final label of `state` (see [`Bundle::guidance`]): settled,
-/// or without a radius, its label; otherwise `max(min(label, radius - h),
-/// b)`, `h` the side's heuristic there and `b` the landmarks' bound on the
-/// label (at least zero).
-#[inline]
-fn final_label(
-    side: &OverlayLabels,
-    radius: f64,
-    state: usize,
-    h: impl FnOnce() -> f64,
-    bound: impl FnOnce() -> f64,
-) -> f64 {
-    let label = side.label[state];
-    if side.settled[state] || radius.is_infinite() {
-        label
-    } else {
-        label.min(radius - h()).max(bound())
-    }
-}
-
 /// What the overlay did for one route.
 struct OverlayCounts {
-    /// States settled, both sides.
+    /// States settled.
     reached: usize,
-    /// Containers whose forward potential holds a target or reaches one.
+    /// Containers whose potential holds a target or reaches one.
     guided: usize,
+    /// What the potentials cover: routes of at most this cost, in the
+    /// column's metric (infinite: all).
+    radius: f64,
+    /// By state the sources reach first: the bound from them.
+    starts: FxHashMap<u32, f64>,
 }
 
 /// A few overlay states (landmarks) of one column and the overlay's
@@ -2067,76 +2083,6 @@ impl LandmarkBound {
     }
 }
 
-/// Both sides of a route's overlay, done: their labels, the landmarks'
-/// bounds and the radius, which give each state's final label
-/// ([`Bundle::guidance`]).
-struct Overlay {
-    forward: OverlayLabels,
-    backward: OverlayLabels,
-    /// By state, the landmarks' bounds: from the sources (the forward
-    /// side's heuristic) and to the targets.
-    from_sources: Vec<f64>,
-    to_targets: Vec<f64>,
-    /// Infinite without a meeting.
-    radius: f64,
-    /// The first container the search reached whose deferred checks failed
-    /// ([`RoutingPackage::check_deferred`]): the route fails with it.
-    failed: OnceCell<RoutingPackageError>,
-}
-
-impl Overlay {
-    /// The final bound from entering state `state` to the targets.
-    fn forward_label(&self, state: usize) -> f64 {
-        forward_final(
-            &self.forward,
-            self.radius,
-            state,
-            &self.from_sources,
-            &self.to_targets,
-        )
-    }
-
-    /// The final bound from the sources to entering state `state`; its
-    /// side's heuristic was the forward side's final labels.
-    fn backward_label(&self, state: usize) -> f64 {
-        final_label(
-            &self.backward,
-            self.radius,
-            state,
-            || self.forward_label(state),
-            || self.from_sources[state],
-        )
-    }
-
-    /// The pooled parts back to `bundle`.
-    fn give_back(self, bundle: &Bundle) {
-        let (mut forward, mut backward) = (self.forward, self.backward);
-        forward.ahead = self.from_sources;
-        backward.ahead = self.to_targets;
-        bundle.give_back(forward);
-        bundle.give_back(backward);
-    }
-}
-
-/// The forward side's final label of `state`, its heuristic the bound from
-/// the sources and its fallback the bound to the targets.
-#[inline]
-fn forward_final(
-    forward: &OverlayLabels,
-    radius: f64,
-    state: usize,
-    from_sources: &[f64],
-    to_targets: &[f64],
-) -> f64 {
-    final_label(
-        forward,
-        radius,
-        state,
-        || from_sources[state],
-        || to_targets[state],
-    )
-}
-
 /// One side of the overlay: a label per state, whether it is settled,
 /// the heap of (key, state, label), and room for a landmarks' bound.
 #[derive(Default)]
@@ -2277,18 +2223,22 @@ struct Guide<'a> {
     factor: f64,
 }
 
-/// Each container's potential on one side (see the module docs), built
-/// when the search first reaches the container: a route across many
-/// containers touches few of them.
+/// Each container's potential (see the module docs), built when the search
+/// first reaches the container: a route across many containers touches few
+/// of them.
 struct Guided<'s, 'a> {
     bundle: &'s Bundle,
     guides: &'s [Guide<'a>],
     scratch: &'s [&'a RefCell<PotentialScratch>],
-    /// By container: the ends it holds, in the column's metric.
-    ends: Vec<Vec<(u32, f64)>>,
-    overlay: Rc<Overlay>,
+    /// The targets and the sources by container, in the column's metric.
+    ends: [Vec<Vec<(u32, f64)>>; 2],
+    /// Whether these bound the cost from the sources, not to the targets.
     reversed: bool,
+    overlay: OverlayLabels,
     built: Vec<OnceCell<Option<CchPotential<'a>>>>,
+    /// The first container the search reached whose deferred checks failed
+    /// ([`RoutingPackage::check_deferred`]): the route fails with it.
+    failed: OnceCell<RoutingPackageError>,
 }
 
 impl<'a> Guided<'_, 'a> {
@@ -2306,36 +2256,28 @@ impl<'a> Guided<'_, 'a> {
             .map_or(f64::INFINITY, |potential| potential.get(node))
     }
 
-    /// Forward: the ends and each leaving source at the bound of the state
-    /// it crosses into. Reversed: the ends and each entering source at its
-    /// own state's bound. `None` without either.
+    /// The targets, and each leaving source at the label of the settled
+    /// state it crosses into; reversed, the sources and each entering source
+    /// at its own state's label. `None` without either.
     fn build(&self, at: usize) -> Option<CchPotential<'a>> {
         let region = &self.bundle.regions[at];
         if let Err(error) = region.package.check_deferred() {
-            let _ = self.overlay.failed.set(error);
+            let _ = self.failed.set(error);
             return None;
         }
-        let mut seeds = self.ends[at].clone();
+        let mut seeds = self.ends[usize::from(self.reversed)][at].clone();
         if self.reversed {
             let first = self.bundle.first_state[at] as usize;
             for (row, source) in region.sources().entering.iter().enumerate() {
-                let bound = self.overlay.backward_label(first + row);
-                if bound.is_finite() {
-                    seeds.push((*source, bound * OFFSET_MARGIN));
+                if self.overlay.settled[first + row] {
+                    seeds.push((*source, self.overlay.label[first + row] * OFFSET_MARGIN));
                 }
             }
         } else {
-            for (source, into) in region
-                .sources()
-                .leaving
-                .iter()
-                .zip(&region.crosses_into_state)
-            {
-                if *into != NO_STATE {
-                    let bound = self.overlay.forward_label(*into as usize);
-                    if bound.is_finite() {
-                        seeds.push((*source, bound * OFFSET_MARGIN));
-                    }
+            for (source, onto, into) in region.leaving_states() {
+                if into != NO_STATE && self.overlay.settled[into as usize] {
+                    let bound = onto + self.overlay.label[into as usize];
+                    seeds.push((source, bound * OFFSET_MARGIN));
                 }
             }
         }

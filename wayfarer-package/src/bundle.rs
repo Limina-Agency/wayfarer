@@ -20,7 +20,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::format::{PackageFile, PortalRef, RoutingPackageError, Section, Sections};
-use crate::region::cch_distances;
+use crate::region::{cch_distances, leaving_turn_floors};
 
 /// One region of an [`Overlay`]: its view, its entering and leaving portal
 /// edges ([`Sections::portal_sides`]) and their sources.
@@ -28,6 +28,8 @@ struct Region<'a> {
     view: Sections<'a>,
     entering_sources: Vec<u32>,
     leaving_sources: Vec<u32>,
+    /// The least cost of the turn onto each leaving edge.
+    leaving_floors: Vec<f64>,
     /// Per leaving edge, the (region, entering row) it crosses into.
     crosses_into: Vec<Option<(usize, usize)>>,
 }
@@ -94,6 +96,7 @@ impl<'a> Overlay<'a> {
                 view: *view,
                 entering_sources: entering.iter().map(source).collect(),
                 leaving_sources: leaving.iter().map(source).collect(),
+                leaving_floors: leaving_turn_floors(view, &leaving),
                 crosses_into: vec![None; leaving.len()],
             });
         }
@@ -140,11 +143,12 @@ impl<'a> Overlay<'a> {
         let out_of_origin = cch_distances(&origin.view, column, &[from], &origin.leaving_sources)
             .unwrap_or_default();
         for (leaving, distance) in out_of_origin.iter().enumerate() {
+            let distance = distance + origin.leaving_floors[leaving];
             if let Some((region, row)) = origin.crosses_into[leaving]
-                && *distance < label[region][row]
+                && distance < label[region][row]
             {
-                label[region][row] = *distance;
-                heap.push(State(*distance, region, row));
+                label[region][row] = distance;
+                heap.push(State(distance, region, row));
             }
         }
         while let Some(State(distance, region, row)) = heap.pop() {

@@ -41,7 +41,8 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 
-use crate::cch::{CchArcs, NO_NODE};
+use crate::cch::{CchArcs, CustomizationArrays, NO_NODE, customize};
+use crate::turn_cost::with_floors;
 
 /// Nodes per block.
 pub const BLOCK_NODES: usize = 32;
@@ -386,6 +387,22 @@ fn check_block(words: &[u32], node_count: usize, block: usize) -> Option<()> {
 // -------------------------------------------------------------------------
 // Packing
 // -------------------------------------------------------------------------
+
+/// One column's part from its costs (`cost`, per edge) and the edges' turn
+/// floors ([`crate::turn_cost`]): customized on `arcs`, pruned and packed.
+/// `None` when it outgrows the layout ([`encode`]).
+pub fn build(
+    arcs: &CchArcs,
+    arrays: &CustomizationArrays,
+    cost: &[f32],
+    floors: &[f32],
+) -> Option<Vec<u32>> {
+    let cost = with_floors(cost, floors);
+    let (mut up, mut down) = customize(arcs, arrays, &cost);
+    drop(cost);
+    prune(arcs, &mut up, &mut down);
+    encode(arcs, &up, &down)
+}
 
 /// The section of `columns` columns' parts ([`encode`]), in column order.
 pub fn section(parts: &[Vec<u32>]) -> Vec<u32> {

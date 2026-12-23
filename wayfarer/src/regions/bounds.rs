@@ -39,6 +39,7 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use wayfarer_package::format::Sections;
+use wayfarer_package::turn_cost::{add_floor, turn_floor};
 
 use super::seam::VirtualSeam;
 use crate::package::cch::{
@@ -119,7 +120,9 @@ impl RegionBounds {
         for edge in 0..g.edge_count as u32 {
             let target = g.edge_target[edge as usize];
             if seam.is_portal(edge, target) && costs[edge as usize].is_finite() {
-                portal_arcs.push((seam.source(edge), target, f64::from(costs[edge as usize])));
+                // As in the regions' metrics.
+                let cost = add_floor(costs[edge as usize], turn_floor(g, edge));
+                portal_arcs.push((seam.source(edge), target, f64::from(cost)));
             }
         }
         let mut nodes = portal_arcs

@@ -664,8 +664,8 @@ meets fewer of them (1,724,113 entries against 1,776,124).
 | 0–93 | Format 2's slot numbers, for the sections that survive unchanged: `Metadata` 0, the graph, costs, restrictions, shapes, costing tuples, request sections, attribute classes, strings, junctions, barriers, `NodeXyzFixed`, piece bits, twins, lone in-edges | as today's checks |
 | retired | 6, 22, 24, 27, 28–31, 34, 47–49, 51, 52, 56, 58, 66, 70, 71, 73, 79–85, 93 | never reused |
 | 128–191 | Layout changes of the bump: 128 `ProfileSlots`, 129 `PackageParams`, 130 `EdgeAccess` (u16), 131 `SimpleMask` (u16), 132 `ComplexMask` (u16), 133 `BarrierAccess` (u32), 134 `NodeReachSaturated` (u16), 135 `ShapeStart` (u64), 136 `AttrClassStart` (u64), 137 `StringStart` (u64), 138 `GridBlocks`, 139 `GridBlockCellStart` (block-relative u32), 140/141 `NodeSourceId`, 142 `SharedInfoCostTuple` (u32) | mandatory |
-| 256–319 | Regions: 256 `RegionInfo` (mandatory); 257 `RegionNeighbours`, 258 `NodeOwner`, 259 `PortalEdge`, 260 `PortalRef` (read, written by a virtual seam and a container compile), 262 `PortalBound` (param = columns, written by a container compile); reserved: 261 `PortalClique` (param = column), 263 `ComponentPortal` | optional |
-| 320–383 | Cells and stored potentials: 320 `CchCellTree` (written from format 3 on); 321 `CellDirectory` (written by default from 0.8, `docs/design/paged-package.md`); 322 `CchFirstUp`, 323 `CchUpHead`, 324 `CchMetric` (param = its columns, a bitmask; written by default through 0.8, `docs/design/stored-potentials.md`); 326 `CchSearchArcs` (param = its columns, a bitmask; written by default, section 11 there); reserved: 325 `InEdgeIndex` (SC-4) | optional |
+| 256–319 | Regions: 256 `RegionInfo` (mandatory); 257 `RegionNeighbours`, 258 `NodeOwner`, 259 `PortalEdge`, 260 `PortalRef` (read, written by a virtual seam and a container compile), 264 `PortalBound` (param = columns and turn floor revision, written by a container compile); reserved: 261 `PortalClique` (param = column), 263 `ComponentPortal`; retired: 262, `PortalBound` without turn floors, skipped | optional |
+| 320–383 | Cells and stored potentials: 320 `CchCellTree` (written from format 3 on); 321 `CellDirectory` (written by default from 0.8, `docs/design/paged-package.md`); 322 `CchFirstUp`, 323 `CchUpHead`, 324 `CchMetric` (param = its columns, a bitmask; written by default through 0.8, `docs/design/stored-potentials.md`); 326 `CchSearchArcs` (param = its columns, a bitmask, and turn floor revision; written by default, sections 11 and 12 there); reserved: 325 `InEdgeIndex` (SC-4) | optional |
 | 512–639 | Feature content: 512 `SegmentElevation` (the `elevation` attribute group, section 6.1); reserved 517 `DirectionalDestinations` (G4b), 518 `ConditionalTurnRestrictions` (W4), 519 `SharedInfoLimits` (P2); 513–516 and 520 are terrain, kept out of format 3 (`format-4.md`) | optional |
 | 640–703 | Stored turn metrics (`stored-turn-metrics.md`), the highest ids so that they can be appended to a finished package: 640 `TurnRank` (param = the turn costs' revision), 641 `TurnParent`, 642 `TurnArcFirst`, 643 `TurnArcHead`, 644 `TurnArcWeight` (param of the four = the metrics, a bitmask) | optional |
 | `0x8000_0000`+ | Experimental | never REQUIRED |
@@ -681,7 +681,7 @@ in the release that first writes it):
 | `PortalEdge` | 8 B | local edge u32, neighbour index u16 (into `RegionNeighbours`), flags u16 (bit 0 entering) |
 | `PortalRef` | 24 B | way id i64, from OSM node id i64, to OSM node id i64, in `PortalEdge` order |
 | `PortalClique` | f32 | per column: entering × leaving portal distances, row-major, `f32::INFINITY` for none, rounded down like CCH weights |
-| `PortalBound` | f32 | per column of its param (a bitmask), in column order: lower bounds from each entering portal edge's source to each leaving portal edge's source (the stored CCH metric's distances, rounded down), entering × leaving in `PortalEdge` order, row-major, `f32::INFINITY` for none |
+| `PortalBound` | f32 | per column of its param (a bitmask in the low 16 bits, the turn floor revision above), in column order: lower bounds from each entering portal edge's source to each leaving portal edge's source (the search arcs' distances plus the least cost of the turn onto the leaving edge, rounded down), entering × leaving in `PortalEdge` order, row-major, `f32::INFINITY` for none |
 | `ComponentPortal` | 8 B | (component id u32, portal index u32), sorted |
 | `CchCellTree` | 20 B | per dissection tree node in post-order: parent u32 (`u32::MAX` for a root), first rank u32, end of its own chain nodes u32, start of its separator u32, end rank u32 (exclusive) |
 | `CellDirectory` | 64 B | per cell: tree node u32, level u16, flags u16, node, edge, shared-info and shape-byte ranges (start u64 each, the ends are the next cell's starts) [32], blake3 of the cell's bytes truncated to 16 bytes [16], zero [8] |
@@ -872,23 +872,28 @@ the inputs `wayfarer split` already wrote, so a continent's extract can be
 removed first.
 
 *As built (portal bounds and the overlay).* A container compile also
-writes `PortalBound`, for every column whose CCH metric it stores (a
+writes `PortalBound`, for every column whose search arcs it stores (a
 container compile stores every column's unless the request sets
 `storedPotentials`). It is one section, as `CchMetric` is: its param is the
 columns, and it holds each column's entering × leaving matrix in turn. A
 row starts at the entering edge's source (the stub it comes from), so it
 covers the crossing, and ends where the leaving edge starts; bounds chained
 through the matching portals of neighbouring containers count each crossing
-once. The values are elimination-tree many-to-many distances of the stored
-metric. Bounds are derived data, neither REQUIRED nor IDENTITY. Open checks
+once. The values are many-to-many distances over the search arcs, whose
+weights count turn floors (`docs/design/stored-potentials.md`, section 12).
+A container knows only some of the edges at a stub, so turns there count
+nothing in its own weights. The least turn onto a leaving edge, taken at a
+node the container owns, is therefore added to the bound: the neighbour,
+where that node is a stub, leaves it out. Bounds are derived data, neither REQUIRED nor IDENTITY. Open checks
 that they come with portal edges, cover only stored columns, have the
 entering × leaving shape and hold no negative or NaN value.
 `wayfarer_package::bundle::Overlay` searches the portal bounds of several
 containers: the origin container's distances to its leaving portals, the
 bounds across matching portals, then the target container's distances from
 its entering portals. Every piece is a lower bound on what it stands for,
-so the result is a lower bound on the route's cost, and with halos that hold
-every shortcut it equals the single package's CCH distance.
+so the result is a lower bound on the route's cost. With halos that hold
+every shortcut it is at most the single package's CCH distance, and less only
+where a container's shortest path passes stubs.
 `wayfarer bundle` writes a manifest (`manifest.json`) of the containers, their
 ids and hashes, and how their portals match per column.
 
@@ -912,35 +917,41 @@ across packages by its way and its ends' stored positions, which packages of
 one extract share, and by shape where a closed way's two directions share
 both.
 
-The search runs from both ends, as the package search does. Backward labels
-live in the container that owns their edge's source and cross back over an
-entering portal edge onto the neighbour's leaving copy. The backward
-potential mirrors the forward one: a Dijkstra forwards over the bounds from
-the origins, and in each container a reversed CCH potential from its own
-origins and its entering portals' sources. The two sides use average
-potentials, so the package search's stopping test holds, and a join is
-checked against complex restrictions on the whole joined path.
+The search starts from the origins alone, as the package search does, and
+most routes end there. One that has settled 2,000 edges goes on from both
+ends: a turn or restriction near the destination that the bounds can't see
+would cost the forward side most of the bundle, and costs the backward side
+little. Backward labels live in the container that owns their edge's source
+and cross back over an entering portal edge onto the neighbour's leaving
+copy. The backward potential mirrors the forward one: a Dijkstra forwards
+over the bounds from the origins, and in each container a reversed CCH
+potential from its own origins and its entering portals' sources. It is
+computed when the backward side starts. Each side is an A* of its own, which
+is exact with bounds that are only lower bounds, and either side's best key
+reaching the best joined path ends the search. A join is checked against
+complex restrictions on the whole joined path. Both sides walk through chains
+and dead ends without queueing the nodes inside, except in a piece that a
+portal edge touches, whose marks hold only inside its container.
 
-The two overlay Dijkstras don't sweep the whole bundle. Per column the
-bundle chooses 16 landmark states on first use (each as far over the
-overlay, there and back, from the ones before as any) and measures the
-overlay's distances from and to each, which bound the distance between any
-two states from below by the triangle inequality (ALT). A route uses the 4
-landmarks that bound best near its ends, each side's bound computed for
-every state in one pass down their rows. The forward side runs as an A*
-towards the sources with that bound as its heuristic; the first seeded state
-it settles gives the route's cost over the overlay, and it stops once its
-key passes 1.05 times that cost plus a small slack. The reversed side then
-runs as an A* towards the targets to the same radius, its heuristic the
-forward side's final labels. So only the states in an ellipse around the
-route are settled. Every other label `E` becomes `max(min(E, R - h), b)` for
-radius `R`, heuristic `h` and the landmarks' bound `b` on the label: still a
-lower bound, since the A* proves `E + h > R` there, and still consistent (a
-maximum and minimum of consistent functions), so the search stays exact.
-Nodes off routes costing more than `R` get the landmarks' bound instead of
-the exact one, which is why the radius can be this tight. The forward side
-walks a column of the bounds per state; it reads a transposed copy of each
-container's bounds, made on first use.
+The overlay search doesn't sweep the whole bundle. Per column the bundle
+chooses 16 landmark states on first use (each as far over the overlay, there
+and back, from the ones before as any) and measures the overlay's distances
+from and to each, which bound the distance between any two states from below
+by the triangle inequality (ALT). A route uses the 4 landmarks that bound
+best near its ends, the bound computed for every state in one pass down
+their rows. The search runs from the targets as an A* towards the sources
+with that bound as its heuristic. The first seeded state it settles gives
+the route's cost over the overlay, and it stops once its key passes a radius
+`R` of 1.005 times that cost plus a small slack. So only the states in a
+narrow ellipse around the route are settled, and the potentials count only
+the portals into those. The A* proves that every route through another
+portal costs more than `R`, so the potentials bound every route within `R`,
+and the route found is the best if it costs at most `R`. If it costs more
+(1 % of the car routes on Poland) or none is found, the overlay and the
+search run again with a radius that covers it. The backward side's bounds run
+over the settled states only, with the forward labels as an exact heuristic.
+The overlay walks a column of the bounds per state; it reads a transposed
+copy of each container's bounds, made on first use.
 
 Measuring the landmarks takes a few dozen Dijkstras over the whole overlay.
 `Bundle::store_landmarks` writes a column's to a file beside the manifest

@@ -455,6 +455,14 @@ pub enum Section {
     CchSearchArcs,
 }
 
+/// The `param` of a section whose values count turn floors
+/// ([`Section::counts_turn_floors`]): the bitmask of its `columns` (a package
+/// has at most [`MAX_PROFILE_SLOTS`]) below the floors' revision.
+pub fn turn_floor_param(columns: u32) -> u32 {
+    debug_assert!(columns < 1 << 16);
+    crate::turn_cost::TURN_FLOOR_REVISION << 16 | columns
+}
+
 /// Every section this build knows, of any format; the internal index of
 /// [`Section`] (not its format-3 id, see [`Section::id`]).
 pub const SECTION_COUNT: usize = Section::CchSearchArcs as usize + 1;
@@ -644,7 +652,7 @@ impl Section {
             Self::NodeOwner => 258,
             Self::PortalEdge => 259,
             Self::PortalRef => 260,
-            Self::PortalBound => 262,
+            Self::PortalBound => 264,
             Self::CellDirectory => 321,
             Self::SegmentElevation => 512,
             Self::TurnRank => 640,
@@ -684,7 +692,7 @@ impl Section {
             258 => Some(Self::NodeOwner),
             259 => Some(Self::PortalEdge),
             260 => Some(Self::PortalRef),
-            262 => Some(Self::PortalBound),
+            264 => Some(Self::PortalBound),
             321 => Some(Self::CellDirectory),
             512 => Some(Self::SegmentElevation),
             640 => Some(Self::TurnRank),
@@ -761,6 +769,14 @@ impl Section {
             | Self::TurnArcWeight => Presence::Optional,
             _ => Presence::Mandatory,
         }
+    }
+
+    /// Whether the section's values count turn floors
+    /// ([`crate::turn_cost`]): its `param` is then its columns and the
+    /// floors' revision ([`turn_floor_param`]), and a build with another
+    /// revision skips the section.
+    pub fn counts_turn_floors(self) -> bool {
+        matches!(self, Self::CchSearchArcs | Self::PortalBound)
     }
 
     /// The `param` a format-3 table entry of the section carries: the
@@ -3998,17 +4014,20 @@ impl PackageFile {
         let edges = view.edge_count;
         let mut parts = Vec::new();
         for column in (0..32).filter(|column| columns & (1 << column) != 0) {
-            let cost = &view.edge_cost[column * edges..(column + 1) * edges];
-            let (mut up, mut down) = crate::cch::customize(&arcs, &arrays, cost);
-            if let Some((stored_up, stored_down)) = view.stored_cch_metric(column)
-                && (!same(&up, stored_up) || !same(&down, stored_down))
-            {
-                return Err(invalid("metric"));
+            if let Some((stored_up, stored_down)) = view.stored_cch_metric(column) {
+                let cost = &view.edge_cost[column * edges..(column + 1) * edges];
+                let (up, down) = crate::cch::customize(&arcs, &arrays, cost);
+                if !same(&up, stored_up) || !same(&down, stored_down) {
+                    return Err(invalid("metric"));
+                }
             }
-            if view.cch_search_columns & (1 << column) != 0 {
-                crate::search_arcs::prune(&arcs, &mut up, &mut down);
+        }
+        if view.cch_search_columns != 0 {
+            let floors = crate::turn_cost::turn_floors(&view);
+            for column in (0..32).filter(|column| view.cch_search_columns & (1 << column) != 0) {
+                let cost = &view.edge_cost[column * edges..(column + 1) * edges];
                 parts.push(
-                    crate::search_arcs::encode(&arcs, &up, &down)
+                    crate::search_arcs::build(&arcs, &arrays, cost, &floors)
                         .ok_or_else(|| invalid("search arcs"))?,
                 );
             }
@@ -5095,7 +5114,10 @@ fn parse_header_v3(
         {
             return Err(invalid(format!("section {id} out of bounds or misaligned")));
         }
-        let section = Section::from_id(id);
+        // Derived data under other turn costs is no use here.
+        let section = Section::from_id(id).filter(|known| {
+            !known.counts_turn_floors() || param >> 16 == crate::turn_cost::TURN_FLOOR_REVISION
+        });
         match section {
             Some(known) => {
                 if known.format_3_presence() == Presence::Retired {
@@ -5106,9 +5128,8 @@ fn parse_header_v3(
                 }
                 let param_ok = match known {
                     Section::AttrClassBytes => param >= 1,
-                    Section::CchMetric | Section::CchSearchArcs | Section::PortalBound => {
-                        param != 0
-                    }
+                    Section::CchMetric => param != 0,
+                    Section::CchSearchArcs | Section::PortalBound => param & 0xffff != 0,
                     Section::TurnRank => param != 0,
                     Section::TurnParent => param != 0,
                     // The table is in id order: the first of them came.
@@ -5139,10 +5160,10 @@ fn parse_header_v3(
                     cch_metric_columns = param;
                 }
                 if known == Section::CchSearchArcs {
-                    cch_search_columns = param;
+                    cch_search_columns = param & 0xffff;
                 }
                 if known == Section::PortalBound {
-                    portal_bound_columns = param;
+                    portal_bound_columns = param & 0xffff;
                 }
                 match known {
                     Section::TurnRank => turn_revision = param,
@@ -7174,7 +7195,7 @@ impl PackageWriter {
     fn param(&self, section: Section) -> u32 {
         match section {
             Section::CchMetric => self.cch_metric_columns,
-            Section::CchSearchArcs => self.cch_search_columns,
+            Section::CchSearchArcs => turn_floor_param(self.cch_search_columns),
             Section::AttrClassBytes => self.leg_attrs_revision,
             _ => section.format_3_param(),
         }

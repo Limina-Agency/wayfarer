@@ -9,6 +9,7 @@ use super::walks::{
     piece_graph_with, piece_points,
 };
 use super::*;
+use wayfarer_package::turn_cost;
 
 /// Sets the mobility mode mask of every edge of OSM way `way` in `graph`.
 fn set_way_modes(graph: &mut RoadGraph, way: i64, mask: u32) {
@@ -401,9 +402,11 @@ fn cch_customization_matches_the_sequential_one() {
                 .enumerate()
                 .map(|(edge, cost)| cost * (1.0 + (edge % 3) as f32 * 0.37))
                 .collect::<Vec<_>>();
+            let floors = turn_cost::turn_floors(&view);
             for cost in [cost, skewed.as_slice()] {
-                let (up, down) = topology.customize_sequential(&view, cost);
-                assert_pushing_matches(&view, &topology, cost, (&up, &down), name);
+                let floored = turn_cost::with_floors(cost, &floors);
+                let (up, down) = topology.customize_sequential(&view, &floored);
+                assert_pushing_matches(&view, &topology, &floored, (&up, &down), name);
                 for threads in [1, 4] {
                     let pool = rayon::ThreadPoolBuilder::new()
                         .num_threads(threads)
@@ -1344,4 +1347,51 @@ fn matrix_isochrone_and_nearest_overlays_apply_as_on_a_route() {
         compact.nearest(invalid_nearest),
         Err(crate::RouteError::InvalidRequest { .. })
     ));
+}
+
+/// Turn floors: each edge's alone is the one of the whole pass, no turn
+/// costs less than the shares its two edges charge at their node, and some
+/// turn is charged in full.
+#[test]
+fn turn_floors_are_shares_of_every_turn() {
+    use wayfarer_package::turn_cost::{node_floors, turn_cost, turn_floor, turn_floors};
+    let dir = tempdir().unwrap();
+    let mut charged = 0usize;
+    for (name, graph) in [
+        ("grid", grid_graph()),
+        ("costing", costing_grid_graph()),
+        ("junction", junction_graph()),
+        ("restricted", randomly_restricted_grid(7)),
+    ] {
+        let fixture = persist(&graph, &dir.path().join(format!("{name}.mrt")));
+        let view = fixture.package.file.view();
+        let floors = turn_floors(&view);
+        assert_eq!(floors.len(), view.edge_count);
+        for (edge, floor) in floors.iter().enumerate() {
+            assert_eq!(
+                *floor,
+                turn_floor(&view, edge as u32),
+                "{name}: edge {edge}"
+            );
+        }
+        let out = |node: u32| view.first_out[node as usize]..view.first_out[node as usize + 1];
+        // Along a path of three edges, the middle one's floor is at most
+        // the turns onto and off it.
+        for middle in 0..view.edge_count as u32 {
+            let source = view.edge_source(middle as usize);
+            let target = view.edge_target[middle as usize];
+            for (before, _) in view.in_edges(source as usize) {
+                for after in out(target) {
+                    let turns = turn_cost(&view, before, middle) + turn_cost(&view, middle, after);
+                    let floor = f64::from(floors[middle as usize]);
+                    assert!(floor <= turns, "{name}: {before} {middle} {after}");
+                    charged += usize::from(floor > 0.0 && floor > turns - 1e-3);
+                }
+            }
+            let (into, _) = node_floors(&view, target);
+            let (_, onto) = node_floors(&view, source);
+            assert!(floors[middle as usize] <= into + onto);
+        }
+    }
+    assert!(charged > 0);
 }

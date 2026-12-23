@@ -27,10 +27,11 @@ use wayfarer_package::format::{
     PackageFormat, PackageParams, PackageValidation, PortalEdge, PortalRef, ProfileSlot,
     REGION_HAS_NODE_OWNER, REGION_INFO_BYTES, REGION_NEIGHBOUR_BYTES, RegionInfo, RegionNeighbour,
     RoutingPackageError, SECTION_IDENTITY, SECTION_REQUIRED, Section, ValidationMode, cut_rule,
-    param_key, profile_code,
+    param_key, profile_code, turn_floor_param,
 };
 use wayfarer_package::raw::{RawPackage, RawSection, resign};
 use wayfarer_package::region;
+use wayfarer_package::turn_cost::TURN_FLOOR_REVISION;
 
 /// Monaco compiled in both formats, once.
 fn monaco() -> &'static (Vec<u8>, Vec<u8>) {
@@ -2001,7 +2002,7 @@ fn format_3_stores_search_arcs_outside_the_identity() {
     // wheeled and foot routes run on.
     let raw = format_3();
     let entry = &raw.sections[raw.position(Section::CchSearchArcs.id()).unwrap()];
-    assert_eq!((entry.flags, entry.param), (0, 0b11));
+    assert_eq!((entry.flags, entry.param), (0, turn_floor_param(0b11)));
     assert_eq!(entry.element_bytes, 4);
     // Every other section is the same bytes.
     let without_arcs = |raw: &RawPackage| {
@@ -2044,8 +2045,14 @@ fn stored_search_arcs_are_checked() {
     invalid(&with_stored(id, |bytes| bytes.truncate(bytes.len() - 4)));
     let mut raw = format_3();
     let at = raw.position(id).unwrap();
-    raw.sections[at].param = 0b10001;
+    raw.sections[at].param = turn_floor_param(0b10001);
     invalid(&raw);
+    // Another revision's turn floors are none of this build's business.
+    let mut raw = format_3();
+    raw.sections[at].param = (TURN_FLOOR_REVISION + 1) << 16 | 0b11;
+    let other = open(&raw.encode()).unwrap();
+    assert!(!other.has_section(Section::CchSearchArcs));
+    assert_eq!(other.view().cch_search_columns, 0);
     // Without the rank layout there are no search arcs.
     let mut raw = format_3();
     raw.sections
@@ -2085,6 +2092,10 @@ fn stored_potentials_route_as_built_ones_do() {
         zero_timings(&mut value);
         value
     };
+    let without_counts = |mut value: serde_json::Value| {
+        without_search_counts(&mut value);
+        value
+    };
     // Wheeled and on foot read their search arcs, tracked customizes an own
     // metric; on the stored topology only wheeled finds its metric.
     for profile in [
@@ -2106,6 +2117,8 @@ fn stored_potentials_route_as_built_ones_do() {
                     }
                 });
                 assert_same(&a, &b, &format!("{profile:?} {from:?} -> {to:?}"));
+                // The old metric counts no turn floors.
+                let [b, c] = [b, c].map(without_counts);
                 assert_same(&c, &b, &format!("{profile:?} {from:?} -> {to:?}, topology"));
             }
         }
@@ -2121,6 +2134,7 @@ fn stored_potentials_route_as_built_ones_do() {
             as_json(&engines[at].matrix(request))
         });
         assert_same(&a, &b, &format!("the {profile} matrix"));
+        let [b, c] = [b, c].map(without_counts);
         assert_same(&c, &b, &format!("the {profile} matrix, topology"));
     }
     // The stored topology and metric hold no heap. Tracked routes built the
@@ -2876,6 +2890,28 @@ fn without_package_hashes(value: &mut serde_json::Value) {
     }
 }
 
+/// Leaves out how much a search did: bounds of another tightness give the
+/// same routes with other counts.
+fn without_search_counts(value: &mut serde_json::Value) {
+    const COUNTS: [&str; 7] = [
+        "settledNodeCount",
+        "visitedEdgeCount",
+        "forwardVisitedEdgeCount",
+        "backwardVisitedEdgeCount",
+        "normalEdgeExpandedCount",
+        "inaccessibleEdgeCount",
+        "restrictedTransitionCount",
+    ];
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|key, _| !COUNTS.contains(&key.as_str()));
+            map.values_mut().for_each(without_search_counts);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(without_search_counts),
+        _ => {}
+    }
+}
+
 #[test]
 fn a_virtual_seam_states_stubs_and_portals_and_routes_as_before() {
     let plain = open(&monaco().1).unwrap();
@@ -2949,10 +2985,11 @@ fn a_virtual_seam_states_stubs_and_portals_and_routes_as_before() {
         assert_eq!(flags(section), SECTION_IDENTITY, "{section:?}");
     }
     let plain_raw = format_3();
-    assert_eq!(raw.sections.len(), plain_raw.sections.len() + 4);
+    // With the portal bounds; the search arcs leave the turns at stubs out.
+    assert_eq!(raw.sections.len(), plain_raw.sections.len() + 5);
     for section in &plain_raw.sections {
         let same = &raw.sections[raw.position(section.id).unwrap()];
-        if section.id != Section::RegionInfo.id() {
+        if ![Section::RegionInfo.id(), Section::CchSearchArcs.id()].contains(&section.id) {
             assert_eq!(same.bytes, section.bytes, "section {}", section.id);
         }
     }
@@ -2981,6 +3018,7 @@ fn a_virtual_seam_states_stubs_and_portals_and_routes_as_before() {
     let as_json = |result: &dyn erased::Json| {
         let mut value = result.json();
         zero_timings(&mut value);
+        without_search_counts(&mut value);
         without_package_hashes(&mut value);
         value
     };
@@ -3149,6 +3187,9 @@ fn region_sections_are_checked() {
         let at = raw.position(section.id()).unwrap();
         raw.sections[at].bytes.drain(..bytes);
     }
+    // Their size follows from the portals.
+    raw.sections
+        .retain(|section| section.id != Section::PortalBound.id());
     let raw = {
         let mut raw = raw;
         let at = raw.position(Section::RegionNeighbours.id()).unwrap();
@@ -3308,6 +3349,7 @@ fn a_container_compile_cuts_the_band_where_both_sides_agree() {
                     .map(|route| {
                         let mut value = erased::Json::json(&route);
                         zero_timings(&mut value);
+                        without_search_counts(&mut value);
                         without_package_hashes(&mut value);
                         value
                     });
@@ -3469,7 +3511,7 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
             .collect()
     };
     let nodes = [owned(0), owned(1)];
-    let (mut compared, mut crossing) = (0, 0);
+    let (mut compared, mut finite, mut equal, mut crossing) = (0, 0, 0, 0);
     for from_side in [0, 1] {
         for to_side in [0, 1] {
             let sources: Vec<u32> = nodes[from_side].iter().map(|(_, p)| *p).collect();
@@ -3480,20 +3522,26 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
                     let want = expected[i * targets.len() + j];
                     let got = overlay.distance(from_side, *from, to_side, *to);
                     if want.is_finite() {
+                        // Less on a path over the halo, where the turns at
+                        // the stubs count nothing.
+                        let slack = 1e-4 * want.max(1.0);
                         assert!(
-                            (got - want).abs() <= 1e-4 * want.max(1.0),
+                            got <= want + slack,
                             "{from_side}:{from} -> {to_side}:{to}: overlay {got}, plain {want}"
                         );
+                        equal += usize::from(got >= want - slack);
                     } else {
                         assert!(got.is_infinite());
                     }
                     compared += 1;
+                    finite += usize::from(want.is_finite());
                     crossing += usize::from(from_side != to_side && want.is_finite());
                 }
             }
         }
     }
     assert!(compared > 100 && crossing > 50, "{compared} {crossing}");
+    assert!(equal * 3 >= finite * 2, "{equal} of {finite} equal");
     // The manifest names both regions and the overlay's columns.
     let manifest = Manifest::new(&[
         ("west.mrt".into(), &sides[0]),
@@ -3536,7 +3584,7 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
     assert!(
         edit(&|s| s.bytes[..4].copy_from_slice(&(-1.0f32).to_le_bytes())).contains("portal bounds")
     );
-    assert!(edit(&|s| s.param = 0b100).contains("portal bounds"));
+    assert!(edit(&|s| s.param = turn_floor_param(0b100)).contains("portal bounds"));
     let mut bare = format_3();
     let at = RawPackage::parse(&bytes[0]).unwrap();
     let bound_section = at.sections[at.position(Section::PortalBound.id()).unwrap()].clone();
@@ -3555,8 +3603,8 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
 
 /// Routes `cases` random pairs of points (wheeled and on foot alternately)
 /// in `bundle` and in `plain`, snapped on `plain` and translated onto the
-/// containers, and checks they agree: the same cost, distance and duration
-/// by the two-directional search, the same cost by the forward one, no
+/// containers, and checks they agree: the same cost, distance and duration,
+/// the same cost with the search from the destinations started early, no
 /// unmatched crossing or unresolved replay, and every edge in its source's
 /// container. Returns the routes found, those that crossed containers and
 /// those that took the same edges.
@@ -3623,7 +3671,7 @@ fn bundle_route_parity(
     cases: usize,
 ) -> (usize, usize, usize) {
     use wayfarer::SnapRequest;
-    use wayfarer::regions::package_route;
+    use wayfarer::regions::{BundlePath, package_route};
     let engine = RoutingEngine::from_package(plain.clone());
     let view = plain.file().view();
     let point = |node: u32| {
@@ -3672,19 +3720,27 @@ fn bundle_route_parity(
         let found = bundle
             .route(profile, &bundle_origins, &bundle_destinations)
             .unwrap();
-        // The forward search alone finds the same cost.
-        let forward = bundle
-            .route_forward(profile, &bundle_origins, &bundle_destinations)
-            .unwrap();
-        match (&forward, &found) {
-            (None, None) => {}
-            (Some(forward), Some(found)) => assert!(
-                (forward.total_cost - found.total_cost).abs() <= 1e-9 * found.total_cost.max(1.0),
-                "case {case}: {} forward, {} both ways",
-                forward.total_cost,
-                found.total_cost
-            ),
-            _ => panic!("case {case}: the forward and two-directional searches disagree"),
+        // The same with the search from the destinations at once, and soon.
+        let costs = |path: Option<BundlePath>| path.map(|path| path.total_cost);
+        for alone in [0, 5] {
+            wayfarer::internals::set_forward_alone(Some(alone));
+            let both = [
+                package_route(plain, profile, &origins, &destinations).unwrap(),
+                bundle
+                    .route(profile, &bundle_origins, &bundle_destinations)
+                    .unwrap(),
+            ];
+            wayfarer::internals::set_forward_alone(None);
+            for (path, want) in both.into_iter().zip([&expected, &found]) {
+                let (got, want) = (costs(path), costs(want.clone()));
+                assert!(
+                    match (got, want) {
+                        (Some(got), Some(want)) => (got - want).abs() <= 1e-6 * want.max(1.0),
+                        (got, want) => got == want,
+                    },
+                    "case {case}, {alone} edges alone: {got:?}, {want:?}"
+                );
+            }
         }
         match (&expected, &found) {
             (None, None) => {}

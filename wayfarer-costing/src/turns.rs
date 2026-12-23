@@ -16,17 +16,15 @@ use wayfarer_package::barrier::{BarrierAccess, BarrierEffect};
 use wayfarer_package::cch::{CchGraph, round_down};
 use wayfarer_package::cch_push::customize_pushing;
 use wayfarer_package::format::{
-    EDGE_FLAG_BARRIER_AT_TARGET, EDGE_FLAG_LINK, EDGE_FLAG_SHAPE_REVERSED,
-    EDGE_FLAG_SIMPLE_RESTRICTION_FROM, NO_HEADING, NO_TOKEN, PackageFile, RoutingPackageError,
-    Sections,
+    EDGE_FLAG_BARRIER_AT_TARGET, EDGE_FLAG_SIMPLE_RESTRICTION_FROM, PackageFile,
+    RoutingPackageError, Sections,
 };
 use wayfarer_package::turn_cch::{DerivedOrder, TurnGraph, TurnTopology, derived_ranks};
 use wayfarer_package::turn_metric::{DirectedArcs, TurnMetrics, is_customized, metric_bit};
 
-use crate::{
-    EdgeCostFlags, TURN_COST_SECONDS_PER_METRE_EQUIVALENT, U_TURN_COST_METRE_EQUIVALENTS,
-    heading_delta, sorted_token_sets_intersect,
-};
+pub use wayfarer_package::turn_cost::turn_cost;
+
+use crate::EdgeCostFlags;
 
 /// The revision of what a stored turn metric counts beyond the stored costs:
 /// [`turn_cost`], [`barrier_cost`] with [`gate_s`], and which turns the
@@ -46,81 +44,6 @@ pub fn gate_s(profile: MobilityProfile) -> f64 {
         MobilityProfile::OnFoot | MobilityProfile::Legged => GATE_ON_FOOT_S,
         _ => GATE_VEHICLE_S,
     }
-}
-
-/// The cost of turning from edge `previous` onto `next`, seconds: by angle,
-/// less along one road and more onto a lower class.
-#[inline]
-pub fn turn_cost(g: &Sections<'_>, previous: u32, next: u32) -> f64 {
-    let (previous, next) = (previous as usize, next as usize);
-    let (si_previous, si_next) = (g.edge_shared_info[previous], g.edge_shared_info[next]);
-    // One segment: straight on along it (a closed loop), or a U-turn onto
-    // its opposing edge.
-    if si_previous == si_next {
-        let reversed = (g.edge_flags[previous] ^ g.edge_flags[next]) & EDGE_FLAG_SHAPE_REVERSED;
-        if reversed == 0 {
-            return 0.0;
-        }
-        return U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
-    }
-    let (heading_out, heading_in) = (g.heading_end(previous), g.heading_start[next]);
-    if heading_out == NO_HEADING || heading_in == NO_HEADING {
-        return 0.0;
-    }
-    let delta = heading_delta(heading_out, heading_in);
-    if delta < 35 {
-        return 0.0;
-    }
-    turn_cost_of(
-        delta,
-        (g.edge_flags[previous] | g.edge_flags[next]) & EDGE_FLAG_LINK != 0,
-        || same_corridor(g, si_previous as usize, si_next as usize),
-        g.road_rank[previous],
-        g.road_rank[next],
-    )
-}
-
-/// The cost of a turn by `delta` degrees between two segments: `link` when
-/// one is a link road, `same_corridor` when they are one road, and their
-/// road ranks.
-#[inline]
-fn turn_cost_of(
-    delta: u16,
-    link: bool,
-    same_corridor: impl FnOnce() -> bool,
-    rank_previous: u8,
-    rank_next: u8,
-) -> f64 {
-    let base = if delta < 35 {
-        return 0.0;
-    } else if delta < 100 {
-        35.0
-    } else if delta < 155 {
-        90.0
-    } else {
-        180.0
-    };
-    let mut cost: f64 = if link && delta < 155 {
-        (base * 0.5f64).max(15.0)
-    } else {
-        base
-    };
-    if delta < 100 && same_corridor() {
-        cost *= 0.7;
-    } else if !link && rank_previous > rank_next {
-        cost *= 1.0 + f64::from(rank_previous - rank_next) * 0.2;
-    }
-    cost * TURN_COST_SECONDS_PER_METRE_EQUIVALENT
-}
-
-/// Whether two shared infos are one road: of one way, or sharing a ref, a
-/// name or a route.
-fn same_corridor(g: &Sections<'_>, left: usize, right: usize) -> bool {
-    let token_eq = |a: u32, b: u32| a != NO_TOKEN && a == b;
-    g.si_way.same_way(left, right)
-        || token_eq(g.si_ref[left], g.si_ref[right])
-        || token_eq(g.si_name[left], g.si_name[right])
-        || sorted_token_sets_intersect(g.si_route_refs.get(left), g.si_route_refs.get(right))
 }
 
 /// Whether a simple (from, to) restriction bans the turn to the profile with
@@ -486,6 +409,8 @@ pub fn stored_metrics(g: &Sections<'_>) -> Vec<StoredTurnMetric> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{TURN_COST_SECONDS_PER_METRE_EQUIVALENT, U_TURN_COST_METRE_EQUIVALENTS};
+    use wayfarer_package::turn_cost::turn_cost_of;
 
     /// Every turn cost and gate, hashed: a change needs a new
     /// [`TURN_COST_REVISION`], or engines would read metrics that count the

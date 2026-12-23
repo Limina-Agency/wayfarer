@@ -130,6 +130,14 @@ pub mod internals {
     pub fn set_potentials(name: &str) -> bool {
         crate::debug::set_potentials(name)
     }
+
+    /// Sets how many edges a route search on this thread settles from its
+    /// origins before it also searches from its destinations (0: both at
+    /// once; `None`: the default). Any number finds the same costs. For
+    /// tests of the later side on graphs too small to start it.
+    pub fn set_forward_alone(edges: Option<usize>) {
+        crate::debug::set_forward_alone(edges);
+    }
 }
 pub use package::cch::PotentialStats;
 pub use package::turn_cch::TurnPotentialStats;

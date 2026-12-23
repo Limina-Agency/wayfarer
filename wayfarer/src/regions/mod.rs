@@ -7,7 +7,7 @@
 //! edge-based A* whose potential uses only what a bundle of two separately
 //! compiled regions would hold: each region's own CCH distances, and the
 //! lower bounds between its portal nodes (module `bounds`). That is search
-//! (b) of the analysis: potentials stay admissible and consistent, so routes
+//! (b) of the analysis: potentials stay admissible, so routes
 //! are exact for anything the package search handles exactly, and the
 //! parity checks compare them route for route with the package's own search
 //! (and, in the tests, the reference oracle). The overlay is exact for the
@@ -31,7 +31,6 @@
 
 mod bounds;
 mod bundle;
-mod bundle_bidir;
 mod bundle_search;
 mod seam;
 mod search;

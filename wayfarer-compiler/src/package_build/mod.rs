@@ -44,8 +44,8 @@ use rustc_hash::FxHashMap;
 use wayfarer_package::{AttributeGroups, RoadEdge, SharedEdgeInfo, TraversalDirection};
 use wayfarer_road_graph::{
     EdgeColumn, NodeColumn, ResolvedEdgeRestriction, RoadGraph, RoadGraphAccessMaskCount,
-    RoadGraphPackageManifest, RoadGraphQualityManifest, RoadNetwork, SharedInfoIndex,
-    opposing_edge_indices_of,
+    RoadGraphPackageManifest, RoadGraphQualityManifest, RoadNetwork, SharedEdgeInfos,
+    SharedInfoIndex, opposing_edge_indices_of,
 };
 
 use wayfarer_costing::turns::StoredTurnMetric;
@@ -73,6 +73,7 @@ use wayfarer_package::format::{junction, road_type_rank};
 use wayfarer_package::request::derived_opposing;
 use wayfarer_package::sar::{SarPackageInfo, edge_sar_bits};
 use wayfarer_package::search_arcs;
+use wayfarer_package::turn_cost::{TurnGraph, sorted_token_sets_intersect, turn_floors};
 
 #[derive(Debug, Clone)]
 pub struct PackageBuildOptions {
@@ -196,10 +197,10 @@ pub struct ContainerReport {
     pub frozen_unresolved_count: usize,
     pub unmatched_portal_count: usize,
     /// The columns whose portal bounds the package stores (every column
-    /// with a stored CCH metric), as a bitmask.
+    /// with search arcs), as a bitmask.
     pub portal_bound_columns: u32,
     pub cut_ms: u128,
-    /// Computing the portal bounds.
+    /// Building the search arcs and the portal bounds.
     pub portal_bounds_ms: u128,
 }
 
@@ -250,6 +251,19 @@ impl StoredPotentials {
             StoredPotential::Set(_) => true,
         });
         stored
+    }
+
+    /// What `options` stores for a package with these columns (see
+    /// [`Self::columns`]).
+    fn of(
+        options: &PackageBuildOptions,
+        profile_columns: &[u8; PROFILE_SLOTS],
+        column_count: usize,
+    ) -> Result<(u32, bool), RoutingPackageError> {
+        match &options.stored_potentials {
+            Some(stored) => stored.columns(profile_columns, column_count),
+            None => Self::default_for(profile_columns).columns(profile_columns, column_count),
+        }
     }
 
     /// The columns whose search arcs are stored, as a bitmask, and whether
@@ -1877,8 +1891,6 @@ fn build_package_from(
         column_count,
     );
     drop(restricted);
-    drop(first_in);
-    drop(in_edges);
     if trace() {
         eprintln!(
             "  piece (chain, tree) nodes per column: {:?}",
@@ -1910,6 +1922,53 @@ fn build_package_from(
         lone_in_present[target / 64] |= 1 << (target % 64);
     }
     report.lone_edge_count = lone_in_edge.len();
+
+    // Stored potentials, from the adjacency, the lone in-edges, the turns
+    // and the costs. A container's search arcs wait for its cut
+    // (`cut_container`): the turns at its stubs are its neighbours'.
+    if nodes_by_rank {
+        let potentials_started = Instant::now();
+        let (mut columns, topology) =
+            StoredPotentials::of(options, &profile_columns, column_count)?;
+        if options.container.is_some() {
+            columns = 0;
+        }
+        if columns != 0 || topology {
+            let turns = BuildTurns {
+                first_out: &first_out,
+                first_in: &first_in,
+                in_edges: &in_edges,
+                edge_source: &edge_source,
+                edge_target: &edge_target,
+                edge_shared_info: &edge_shared_info,
+                edge_flags: &edge_flags,
+                heading_start: &heading_start,
+                heading_end: &heading_end,
+                shared_infos: &shared_infos,
+                shared_raw: &shared_raw,
+                si_name: &si_name,
+                si_ref: &si_ref,
+                si_route_ref_start: &si_route_ref_start,
+                si_route_ref_pool: &si_route_ref_pool,
+            };
+            let graph = CchGraph {
+                first_out: &first_out,
+                edge_target: &edge_target,
+                lone_in_edge: &lone_in_edge,
+                lone_in_present: &lone_in_present,
+            };
+            let stored = stored_potentials(&graph, &turns, &edge_cost, columns, topology)?;
+            report.stored_potentials_byte_len = stored.byte_len();
+            writer.put_cch_search_arcs(stored.columns, stored.search_arcs);
+            if let Some((first_up, up_head)) = stored.topology {
+                writer.put_cch_topology(first_up, up_head);
+            }
+            report.stored_potentials_ms = potentials_started.elapsed().as_millis();
+            clock.lap("stored potentials")?;
+        }
+    }
+    drop(first_in);
+    drop(in_edges);
     writer.put(Section::EdgeHeadingStart, heading_start);
     // Derived from the twins' start headings, but for the edges without a
     // twin.
@@ -1922,36 +1981,6 @@ fn build_package_from(
     writer.put(Section::EdgeTwin, edge_twin);
     clock.lap("twins")?;
 
-    // Stored potentials, from the adjacency, the lone in-edges and the costs.
-    if nodes_by_rank {
-        let potentials_started = Instant::now();
-        let default;
-        let stored = match &options.stored_potentials {
-            Some(stored) => stored,
-            None => {
-                default = StoredPotentials::default_for(&profile_columns);
-                &default
-            }
-        };
-        let (columns, topology) = stored.columns(&profile_columns, column_count)?;
-        if columns != 0 || topology {
-            let graph = CchGraph {
-                first_out: &first_out,
-                edge_target: &edge_target,
-                lone_in_edge: &lone_in_edge,
-                lone_in_present: &lone_in_present,
-            };
-            let stored = stored_potentials(&graph, &edge_cost, columns, topology)?;
-            report.stored_potentials_byte_len = stored.byte_len();
-            writer.put_cch_search_arcs(stored.columns, stored.search_arcs);
-            if let Some((first_up, up_head)) = stored.topology {
-                writer.put_cch_topology(first_up, up_head);
-                writer.put_cch_metric(stored.metric_columns, stored.metrics);
-            }
-            report.stored_potentials_ms = potentials_started.elapsed().as_millis();
-            clock.lap("stored potentials")?;
-        }
-    }
     writer.put(Section::EdgeCost, edge_cost);
     writer.put(Section::LoneInPresent, lone_in_present);
     writer.put(Section::LoneInEdge, lone_in_edge);
@@ -2134,6 +2163,104 @@ fn build_package_from(
     Ok((writer, report))
 }
 
+/// A build's graph as the turn floors read it, before its sections are put.
+struct BuildTurns<'a> {
+    first_out: &'a [u32],
+    first_in: &'a [u32],
+    in_edges: &'a [u32],
+    edge_source: &'a [u32],
+    edge_target: &'a [u32],
+    edge_shared_info: &'a [u32],
+    edge_flags: &'a [u8],
+    heading_start: &'a [u16],
+    heading_end: &'a [u16],
+    shared_infos: &'a SharedEdgeInfos,
+    /// By shared info of the package: its index in `shared_infos`.
+    shared_raw: &'a [u32],
+    si_name: &'a [u32],
+    si_ref: &'a [u32],
+    si_route_ref_start: &'a [u32],
+    si_route_ref_pool: &'a [u32],
+}
+
+impl BuildTurns<'_> {
+    fn route_refs(&self, shared: usize) -> &[u32] {
+        let range = self.si_route_ref_start[shared]..self.si_route_ref_start[shared + 1];
+        &self.si_route_ref_pool[range.start as usize..range.end as usize]
+    }
+}
+
+impl TurnGraph for BuildTurns<'_> {
+    fn node_count(&self) -> usize {
+        self.first_out.len() - 1
+    }
+
+    fn edge_count(&self) -> usize {
+        self.edge_target.len()
+    }
+
+    fn out_edges(&self, node: usize) -> std::ops::Range<u32> {
+        self.first_out[node]..self.first_out[node + 1]
+    }
+
+    fn edges_into(&self, node: usize, into: &mut Vec<u32>) {
+        let range = self.first_in[node] as usize..self.first_in[node + 1] as usize;
+        into.extend_from_slice(&self.in_edges[range]);
+    }
+
+    fn edge_source(&self, edge: u32) -> u32 {
+        self.edge_source[edge as usize]
+    }
+
+    fn edge_target(&self, edge: u32) -> u32 {
+        self.edge_target[edge as usize]
+    }
+
+    fn shared_info(&self, edge: u32) -> u32 {
+        self.edge_shared_info[edge as usize]
+    }
+
+    fn flags(&self, edge: u32) -> u8 {
+        self.edge_flags[edge as usize]
+    }
+
+    fn heading_start(&self, edge: u32) -> u16 {
+        self.heading_start[edge as usize]
+    }
+
+    fn heading_end(&self, edge: u32) -> u16 {
+        self.heading_end[edge as usize]
+    }
+
+    fn road_rank(&self, edge: u32) -> u8 {
+        let raw = self.shared_raw[self.shared_info(edge) as usize];
+        road_type_rank(self.shared_infos.at(raw as usize).attrs.road_type)
+    }
+
+    fn same_corridor(&self, left: u32, right: u32) -> bool {
+        let way = |shared: u32| {
+            let raw = self.shared_raw[shared as usize];
+            self.shared_infos.at(raw as usize).osm_way_id
+        };
+        let same = |tokens: &[u32]| {
+            let token = tokens[left as usize];
+            token != NO_TOKEN && token == tokens[right as usize]
+        };
+        (way(left) != 0 && way(left) == way(right))
+            || same(self.si_ref)
+            || same(self.si_name)
+            || sorted_token_sets_intersect(
+                self.route_refs(left as usize),
+                self.route_refs(right as usize),
+            )
+    }
+
+    /// A container's stubs are marked after the build.
+    fn is_complete(&self, _node: usize) -> bool {
+        true
+    }
+}
+
 /// The CCH sections of a package ([`stored_potentials`]).
 #[derive(Default)]
 struct StoredCch {
@@ -2142,11 +2269,6 @@ struct StoredCch {
     search_arcs: Vec<u32>,
     /// `first_up` and `up_head`.
     topology: Option<(Vec<u64>, Vec<u32>)>,
-    /// The columns whose arcs outgrow the search arcs' layout, stored as
-    /// metrics on the topology instead: per column in column order the up
-    /// then the down weights of every arc.
-    metric_columns: u32,
-    metrics: Vec<f32>,
 }
 
 impl StoredCch {
@@ -2154,17 +2276,20 @@ impl StoredCch {
         let topology = self.topology.as_ref().map_or(0, |(first_up, up_head)| {
             8 * first_up.len() + 4 * up_head.len()
         });
-        topology + 4 * (self.search_arcs.len() + self.metrics.len())
+        topology + 4 * self.search_arcs.len()
     }
 }
 
 /// What the engine reads of the CCH of `graph` (nodes numbered by rank):
 /// the search arcs of the cost columns in `columns` (a bitmask), and the
 /// topology when `topology` says so. The metrics are the ones the engine's
-/// own build and customization give, bit for bit, less the arcs no shortest
-/// path takes ([`search_arcs::prune`]).
+/// own build and customization give, bit for bit, the turn floors of `turns`
+/// included, less the arcs no shortest path takes ([`search_arcs::build`]).
+/// A column whose arcs outgrow their layout is left out: the engine
+/// customizes it.
 fn stored_potentials(
     graph: &CchGraph<'_>,
+    turns: &BuildTurns<'_>,
     edge_cost: &[f32],
     columns: u32,
     topology: bool,
@@ -2175,29 +2300,22 @@ fn stored_potentials(
     let edges = graph.edge_count();
     let mut stored = StoredCch::default();
     if columns != 0 {
+        let floors = turn_floors(turns);
         let arrays = CustomizationArrays::build(graph, &arcs)
             .expect("a built topology has an arc for every edge");
         let mut parts = Vec::new();
         for column in (0..32).filter(|column| columns & (1 << column) != 0) {
             let cost = &edge_cost[column * edges..(column + 1) * edges];
-            let customize = || wayfarer_package::cch::customize(&arcs, &arrays, cost);
-            let (mut up, mut down) = customize();
-            search_arcs::prune(&arcs, &mut up, &mut down);
-            if let Some(part) = search_arcs::encode(&arcs, &up, &down) {
+            if let Some(part) = search_arcs::build(&arcs, &arrays, cost, &floors) {
                 stored.columns |= 1 << column;
                 parts.push(part);
-            } else {
-                (up, down) = customize();
-                stored.metric_columns |= 1 << column;
-                stored.metrics.extend_from_slice(&up);
-                stored.metrics.extend_from_slice(&down);
             }
         }
         if stored.columns != 0 {
             stored.search_arcs = search_arcs::section(&parts);
         }
     }
-    if topology || stored.metric_columns != 0 {
+    if topology {
         let CchArcs {
             first_up, up_head, ..
         } = arcs;
@@ -2547,7 +2665,7 @@ fn write_file(
                     0,
                     "Cutting the container",
                 );
-                let report = cut_container(&temp, &cut_temp, container)?;
+                let report = cut_container(&temp, &cut_temp, container, options)?;
                 if job.cancelled() {
                     return Err(cancelled_error());
                 }
@@ -2636,6 +2754,7 @@ fn cut_container(
     temp: &std::path::Path,
     cut_temp: &std::path::Path,
     container: &ContainerOptions,
+    options: &PackageBuildOptions,
 ) -> Result<ContainerReport, RoutingPackageError> {
     use wayfarer_package::region::{ContainerCut, container_package};
     let started = Instant::now();
@@ -2703,9 +2822,17 @@ fn cut_container(
     report.portal_edges_entering = entering;
     report.portal_edges_leaving = seam.portal_edges.len() - entering;
     report.cut_ms = started.elapsed().as_millis();
-    drop(file);
     let bounds_started = Instant::now();
-    let bytes = wayfarer_package::region::with_portal_bounds(&bytes)?;
+    let mut profile_columns = [NO_COLUMN; PROFILE_SLOTS];
+    for profile in KNOWN_PROFILES {
+        if let Some(column) = file.view().profiles.column(profile) {
+            profile_columns[profile_slot(profile)] = column as u8;
+        }
+    }
+    let column_count = file.counts().column_count;
+    let (columns, _) = StoredPotentials::of(options, &profile_columns, column_count)?;
+    drop(file);
+    let bytes = wayfarer_package::region::with_search_arcs(&bytes, columns)?;
     report.portal_bound_columns = PackageFile::from_bytes(&bytes)?.view().portal_bound_columns;
     report.portal_bounds_ms = bounds_started.elapsed().as_millis();
     let mut out = std::fs::File::create(cut_temp)?;

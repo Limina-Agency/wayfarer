@@ -41,6 +41,7 @@
 
 use rustc_hash::FxHashMap;
 use wayfarer_package::format::ColumnPieceKinds;
+use wayfarer_package::turn_cost;
 
 use super::gates::{DiscountGate, gate_ends};
 use super::{HeapEntry, NO_LABEL, SearchState, tie_window};
@@ -749,8 +750,18 @@ enum Side {
 /// this with connector ends as gates and the origin's first nodes in place
 /// of the final approach. The request's discount gates join as gates too
 /// (see `gates`).
+///
+/// A metric that counts turn floors (`wayfarer_package::turn_cost`) charges
+/// each edge its share of the turns at its ends. A path that goes from an
+/// edge onto a connector, or back, pays no turn there, so the bounds give
+/// the share back: at a connector's end ([`Self::joined`]) and at its gate.
+/// They are lower bounds then, but not consistent ones.
 struct PatchCch<'g> {
     potential: CchPotential<'g>,
+    /// Real nodes where a connector joins the graph on this side, and the
+    /// share of the turn floors there: what the potential may overstate for
+    /// a path that comes off the connector.
+    joined: FxHashMap<u32, f64>,
     /// Offsets of edge gates, used at virtual points of the edge.
     edge_gates: FxHashMap<u32, f64>,
     /// Offsets of endpoint gates, used at the endpoint node itself.
@@ -774,7 +785,7 @@ enum VirtualNode {
     OtherEndpoint,
 }
 
-/// Consistent lower bounds for one side of the search.
+/// Lower bounds for one side of the search.
 struct Bounds<'g> {
     graph: SearchGraph<'g>,
     side: Side,
@@ -927,6 +938,8 @@ impl<'g> Bounds<'g> {
         // then endpoint gates.
         let mut slot_nodes = Vec::<u32>::new();
         let mut slot_of = FxHashMap::<Gate, usize>::default();
+        // The slots whose gate is a connector's own real node.
+        let mut slot_gates = FxHashMap::<usize, u32>::default();
         let mut edge_slots = Vec::<(u32, usize)>::new();
         for gate in &gate_keys {
             let node = match (gate, self.side) {
@@ -935,8 +948,11 @@ impl<'g> Bounds<'g> {
                 (Gate::Edge(edge), Side::Backward) => g.edge_target[*edge as usize],
                 (Gate::Endpoint(_), _) => continue,
             };
-            if let Gate::Edge(edge) = gate {
-                edge_slots.push((*edge, slot_nodes.len()));
+            match gate {
+                Gate::Edge(edge) => edge_slots.push((*edge, slot_nodes.len())),
+                _ => {
+                    slot_gates.insert(slot_nodes.len(), node);
+                }
             }
             slot_of.insert(*gate, slot_nodes.len());
             slot_nodes.push(node);
@@ -963,26 +979,53 @@ impl<'g> Bounds<'g> {
         }
         let slot_count = real_slots + endpoint_slots.len();
 
+        // What a path that leaves an edge for a connector at `node`
+        // (forward), or comes back from one, doesn't pay of the turn floors.
+        let lost = |node: u32| -> (f64, f64) {
+            if !metric.has_floors() {
+                return (0.0, 0.0);
+            }
+            let (into, out) = turn_cost::node_floors(&g, node);
+            match self.side {
+                Side::Forward => (f64::from(into), f64::from(out)),
+                Side::Backward => (f64::from(out), f64::from(into)),
+            }
+        };
+        let slot_loss = (0..slot_count)
+            .map(|slot| match slot_gates.get(&slot) {
+                Some(node) => lost(*node).0,
+                None => 0.0,
+            })
+            .collect::<Vec<_>>();
+        let joined = connectors
+            .iter()
+            .map(|(_, end, _)| *end)
+            .filter(|end| *end < node_count)
+            .map(|end| (end, lost(end).1))
+            .collect::<FxHashMap<_, _>>();
+
         let base = CchPotential::with_offsets(metric, &finals, &[], reversed, plan.factor, scratch);
         let distances = GateDistances::new(metric, reversed, &slot_nodes);
-        let real_terms = |node: u32| -> (f64, Vec<f64>) {
+        // From real node `node` on, less `loss` at its first edge.
+        let real_terms = |node: u32, loss: f64| -> (f64, Vec<f64>) {
             let mut terms = distances
                 .from(node)
                 .into_iter()
-                .map(|d| {
+                .zip(&slot_loss)
+                .map(|(d, slot_loss)| {
                     if d.is_finite() {
-                        d * scale
+                        (d * scale - loss - slot_loss).max(0.0)
                     } else {
                         f64::INFINITY
                     }
                 })
                 .collect::<Vec<_>>();
             terms.resize(slot_count, f64::INFINITY);
-            (base.get(node), terms)
+            ((base.get(node) - loss).max(0.0), terms)
         };
         let discount_rows = gates.iter().map(|gate| {
             let (node, end) = gate_ends(gate, reversed);
-            let (base, terms) = real_terms(end);
+            let (base, terms) = real_terms(end, 0.0);
             (discount_slot[&node], gate.cost, base, terms)
         });
         let mut rows = Vec::new();
@@ -991,7 +1034,7 @@ impl<'g> Bounds<'g> {
                 continue;
             };
             let (base, terms) = if *end < node_count {
-                real_terms(*end)
+                real_terms(*end, joined[end])
             } else {
                 match self.virtual_nodes[(*end - node_count) as usize] {
                     VirtualNode::Point {
@@ -1004,7 +1047,7 @@ impl<'g> Bounds<'g> {
                         let mut terms = vec![f64::INFINITY; slot_count];
                         if reaches_end {
                             let (node, along) = self.along(edge, fraction);
-                            let (far_base, far_terms) = real_terms(node);
+                            let (far_base, far_terms) = real_terms(node, 0.0);
                             base = base.min(along + far_base);
                             for (term, far) in terms.iter_mut().zip(far_terms) {
                                 *term = along + far;
@@ -1050,13 +1093,14 @@ impl<'g> Bounds<'g> {
         }
         let seeds = slot_nodes
             .iter()
-            .zip(&offsets)
-            .map(|(node, offset)| (*node, *offset))
+            .zip(offsets.iter().zip(&slot_loss))
+            .map(|(node, (offset, loss))| (*node, offset - loss))
             .collect::<Vec<_>>();
         let potential =
             CchPotential::with_offsets(metric, &finals, &seeds, reversed, plan.factor, scratch);
         Some(PatchCch {
             potential,
+            joined,
             edge_gates: edge_slots
                 .iter()
                 .map(|(edge, slot)| (*edge, offsets[*slot]))
@@ -1083,7 +1127,11 @@ impl<'g> Bounds<'g> {
             return geometric;
         };
         let bound = if node < self.node_count {
-            cch.potential.get(node)
+            let bound = cch.potential.get(node);
+            match cch.joined.get(&node) {
+                Some(loss) => bound - loss,
+                None => bound,
+            }
         } else {
             match self.virtual_nodes[(node - self.node_count) as usize] {
                 VirtualNode::Point {
@@ -1489,6 +1537,9 @@ pub(crate) fn run(
             .pieces
             .filter(|_| bidirectional && !super::walks::off())
             .map(|kinds| walk::PatchWalk::new(graph, kinds, costs, &arcs)),
+        inconsistent: plan
+            .as_ref()
+            .is_some_and(|plan| plan.metric.metric().has_floors()),
     };
     let outcome = if bidirectional {
         let backward = Bounds::new(
@@ -1535,6 +1586,9 @@ struct PatchRun<'a, 'g, 'p, 'o, 'q> {
     destination_approach: Vec<f64>,
     /// The pieces the bidirectional search walks through (see `walk`).
     walk: Option<walk::PatchWalk<'q>>,
+    /// Whether the bounds are lower bounds only, not consistent ones (their
+    /// metric counts turn floors): each side then stops by its own.
+    inconsistent: bool,
 }
 
 impl PatchRun<'_, '_, '_, '_, '_> {
@@ -2092,7 +2146,7 @@ impl PatchRun<'_, '_, '_, '_, '_> {
         // p_b = -p_f, or each side's own bound with `exact` (see
         // `package/search.rs`); an infinite own-side bound proves the node
         // useless.
-        let exact = crate::debug::exact_stop();
+        let exact = crate::debug::exact_stop() || self.inconsistent;
         let forward_potential = |bounds: &mut dyn FnMut(u32) -> (f64, f64), node: u32| {
             let (to_target, from_source) = bounds(node);
             if to_target.is_infinite() {
@@ -2823,6 +2877,7 @@ pub(crate) fn matrix_row(
         origin_approach: origin_approach.clone(),
         destination_approach: destination_approach.clone(),
         walk: None,
+        inconsistent: false,
     };
     let budget_exceeded = search.row(&seeds, target_of, &mut best, &mut open).is_err();
     let paths = best
@@ -3059,6 +3114,7 @@ pub(crate) fn isochrone(
         origin_approach: origin_approach.clone(),
         destination_approach: Vec::new(),
         walk: None,
+        inconsistent: false,
     };
     let base = search.edge_count();
     for (arc, origin) in &seeds {
@@ -3450,6 +3506,7 @@ pub(crate) fn reverse_isochrone(
         origin_approach: Vec::new(),
         destination_approach: destination_approach.clone(),
         walk: None,
+        inconsistent: false,
     };
     let base = search.edge_count();
     for (arc, destination) in &finishes {

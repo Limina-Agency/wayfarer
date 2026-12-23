@@ -95,6 +95,7 @@ mod setters;
 pub mod temp_file;
 pub mod time_zone;
 pub mod turn_cch;
+pub mod turn_cost;
 pub mod turn_metric;
 pub mod wire;
 

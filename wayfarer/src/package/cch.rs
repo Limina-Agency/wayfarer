@@ -38,10 +38,11 @@
 //!    then `pot(v) = min(B(v), min over upward arcs (v, y) of w(v, y) +
 //!    pot(y))`, memoised along `v`'s elimination-tree path (its upward search
 //!    space), top down. `pot` is the exact node-level distance to the targets
-//!    under the column, hence admissible and consistent for the edge-based
-//!    search, and the average-potential stop stays exact. On stored search
-//!    arcs the walks follow the arcs instead of the elimination tree, which
-//!    reaches fewer nodes.
+//!    under the metric, hence admissible for the edge-based search. On a
+//!    metric of plain costs it is consistent too; one that counts turn
+//!    floors is tighter and not consistent (see [`CchMetric`]). On stored
+//!    search arcs the walks follow the arcs instead of the elimination tree,
+//!    which reaches fewer nodes.
 
 use std::cell::RefCell;
 
@@ -53,6 +54,7 @@ use rustc_hash::FxHashMap;
 pub(crate) use wayfarer_package::cch::CustomizationArrays;
 use wayfarer_package::cch::{CchArcs, CchArray, CchGraph, NO_NODE};
 use wayfarer_package::search_arcs::SearchArcs;
+use wayfarer_package::turn_cost;
 pub(crate) use wayfarer_package::turn_metric::DirectedArcs;
 
 #[cfg(test)]
@@ -106,6 +108,11 @@ pub(crate) struct CchTopology {
 /// One customized metric, with the hierarchy its searches walk.
 pub(crate) struct CchMetric {
     arcs: MetricArcs,
+    /// Whether the weights count the edges' turn floors
+    /// ([`wayfarer_package::turn_cost`]). Such a metric bounds costs with
+    /// turns from below, more tightly, but its node potentials are not
+    /// consistent from edge to edge.
+    floors: bool,
     /// Unique in the process, so that a potential's memo can name the
     /// metric it was computed on (see [`PotentialScratch`]).
     id: u64,
@@ -125,11 +132,17 @@ enum MetricArcs {
 }
 
 impl CchMetric {
-    fn new(arcs: MetricArcs) -> Self {
+    fn new(arcs: MetricArcs, floors: bool) -> Self {
         Self {
             arcs,
+            floors,
             id: NEXT_METRIC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// Whether the weights count turn floors.
+    pub(crate) fn has_floors(&self) -> bool {
+        self.floors
     }
 
     /// The nodes of the hierarchy.
@@ -363,18 +376,19 @@ impl CchPotentials {
             // SAFETY: the package outlives its potentials (see
             // `CchTopology::build`).
             let arcs = unsafe { arcs.extend_lifetime() };
-            return Some(CchMetric::new(MetricArcs::Search(arcs)));
+            return Some(CchMetric::new(MetricArcs::Search(arcs), true));
         }
         let (up, down) = g.stored_cch_metric(column)?;
         let topology = self.topology(g)?;
         topology.first_up.is_stored().then(|| {
             // SAFETY: as above.
             let (up, down) = unsafe { (CchArray::stored(up), CchArray::stored(down)) };
-            CchMetric::new(MetricArcs::Topology {
+            let arcs = MetricArcs::Topology {
                 topology: topology.clone(),
                 up,
                 down,
-            })
+            };
+            CchMetric::new(arcs, false)
         })
     }
 
@@ -880,20 +894,23 @@ impl CchTopology {
 
 impl CchTopology {
     /// Customizes `cost` (a column of `g`: one cost per package edge,
-    /// infinite = unusable); see [`wayfarer_package::cch::customize`].
+    /// infinite = unusable) with the edges' turn floors added; see
+    /// [`wayfarer_package::cch::customize`].
     pub(crate) fn customize(self: &Arc<Self>, g: &Sections<'_>, cost: &[f32]) -> CchMetric {
         let (up, down) = self.customize_weights(g, cost);
-        CchMetric::new(MetricArcs::Topology {
+        let arcs = MetricArcs::Topology {
             topology: self.clone(),
             up: CchArray::Built(up),
             down: CchArray::Built(down),
-        })
+        };
+        CchMetric::new(arcs, true)
     }
 
     /// [`Self::customize`]'s weights, up and down.
     pub(crate) fn customize_weights(&self, g: &Sections<'_>, cost: &[f32]) -> (Vec<f32>, Vec<f32>) {
         let arrays = self.customization_arrays(g);
-        let weights = wayfarer_package::cch::customize(&self.arcs, &arrays, cost);
+        let cost = turn_cost::with_floors(cost, &turn_cost::turn_floors(g));
+        let weights = wayfarer_package::cch::customize(&self.arcs, &arrays, &cost);
         self.release_customization_arrays(arrays);
         weights
     }
@@ -1178,16 +1195,17 @@ impl<'a> CchPotential<'a> {
         scratch: &'a RefCell<PotentialScratch>,
     ) -> Self {
         let scale = factor * POTENTIAL_MARGIN;
-        let all = targets
-            .iter()
-            .map(|node| (*node, 0.0))
-            .chain(
-                seeds
-                    .iter()
-                    .filter(|(_, offset)| offset.is_finite())
-                    .map(|(node, offset)| (*node, offset / scale * (1.0 - 1e-12))),
-            )
-            .collect::<Vec<_>>();
+        let all =
+            targets
+                .iter()
+                .map(|node| (*node, 0.0))
+                .chain(seeds.iter().filter(|(_, offset)| offset.is_finite()).map(
+                    |(node, offset)| {
+                        let offset = offset / scale;
+                        (*node, offset - offset.abs() * 1e-12)
+                    },
+                ))
+                .collect::<Vec<_>>();
         Self::new(metric, &all, reversed, factor, scratch)
     }
 
@@ -1873,6 +1891,17 @@ fn plateau_edges(
                     if !inside(from_w, to_w) {
                         continue;
                     }
+                    // A turn floor only adds to the cost: most edges are
+                    // off a tree without it.
+                    if from_u + c - from_w > tolerance(from_w) || to_w + c - to_u > tolerance(*to_u)
+                    {
+                        continue;
+                    }
+                    let c = if metric.floors {
+                        turn_cost::add_floor(c, turn_cost::turn_floor(g, e))
+                    } else {
+                        c
+                    };
                     let on_from = (from_u + c - from_w).abs() <= tolerance(from_w);
                     let on_to = (to_w + c - to_u).abs() <= tolerance(*to_u);
                     if on_from && on_to {
@@ -2096,6 +2125,11 @@ pub(crate) fn via_candidates_reference(
         let r = rank(node);
         from[r] + to[r] <= bound
     };
+    let floors = if metric.floors {
+        turn_cost::turn_floors(g)
+    } else {
+        vec![0.0; g.edge_count]
+    };
     // Plateau edges: (tail, edge, head), on both trees.
     let plateau = (0..g.node_count)
         .into_par_iter()
@@ -2104,7 +2138,7 @@ pub(crate) fn via_candidates_reference(
             let u = metric.node(ru as u32);
             (g.first_out[u as usize]..g.first_out[u as usize + 1]).find_map(|e| {
                 let w = g.edge_target[e as usize];
-                let c = costs[e as usize];
+                let c = turn_cost::add_floor(costs[e as usize], floors[e as usize]);
                 if w == u || !c.is_finite() || !inside(w) {
                     return None;
                 }
@@ -2220,10 +2254,13 @@ pub(crate) fn exactness_mismatches(g: &Sections<'_>, potentials: &CchPotentials)
     let scratch = RefCell::new(PotentialScratch::default());
     let (mut pairs, mut mismatches) = (0usize, 0usize);
     for column in 0..potentials.stored_column_count() {
-        let cost = &g.edge_cost[column * g.edge_count..(column + 1) * g.edge_count];
         let metric = potentials
             .stored_metric(g, column)
             .expect("a stored column");
+        let mut cost = g.edge_cost[column * g.edge_count..(column + 1) * g.edge_count].to_vec();
+        if metric.has_floors() {
+            cost = turn_cost::with_floors(&cost, &turn_cost::turn_floors(g));
+        }
         let mut forward = vec![Vec::new(); n];
         let mut reverse = vec![Vec::new(); n];
         for u in 0..n {

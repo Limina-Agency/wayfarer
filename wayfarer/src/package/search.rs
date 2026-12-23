@@ -161,6 +161,13 @@ pub(crate) fn potential_plan<'g>(
             PlanMetric::Own(potentials.own_metric(&g, key, || metric_costs(&g, key))?)
         }
     };
+    // Turn costs are not scaled with the column: a factor above 1 (a column
+    // dearer than the stored one) would overstate those the metric counts.
+    let factor = if metric.metric().has_floors() {
+        factor.min(1.0)
+    } else {
+        factor
+    };
     let stored = metric.costs();
     let (mut below, mut opened, mut ratio) = (false, false, 1.0f64);
     for (edge, cost) in cost_overrides {
@@ -330,7 +337,7 @@ pub(crate) struct PotentialPlan<'g> {
 /// The edge continuing a piece's chain after `edge`, which ends at a chain
 /// node: its `usable` out-edge to the node's other core neighbour (not back,
 /// not into a tree node). A marked chain node has at most one.
-fn chain_continuation(
+pub(crate) fn chain_continuation(
     g: &SearchGraph<'_>,
     edge: u32,
     is_tree: impl Fn(u32) -> bool,
@@ -354,7 +361,7 @@ fn chain_continuation(
 
 /// The edge before `edge` along a piece's chain, which starts at a chain
 /// node: the inverse of [`chain_continuation`].
-fn chain_predecessor(
+pub(crate) fn chain_predecessor(
     g: &SearchGraph<'_>,
     edge: u32,
     is_tree: impl Fn(u32) -> bool,
@@ -377,7 +384,11 @@ fn chain_predecessor(
 
 /// The `usable` edge back from `edge`'s target to its source: at a marked
 /// node at most one, of the same segment, so turning onto it costs a U-turn.
-fn opposing_edge(g: &SearchGraph<'_>, edge: u32, usable: impl Fn(u32) -> bool) -> Option<u32> {
+pub(crate) fn opposing_edge(
+    g: &SearchGraph<'_>,
+    edge: u32,
+    usable: impl Fn(u32) -> bool,
+) -> Option<u32> {
     let (source, node) = (g.edge_source(edge as usize), g.edge_target[edge as usize]);
     (g.first_out[node as usize]..g.first_out[node as usize + 1])
         .find(|next| g.edge_target[*next as usize] == source && usable(*next))
@@ -394,12 +405,12 @@ pub(crate) fn tie_window(reference: f64) -> f64 {
 
 /// Base of the polynomial path hashes labels carry, so that joins can tell a
 /// path they already hold from another of the same cost without walking it.
-const PATH_HASH_BASE: u64 = 0x9e37_79b9_7f4a_7c15;
+pub(crate) const PATH_HASH_BASE: u64 = 0x9e37_79b9_7f4a_7c15;
 
 #[inline]
-fn path_hash_edge(edge: u32) -> u64 {
+pub(crate) fn path_hash_edge(edge: impl Into<u64>) -> u64 {
     // splitmix64 finaliser: spreads consecutive edge indexes.
-    let mut z = u64::from(edge).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = edge.into().wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
@@ -948,9 +959,36 @@ struct Walk<'g> {
     endpoint_nodes: FxHashSet<u32>,
 }
 
+/// Edges the forward side settles alone before the backward side starts, on
+/// tight potentials. Most searches end before: with the potentials at hand
+/// one side settles little more than the route's own crossroads, and a
+/// second one repeats them. A long search has a gap in its bounds (a banned
+/// turn, a detour the potentials can't see). Near the destination that
+/// costs the forward side alone most of the graph, and the backward side
+/// little.
+const FORWARD_ALONE: usize = 2_000;
+/// Edges the forward side settles per edge of the backward side from then on.
+/// Long walks still end sooner with one side; a pocket that needs the
+/// backward one is small.
+pub(crate) const FORWARD_SHARE: usize = 16;
+/// The least scale of the potentials under which the forward side starts
+/// alone.
+const FORWARD_ALONE_MIN_FACTOR: f64 = 0.99;
+
+/// Edges the forward side settles alone under potentials scaled by `factor`:
+/// [`FORWARD_ALONE`], or 0 when both sides start at once.
+pub(crate) fn forward_alone(factor: f64) -> usize {
+    if factor >= FORWARD_ALONE_MIN_FACTOR {
+        crate::debug::forward_alone().unwrap_or(FORWARD_ALONE)
+    } else {
+        0
+    }
+}
+
 /// What a turn back onto the same segment costs: no walk passes a turn
 /// dearer than this (see [`Run::walk_forward`]).
-const U_TURN_COST: f64 = U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
+pub(crate) const U_TURN_COST: f64 =
+    U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
 
 /// Tests: turn the walks off (the per-edge search, to compare with), and
 /// count the edges walked.
@@ -1567,16 +1605,16 @@ impl<'q> Run<'_, '_, 'q> {
     // Bidirectional search
     // ---------------------------------------------------------------------
 
-    /// Bidirectional A* with average potentials: forward labels on edges (cost
-    /// to reach the end of the edge), backward labels on edges (cost from
-    /// entering the edge to the destination point). Paths are joined at
-    /// transitions e -> f where e carries a forward and f a backward label.
-    /// The search stops once the two best keys sum to the best joined cost
-    /// (exact with consistent bounds, as the potentials are), or with
-    /// `exact_stop` once either side's best key under its own bound does (see
-    /// `bidirectional_body`); exhausting either side also proves optimality,
-    /// because every path's first (or last) transition is checked against the
-    /// seeds.
+    /// Bidirectional A*: forward labels on edges (cost to reach the end of the
+    /// edge), backward labels on edges (cost from entering the edge to the
+    /// destination point). Paths are joined at transitions e -> f where e
+    /// carries a forward and f a backward label. Under CCH potentials (or with
+    /// `exact_stop`) the search stops once either side's best key under its
+    /// own bound reaches the best joined cost, and the backward side starts
+    /// late; with straight-line bounds, on average potentials, once the two
+    /// best keys sum to it (see `bidirectional_search`). Exhausting either
+    /// side also proves optimality, because every path's first (or last)
+    /// transition is checked against the seeds.
     fn execute_bidirectional(&mut self) -> SearchOutcome {
         self.state
             .ensure_route_len(self.g.edge_count, self.g.node_count);
@@ -1669,6 +1707,9 @@ impl<'q> Run<'_, '_, 'q> {
         // Turn-aware potentials where the query allows them (see
         // `package::turn_cch`): per-edge bounds instead of per-node ones.
         let turn = plan.as_ref().and_then(|plan| turn_plan(g, plan, self.q));
+        let turn_costs = turn
+            .as_ref()
+            .map(|turn| (turn.factor * POTENTIAL_MARGIN, turn.costs));
         let turn = turn.as_ref().and_then(|turn| {
             let scale = turn.factor * POTENTIAL_MARGIN;
             let mut covered = true;
@@ -1704,20 +1745,27 @@ impl<'q> Run<'_, '_, 'q> {
                 .collect::<Vec<_>>();
             covered.then(|| {
                 let metric = turn.metric.metric();
-                (
-                    CompactPotential::new(
-                        metric,
-                        &to_destinations,
-                        false,
-                        turn.factor,
-                        &scratch[0],
-                    ),
-                    CompactPotential::new(metric, &from_origins, true, turn.factor, &scratch[1]),
-                    scale,
-                    turn.costs,
-                )
+                let forward = CompactPotential::new(
+                    metric,
+                    &to_destinations,
+                    false,
+                    turn.factor,
+                    &scratch[0],
+                );
+                (forward, metric, from_origins, turn.factor)
             })
         });
+        // A side's potentials are set up when it first needs them: most
+        // searches end before the backward side starts.
+        let turn_backward = std::cell::OnceCell::new();
+        let turn_behind = |edge: u32| {
+            let (_, metric, from_origins, factor) = turn.as_ref().expect("turn mode");
+            turn_backward
+                .get_or_init(|| {
+                    CompactPotential::new(metric, from_origins, true, *factor, &scratch[1])
+                })
+                .get(edge)
+        };
         let cch = plan.as_ref().filter(|_| turn.is_none()).map(|plan| {
             let to_destinations = destinations
                 .iter()
@@ -1742,23 +1790,30 @@ impl<'q> Run<'_, '_, 'q> {
                         .then_some((g.edge_target[*edge as usize], offset))
                 })
                 .collect::<Vec<_>>();
-            (
-                plan.potential_with_offsets(
-                    &to_destinations,
-                    false,
-                    self.q.gates,
-                    &scratch[0],
-                    &scratch[2],
-                ),
-                plan.potential_with_offsets(
-                    &from_origins,
-                    true,
-                    self.q.gates,
-                    &scratch[1],
-                    &scratch[3],
-                ),
-            )
+            let forward = plan.potential_with_offsets(
+                &to_destinations,
+                false,
+                q.gates,
+                &scratch[0],
+                &scratch[2],
+            );
+            (forward, plan, from_origins)
         });
+        let cch_backward = std::cell::OnceCell::new();
+        let cch_behind = |node: u32| {
+            let (_, plan, from_origins) = cch.as_ref().expect("node potentials");
+            cch_backward
+                .get_or_init(|| {
+                    plan.potential_with_offsets(
+                        from_origins,
+                        true,
+                        q.gates,
+                        &scratch[1],
+                        &scratch[3],
+                    )
+                })
+                .get(node)
+        };
         let turn_mode = turn.is_some();
         let geometric_to = |node: u32| k * (chord_m(g.xyz(node), d_center) - d_radius).max(0.0);
         let geometric_from = |node: u32| k * (chord_m(g.xyz(node), o_center) - o_radius).max(0.0);
@@ -1772,14 +1827,15 @@ impl<'q> Run<'_, '_, 'q> {
             None => {
                 let geometric = geometric_to(key);
                 match &cch {
-                    Some((forward, _)) => forward.get(key).max(geometric),
+                    Some((forward, ..)) => forward.get(key).max(geometric),
                     None => geometric,
                 }
             }
         };
         let backward_h = |key: u32| match &turn {
-            Some((_, backward, scale, costs)) => {
-                let reached = backward.get(key);
+            Some(_) => {
+                let (scale, costs) = turn_costs.expect("turn mode");
+                let reached = turn_behind(key);
                 if !reached.is_finite() {
                     return f64::INFINITY;
                 }
@@ -1791,28 +1847,34 @@ impl<'q> Run<'_, '_, 'q> {
             None => {
                 let geometric = geometric_from(key);
                 match &cch {
-                    Some((_, backward)) => backward.get(key).max(geometric),
+                    Some(_) => cch_behind(key).max(geometric),
                     None => geometric,
                 }
             }
         };
-        // Average potentials (Ikeda et al.): p_f = (h_f - h_b) / 2 and
-        // p_b = -p_f, and the search stops once the two best keys sum to at
-        // least the best joined cost. That stop assumes consistent bounds,
-        // which the potentials are (see `package::cch`). With
-        // `exact`, each side is keyed by its own bound instead (the symmetric approach):
-        // labels are queued again whenever they improve, so each side alone
-        // is an A* that keeps an open label of optimal cost on the optimal
+        // Under potentials, each side is an A* of its own (`exact`), keyed
+        // by its own bound: labels are queued again whenever they improve,
+        // so each side keeps an open label of optimal cost on the optimal
         // path until that path is joined, and the search stops once either
         // side's best key reaches the best joined cost. An infinite own-side
-        // bound proves the node useless; the other side's bound is then
-        // irrelevant and clamped.
+        // bound proves the node useless. That needs lower bounds only, not
+        // consistent ones, which the nodes' are not when their metric counts
+        // turn floors (see `wayfarer_package::turn_cost`), and it lets the
+        // forward side go ahead alone (see [`FORWARD_ALONE`]).
+        //
+        // Without them, average potentials (Ikeda et al.): p_f = (h_f - h_b)
+        // / 2 and p_b = -p_f, and the search stops once the two best keys sum
+        // to at least the best joined cost. That stop assumes consistent
+        // bounds, which the straight lines are.
         //
         // In turn mode both sides are keyed on the end of a forward label's
         // edge: a forward label on `e` is bounded by `F(e)` ahead and
         // `B(e) + q(e)` behind; a backward label on `f` (whose cost includes
         // `f`) by `B(f)` behind and `q(f) + F(f)` ahead.
-        let exact = crate::debug::exact_stop();
+        let exact = plan.is_some() || crate::debug::exact_stop();
+        // Scaled potentials fall short by a share of the whole route: both
+        // sides start at once.
+        let alone = plan.as_ref().map_or(0, |plan| forward_alone(plan.factor));
         let bounds = |key: u32| {
             let mut cache = cache.borrow_mut();
             let cached = cache.0.get(key);
@@ -1825,6 +1887,13 @@ impl<'q> Run<'_, '_, 'q> {
             value
         };
         let forward_potential = |edge: u32| {
+            if exact {
+                return forward_h(if turn_mode {
+                    edge
+                } else {
+                    g.edge_target[edge as usize]
+                });
+            }
             let (to_target, from_source) = if turn_mode {
                 let (ahead, behind) = bounds(edge);
                 (ahead, behind + query_cost(edge))
@@ -1834,9 +1903,6 @@ impl<'q> Run<'_, '_, 'q> {
             if to_target.is_infinite() {
                 return f64::INFINITY;
             }
-            if exact {
-                return to_target;
-            }
             let from_source = if from_source.is_finite() {
                 from_source
             } else {
@@ -1845,6 +1911,13 @@ impl<'q> Run<'_, '_, 'q> {
             (to_target - from_source) * 0.5
         };
         let backward_potential = |edge: u32| {
+            if exact {
+                return backward_h(if turn_mode {
+                    edge
+                } else {
+                    g.edge_source(edge as usize)
+                });
+            }
             let (to_target, from_source) = if turn_mode {
                 let (ahead, behind) = bounds(edge);
                 (query_cost(edge) + ahead, behind)
@@ -1853,9 +1926,6 @@ impl<'q> Run<'_, '_, 'q> {
             };
             if from_source.is_infinite() {
                 return f64::INFINITY;
-            }
-            if exact {
-                return from_source;
             }
             let to_target = if to_target.is_finite() {
                 to_target
@@ -1906,7 +1976,13 @@ impl<'q> Run<'_, '_, 'q> {
                 destination.edge,
                 NO_LABEL,
                 start,
-                start + backward_potential(destination.edge),
+                // Its bound would set the side's potentials up: any lower
+                // bound will do.
+                if exact {
+                    start
+                } else {
+                    start + backward_potential(destination.edge)
+                },
                 index as u16,
                 state,
             );
@@ -1941,7 +2017,12 @@ impl<'q> Run<'_, '_, 'q> {
             // Balance by frontier size: key order is a poor guide when one
             // side starts with a large seed offset (e.g. a long, slow origin
             // edge), and correctness does not depend on the choice.
-            if self.state.heap.len() <= self.state.b_heap.len() {
+            let forward = if alone > 0 {
+                forward_settled < alone || forward_settled <= FORWARD_SHARE * backward_settled
+            } else {
+                self.state.heap.len() <= self.state.b_heap.len()
+            };
+            if forward {
                 let entry = self.state.heap.pop().expect("peeked");
                 let label = self.state.labels[entry.label as usize];
                 if self.state.slot(label.edge, label.state) != entry.label {

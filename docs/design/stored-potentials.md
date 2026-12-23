@@ -315,3 +315,45 @@ each column, and compares the bytes. The arcs are derived data as before,
 neither REQUIRED nor IDENTITY: an older engine skips the section and builds
 its potentials on first use. Their section hash covers them, not the cell
 directory's cell hashes.
+
+## 12. Turn floors
+
+**Why.** A potential from edge costs alone knows nothing of turns, and a car
+route pays for one at most junctions. An A* settles every edge whose bound
+falls short of the route's cost by less than the turns on the route add up
+to, which was thousands of edges for a long drive.
+
+**The floors** (`wayfarer_package::turn_cost`). Every edge gets two parts of
+the turns around it, from the graph alone:
+
+- `beta(e)`: the least cost of any turn onto `e`, at its source;
+- `alpha(e)`: the least that the turns off `e` cost beyond the `beta` of the
+  edge they lead to, at its target.
+
+So a turn from `e` onto `f` costs at least `alpha(e) + beta(f)`. The search
+arcs are customized with `cost + alpha + beta` instead of `cost`, so every
+path's length is still at most its cost, and one number per arc is all that
+is stored, as before. A search adds nothing at query time.
+
+**What it changes.** The bounds are lower bounds but no longer consistent: a
+path's last edge has paid its `alpha` before the turn is known. A search that
+stops when its two sides' keys add up to the best path needs consistent
+bounds. The route search doesn't use that rule under potentials: each side is
+an A* of its own, labels are queued again when they improve, and either
+side's best key ends the search. With bounds this tight a second side mostly
+repeats the first, so it starts only after 2,000 edges.
+
+**Costs that don't count turns so.** Where the engine scales a stored column
+by a factor above 1, the turns don't scale with it, so the factor is capped at 1.
+Access from off the road network (the patch search) keeps the plain rule and
+takes the floors at a node back out of its bounds.
+
+**Revision.** The floors depend on the turn cost model, which the package
+doesn't otherwise record. Sections whose values count them (`CchSearchArcs`,
+`PortalBound`) carry `TURN_FLOOR_REVISION` in the high 16 bits of their
+`param`. A reader skips a section of another revision and builds its
+potentials on first use. A change to the turn costs must raise the revision.
+`examples/store_search_arcs` adds current sections to a package that has none
+or older ones, without the extract.
+
+`CchMetric` (324) holds plain weights as before.
