@@ -120,22 +120,22 @@ to a package already compiled.
 
 ## 6. Measured
 
-The car's metric, at revision 1 and with every triangle found by the first
-matrix (finding them as paths need them came after):
+The car's metric, 4 cores. Małopolskie and Poland are at revision 2, where a
+matrix finds triangles as its paths need them; Czechia is from revision 1,
+where the first matrix found them all:
 
 | | Małopolskie | Czechia | Poland |
 |---|---|---|---|
-| Package without / with | 220 / 390 MiB | 693 / 1,358 MiB | 2.4 / 4.6 GiB |
-| Building it (after the compile) | 1.7 s | 6.9 s | 24 s, 7.8 GiB peak |
-| Open without / with | 0.05 / 0.1 s | 0.17 / 0.4 s | 0.45 / 1.0 s |
+| Package without / with | 204 / 374 MiB | 693 / 1,358 MiB | 2.1 / 4.3 GiB |
+| Building it (after the compile) | 2.2 s | 6.9 s | 31 s, 7.8 GiB peak |
+| Open without / with | 0.05 / 0.1 s | 0.17 / 0.4 s | 0.4 / 1.0 s |
 | Memory kept by routes | as without | as without | as without (1.05 GiB) |
-| Matrix, cell by cell | 300 × 300: 32 s | 100 × 100: 6.4 s | |
-| Matrix, first / next | 300 × 300: 2.5 s; 1,000 × 1,000: 9.3 / 7.6 s | 300 × 300: 29 / 6.5 s | 300 × 300: 62 / 4.3 s |
+| Matrix, cell by cell | 300 × 300: 39 s | 100 × 100: 6.4 s | 300 × 300: 64 s |
+| Matrix, first / next | 300 × 300: 0.6 / 0.15 s; 1,000 × 1,000: 3.8 / 1.1 s | 300 × 300: 29 / 6.5 s | 300 × 300: 3.3 / 0.5 s |
 
 Memory is the process's own (anonymous), without the mapped file, whose
-pages the system can drop. The first large matrix finds the metric's
-triangles, which take most of its time on a country and stay in memory
-(Poland: 4.8 GiB at the peak, 2.3 kept).
+pages the system can drop. The first 300 × 300 on Poland takes 2.3 GiB at
+its peak, and under 0.7 GiB stays after the next three.
 
 Walking on Czechia (its metric adds 1.2 GiB there): the median search stays
 at about 20 ms and the p95 goes from 154-200 ms to 93-149 ms (100 random

@@ -378,8 +378,8 @@ The peak is the preparation, not the serving: the topology (about 5
 bytes per arc) and a metric's full customization (8 bytes per arc) are held
 beside the finished metrics, about twice what stays for the car profile.
 A package that stores turn metrics (`docs/design/stored-turn-metrics.md`)
-skips both: Poland then answers large car matrices from 2.3 GiB of its own
-memory (4.8 at the first one's peak). One accounting gap remains:
+skips both: Poland then answers a 300 x 300 car matrix with 2.3 GiB of its
+own memory at the peak, under 0.7 GiB kept. One accounting gap remains:
 `RoutingPackage::memory_stats` does not count the turn CCH (its
 `potential_bytes` are the node potentials' alone), only the targets its
 matrices keep (`matrix_target_bytes`, up to 64 MiB a metric; added after
