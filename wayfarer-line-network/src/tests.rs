@@ -1491,3 +1491,64 @@ fn points_are_inserted_line_by_line() {
     let features = network.topology.edges.iter().map(|edge| edge.feature_id);
     assert_eq!(features.collect::<Vec<_>>(), [1, 3]);
 }
+
+#[test]
+fn points_that_bend_clearly_are_not_collinear() {
+    let mut random = Random(3);
+    let (mut clear, mut close) = (0, 0);
+    for _ in 0..200_000 {
+        let span = 10i64.pow(1 + random.below(6) as u32);
+        let mut offset = || random.below(2 * span as u64) as i64 - span;
+        let left = PointKey {
+            lat: 849_000_000 - 17 * offset() * offset() % 1_698_000_000,
+            lng: offset() * 100,
+        };
+        let right = PointKey {
+            lat: left.lat + offset() / 2,
+            lng: left.lng + offset(),
+        };
+        // Next to the middle between the two.
+        let middle = PointKey {
+            lat: (left.lat + right.lat) / 2 + offset() % 3,
+            lng: (left.lng + right.lng) / 2 + offset() % 3,
+        };
+        let collinear = is_mercator_collinear(
+            mercator_point_for_key(left),
+            mercator_point_for_key(middle),
+            mercator_point_for_key(right),
+        );
+        if bends_clearly(left, middle, right) {
+            assert!(!collinear, "{left:?} {middle:?} {right:?}");
+            clear += 1;
+        } else {
+            close += 1;
+        }
+    }
+    assert!(
+        clear > 10_000 && close > 10_000,
+        "{clear} clear, {close} close"
+    );
+}
+
+#[test]
+fn fixed_point_rounds_as_f64_round() {
+    let mut random = Random(4);
+    let edges = [
+        0.0,
+        -0.0,
+        0.5e-7,
+        -0.5e-7,
+        1.5e-7,
+        90.0,
+        -180.0,
+        1e12,
+        -1e300,
+        f64::NAN,
+    ];
+    let values = (0..100_000)
+        .map(|_| random.below(3_600_000_000_000) as f64 * 1e-10 - 180.0)
+        .chain(edges);
+    for value in values {
+        assert_eq!(to_fixed(value), (value * 1e7).round() as i64, "{value}");
+    }
+}
