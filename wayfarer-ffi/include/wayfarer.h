@@ -177,8 +177,8 @@ void wayfarer_close(WayfarerPackage *package);
  * "validation" (the checks the open ran: "full" or "trusted"), "memory"
  * (the dirty memory it holds now, by part: "totalBytes", "budgetedBytes",
  * "budgetBytes", "searchStateBytes", "derivedColumnBytes", "ownMetricBytes",
- * "potentialBytes", "pocketBytes"), quality, and "sarCapability" (the SAR
- * relaxations "available" and
+ * "potentialBytes", "pocketBytes", "matrixTargetBytes"), quality, and
+ * "sarCapability" (the SAR relaxations "available" and
  * "unavailable" on it, and on a package with SAR data the least
  * "legalAccessMinFactor", "wrongWayMinFactor" and
  * "vehicleOnPathsMinFactor" a request may set). */

@@ -79,9 +79,10 @@ pub(crate) fn set_potentials(name: &str) -> bool {
     }
 }
 
-/// `WAYFARER_MATRIX_MODE` (`pairwise`, `rows` or `columns`, the last only
-/// where backward rows can search the matrix): the search mode every
-/// matrix uses (benchmarking).
+/// `WAYFARER_MATRIX_MODE` (`pairwise`, `rows`, `columns`, the last only
+/// where backward rows can search the matrix, or `turns`, the turn CCH where
+/// it stands for the matrix): the search mode every matrix uses
+/// (benchmarking).
 pub(crate) fn matrix_mode() -> Option<String> {
     static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     VALUE

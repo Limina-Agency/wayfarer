@@ -483,18 +483,7 @@ impl RoutingEngine {
         indexes: &[usize],
     ) -> Result<(usize, usize, usize), RouteError> {
         let target_count = target_candidates.len();
-        let mut sources = indexes
-            .iter()
-            .map(|index| index / target_count)
-            .collect::<Vec<_>>();
-        sources.sort_unstable();
-        sources.dedup();
-        let mut targets = indexes
-            .iter()
-            .map(|index| index % target_count)
-            .collect::<Vec<_>>();
-        targets.sort_unstable();
-        targets.dedup();
+        let (sources, targets) = cell_endpoints(indexes, target_count);
         let unlimited = RouteMatrixRequest {
             sources: sources
                 .iter()
@@ -537,6 +526,21 @@ impl RoutingEngine {
         }
         Ok(counts)
     }
+}
+
+/// The sources and the targets, ascending, of the cells at `indexes` of a
+/// grid of `target_count` columns.
+fn cell_endpoints(indexes: &[usize], target_count: usize) -> (Vec<usize>, Vec<usize>) {
+    let distinct = |end: &dyn Fn(usize) -> usize| {
+        let mut ends = indexes.iter().map(|index| end(*index)).collect::<Vec<_>>();
+        ends.sort_unstable();
+        ends.dedup();
+        ends
+    };
+    (
+        distinct(&|index| index / target_count),
+        distinct(&|index| index % target_count),
+    )
 }
 
 /// The blocks of sources a matrix of `source_count` x `target_count` cells
@@ -760,6 +764,8 @@ impl RoutingEngine {
             request.profile,
             &mut cost_overrides,
         );
+        // The stored costs as they are, a strict pass's pockets aside.
+        let stored_costs = cost_overrides.is_empty() && durations.is_empty();
         // A strict pass may start or end in the destination-only pockets of
         // its sources and targets (see `package::destination`).
         let unblocked = if allow_destination_only {
@@ -815,66 +821,79 @@ impl RoutingEngine {
         // Discounts past the exact gates, over many cells: bound with the
         // request's own costs (M4). Overlays keep the gates, which their
         // patch's bounds share.
-        let searches = (0..sources.len())
-            .filter(|source| !sources[*source].is_empty())
-            .map(|source| {
-                (0..target_count)
-                    .filter(|target| !targets[*target].is_empty() && retries(source, *target))
-                    .count()
-            })
-            .sum::<usize>();
+        let query_cost = |edge: u32| {
+            cost_overrides
+                .get(&edge)
+                .copied()
+                .unwrap_or_else(|| column.cost(edge))
+        };
+        // With a cut-off, rows bound labels by the straight line to their
+        // open targets at the query's best pace, and cells by the straight
+        // line between their ends. (A confined pass has a few cells, which
+        // the pass before it found within reach.)
+        let pace = (limit.is_some() && overlay.is_none() && confined.is_none())
+            .then(|| PathPace::of(view, query_cost, |edge| column.duration(edge)));
+        // With a cut-off, a cell whose ends are farther apart than a path
+        // within it could cover is left open at it, unsearched.
+        let reach = limit
+            .zip(pace)
+            .map(|(limit, pace)| CellReach::of(view, limit, pace, &sources, &targets, &retries));
+        let within_reach =
+            |source: usize, target: usize| reach.as_ref().is_none_or(|r| r.within(source, target));
+        let searches = match &reach {
+            Some(reach) => reach.cells,
+            None => (0..sources.len())
+                .filter(|source| !sources[*source].is_empty())
+                .map(|source| {
+                    (0..target_count)
+                        .filter(|target| !targets[*target].is_empty() && retries(source, *target))
+                        .count()
+                })
+                .sum::<usize>(),
+        };
+        let effort = limit
+            .zip(pace)
+            .zip(reach.as_ref())
+            .map(|((limit, pace), reach)| {
+                let potentials = view.cch.is_some() && column.potential.is_some();
+                LimitedEffort::of(
+                    view,
+                    limit,
+                    pace,
+                    reach,
+                    &source_edges,
+                    request.profile,
+                    potentials,
+                )
+            });
         // Exact many-to-many on the turn CCH where the request is one it
-        // stands for (see `package::turn_matrix`): no overlay, cut-off,
-        // early stop, budget, edge ids or SAR penalty, and costs at least
-        // the metric's on every edge outside the unblocked pockets (which
-        // it searches locally). Its cells need no request metric.
+        // stands for (see `package::turn_matrix`): no overlay, early stop,
+        // budget, edge ids or SAR penalty, and costs at least the metric's
+        // on every edge outside the unblocked pockets (which it searches
+        // locally). Its cells need no request metric.
         let turn = (overlay.is_none()
-            && limit.is_none()
             && stop_after.is_none()
             && !request.include_edge_ids
             && request.options.max_visited_edge_count.is_none()
-            && crate::sar::restriction_penalty(&request.options).is_none())
+            && crate::sar::restriction_penalty(&request.options).is_none()
+            && wants_turn_matrix(searches, effort.as_ref()))
         .then(|| {
             turn_matrix_plan(
                 view,
                 &column,
-                |edge| {
-                    cost_overrides
-                        .get(&edge)
-                        .copied()
-                        .unwrap_or_else(|| column.cost(edge))
-                },
+                &cost_overrides,
                 view.profile_bit(request.profile),
                 &unblocked_pockets,
             )
         })
-        .flatten()
-        .filter(|_| {
-            #[cfg(test)]
-            if let Some(turns) = test_mode::turns() {
-                return turns;
-            }
-            let forced = crate::debug::matrix_mode();
-            match forced.as_deref() {
-                Some("turns") => true,
-                Some(_) => false,
-                None => searches >= TURN_MATRIX_MIN_CELLS,
-            }
-        });
+        .flatten();
         let forced = crate::debug::request_metric();
         #[cfg(test)]
         let forced = test_mode::request_metric().or(forced);
         let request_metric = (overlay.is_none()
             && turn.is_none()
             && forced.unwrap_or_else(|| bounds.wants_request_metric(searches)))
-        .then(|| {
-            crate::package::search::request_metric(view, |edge| {
-                cost_overrides
-                    .get(&edge)
-                    .copied()
-                    .unwrap_or_else(|| column.cost(edge))
-            })
-        })
+        .then(|| crate::package::search::request_metric(view, query_cost))
         .flatten();
         let query = AnalysisQuery {
             column,
@@ -1059,7 +1078,7 @@ impl RoutingEngine {
         // state, so that each run computes the potential from its source
         // once and the following cells reuse its memo (see
         // `package::cch::PotentialScratch`). `pairs` come by source.
-        let search_cells = |pairs: &[(usize, usize)]| {
+        let search_runs = |pairs: &[(usize, usize)], shared: fn(&(usize, usize)) -> usize| {
             let run = pairs
                 .len()
                 .div_ceil(MATRIX_RUNS_PER_THREAD * rayon::current_num_threads())
@@ -1067,7 +1086,10 @@ impl RoutingEngine {
             let mut runs = Vec::new();
             let mut start = 0;
             for end in 1..=pairs.len() {
-                if end == pairs.len() || end - start == run || pairs[end].0 != pairs[start].0 {
+                if end == pairs.len()
+                    || end - start == run
+                    || shared(&pairs[end]) != shared(&pairs[start])
+                {
                     runs.push(start..end);
                     start = end;
                 }
@@ -1089,6 +1111,7 @@ impl RoutingEngine {
                 .flatten_iter()
                 .collect::<Vec<_>>()
         };
+        let search_cells = |pairs: &[(usize, usize)]| search_runs(pairs, |(source, _)| *source);
         debug_assert!(stop_after.is_none() || patch.is_none());
         // The targets a row would search: on a pass limited to retried cells
         // (`retry`), the most any source retries. A relaxed pass that
@@ -1131,6 +1154,7 @@ impl RoutingEngine {
                 column_sources,
                 view.cch.is_some() && query.column.potential.is_some(),
                 limit.is_some(),
+                effort.as_ref(),
             )
         };
         // The turn matrix's cells, the rest searched one by one.
@@ -1139,12 +1163,14 @@ impl RoutingEngine {
             let unpacking = metric.unpacking(&view);
             let edge_cost = |edge: u32| query.edge_cost(view, edge);
             let turn_query = crate::package::turn_matrix::TurnMatrixQuery {
-                column: query.column,
+                column: query.column.unmasked(),
                 edge_cost: &edge_cost,
                 base: metric.base(),
                 transitions: metric.key().transitions,
                 pockets: &unblocked_pockets,
                 profile_bit: metric.key().profile_bit,
+                targets: (stored_costs && query.column.is_stored(&view, metric.key().column))
+                    .then(|| metric.targets()),
             };
             let outcomes = crate::package::turn_matrix::turn_matrix(
                 &view,
@@ -1155,6 +1181,7 @@ impl RoutingEngine {
                 &targets,
                 pairs,
             );
+            graph.enforce_memory_budget();
             let searched = pairs
                 .iter()
                 .zip(&outcomes)
@@ -1168,7 +1195,23 @@ impl RoutingEngine {
                     searched.len()
                 );
             }
-            let mut searched_cells = search_cells(&searched).into_iter();
+            // Often a few targets' (a complex restriction on the way in):
+            // in runs of one target, then, for its potential.
+            let distinct = |end: fn(&(usize, usize)) -> usize| {
+                searched.iter().map(end).collect::<FxHashSet<_>>().len()
+            };
+            let mut searched_cells = if distinct(|cell| cell.1) < distinct(|cell| cell.0) {
+                let mut order = (0..searched.len()).collect::<Vec<_>>();
+                order.sort_unstable_by_key(|at| (searched[*at].1, searched[*at].0));
+                let by_target = order.iter().map(|at| searched[*at]).collect::<Vec<_>>();
+                let cells = search_runs(&by_target, |(_, target)| *target);
+                let mut cells = order.into_iter().zip(cells).collect::<Vec<_>>();
+                cells.sort_unstable_by_key(|(at, _)| *at);
+                cells.into_iter().map(|(_, cell)| cell).collect()
+            } else {
+                search_cells(&searched)
+            }
+            .into_iter();
             pairs
                 .iter()
                 .zip(outcomes)
@@ -1200,16 +1243,6 @@ impl RoutingEngine {
                 })
                 .collect::<Vec<_>>()
         };
-        // With a cut-off, rows bound labels by the straight line to their
-        // open targets at the query's best pace, and cells by the straight
-        // line between their ends.
-        let pace = (limit.is_some() && patch.is_none()).then(|| {
-            PathPace::of(
-                view,
-                |edge| query.edge_cost(view, edge),
-                |edge| column.duration(edge),
-            )
-        });
         // Rows (and backward rows, the other way round) search towards
         // every target of theirs until it is final, so one target no source
         // can reach (in a strict pass, one ringed by destination-only roads)
@@ -1233,7 +1266,8 @@ impl RoutingEngine {
         {
             // A pass limited to retried targets needs their sets only.
             let wanted = |target: usize| {
-                !retried_targets_only || (0..sources.len()).any(|source| retries(source, target))
+                (!retried_targets_only || (0..sources.len()).any(|source| retries(source, target)))
+                    && reach.as_ref().is_none_or(|reach| reach.targets[target])
             };
             target_edges
                 .par_iter()
@@ -1276,29 +1310,9 @@ impl RoutingEngine {
                 })
                 .filter(|(source, target)| connected[*source][*target] && retries(*source, *target))
                 .collect::<Vec<_>>();
-            // With a cut-off, a cell whose ends are farther apart than a path
-            // within it could cover is left open at it, unsearched: its path
-            // leaves the source's edge at its end and enters the target's at
-            // its start (unless both lie on one edge), and no path between
-            // two nodes beats the straight line at the query's best pace.
-            let (pairs, out_of_reach): (Vec<_>, Vec<_>) = match (limit, pace) {
-                (Some(limit), Some(pace)) => pairs.into_iter().partition(|(source, target)| {
-                    let mut least = f64::INFINITY;
-                    for origin in &sources[*source] {
-                        for destination in &targets[*target] {
-                            if origin.edge == destination.edge {
-                                return true;
-                            }
-                            least = least.min(crate::package::chord_m(
-                                view.xyz(view.edge_target[origin.edge as usize]),
-                                view.xyz(view.edge_source(destination.edge as usize)),
-                            ));
-                        }
-                    }
-                    limit.within(least * pace.seconds_per_m, least * pace.metres_per_m)
-                }),
-                _ => (pairs, Vec::new()),
-            };
+            let (pairs, out_of_reach) = pairs
+                .into_iter()
+                .partition::<Vec<_>, _>(|(source, target)| within_reach(*source, *target));
             let cells = if turn.is_some() {
                 turn_cells(&pairs)
             } else {
@@ -1540,6 +1554,7 @@ impl RoutingEngine {
                                     connected[candidate.target]
                                         && (!retried_targets_only
                                             || retries(source, candidate.target))
+                                        && within_reach(source, candidate.target)
                                         && may_reach(source, candidate.target)
                                 })
                                 .copied()
@@ -1584,7 +1599,12 @@ impl RoutingEngine {
                                 visited_edge_count: row.counters.visited_edge_count,
                                 settled_edge_count: row.counters.settled_edge_count,
                                 open_bounds: row.open_bounds,
-                                limited: row.limited,
+                                limited: (0..target_count)
+                                    .filter(|target| {
+                                        connected[*target] && !within_reach(source, *target)
+                                    })
+                                    .chain(row.limited)
+                                    .collect(),
                                 left: row.left,
                             }
                         }
@@ -1729,7 +1749,7 @@ impl RoutingEngine {
         }
         // Cells to search again, by the pockets their endpoints lie in.
         let target_count = target_candidates.len();
-        let mut groups = std::collections::BTreeMap::<Vec<u32>, Vec<bool>>::new();
+        let mut groups = std::collections::BTreeMap::<Vec<u32>, Vec<usize>>::new();
         for (index, cell) in cells.iter().enumerate() {
             if cell.status != RouteMatrixCellStatus::Reachable {
                 continue;
@@ -1747,33 +1767,49 @@ impl RoutingEngine {
                 let mut key = source.iter().chain(target).copied().collect::<Vec<_>>();
                 key.sort_unstable();
                 key.dedup();
-                groups
-                    .entry(key)
-                    .or_insert_with(|| vec![false; cells.len()])[index] = true;
+                groups.entry(key).or_default().push(index);
             }
         }
         let mut counts = (0, 0, 0);
-        for (key, retry) in groups {
+        for (key, indexes) in groups {
+            // As a matrix of the cells' own endpoints: a few of many.
+            let (rows, columns) = cell_endpoints(&indexes, target_count);
+            let place = |index: usize| {
+                let row = rows.binary_search(&(index / target_count));
+                let column = columns.binary_search(&(index % target_count));
+                row.expect("a cell's own row") * columns.len()
+                    + column.expect("a cell's own column")
+            };
+            let mut retry = vec![false; rows.len() * columns.len()];
+            for index in &indexes {
+                retry[place(*index)] = true;
+            }
+            let mut confined = matrix_cell_grid(rows.len(), columns.len());
             // A pocket is named by its least edge, which lies in it.
-            let endpoints = key.clone();
-            let mut confined = matrix_cell_grid(source_candidates.len(), target_count);
             let (expansions, visited, settled) = self.matrix_cells(
                 request,
-                source_candidates,
-                target_candidates,
+                &(rows.iter())
+                    .map(|source| source_candidates[*source])
+                    .collect::<Vec<_>>(),
+                &(columns.iter())
+                    .map(|target| target_candidates[*target])
+                    .collect::<Vec<_>>(),
                 &mut confined,
                 false,
                 Some(&retry),
-                Some(&endpoints),
+                Some(&key),
                 None,
             )?;
             counts.0 += expansions;
             counts.1 += visited;
             counts.2 += settled;
-            for ((cell, searched), retried) in cells.iter_mut().zip(confined).zip(&retry) {
-                if *retried {
-                    *cell = searched;
-                }
+            for index in indexes {
+                let (source_index, target_index) = (index / target_count, index % target_count);
+                cells[index] = RouteMatrixCell {
+                    source_index,
+                    target_index,
+                    ..confined[place(index)].clone()
+                };
             }
         }
         Ok(counts)
@@ -1865,15 +1901,238 @@ const MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_ON_FOOT: usize = 16;
 const MATRIX_PAIRWISE_MAX_TARGETS_LIMITED_VEHICLE: usize = 300;
 
 /// Cells from which a matrix the turn CCH stands for is answered by it
-/// (`package::turn_matrix`) rather than searched. Measured 2026-12-12 on
+/// (`package::turn_matrix`) rather than searched. Measured 2026-12-23 on
 /// Malopolskie (4 threads, random road points, wheeled, turn CCH prepared,
-/// wall and process CPU, cell searches against the turn matrix): 10x10
-/// 0.05 s and 0.17 s, 20x20 0.25 s (1.0 s CPU) and 0.28 s (0.6 s CPU),
-/// 30x30 0.57 s and 0.30 s, 100x100 4.3 s and 2.2 s, 1000x1000 440 s and
-/// 10.8 s.
-const TURN_MATRIX_MIN_CELLS: usize = 500;
+/// wall, cell searches against the turn matrix), across the region: 5x5
+/// 34 ms and 6 ms, 12x12 118 ms and 11 ms, 1x50 40 ms and 5 ms, 1x1000 0.7 s
+/// and 0.06 s; across Krakow: 5x5 9 ms and 9 ms, 12x12 38 ms and 12 ms, 1x50
+/// 17 ms and 10 ms. The first turn matrix on a metric also finds its arcs'
+/// triangles (about 0.5 s there), so matrices whose cells take less than
+/// about a tenth of a second keep to them.
+const TURN_MATRIX_MIN_CELLS: usize = 100;
 
-/// The turn metric a matrix query on `column` (with overrides, `edge_cost`)
+/// Whether a matrix that searches `cells` cells is answered on the turn CCH
+/// where it can be: from [`TURN_MATRIX_MIN_CELLS`] on, with a cut-off if its
+/// `effort` says so, or what a test or [`crate::debug::matrix_mode`] forces.
+fn wants_turn_matrix(cells: usize, effort: Option<&LimitedEffort>) -> bool {
+    #[cfg(test)]
+    if let Some(turns) = test_mode::turns() {
+        return turns;
+    }
+    match crate::debug::matrix_mode().as_deref() {
+        Some("turns") => true,
+        Some(_) => false,
+        None => {
+            cells >= TURN_MATRIX_MIN_CELLS
+                && effort.is_none_or(|effort| effort.turns < effort.pairwise.min(effort.rows))
+        }
+    }
+}
+
+/// The cells of a matrix with a cut-off that a path within it may cover.
+struct CellReach {
+    target_count: usize,
+    /// `[source * target_count + target]`; false for a cell not searched
+    /// anyway.
+    within: Vec<bool>,
+    /// How many cells are within reach, and the straight lines of all of
+    /// them together.
+    cells: usize,
+    chords_m: f64,
+    /// Whether any source is within reach of each target.
+    targets: Vec<bool>,
+}
+
+impl CellReach {
+    /// The cells `wanted` has searched whose ends are close enough: a path
+    /// leaves the source's edge at its end and enters the target's at its
+    /// start (unless both lie on one edge), and no path between two nodes
+    /// beats the straight line at the query's best `pace`.
+    fn of(
+        graph: SearchGraph<'_>,
+        limit: RowLimit,
+        pace: PathPace,
+        sources: &[Vec<AnalysisPoint>],
+        targets: &[Vec<AnalysisPoint>],
+        wanted: &(impl Fn(usize, usize) -> bool + Sync),
+    ) -> Self {
+        let ends = |points: &Vec<AnalysisPoint>, end: &dyn Fn(usize) -> u32| {
+            let end = |point: &AnalysisPoint| (point.edge, graph.xyz(end(point.edge as usize)));
+            points.iter().map(end).collect::<Vec<_>>()
+        };
+        let starts = sources
+            .iter()
+            .map(|points| ends(points, &|edge| graph.edge_target[edge]))
+            .collect::<Vec<_>>();
+        let finishes = targets
+            .iter()
+            .map(|points| ends(points, &|edge| graph.edge_source(edge)))
+            .collect::<Vec<_>>();
+        // The straight line of a cell within reach.
+        let chord = |source: usize, target: usize| {
+            let mut least = f64::INFINITY;
+            for (origin, from) in &starts[source] {
+                for (destination, to) in &finishes[target] {
+                    if origin == destination {
+                        return Some(0.0);
+                    }
+                    least = least.min(crate::package::chord_m(*from, *to));
+                }
+            }
+            limit
+                .within(least * pace.seconds_per_m, least * pace.metres_per_m)
+                .then_some(least)
+                .filter(|least| least.is_finite())
+        };
+        let rows = (0..sources.len())
+            .into_par_iter()
+            .map(|source| {
+                (0..targets.len())
+                    .map(|target| {
+                        wanted(source, target)
+                            .then(|| chord(source, target))
+                            .flatten()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut reach = Self {
+            target_count: targets.len(),
+            within: Vec::with_capacity(sources.len() * targets.len()),
+            cells: 0,
+            chords_m: 0.0,
+            targets: vec![false; targets.len()],
+        };
+        for row in &rows {
+            for (chord, target) in row.iter().zip(&mut reach.targets) {
+                reach.within.push(chord.is_some());
+                if let Some(chord) = chord {
+                    reach.cells += 1;
+                    reach.chords_m += chord;
+                    *target = true;
+                }
+            }
+        }
+        reach
+    }
+
+    fn within(&self, source: usize, target: usize) -> bool {
+        self.within[source * self.target_count + target]
+    }
+}
+
+/// What each way to search a matrix with a cut-off takes, in microseconds of
+/// one core: its cells' distances, its sources' and targets' number and
+/// the roads around them decide which is least, and no one count of targets
+/// does. Coarse, as only the order of magnitude has to be right; the cells
+/// are the same whichever is chosen.
+///
+/// Measured 2026-12-23 on Malopolskie (4 threads, process CPU, potentials
+/// and turn CCH prepared). Of eleven matrices searched both pairwise and by
+/// rows (on foot and driving, 5 to 90 minutes, across Krakow and across the
+/// region) each gets the faster of the two, or one within a tenth of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LimitedEffort {
+    pairwise: f64,
+    rows: f64,
+    turns: f64,
+}
+
+/// A cell's search: a drive about 0.8 ms across Krakow and 2.5 ms across
+/// the region, a walk 3 ms and 10 ms.
+const CELL_US: f64 = 500.0;
+const DRIVE_US_PER_KM: f64 = 35.0;
+const WALK_US_PER_KM: f64 = 250.0;
+/// How much longer a cell searches when only the straight line bounds it.
+const CELL_WITHOUT_POTENTIALS: f64 = 7.0;
+/// A row's search of one edge, and what each target takes before the rows
+/// (see [`reaching_edges`]).
+const ROW_EDGE_US: f64 = 3.5;
+const ROW_TARGET_US: f64 = 1_600.0;
+/// The radius a row covers, of the one its cut-off allows at best: roads
+/// wind, and few are the fastest.
+const ROW_RADIUS: f64 = 0.65;
+/// A turn matrix's search of one endpoint, and the rest of it.
+const DRIVE_ENDPOINT_US: f64 = 750.0;
+const WALK_ENDPOINT_US: f64 = 1_500.0;
+const TURN_MATRIX_US: f64 = 5_000.0;
+
+impl LimitedEffort {
+    fn of(
+        graph: SearchGraph<'_>,
+        limit: RowLimit,
+        pace: PathPace,
+        reach: &CellReach,
+        source_edges: &[Vec<u32>],
+        profile: MobilityProfile,
+        potentials: bool,
+    ) -> Self {
+        let mut sources = (reach.within.chunks(reach.target_count.max(1)))
+            .zip(source_edges)
+            .filter(|(row, _)| row.contains(&true))
+            .filter_map(|(_, edges)| edges.first().copied())
+            .collect::<Vec<_>>();
+        let source_count = sources.len() as f64;
+        let target_count = reach.targets.iter().filter(|within| **within).count() as f64;
+        // The roads around a few of the sources.
+        let step = sources.len().div_ceil(DENSITY_SAMPLES).max(1);
+        sources = sources.into_iter().step_by(step).collect();
+        let density = (sources.iter())
+            .map(|edge| edges_per_m2(graph, *edge))
+            .sum::<f64>()
+            / sources.len().max(1) as f64;
+        let radius_m = ROW_RADIUS
+            * (limit.max_duration_s / pace.seconds_per_m)
+                .min(limit.max_distance_m / pace.metres_per_m);
+        let row_edges =
+            (std::f64::consts::PI * radius_m * radius_m * density).min(graph.edge_count as f64);
+        let (per_km, per_endpoint) = if walks(profile) {
+            (WALK_US_PER_KM, WALK_ENDPOINT_US)
+        } else {
+            (DRIVE_US_PER_KM, DRIVE_ENDPOINT_US)
+        };
+        let cell = if potentials {
+            1.0
+        } else {
+            CELL_WITHOUT_POTENTIALS
+        };
+        Self {
+            pairwise: cell * (reach.cells as f64 * CELL_US + reach.chords_m / 1e3 * per_km),
+            rows: source_count * row_edges * ROW_EDGE_US + target_count * ROW_TARGET_US,
+            turns: TURN_MATRIX_US + (source_count + target_count) * per_endpoint,
+        }
+    }
+}
+
+/// Sources [`LimitedEffort`] looks at the roads around.
+const DENSITY_SAMPLES: usize = 8;
+/// Edges it looks at around each.
+const DENSITY_EDGES: usize = 1_024;
+
+/// About how many directed edges there are per square metre around `edge`:
+/// the nearest [`DENSITY_EDGES`] over the circle they fill.
+fn edges_per_m2(graph: SearchGraph<'_>, edge: u32) -> f64 {
+    let start = graph.edge_target[edge as usize];
+    let mut seen = FxHashSet::from_iter([start]);
+    let mut nodes = std::collections::VecDeque::from([start]);
+    let (mut edges, mut radius_m) = (0usize, 0.0f64);
+    while let Some(node) = nodes.pop_front() {
+        let out = graph.first_out[node as usize]..graph.first_out[node as usize + 1];
+        edges += out.len();
+        radius_m = radius_m.max(crate::package::chord_m(graph.xyz(start), graph.xyz(node)));
+        if edges >= DENSITY_EDGES {
+            break;
+        }
+        for next in out.map(|edge| graph.edge_target[edge as usize]) {
+            if seen.insert(next) {
+                nodes.push_back(next);
+            }
+        }
+    }
+    edges as f64 / (std::f64::consts::PI * radius_m * radius_m).max(1.0)
+}
+
+/// The turn metric a matrix query on `column` with `cost_overrides`
 /// can be answered with: the package's turn potentials built, no SAR
 /// transitions, and the query's costs at least the metric's on every edge
 /// outside the unblocked `pockets`. A strict pass's masked column gets a
@@ -1881,7 +2140,7 @@ const TURN_MATRIX_MIN_CELLS: usize = 500;
 fn turn_matrix_plan(
     view: SearchGraph<'_>,
     column: &crate::package::columns::CostColumn<'_>,
-    edge_cost: impl Fn(u32) -> f32 + Sync,
+    cost_overrides: &FxHashMap<u32, f32>,
     profile_bit: u16,
     pockets: &FxHashMap<u32, u32>,
 ) -> Option<crate::package::turn_cch::TurnMetric> {
@@ -1902,18 +2161,24 @@ fn turn_matrix_plan(
     // Outside the unblocked pockets (which the matrix searches locally),
     // the query must cost at least the metric. The column's own promise
     // is only to within its factor (a derived column's margin): check
-    // every edge, a few milliseconds.
-    let below = (0..view.edge_count as u32)
-        .into_par_iter()
-        .with_min_len(1 << 14)
-        .any(|edge| {
-            let base = if masked && masks(&view, edge as usize) {
-                f32::INFINITY
-            } else {
-                stored[edge as usize]
-            };
-            edge_cost(edge) < base && !pockets.contains_key(&edge)
-        });
+    // every edge, a few milliseconds, or the overridden ones of the stored
+    // column itself.
+    let is_below = |edge: u32, cost: f32| {
+        let base = if masked && masks(&view, edge as usize) {
+            f32::INFINITY
+        } else {
+            stored[edge as usize]
+        };
+        cost < base && !pockets.contains_key(&edge)
+    };
+    let below = (cost_overrides.iter()).any(|(edge, cost)| is_below(*edge, *cost))
+        || (!column.is_stored(&view, stored_column)
+            && (0..view.edge_count as u32)
+                .into_par_iter()
+                .with_min_len(1 << 14)
+                .any(|edge| {
+                    is_below(edge, column.cost(edge)) && !cost_overrides.contains_key(&edge)
+                }));
     if below {
         return None;
     }
@@ -1981,13 +2246,15 @@ pub(crate) enum MatrixMode {
 /// and fewer targets than sources search backward rows, as many as their
 /// targets, instead of a row per source or a cell per pair. Vehicles keep
 /// their cells and rows (their strict passes regroup cells by pocket,
-/// which backward rows leave to rows).
+/// which backward rows leave to rows). With a cut-off, the least `effort`
+/// where it is known.
 fn matrix_mode(
     profile: MobilityProfile,
     targets: usize,
     sources: Option<usize>,
     potentials: bool,
     limited: bool,
+    effort: Option<&LimitedEffort>,
 ) -> MatrixMode {
     let forced = crate::debug::matrix_mode().and_then(|name| match name.as_str() {
         "pairwise" => Some(MatrixMode::Pairwise),
@@ -2005,6 +2272,15 @@ fn matrix_mode(
             && sources.is_some_and(|sources| sources > pairwise_max && targets < sources) =>
         {
             MatrixMode::Columns
+        }
+        None if let Some(effort) = effort
+            && crate::debug::matrix_pairwise_max_targets().is_none() =>
+        {
+            if effort.pairwise <= effort.rows {
+                MatrixMode::Pairwise
+            } else {
+                MatrixMode::Rows
+            }
         }
         None if targets <= pairwise_max => MatrixMode::Pairwise,
         None => MatrixMode::Rows,
@@ -2342,6 +2618,35 @@ fn route_error_code(error: &RouteError) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_cut_off_matrix_takes_the_way_with_the_least_effort() {
+        test_mode::set(None);
+        test_mode::set_turns(None);
+        let effort = |pairwise: f64, rows: f64, turns: f64| LimitedEffort {
+            pairwise,
+            rows,
+            turns,
+        };
+        for (effort, mode, turns) in [
+            (effort(1.0, 2.0, 3.0), MatrixMode::Pairwise, false),
+            (effort(2.0, 1.0, 3.0), MatrixMode::Rows, false),
+            (effort(3.0, 2.0, 1.0), MatrixMode::Rows, true),
+        ] {
+            // Whatever the number of targets.
+            for targets in [1, 5_000] {
+                let profile = MobilityProfile::Wheeled;
+                assert_eq!(
+                    matrix_mode(profile, targets, None, true, true, Some(&effort)),
+                    mode
+                );
+            }
+            assert_eq!(wants_turn_matrix(1_000, Some(&effort)), turns);
+            assert!(!wants_turn_matrix(TURN_MATRIX_MIN_CELLS - 1, Some(&effort)));
+        }
+        assert!(wants_turn_matrix(TURN_MATRIX_MIN_CELLS, None));
+        assert!(!wants_turn_matrix(TURN_MATRIX_MIN_CELLS - 1, None));
+    }
+
     #[allow(deprecated)]
     #[test]
     fn matrix_modes_follow_the_measured_cut_offs() {
@@ -2353,80 +2658,83 @@ mod tests {
             MobilityProfile::Emergency,
         ] {
             assert_eq!(
-                matrix_mode(profile, 1_500, None, true, false),
+                matrix_mode(profile, 1_500, None, true, false, None),
                 MatrixMode::Pairwise
             );
             assert_eq!(
-                matrix_mode(profile, 1_501, None, true, false),
+                matrix_mode(profile, 1_501, None, true, false, None),
                 MatrixMode::Rows
             );
             assert_eq!(
-                matrix_mode(profile, 300, None, true, true),
+                matrix_mode(profile, 300, None, true, true, None),
                 MatrixMode::Pairwise
             );
             assert_eq!(
-                matrix_mode(profile, 301, None, true, true),
+                matrix_mode(profile, 301, None, true, true, None),
                 MatrixMode::Rows
             );
             assert_eq!(
-                matrix_mode(profile, 50, None, false, false),
+                matrix_mode(profile, 50, None, false, false, None),
                 MatrixMode::Pairwise
             );
             assert_eq!(
-                matrix_mode(profile, 51, None, false, false),
+                matrix_mode(profile, 51, None, false, false, None),
                 MatrixMode::Rows
             );
             // Vehicles keep their modes with many sources.
             assert_eq!(
-                matrix_mode(profile, 75, Some(2_000), true, false),
+                matrix_mode(profile, 75, Some(2_000), true, false, None),
                 MatrixMode::Pairwise
             );
             assert_eq!(
-                matrix_mode(profile, 1_600, Some(2_000), true, false),
+                matrix_mode(profile, 1_600, Some(2_000), true, false, None),
                 MatrixMode::Rows
             );
         }
         for profile in [MobilityProfile::OnFoot, MobilityProfile::Legged] {
             assert_eq!(
-                matrix_mode(profile, 64, None, true, false),
+                matrix_mode(profile, 64, None, true, false, None),
                 MatrixMode::Pairwise
             );
             assert_eq!(
-                matrix_mode(profile, 65, None, true, false),
+                matrix_mode(profile, 65, None, true, false, None),
                 MatrixMode::Rows
             );
             assert_eq!(
-                matrix_mode(profile, 13, None, false, false),
+                matrix_mode(profile, 13, None, false, false, None),
                 MatrixMode::Rows
             );
             assert_eq!(
-                matrix_mode(profile, 16, None, true, true),
+                matrix_mode(profile, 16, None, true, true, None),
                 MatrixMode::Pairwise
             );
-            assert_eq!(matrix_mode(profile, 17, None, true, true), MatrixMode::Rows);
+            assert_eq!(
+                matrix_mode(profile, 17, None, true, true, None),
+                MatrixMode::Rows
+            );
             // Many sources and fewer targets: backward rows.
             assert_eq!(
-                matrix_mode(profile, 75, Some(2_000), true, false),
+                matrix_mode(profile, 75, Some(2_000), true, false, None),
                 MatrixMode::Columns
             );
             assert_eq!(
-                matrix_mode(profile, 10, Some(2_000), true, false),
+                matrix_mode(profile, 10, Some(2_000), true, false, None),
                 MatrixMode::Columns
             );
             assert_eq!(
-                matrix_mode(profile, 64, Some(64), true, false),
+                matrix_mode(profile, 64, Some(64), true, false, None),
                 MatrixMode::Pairwise
             );
             assert_eq!(
-                matrix_mode(profile, 65, Some(65), true, false),
+                matrix_mode(profile, 65, Some(65), true, false, None),
                 MatrixMode::Rows
             );
             assert_eq!(
-                matrix_mode(profile, 1_000, Some(1_000), true, false),
+                matrix_mode(profile, 1_000, Some(1_000), true, false, None),
                 MatrixMode::Rows
             );
             assert_eq!(
-                matrix_mode(profile, 999, Some(1_000), true, false),
+                matrix_mode(profile, 999, Some(1_000), true, false, None),
                 MatrixMode::Columns
             );
         }
