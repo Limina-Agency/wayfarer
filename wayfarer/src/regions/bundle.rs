@@ -1394,7 +1394,7 @@ impl Bundle {
             .collect();
         state.trim(used, self.kept_state_bytes());
         if let Ok(mut pool) = self.states.lock()
-            && pool.len() < POOLED_STATES
+            && pool.len() < POOLED_STATES.max(crate::query_pool::pooled_search_states())
         {
             pool.push(state);
         }

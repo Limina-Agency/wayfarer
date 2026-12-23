@@ -51,6 +51,7 @@ use wayfarer_package::cch_order::is_permutation;
 use super::Sections;
 use super::columns::MetricKey;
 use super::paged::PagedSlots;
+use crate::query_pool::{Builds, build_shared};
 
 #[cfg(test)]
 use wayfarer_package::cch::{UP_BIT, source_blocks};
@@ -132,6 +133,8 @@ pub(crate) struct CchPotentials {
     /// Metrics of profiles' own costs (`columns::metric_costs`), customized
     /// on first use, least recently used first.
     own: Mutex<Vec<(MetricKey, Arc<OwnMetric>)>>,
+    /// The own metrics being customized.
+    own_builds: Builds<MetricKey>,
 }
 
 /// Own metrics kept customized (see [`CchPotentials::own_metric`]).
@@ -177,7 +180,7 @@ impl StoredMetric {
         g: &Sections<'_>,
         cost: &[f32],
     ) -> &CchMetric {
-        self.get_or_build(|| topology.customize(g, cost))
+        self.get_or_build(|| build_shared(|| topology.customize(g, cost)))
     }
 }
 
@@ -316,25 +319,38 @@ impl CchPotentials {
         })
     }
 
+    /// The own metric of `key` if it is kept, now the last to be dropped.
+    fn kept_own_metric(&self, key: MetricKey) -> Option<Arc<OwnMetric>> {
+        let mut own = self.own.lock().ok()?;
+        let at = own.iter().position(|(k, _)| *k == key)?;
+        let entry = own.remove(at);
+        let metric = entry.1.clone();
+        own.push(entry);
+        Some(metric)
+    }
+
     /// The metric of `key`, customized from `costs()` on a miss.
     pub(crate) fn own_metric(
         &self,
         g: &Sections<'_>,
         key: MetricKey,
-        costs: impl FnOnce() -> Vec<f32>,
+        costs: impl FnOnce() -> Vec<f32> + Send,
     ) -> Arc<OwnMetric> {
-        if let Ok(mut own) = self.own.lock()
-            && let Some(at) = own.iter().position(|(k, _)| *k == key)
-        {
-            let entry = own.remove(at);
-            let metric = entry.1.clone();
-            own.push(entry);
+        if let Some(metric) = self.kept_own_metric(key) {
             return metric;
         }
-        let costs = costs();
-        let metric = Arc::new(OwnMetric {
-            metric: self.topology.customize(g, &costs),
-            costs,
+        let turn = self.own_builds.turn(key);
+        if turn.is_some()
+            && let Some(metric) = self.kept_own_metric(key)
+        {
+            return metric;
+        }
+        let metric = build_shared(|| {
+            let costs = costs();
+            Arc::new(OwnMetric {
+                metric: self.topology.customize(g, &costs),
+                costs,
+            })
         });
         if let Ok(mut own) = self.own.lock() {
             if let Some(at) = own.iter().position(|(k, _)| *k == key) {
@@ -383,7 +399,9 @@ impl CchCache {
     /// ([`CchPotentials::stored_metric`]).
     pub(crate) fn prepare(&self, g: &Sections<'_>) -> Option<&Arc<CchPotentials>> {
         self.ready
-            .get_or_init(|| CchPotentials::build(g, self.keep_customization).map(Arc::new))
+            .get_or_init(|| {
+                build_shared(|| CchPotentials::build(g, self.keep_customization)).map(Arc::new)
+            })
             .as_ref()
     }
 
@@ -411,6 +429,7 @@ impl CchPotentials {
             metrics: (0..columns).map(|_| StoredMetric::default()).collect(),
             topology_stats,
             own: Mutex::new(Vec::new()),
+            own_builds: Builds::default(),
         })
     }
 }

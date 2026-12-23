@@ -82,6 +82,7 @@ pub mod pace_calibration;
 mod package;
 mod phrasebook;
 mod queries;
+mod query_pool;
 pub mod raster;
 #[cfg(feature = "reference")]
 #[doc(hidden)]
@@ -173,6 +174,7 @@ pub use overlay::{
 };
 pub use phrasebook::{GuidanceLanguage, guidance_language, guidance_languages};
 pub use queries::{MapMatchRequest, ProjectRequest, SnapRequest, SnapResult};
+pub use query_pool::{QueryPool, QueryPoolBusy, QueryPoolOptions, QueryPoolStats};
 pub use sar::{
     RouteAccessQualifier, RouteQualifiedAccess, RouteSarCapability, RouteSarOptions,
     RouteSarPolicy, RouteSarRelaxations, RouteSarReport, RouteSarUse, RouteSarUseTotal,

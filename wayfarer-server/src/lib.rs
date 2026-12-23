@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use wayfarer::{CancelToken, RouteCancellation, RoutingEngine};
+use wayfarer::{CancelToken, QueryPool, QueryPoolOptions, RouteCancellation, RoutingEngine};
 
 pub use server::{RunningServer, Server, ServerConfig};
 
@@ -128,6 +128,8 @@ pub struct App {
     settings: Settings,
     /// Cancels every request in flight when the server stops.
     shutdown: CancelToken,
+    /// Where queries that search on one thread run (none: on the caller's).
+    queries: Option<QueryPool>,
 }
 
 impl App {
@@ -149,7 +151,26 @@ impl App {
             packages,
             settings,
             shutdown: CancelToken::new(),
+            queries: None,
         })
+    }
+
+    /// Answers at most `workers` queries at once, each on a thread of its
+    /// own, so that none waits for another's work. Matrices and trips keep
+    /// running on every core, on the engine's matrix threads.
+    pub fn with_query_workers(mut self, workers: usize) -> std::io::Result<Self> {
+        let options = QueryPoolOptions::default().with_workers(workers);
+        self.queries = Some(QueryPool::new(options)?);
+        Ok(self)
+    }
+
+    /// Runs `query` on a query worker, unless it is a matrix or a trip.
+    /// `None`: the workers are busy and their queue is full.
+    fn answer<T: Send>(&self, operation: &str, query: impl FnOnce() -> T + Send) -> Option<T> {
+        match &self.queries {
+            Some(pool) if !matches!(operation, "matrix" | "table" | "trip") => pool.run(query).ok(),
+            _ => Some(query()),
+        }
     }
 
     /// The packages' names, the default first.
@@ -253,14 +274,14 @@ impl App {
                     return own_error(405, "method_not_allowed", "use POST")
                         .with_header("Allow", "POST");
                 }
-                match api::handle(
-                    &package.engine,
-                    operation,
-                    &request.body,
-                    self.cancellation(),
-                ) {
-                    Ok(body) => Response::json(200, body),
-                    Err(error) => json_response(error.status, &error.body),
+                let cancellation = self.cancellation();
+                let answer = self.answer(operation, || {
+                    api::handle(&package.engine, operation, &request.body, cancellation)
+                });
+                match answer {
+                    Some(Ok(body)) => Response::json(200, body),
+                    Some(Err(error)) => json_response(error.status, &error.body),
+                    None => busy(),
                 }
             }
             [service, version, profile, coordinates]
@@ -273,16 +294,20 @@ impl App {
                     })
                     .with_header("Allow", "GET");
                 }
-                match osrm::handle(
-                    &package.engine,
-                    service,
-                    version,
-                    profile,
-                    coordinates,
-                    &request.query,
-                    self.cancellation(),
-                ) {
-                    Ok(answer) => {
+                let cancellation = self.cancellation();
+                let answer = self.answer(service, || {
+                    osrm::handle(
+                        &package.engine,
+                        service,
+                        version,
+                        profile,
+                        coordinates,
+                        &request.query,
+                        cancellation,
+                    )
+                });
+                match answer {
+                    Some(Ok(answer)) => {
                         let response = json_response(200, &answer.body);
                         if answer.ignored.is_empty() {
                             response
@@ -290,7 +315,8 @@ impl App {
                             response.with_header("X-Wayfarer-Ignored", answer.ignored.join(", "))
                         }
                     }
-                    Err(error) => osrm_error(&error),
+                    Some(Err(error)) => osrm_error(&error),
+                    None => busy(),
                 }
             }
             [service, ..] if osrm::query::Service::is_osrm_name(service) => {
@@ -314,6 +340,11 @@ fn json_response(status: u16, body: &Value) -> Response {
 
 fn own_error(status: u16, code: &str, message: impl Into<String>) -> Response {
     json_response(status, &api::ApiError::new(status, code, message).body)
+}
+
+/// As the listener answers when its own queue is full.
+fn busy() -> Response {
+    own_error(503, "busy", "every worker is busy; try again")
 }
 
 fn osrm_error(error: &osrm::OsrmError) -> Response {

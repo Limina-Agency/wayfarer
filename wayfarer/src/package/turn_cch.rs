@@ -49,6 +49,7 @@ use wayfarer_package::turn_cch::{DerivedOrder, TurnGraph, derived_ranks};
 use super::cch::{CchTopology, CompactMetric, StoredMetric};
 use super::turn_matrix::Unpacking;
 use super::{SearchGraph, Sections};
+use crate::query_pool::build_shared;
 
 /// What [`RoutingPackage::prepare_turn_potentials`](crate::RoutingPackage::prepare_turn_potentials)
 /// built, and how long it took.
@@ -219,21 +220,23 @@ impl TurnPotentials {
         if slot.built().is_none() {
             let topology = self.topology(g)?;
             slot.get_or_build(|| {
-                let base = base_costs(g, key);
-                let weights = self.turn_weights(g, &base, key.profile_bit, key.transitions);
-                let metric = topology.customize(g, &weights);
-                drop(weights);
-                TurnMetricData {
-                    base,
-                    compact: CompactMetric::new(
-                        &topology,
-                        &metric,
-                        self.rank.clone(),
-                        self.node.clone(),
-                        self.parent.clone(),
-                    ),
-                    unpacking: OnceLock::new(),
-                }
+                build_shared(|| {
+                    let base = base_costs(g, key);
+                    let weights = self.turn_weights(g, &base, key.profile_bit, key.transitions);
+                    let metric = topology.customize(g, &weights);
+                    drop(weights);
+                    TurnMetricData {
+                        base,
+                        compact: CompactMetric::new(
+                            &topology,
+                            &metric,
+                            self.rank.clone(),
+                            self.node.clone(),
+                            self.parent.clone(),
+                        ),
+                        unpacking: OnceLock::new(),
+                    }
+                })
             });
             drop(topology);
             self.release_topology();
@@ -417,7 +420,9 @@ impl TurnCache {
     /// Builds the topology on the first call.
     pub(crate) fn prepare(&self, g: &Sections<'_>) -> Option<&Arc<TurnPotentials>> {
         self.ready
-            .get_or_init(|| TurnPotentials::build(g, self.keep_topology).map(Arc::new))
+            .get_or_init(|| {
+                build_shared(|| TurnPotentials::build(g, self.keep_topology)).map(Arc::new)
+            })
             .as_ref()
     }
 }

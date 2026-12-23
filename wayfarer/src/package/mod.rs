@@ -138,7 +138,9 @@ impl RoutePackageMemoryProfile {
         }
     }
 
-    /// Threads a matrix searches its cells on; `None` uses the global pool.
+    /// Threads a matrix searches its cells on; `None` uses as many as rayon's
+    /// global pool, in a pool the process's packages share (or the rayon
+    /// pool the caller runs in, if any).
     pub fn matrix_threads(self) -> Option<usize> {
         match self {
             Self::Desktop => None,
@@ -698,16 +700,26 @@ impl RoutingPackage {
             state.trim();
         }
         state.release_pages_over(self.memory.kept_search_page_bytes());
+        let kept = self
+            .memory
+            .pooled_search_states()
+            .max(crate::query_pool::pooled_search_states());
         if let Ok(mut pool) = self.state_pool.lock()
-            && pool.len() < self.memory.pooled_search_states()
+            && pool.len() < kept
         {
             pool.push(state);
         }
         self.enforce_memory_budget();
     }
 
-    /// Runs `work` on the matrix thread pool of the memory profile (the
-    /// global pool on desktop).
+    /// Runs `work` on the matrix thread pool of the memory profile.
+    ///
+    /// On desktop that is one pool for the process, apart from rayon's global
+    /// pool: routes hand small jobs to the global pool (alternatives, the
+    /// recosts of a long route), and one that shared it with a matrix would
+    /// wait until the matrix has no cells left to start. A caller already on
+    /// a rayon thread keeps its pool, so a host bounds a matrix's threads by
+    /// calling from a pool of its own.
     pub(crate) fn in_matrix_pool<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
         let pool = self.matrix_pool.get_or_init(|| {
             self.memory.matrix_threads().and_then(|threads| {
@@ -718,10 +730,55 @@ impl RoutingPackage {
                     .ok()
             })
         });
-        match pool {
+        let shared = match pool {
+            Some(_) => None,
+            None => desktop_matrix_pool(),
+        };
+        match pool.as_ref().or(shared) {
             Some(pool) => pool.install(work),
             None => work(),
         }
+    }
+}
+
+/// The matrix pool every desktop package shares, built on first use; `None`
+/// on a rayon thread, or where threads can't be started.
+fn desktop_matrix_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    if rayon::current_thread_index().is_some() {
+        return None;
+    }
+    #[cfg(test)]
+    if !test_mode::matrix_pool() {
+        return None;
+    }
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads())
+            .thread_name(|index| format!("wayfarer-matrix-{index}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Unit tests force search modes on their own thread, so their matrices
+/// start there unless a test asks for the pool.
+#[cfg(test)]
+pub(crate) mod test_mode {
+    use std::cell::Cell;
+
+    thread_local! {
+        static MATRIX_POOL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Runs this thread's matrices on the matrix pool, as outside tests.
+    pub(crate) fn set_matrix_pool(on: bool) {
+        MATRIX_POOL.with(|cell| cell.set(on));
+    }
+
+    pub(super) fn matrix_pool() -> bool {
+        MATRIX_POOL.with(Cell::get)
     }
 }
 
