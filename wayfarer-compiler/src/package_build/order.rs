@@ -17,28 +17,55 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use wayfarer_package::TraversalDirection;
 use wayfarer_package::format::{RoutingPackageError, edge_id_span_limit, to_e7};
-use wayfarer_road_graph::{ResolvedEdgeRestriction, RoadGraph};
+use wayfarer_road_graph::{
+    EdgeColumn, NodeColumn, ResolvedEdgeRestriction, RoadGraph, SharedInfoIndex,
+};
 
 /// The package's first edge id: edge `i` (in package order) has id
 /// `PACKAGE_EDGE_ID_BASE + i`.
 pub(crate) const PACKAGE_EDGE_ID_BASE: u64 = 1;
 
-/// Hilbert index of (x, y) on a 2^32 grid.
-fn hilbert_index(mut x: u32, mut y: u32) -> u64 {
-    let mut index = 0u64;
-    let mut s = 1u32 << 31;
-    while s > 0 {
-        let rx = u32::from(x & s > 0);
-        let ry = u32::from(y & s > 0);
-        index += u64::from(s) * u64::from(s) * u64::from((3 * rx) ^ ry);
-        if ry == 0 {
-            if rx == 1 {
-                x = (s - 1).wrapping_sub(x);
-                y = (s - 1).wrapping_sub(y);
+/// The Hilbert curve, four levels of the grid at a time: for a way the curve
+/// lies in a cell (0–3) and the next four bits of x and of y (`x << 4 | y`),
+/// the eight bits of the index they give, and above them the way it lies in
+/// the cell they lead to.
+///
+/// A way is whether the cell's x and y are swapped (bit 0) and whether both
+/// run backwards (bit 1).
+const HILBERT_STEPS: [[u16; 256]; 4] = {
+    let mut steps = [[0u16; 256]; 4];
+    let mut start = 0;
+    while start < 4 {
+        let mut cell = 0;
+        while cell < 256 {
+            let (mut way, mut index) = (start as u16, 0u16);
+            let mut level = 4;
+            while level > 0 {
+                level -= 1;
+                let (x, y) = ((cell >> (level + 4)) as u16 & 1, (cell >> level) as u16 & 1);
+                let (x, y) = if way & 1 != 0 { (y, x) } else { (x, y) };
+                let (x, y) = if way & 2 != 0 { (x ^ 1, y ^ 1) } else { (x, y) };
+                index = index << 2 | (3 * x) ^ y;
+                if y == 0 {
+                    way ^= x << 1 | 1;
+                }
             }
-            std::mem::swap(&mut x, &mut y);
+            steps[start][cell] = way << 8 | index;
+            cell += 1;
         }
-        s >>= 1;
+        start += 1;
+    }
+    steps
+};
+
+/// Hilbert index of (x, y) on a 2^32 grid.
+fn hilbert_index(x: u32, y: u32) -> u64 {
+    let (mut way, mut index) = (0, 0u64);
+    for shift in (0..32).step_by(4).rev() {
+        let cell = (x >> shift & 0xf) << 4 | y >> shift & 0xf;
+        let step = HILBERT_STEPS[way][cell as usize];
+        way = usize::from(step >> 8);
+        index = index << 8 | u64::from(step & 0xff);
     }
     index
 }
@@ -166,16 +193,36 @@ pub fn renumber_in_package_order(graph: &mut RoadGraph) -> Result<(), RoutingPac
         node_used[*source as usize] = true;
         node_used[*target as usize] = true;
     }
-    let mut nodes = (0..node_count as u32).collect::<Vec<_>>();
-    nodes.par_sort_by_cached_key(|raw| {
-        let raw = *raw as usize;
-        let (lat, lng) = network.node_lat_lng(raw);
-        (
-            !node_used[raw],
-            package_node_key(lat, lng, network.node_source_node_id(raw)),
-            raw,
-        )
-    });
+    let by_key = |used: bool| {
+        let mut nodes = (0..node_count)
+            .into_par_iter()
+            .filter(|raw| node_used[*raw] == used)
+            .map(|raw| {
+                let (lat, lng) = network.node_lat_lng(raw);
+                (world_node_key(lat, lng), raw as u32)
+            })
+            .collect::<Vec<_>>();
+        nodes.par_sort_unstable();
+        // Nodes of one position go by the rest of their key.
+        for ties in nodes
+            .chunk_by_mut(|left, right| left.0 == right.0)
+            .filter(|ties| ties.len() > 1)
+        {
+            ties.sort_unstable_by_key(|&(_, raw)| {
+                let (lat, lng) = network.node_lat_lng(raw as usize);
+                let source_node_id = network.node_source_node_id(raw as usize);
+                (package_node_key(lat, lng, source_node_id), raw)
+            });
+        }
+        nodes
+    };
+    let used = by_key(true);
+    let unused = by_key(false);
+    let nodes = used
+        .into_iter()
+        .chain(unused)
+        .map(|(_, raw)| raw)
+        .collect::<Vec<_>>();
     drop(node_used);
     renumber_in_node_order(graph, nodes, EdgeOrder::ByKey)
 }
@@ -188,6 +235,9 @@ enum EdgeOrder {
     /// As they are stored now.
     Kept,
 }
+
+/// Nodes whose out-edges a task of [`renumber_in_node_order`] sorts.
+const EDGE_SORT_NODES: usize = 1 << 12;
 
 /// Renumbers `graph` with node `nodes[i]` as node `i` (`nodes` lists every
 /// node once), a node's out-edges in `edge_order`, and its shared infos and
@@ -210,51 +260,81 @@ fn renumber_in_node_order(
     }
 
     // Each edge's shared info (its index in the store).
-    let shared_by_id = graph
-        .shared_edge_infos
-        .edges()
-        .iter()
-        .enumerate()
-        .map(|(index, info)| (info.shared_edge_info_id, index as u32))
-        .collect::<FxHashMap<_, _>>();
+    let shared_by_id = SharedInfoIndex::new(&graph.shared_edge_infos);
     let edge_shared_raw = (0..edge_count)
         .into_par_iter()
-        .map(|raw| shared_by_id.get(&network.edge_shared_info_id(raw)).copied())
+        .map(|raw| {
+            shared_by_id
+                .get(network.edge_shared_info_id(raw))
+                .map(|index| index as u32)
+        })
         .collect::<Option<Vec<u32>>>()
         .ok_or_else(|| {
             RoutingPackageError::Unsupported("an edge's shared edge info is missing".into())
         })?;
     drop(shared_by_id);
 
-    // Edges: by source, then by `within_node_edge_key`. That key is read only
-    // between edges of one source, so the sort holds 8 bytes per edge.
+    // Edges: by source, counted into place in their current order, then each
+    // node's few by `within_node_edge_key`.
     let shared_edges = graph.shared_edge_infos.edges();
-    let within_node_key = |raw: u32| {
-        let raw = raw as usize;
-        (
-            within_node_edge_key(
-                shared_edges[edge_shared_raw[raw] as usize].osm_way_id,
-                network.edge_traversal_direction(raw),
-                node_position[targets[raw] as usize],
-                network.edge_segment_index(raw),
-                network.edge_distance_m(raw),
-            ),
-            network.edge_id(raw),
-            raw,
-        )
-    };
-    let mut order = (0..edge_count as u32)
-        .into_par_iter()
-        .map(|raw| (node_position[sources[raw as usize] as usize], raw))
-        .collect::<Vec<_>>();
-    match edge_order {
-        EdgeOrder::ByKey => order.par_sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| within_node_key(a.1).cmp(&within_node_key(b.1)))
-        }),
-        EdgeOrder::Kept => order.par_sort_unstable(),
+    let mut first_out = vec![0u32; node_count + 1];
+    for source in sources {
+        first_out[node_position[*source as usize] as usize + 1] += 1;
     }
-    let edge_raw = order.into_iter().map(|(_, raw)| raw).collect::<Vec<_>>();
+    for node in 0..node_count {
+        first_out[node + 1] += first_out[node];
+    }
+    let mut edge_raw = vec![0u32; edge_count];
+    let mut next_out = first_out.clone();
+    for (raw, source) in sources.iter().enumerate() {
+        let slot = &mut next_out[node_position[*source as usize] as usize];
+        edge_raw[*slot as usize] = raw as u32;
+        *slot += 1;
+    }
+    drop(next_out);
+    if edge_order == EdgeOrder::ByKey {
+        let within_node_key = |raw: u32| {
+            let edge = raw as usize;
+            (
+                within_node_edge_key(
+                    shared_edges[edge_shared_raw[edge] as usize].osm_way_id,
+                    network.edge_traversal_direction(edge),
+                    node_position[targets[edge] as usize],
+                    network.edge_segment_index(edge),
+                    network.edge_distance_m(edge),
+                ),
+                network.edge_id(edge),
+                raw,
+            )
+        };
+        // Runs of nodes, each with its part of the edges.
+        let mut runs = Vec::with_capacity(node_count.div_ceil(EDGE_SORT_NODES));
+        let mut rest = edge_raw.as_mut_slice();
+        for first in (0..node_count).step_by(EDGE_SORT_NODES) {
+            let bounds = &first_out[first..=(first + EDGE_SORT_NODES).min(node_count)];
+            let len = (bounds[bounds.len() - 1] - bounds[0]) as usize;
+            let (run, tail) = std::mem::take(&mut rest).split_at_mut(len);
+            runs.push((bounds, run));
+            rest = tail;
+        }
+        runs.into_par_iter().for_each(|(bounds, run)| {
+            let mut keys = Vec::new();
+            for node in bounds.windows(2) {
+                let place = |bound: u32| (bound - bounds[0]) as usize;
+                let edges = &mut run[place(node[0])..place(node[1])];
+                if edges.len() < 2 {
+                    continue;
+                }
+                keys.clear();
+                keys.extend(edges.iter().map(|&raw| within_node_key(raw)));
+                keys.sort_unstable();
+                for (edge, (_, _, raw)) in edges.iter_mut().zip(&keys) {
+                    *edge = *raw;
+                }
+            }
+        });
+    }
+    drop(first_out);
     drop(node_position);
     // Position per current edge id (a dense lookup, as the package build's).
     let old_base = (0..edge_count)
@@ -289,41 +369,47 @@ fn renumber_in_node_order(
     };
 
     // Shared infos: by their first edge, then the unused ones in their
-    // current order.
+    // current order; and each edge's new shared-info id, in the new edge
+    // order.
     let shared_count = shared_edges.len();
-    let mut shared_ids = vec![0u64; shared_count];
-    let mut next = 0u64;
-    for raw in &edge_raw {
-        let slot = &mut shared_ids[edge_shared_raw[*raw as usize] as usize];
-        if *slot == 0 {
-            next += 1;
-            *slot = next;
-        }
-    }
-    for slot in &mut shared_ids {
-        if *slot == 0 {
-            next += 1;
-            *slot = next;
-        }
-    }
-    // Each edge's new shared-info id, in the new edge order.
+    let mut shared_ids = vec![0u32; shared_count];
+    let mut shared_order = Vec::with_capacity(shared_count);
     let edge_shared_ids = edge_raw
         .iter()
-        .map(|raw| shared_ids[edge_shared_raw[*raw as usize] as usize])
+        .map(|raw| {
+            let index = edge_shared_raw[*raw as usize];
+            let id = &mut shared_ids[index as usize];
+            if *id == 0 {
+                shared_order.push(index);
+                *id = shared_order.len() as u32;
+            }
+            *id
+        })
         .collect::<Vec<_>>();
     drop(edge_shared_raw);
+    shared_order.extend((0..shared_count as u32).filter(|index| shared_ids[*index as usize] == 0));
+    drop(shared_ids);
 
-    // Components, by their first node.
+    // Components, by their first node. Most nodes are in the component of the
+    // node before them.
     let mut components = FxHashMap::<u32, u32>::default();
+    let mut last_component = None;
     for raw in &nodes {
-        if let Some(component) = network.node_component_id(*raw as usize) {
+        let component = network.node_component_id(*raw as usize);
+        if component != last_component
+            && let Some(component) = component
+        {
             let next = components.len() as u32;
             components.entry(component).or_insert(next);
         }
+        last_component = component;
     }
 
-    // Into the new order, then the new ids: each its index (plus one).
+    // Into the new order, then the new ids: each its index (plus one). The
+    // ids given anew below are not moved first.
     let network = &mut graph.graph;
+    network.release_edge_columns(&[EdgeColumn::EdgeId, EdgeColumn::SharedEdgeInfoId]);
+    network.release_node_columns(&[NodeColumn::Id]);
     network.permute_edges(&edge_raw);
     drop(edge_raw);
     network.permute_nodes(&nodes);
@@ -337,7 +423,7 @@ fn renumber_in_node_order(
     drop(nodes);
     network.renumber_edges(
         |_, edge| PACKAGE_EDGE_ID_BASE + edge as u64,
-        |_, edge| edge_shared_ids[edge],
+        |_, edge| u64::from(edge_shared_ids[edge]),
         |network, edge| network.edge_opposing_edge_id(edge).map(new_edge_id),
     );
     drop(edge_shared_ids);
@@ -351,10 +437,6 @@ fn renumber_in_node_order(
     );
     // The store moves into the new order too, so that the package build
     // (which reads the shared infos in id order) reads them in place.
-    let mut shared_order = vec![0u32; shared_count];
-    for (index, id) in shared_ids.into_iter().enumerate() {
-        shared_order[(id - 1) as usize] = index as u32;
-    }
     graph.shared_edge_infos.reorder(&shared_order, 1);
     for restriction in &mut graph.resolved_restrictions {
         match restriction {
@@ -553,6 +635,41 @@ mod tests {
         let before = ids(&first);
         renumber_in_package_order(&mut first).unwrap();
         assert_eq!(ids(&first), before);
+    }
+
+    /// The Hilbert index one level at a time, as its definition goes.
+    fn hilbert_index_by_level(mut x: u32, mut y: u32) -> u64 {
+        let mut index = 0u64;
+        let mut s = 1u32 << 31;
+        while s > 0 {
+            let rx = u32::from(x & s > 0);
+            let ry = u32::from(y & s > 0);
+            index += u64::from(s) * u64::from(s) * u64::from((3 * rx) ^ ry);
+            if ry == 0 {
+                if rx == 1 {
+                    x = (s - 1).wrapping_sub(x);
+                    y = (s - 1).wrapping_sub(y);
+                }
+                std::mem::swap(&mut x, &mut y);
+            }
+            s >>= 1;
+        }
+        index
+    }
+
+    #[test]
+    fn four_levels_at_a_time_give_the_same_hilbert_index() {
+        let mut state = 1u64;
+        for _ in 0..20_000 {
+            state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            let (x, y) = ((state >> 32) as u32, state as u32);
+            assert_eq!(hilbert_index(x, y), hilbert_index_by_level(x, y));
+        }
+        for x in [0, 1, u32::MAX - 1, u32::MAX] {
+            for y in [0, 1, u32::MAX - 1, u32::MAX] {
+                assert_eq!(hilbert_index(x, y), hilbert_index_by_level(x, y));
+            }
+        }
     }
 
     #[test]

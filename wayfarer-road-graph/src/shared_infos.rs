@@ -625,16 +625,11 @@ impl SharedEdgeInfos {
     /// classes in order too.
     pub fn reorder(&mut self, order: &[u32], first_id: u64) {
         assert_eq!(order.len(), self.edges.len(), "not a permutation");
-        let mut seen = vec![false; order.len()];
-        for old in order {
-            let seen = &mut seen[*old as usize];
-            assert!(!*seen, "not a permutation");
-            *seen = true;
-        }
-        drop(seen);
-        let mut new_at = vec![0u32; order.len()];
+        let mut new_at = vec![u32::MAX; order.len()];
         for (new, old) in order.iter().enumerate() {
-            new_at[*old as usize] = new as u32;
+            let new_at = &mut new_at[*old as usize];
+            assert_eq!(*new_at, u32::MAX, "not a permutation");
+            *new_at = new as u32;
         }
         let mut points = Vec::with_capacity(self.points.len());
         let mut exact_points = Vec::with_capacity(self.exact_points.len());
@@ -642,15 +637,17 @@ impl SharedEdgeInfos {
         for (new, old) in order.iter().enumerate() {
             let old = *old as usize;
             let range = self.geometry_range(old);
-            let exact_start = self
-                .exact_points
-                .partition_point(|(at, _)| (*at as usize) < range.start);
-            for (at, point) in self.exact_points[exact_start..]
-                .iter()
-                .take_while(|(at, _)| (*at as usize) < range.end)
-            {
-                let moved = points.len() + (*at as usize - range.start);
-                exact_points.push((pool_index(moved), *point));
+            if !self.exact_points.is_empty() {
+                let exact_start = self
+                    .exact_points
+                    .partition_point(|(at, _)| (*at as usize) < range.start);
+                for (at, point) in self.exact_points[exact_start..]
+                    .iter()
+                    .take_while(|(at, _)| (*at as usize) < range.end)
+                {
+                    let moved = points.len() + (*at as usize - range.start);
+                    exact_points.push((pool_index(moved), *point));
+                }
             }
             points.extend_from_slice(&self.points[range]);
             edges.push(SharedEdge {
@@ -660,10 +657,12 @@ impl SharedEdgeInfos {
             });
         }
         let extras = std::mem::take(&mut self.extras);
-        for (new, old) in order.iter().enumerate() {
-            let word = extras.get(*old as usize / 64).copied().unwrap_or(0);
-            if word >> (old % 64) & 1 != 0 {
-                self.mark_extra(new);
+        for (word, bits) in extras.into_iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let old = word * 64 + bits.trailing_zeros() as usize;
+                self.mark_extra(new_at[old] as usize);
+                bits &= bits - 1;
             }
         }
         self.edges = edges;

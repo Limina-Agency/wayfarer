@@ -41,6 +41,14 @@ impl Default for Packed {
     }
 }
 
+/// `0..len` in runs of a few thousand, for columns built from a buffer.
+fn index_runs(len: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    const RUN: usize = 1 << 12;
+    (0..len)
+        .step_by(RUN)
+        .map(move |start| start..(start + RUN).min(len))
+}
+
 /// Values a task of a column built in parallel takes at least.
 const COLUMN_MIN_LEN: usize = 1 << 14;
 
@@ -254,6 +262,20 @@ impl Packed {
             Self::U32(values) => values.capacity() * 4,
             Self::U64(values) => values.capacity() * 8,
         }
+    }
+
+    /// `len` values, value `i` being `value(i)`, as [`Self::push`] of each in
+    /// turn would lay them out, without spare room.
+    fn collect(len: usize, value: impl Fn(usize) -> u64) -> Self {
+        let mut column = Self::default();
+        let mut values = Vec::new();
+        for run in index_runs(len) {
+            values.clear();
+            values.extend(run.map(&value));
+            column.extend(&values);
+        }
+        column.shrink_to_fit();
+        column
     }
 
     /// `len` values, value `i` being `value(i)`, in the narrowest layout that
@@ -905,14 +927,9 @@ impl RoadNetwork {
         id: impl Fn(&Self, usize) -> i64,
         component: impl Fn(&Self, usize) -> Option<u32>,
     ) {
-        let mut ids = Packed::default();
-        let mut components = Packed::default();
-        for node in 0..self.nodes.count {
-            ids.push(id(self, node) as u64);
-            components.push(some_code(component(self, node)));
-        }
-        ids.shrink_to_fit();
-        components.shrink_to_fit();
+        let count = self.nodes.count;
+        let ids = Packed::collect(count, |node| id(self, node) as u64);
+        let components = Packed::collect(count, |node| some_code(component(self, node)));
         self.nodes.id = ids;
         self.nodes.component = components;
     }
@@ -928,16 +945,16 @@ impl RoadNetwork {
         shared_edge_info_id: impl Fn(&Self, usize) -> u64,
         opposing_edge_id: impl Fn(&Self, usize) -> Option<u64>,
     ) {
-        let mut ids = Packed::default();
-        let mut shared = Packed::default();
+        let count = self.edges.count;
+        let ids = Packed::collect(count, |edge| edge_id(self, edge));
+        let shared = Packed::collect(count, |edge| shared_edge_info_id(self, edge));
         let mut opposing = OptionPacked::default();
-        for edge in 0..self.edges.count {
-            ids.push(edge_id(self, edge));
-            shared.push(shared_edge_info_id(self, edge));
-            opposing.push(opposing_edge_id(self, edge));
+        for run in index_runs(count) {
+            let values = run
+                .map(|edge| opposing_edge_id(self, edge))
+                .collect::<Vec<_>>();
+            opposing.extend(&values);
         }
-        ids.shrink_to_fit();
-        shared.shrink_to_fit();
         opposing.shrink_to_fit();
         let edges = &mut self.edges;
         edges.edge_id = ids;
