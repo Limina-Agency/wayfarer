@@ -16,9 +16,11 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   global pool with every other query's, and a package keeps one search
   state per worker. One pool serves any number of engines; answers don't
   change. On Małopolskie with 4 cores, 16 clients asking for routes with
-  two alternatives see a p99 of 0.55 s instead of 3.4 s at a peak of
-  557 MiB instead of 1,034; 16 asking for plain routes 83 ms instead of
-  159 ms at 426 MiB instead of 785. `wayfarer-server` answers everything
+  two alternatives see a p99 of 0.58 s instead of 3.4 s at a peak of
+  575 MiB instead of 1,002, and 16 asking for plain routes 96 ms instead of
+  184 at 428 MiB instead of 811; the median route with alternatives waits
+  longer, 414 ms instead of 256, as routes are now answered in turn.
+  `wayfarer-server` answers everything
   but matrices and trips on one, with a worker per `--threads`.
 - **Queries that need the same new cost column or metric at once build it
   once.** Each used to build a copy, and all but one were thrown away.
