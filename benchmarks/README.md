@@ -241,6 +241,11 @@ page cache unless stated (eight rounds of opens, the last three for routes):
 | the 17 long routes after that, mean | 468–496 ms | 574–606 ms |
 | the open and all 18 routes | 13.6–14.1 s | 12.5–13.2 s |
 
+With the landmarks stored beside the manifest (`Bundle::store_landmarks`,
+18 MB a column) the first long route takes 1.7–1.8 s and the open and all 18
+routes 12.0–12.6 s. Reading them takes 16–20 ms; measuring them took 1.8 s
+for a car and 3.0 s on foot.
+
 The 9 random pairs and 2 local pairs that fail are the same as in earlier
 runs: an endpoint on a small one-way pocket, on an island without a ferry,
 or with no car road within 1 km. The production endpoint policy, which

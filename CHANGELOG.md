@@ -9,6 +9,18 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **A bundle's landmarks can be stored** (`experimental-regions`).
+  `Bundle::store_landmarks(profile)` writes the overlay's landmarks for the
+  profile's column to a file beside the manifest
+  (`manifest.landmarks-<column>.bin`), and later opens read it on the
+  column's first route instead of measuring the overlay from and to 16
+  states. On Europe's 297 containers that takes 16 to 20 ms instead of 1.8
+  s for a car and 3.0 s on foot, for 18 MB a column. The open and the first
+  long route, cold, take 1.8 to 2.0 s, against 2.8 to 2.9 s without the
+  file. Call it once, after `Bundle::verify`. The file names the packages
+  it was measured on and ends in a checksum: after a container is rebuilt,
+  or without the file, the landmarks are measured as before. Routes are the
+  same either way.
 - **A trusted bundle open reads headers and portals only**
   (`experimental-regions`). `Bundle::open_with` with trust tokens found every
   portal edge's source, counted each container's stubs and ran each
