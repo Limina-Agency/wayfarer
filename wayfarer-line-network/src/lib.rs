@@ -62,16 +62,23 @@ use std::f64::consts::PI;
 use std::sync::Arc;
 
 mod attrs;
+mod buckets;
 mod builder;
 mod geometry;
+mod nodes;
+mod points;
 mod render;
 mod repair;
 mod topology;
 mod types;
 
 use attrs::*;
+
+use buckets::*;
 pub use builder::*;
 use geometry::*;
+use nodes::*;
+use points::*;
 use render::*;
 use repair::*;
 use topology::*;

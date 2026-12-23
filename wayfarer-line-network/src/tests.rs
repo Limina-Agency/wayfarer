@@ -1299,3 +1299,195 @@ fn long_segments_cross_like_short_ones() {
     assert_eq!(network.topology.road_segments().count(), 1344);
     assert_eq!(network.topology.nodes.len(), 2471);
 }
+
+/// A splitmix64 stream.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % bound
+    }
+}
+
+/// `count` lines of up to `most_points` points on an E7 grid of `size` by
+/// `size`, some of them bridges, source nodes from a small set so that they
+/// recur, at one position or several.
+fn random_lines(
+    random: &mut Random,
+    count: usize,
+    most_points: u64,
+    size: u64,
+) -> Vec<SharedLineInput> {
+    let step = |cells: u64| -0.0003 + cells as f64 * 1e-7;
+    (0..count)
+        .map(|id| {
+            let points = 1 + random.below(most_points) as usize;
+            let mut input = road_input(
+                id as i64 / 2,
+                (0..points)
+                    .map(|_| (step(random.below(size)), step(random.below(size))))
+                    .collect(),
+                Vec::new(),
+                Vec::new(),
+            );
+            input.node_chain = (0..random.below(points as u64 + 1))
+                .map(|_| random.below(60) as i64)
+                .collect();
+            if random.below(3) == 0 {
+                input.attrs = attrs(&[("bridge", "yes")]).into();
+            }
+            input
+        })
+        .collect()
+}
+
+#[test]
+fn points_share_a_node_by_position_then_by_source_node() {
+    let mut random = Random(1);
+    for size in [4, 12, 40] {
+        let mut lines = random_lines(&mut random, 90, 6, size);
+        let points = LayerPoints::take_from(&mut lines);
+        let planes = LinePlanes::new(&lines);
+        let all = (0..lines.len())
+            .flat_map(|line| {
+                let plane = planes.of_line[line];
+                points.line(line).iter().map(move |point| (*point, plane))
+            })
+            .collect::<Vec<_>>();
+        let recurs = |same: &dyn Fn(&(RawPoint, u32)) -> bool| {
+            all.iter().filter(|other| same(other)).count() > 1
+        };
+        let snapped = all
+            .iter()
+            .map(|(point, plane)| {
+                recurs(&|other| (other.0.position, other.1) == (point.position, *plane))
+            })
+            .collect::<Vec<_>>();
+        let expected = all
+            .iter()
+            .enumerate()
+            .map(|(at, (point, plane))| {
+                let source = point.source_node_id();
+                let first = if snapped[at] {
+                    all.iter()
+                        .position(|other| (other.0.position, other.1) == (point.position, *plane))
+                } else if source.is_some() && recurs(&|other| other.0.source_node_id() == source) {
+                    (0..all.len())
+                        .find(|&other| !snapped[other] && all[other].0.source_node_id() == source)
+                } else {
+                    None
+                };
+                first.map_or(ALONE, |first| first as u32)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(first_of_nodes(&points, &planes), expected, "size {size}");
+    }
+}
+
+/// Every pair of segments whose cell rectangles meet is checked once, and
+/// every proper crossing found, whatever the segments' lengths.
+#[test]
+fn crossings_are_those_of_every_pair_of_segments() {
+    let mut random = Random(2);
+    // From segments within a cell to ones across thousands of cells.
+    for size in [9_000, 60_000, 1_500_000] {
+        let mut lines = random_lines(&mut random, 60, 5, size);
+        for line in &mut lines {
+            line.node_chain.clear();
+        }
+        let mut points = LayerPoints::take_from(&mut lines);
+        let planes = LinePlanes::new(&lines);
+        let segments = (0..lines.len())
+            .flat_map(|line| {
+                let ends = points.line(line).windows(2);
+                ends.map(move |ends| (line, ends[0].key(), ends[1].key()))
+            })
+            .collect::<Vec<_>>();
+        let cells = |low: i64, high: i64| low.div_euclid(10_000)..=high.div_euclid(10_000);
+        let meet = |(a, b): (i64, i64), (c, d): (i64, i64)| {
+            let (one, other) = (cells(a.min(b), a.max(b)), cells(c.min(d), c.max(d)));
+            one.start() <= other.end() && other.start() <= one.end()
+        };
+        let (mut checked, mut crossings) = (0, 0);
+        for (at, (line, a, b)) in segments.iter().enumerate() {
+            for (other_line, c, d) in &segments[at + 1..] {
+                if !meet((a.lat, b.lat), (c.lat, d.lat)) || !meet((a.lng, b.lng), (c.lng, d.lng)) {
+                    continue;
+                }
+                checked += 1;
+                if lines[*line].feature_id != lines[*other_line].feature_id
+                    && planes.of_line[*line] == planes.of_line[*other_line]
+                    && proper_segment_intersection(*a, *b, *c, *d).is_some()
+                {
+                    crossings += 1;
+                }
+            }
+        }
+        let point_count = points.point_count();
+        let mut stats = SharedLineNetworkStats::default();
+        repair_road_crossings(&lines, &planes, &mut points, &mut stats);
+        assert_eq!(stats.topology_repair_checked_segment_pairs, checked);
+        assert_eq!(stats.topology_repair_repaired_crossings, crossings);
+        assert!(crossings > 0, "size {size} has crossings");
+        assert_eq!(
+            points.point_count(),
+            point_count + stats.topology_repair_split_edges
+        );
+    }
+}
+
+/// Points are added in their places across [`LayerPoints`]' blocks, and lines
+/// without length have no points and no edges.
+#[test]
+fn points_are_inserted_line_by_line() {
+    let mut lines = (0..10_000)
+        .map(|id| {
+            let lat = f64::from(id) * 1e-7;
+            let mut geometry = vec![(lat, 0.0), (lat, 0.0), (lat, 1e-6), (lat, 2e-6)];
+            if id % 10 == 3 {
+                geometry.truncate(2);
+            }
+            road_input(i64::from(id), geometry, Vec::new(), Vec::new())
+        })
+        .collect::<Vec<_>>();
+    let mut points = LayerPoints::take_from(&mut lines);
+    let expected = |line: usize, added: bool| match (line % 10 == 3, added) {
+        (true, _) => vec![],
+        (false, false) => vec![0, 10, 20],
+        (false, true) => vec![0, 10, 13, 17, 20],
+    };
+    let longitudes = |points: &LayerPoints, line: usize| {
+        let points = points.line(line).iter();
+        points.map(|point| point.position[1]).collect::<Vec<_>>()
+    };
+    let crossed = |line: usize| line % 10 != 3 && line % 1_000 < 7;
+    let mut added = Vec::new();
+    for line in 0..lines.len() {
+        assert_eq!(longitudes(&points, line), expected(line, false));
+        if crossed(line) {
+            let point = points.range(line).start as u32 + 1;
+            added.extend([13, 17].map(|lng| (line as u32, point, [line as i32, lng])));
+        }
+    }
+    points.insert(&added);
+    for line in 0..lines.len() {
+        assert_eq!(longitudes(&points, line), expected(line, crossed(line)));
+        let latitudes = points.line(line).iter().map(|point| point.position[0]);
+        assert!(latitudes.into_iter().all(|lat| lat == line as i32));
+    }
+
+    let mut builder = SharedLineNetworkBuilder::default();
+    for (id, length) in [(1, 1e-5), (2, 0.0), (3, 1e-5)] {
+        let geometry = vec![(0.1 * id as f64, 0.0), (0.1 * id as f64, length)];
+        builder.push_input(road_input(id, geometry, Vec::new(), Vec::new()));
+    }
+    let network = builder.finish_topology_only();
+    assert_eq!(network.stats.input_lines, 3);
+    assert_eq!(network.stats.topology_repair_input_road_lines, 2);
+    let features = network.topology.edges.iter().map(|edge| edge.feature_id);
+    assert_eq!(features.collect::<Vec<_>>(), [1, 3]);
+}
