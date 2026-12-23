@@ -93,8 +93,8 @@ impl BucketSource for GridRows<'_> {
                 if rect.is_long() {
                     continue;
                 }
-                for row in rect.low[0]..=rect.high[0] {
-                    for column in rect.low[1]..=rect.high[1] {
+                for row in rect.low[0]..rect.high[0] + 1 {
+                    for column in rect.low[1]..rect.high[1] + 1 {
                         let occupant = Occupant {
                             column,
                             line: line as u32,
