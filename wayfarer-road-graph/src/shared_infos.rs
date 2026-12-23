@@ -286,6 +286,25 @@ impl SharedInfoBatch {
         self.edges.len() - 1
     }
 
+    /// [`Self::push`] of points that are all the `f64`s of their E7 pairs,
+    /// given as those.
+    pub(crate) fn push_fixed(
+        &mut self,
+        shared_edge_info_id: u64,
+        osm_way_id: i64,
+        geometry: &[(i32, i32)],
+        key: u32,
+    ) -> usize {
+        self.points.extend_from_slice(geometry);
+        self.edges.push(SharedEdge {
+            shared_edge_info_id,
+            osm_way_id,
+            class: key,
+            geometry_end: pool_index(self.points.len()),
+        });
+        self.edges.len() - 1
+    }
+
     /// [`SharedEdgeInfos::set_source_lineage_ids`] of the batch's info at
     /// `index`, which has no lineage set yet.
     pub(crate) fn set_source_lineage_ids(&mut self, index: usize, lineage: &[i64]) {

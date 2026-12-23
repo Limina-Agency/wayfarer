@@ -231,6 +231,24 @@ impl Packed {
         }
     }
 
+    /// Appends `count` zeros, as [`Self::push`] of each would.
+    fn extend_zeros(&mut self, count: usize) {
+        match self {
+            Self::Iota { .. } => {
+                for _ in 0..count.min(2) {
+                    self.push(0);
+                }
+                if count > 2 {
+                    self.extend_zeros(count - 2);
+                }
+            }
+            Self::U8(values) => values.resize(values.len() + count, 0),
+            Self::U16(values) => values.resize(values.len() + count, 0),
+            Self::U32(values) => values.resize(values.len() + count, 0),
+            Self::U64(values) => values.resize(values.len() + count, 0),
+        }
+    }
+
     pub(crate) fn set(&mut self, index: usize, value: u64) {
         if self.get(index) == value {
             return;
@@ -399,6 +417,15 @@ impl OptionPacked {
         }
     }
 
+    /// Appends `count` `None`s, as [`Self::push`] of each would.
+    fn extend_none(&mut self, count: usize) {
+        let start = self.values.len();
+        self.values.extend_zeros(count);
+        for index in start..start + count {
+            self.mark_none(index, true);
+        }
+    }
+
     /// Appends `values` as [`Self::push`] of each in turn would.
     pub(crate) fn extend(&mut self, values: &[Option<u64>]) {
         let start = self.values.len();
@@ -562,10 +589,24 @@ fn tier_from_code(code: u8) -> Option<RoadHierarchyTier> {
 /// An edge's small fields in one byte: direction (bit 0), minor approach
 /// (bit 1), end control (bits 2–4) and hierarchy tier code (bits 5–7).
 fn edge_flags_byte(edge: &RoadEdge) -> u8 {
-    u8::from(edge.traversal_direction == TraversalDirection::Backward)
-        | u8::from(edge.end_minor_approach) << 1
-        | (edge.end_control as u8) << 2
-        | tier_code(edge.hierarchy_tier) << 5
+    flags_byte(
+        edge.traversal_direction,
+        edge.end_minor_approach,
+        edge.end_control,
+        edge.hierarchy_tier,
+    )
+}
+
+fn flags_byte(
+    direction: TraversalDirection,
+    minor_approach: bool,
+    control: TrafficControl,
+    tier: Option<RoadHierarchyTier>,
+) -> u8 {
+    u8::from(direction == TraversalDirection::Backward)
+        | u8::from(minor_approach) << 1
+        | (control as u8) << 2
+        | tier_code(tier) << 5
 }
 
 const EDGE_BACKWARD: u8 = 1;
@@ -646,6 +687,22 @@ struct EdgeColumns {
     opposing_edge_id: OptionPacked,
 }
 
+/// An edge as the builder makes it: the fields of a [`RoadEdge`] that
+/// enhancement does not derive.
+pub(crate) struct BuiltEdge {
+    pub(crate) edge_id: u64,
+    pub(crate) shared_edge_info_id: u64,
+    pub(crate) distance_m: f32,
+    pub(crate) base_cost: f32,
+    pub(crate) mobility_mode_mask: ModeMask,
+    pub(crate) osm_forward_mode_mask: ModeMask,
+    pub(crate) osm_reverse_mode_mask: ModeMask,
+    pub(crate) hierarchy_tier: Option<RoadHierarchyTier>,
+    pub(crate) traversal_direction: TraversalDirection,
+    pub(crate) segment_index: u32,
+    pub(crate) end_control: TrafficControl,
+}
+
 /// Directed edges to append to a [`RoadNetwork`] at once
 /// ([`RoadNetwork::append_edges`]): built apart from the graph (across a
 /// thread pool, a batch each), then appended in order, a column at a time.
@@ -662,10 +719,6 @@ pub(crate) struct EdgeBatch {
     osm_reverse_mode_mask: Vec<ModeMask>,
     flags: Vec<u8>,
     segment_index: Vec<u32>,
-    start_heading: Vec<u64>,
-    end_heading: Vec<u64>,
-    inferred_speed: Vec<u64>,
-    opposing_edge_id: Vec<Option<u64>>,
 }
 
 impl EdgeBatch {
@@ -674,7 +727,7 @@ impl EdgeBatch {
     }
 
     /// Adds an edge, as [`RoadNetwork::add_edge`] would add it.
-    pub(crate) fn push(&mut self, source: NodeIndex, target: NodeIndex, edge: RoadEdge) {
+    pub(crate) fn push(&mut self, source: NodeIndex, target: NodeIndex, edge: BuiltEdge) {
         self.source.push(source.index() as u32);
         self.target.push(target.index() as u32);
         self.edge_id.push(edge.edge_id);
@@ -684,12 +737,13 @@ impl EdgeBatch {
         self.mobility_mode_mask.push(edge.mobility_mode_mask);
         self.osm_forward_mode_mask.push(edge.osm_forward_mode_mask);
         self.osm_reverse_mode_mask.push(edge.osm_reverse_mode_mask);
-        self.flags.push(edge_flags_byte(&edge));
+        self.flags.push(flags_byte(
+            edge.traversal_direction,
+            false,
+            edge.end_control,
+            edge.hierarchy_tier,
+        ));
         self.segment_index.push(edge.segment_index);
-        self.start_heading.push(some_code(edge.start_heading_deg));
-        self.end_heading.push(some_code(edge.end_heading_deg));
-        self.inferred_speed.push(some_code(edge.inferred_speed_kph));
-        self.opposing_edge_id.push(edge.opposing_edge_id);
     }
 }
 
@@ -1160,10 +1214,10 @@ impl RoadNetwork {
             .extend(&batch.osm_reverse_mode_mask);
         edges.flags.extend_from_slice(&batch.flags);
         edges.segment_index.extend(&batch.segment_index);
-        edges.start_heading.extend(&batch.start_heading);
-        edges.end_heading.extend(&batch.end_heading);
-        edges.inferred_speed.extend(&batch.inferred_speed);
-        edges.opposing_edge_id.extend(&batch.opposing_edge_id);
+        edges.start_heading.extend_zeros(count);
+        edges.end_heading.extend_zeros(count);
+        edges.inferred_speed.extend_zeros(count);
+        edges.opposing_edge_id.extend_none(count);
     }
 
     /// The node at `index`; panics past the end, as petgraph's indexing did.

@@ -64,8 +64,8 @@ use wayfarer_road_graph::{
     DirectionalAccess, EnhanceOptions, Hazmat, NodeBarrierTags, ROAD_GRAPH_SNAPSHOT_VERSION,
     RelationMemberRefType, RoadGraph, RoadGraphBuilder, RoadGraphInputReport,
     RoadGraphPackageManifest, RoadGraphQualityManifest, RoadGraphTopologyRepairReport,
-    RoadTurnRestriction, RoadType, RoadWayFacts, RoutableWay, SharedInfoIndex, TagInterner,
-    TemplateWay, TrafficControl, TrafficControlDirection, TrafficControlPoint, WayTemplate,
+    RoadTurnRestriction, RoadType, RoadWayFacts, RoutableWay, SegmentWay, SharedInfoIndex,
+    TagInterner, TrafficControl, TrafficControlDirection, TrafficControlPoint, WayTemplate,
     enhance_road_graph_with, evaluate_road_graph_quality, resolve_turn_restrictions_with_report,
     toll_is_cash_only, vehicle_access_is_destination_only,
 };
@@ -1389,9 +1389,7 @@ fn build_road_graph(
     let mut templates = FxHashMap::<(usize, usize), (WayTemplate, SegmentHandles)>::default();
     let mut rows_written = 0;
     // The road segments (as `SharedLineTopology::road_segments` picks them),
-    // consumed a batch at a time: each segment's geometry moves to the
-    // builder, and the rest of it, and each batch's vector, is freed as the
-    // builder grows.
+    // consumed a batch at a time: each is freed as the builder grows.
     for mut batch in topology_edges {
         batch.retain(|edge| edge.layer == SharedLineLayer::Roads && edge.routing.is_some());
         let segment_templates = batch
@@ -1413,22 +1411,20 @@ fn build_road_graph(
                 *template
             })
             .collect::<Vec<_>>();
-        let ways = batch
-            .into_par_iter()
-            .zip(segment_templates)
-            .map(|(segment, template)| {
-                let start_source_node_id = source_node_id_of(segment.start_node);
-                let end_source_node_id = source_node_id_of(segment.end_node);
-                template_way_from_segment(
-                    segment,
-                    template,
-                    start_source_node_id,
-                    end_source_node_id,
-                )
-            })
-            .collect::<Vec<_>>();
-        rows_written += ways.len();
-        builder.push_template_ways(ways);
+        rows_written += batch.len();
+        builder.push_segment_ways(batch.len(), |index| {
+            let segment = &batch[index];
+            SegmentWay {
+                template: segment_templates[index],
+                osm_way_id: segment.feature_id,
+                points: &segment.geometry,
+                start_source_node_id: source_node_id_of(segment.start_node),
+                end_source_node_id: source_node_id_of(segment.end_node),
+                source_lineage_ids: &segment.source_lineage_ids,
+            }
+        });
+        // Freed across the pool.
+        batch.into_par_iter().for_each(drop);
     }
     drop(templates);
     drop(node_source_ids);
@@ -2074,29 +2070,6 @@ fn segment_way_template(
                 .map(|(_, value)| value.as_str()),
         ),
         ..Default::default()
-    }
-}
-
-/// A road segment as the builder takes it with its way `template`: its id,
-/// lineage and points, and its end nodes' source nodes.
-fn template_way_from_segment(
-    segment: SharedTopologyEdge,
-    template: WayTemplate,
-    start_source_node_id: Option<i64>,
-    end_source_node_id: Option<i64>,
-) -> TemplateWay {
-    let last = segment.geometry.len().saturating_sub(1) as u32;
-    let mut source_node_ids = Vec::new();
-    source_node_ids.extend(start_source_node_id.map(|node_id| (0, node_id)));
-    if last > 0 {
-        source_node_ids.extend(end_source_node_id.map(|node_id| (last, node_id)));
-    }
-    TemplateWay {
-        template,
-        osm_way_id: segment.feature_id,
-        points: segment.geometry,
-        source_node_ids,
-        source_lineage_ids: segment.source_lineage_ids.to_vec(),
     }
 }
 

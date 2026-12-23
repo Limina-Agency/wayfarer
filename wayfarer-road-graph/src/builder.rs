@@ -4,7 +4,7 @@
 use super::*;
 use rustc_hash::FxHashSet;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 const ROUTABLE_WAY_CHUNK_LEN: usize = 16 * 1024;
 
@@ -15,83 +15,154 @@ const ROUTABLE_WAY_CHUNK_LEN: usize = 16 * 1024;
 /// distinct sets for ~1M pushes on a region.
 #[derive(Debug)]
 struct PendingWay {
+    osm_way_id: i64,
     /// The way without its id, lineage, `points` and `source_node_ids`: an
     /// index into [`RoadGraphBuilder::templates`].
     template: u32,
-    osm_way_id: i64,
+    /// The end of its points in its chunk's (the start is the previous way's).
+    points_end: u32,
     /// The way's sorted, distinct lineage; empty for the common `[osm_way_id]`.
     source_lineage_ids: Box<[i64]>,
-    points: PendingPoints,
-    /// `(point index, node id)` for the points that have a source node id, in
-    /// point order: usually only the two endpoints.
-    source_node_ids: Box<[(u32, i64)]>,
 }
 
-/// A pending way's points: E7 pairs (half the size) when every point is the
-/// `f64` of its E7 value, as the compiler's are; the points as given
-/// otherwise.
-#[derive(Debug)]
-enum PendingPoints {
-    Fixed(Box<[(i32, i32)]>),
-    Exact(Box<[(f64, f64)]>),
+/// Pushed ways in push order, with their points one after the other.
+#[derive(Debug, Default)]
+struct WayChunk {
+    ways: Vec<PendingWay>,
+    /// Every way's points as E7 pairs, half the size of `f64` pairs.
+    points: Vec<(i32, i32)>,
+    /// `(index in points, point)` of the points that are not the `f64` of their
+    /// E7 pair, by index: none of the compiler's.
+    exact_points: Vec<(u32, (f64, f64))>,
+    /// `(index in points, node id)` of the points that have a source node id,
+    /// by index: usually only the ways' ends.
+    source_node_ids: Vec<(u32, i64)>,
 }
 
-impl PendingPoints {
-    fn new(points: Vec<(f64, f64)>) -> Self {
-        let fixed = points
-            .iter()
-            .map(|&(lat, lng)| (to_fixed(lat), to_fixed(lng)))
-            .collect::<Vec<_>>();
-        let exact = points
-            .iter()
-            .zip(&fixed)
-            .all(|(&(lat, lng), &(lat7, lng7))| {
-                from_fixed(lat7).to_bits() == lat.to_bits()
-                    && from_fixed(lng7).to_bits() == lng.to_bits()
-            });
-        if exact {
-            Self::Fixed(fixed.into_boxed_slice())
-        } else {
-            Self::Exact(points.into_boxed_slice())
-        }
+impl WayChunk {
+    /// The ways with their points' places in the chunk.
+    fn iter(&self) -> impl Iterator<Item = (&PendingWay, Range<usize>)> {
+        let mut start = 0;
+        self.ways.iter().map(move |way| {
+            let points = start..way.points_end as usize;
+            start = points.end;
+            (way, points)
+        })
     }
 
-    fn len(&self) -> usize {
-        match self {
-            Self::Fixed(points) => points.len(),
-            Self::Exact(points) => points.len(),
-        }
-    }
-
-    /// The point at `index` in fixed point (`to_fixed` of each coordinate).
-    fn fixed(&self, index: usize) -> (i32, i32) {
-        match self {
-            Self::Fixed(points) => points[index],
-            Self::Exact(points) => (to_fixed(points[index].0), to_fixed(points[index].1)),
-        }
-    }
-
-    /// The point at `index` as given.
+    /// The chunk's point at `index` as given.
     fn point(&self, index: usize) -> (f64, f64) {
-        match self {
-            Self::Fixed(points) => (from_fixed(points[index].0), from_fixed(points[index].1)),
-            Self::Exact(points) => points[index],
+        if !self.exact_points.is_empty()
+            && let Ok(at) = self
+                .exact_points
+                .binary_search_by_key(&index, |(at, _)| *at as usize)
+        {
+            return self.exact_points[at].1;
         }
+        let (lat, lng) = self.points[index];
+        (from_fixed(lat), from_fixed(lng))
     }
 
-    /// The points as given, into `buffer`.
-    fn read_into<'a>(&self, buffer: &'a mut Vec<(f64, f64)>) -> &'a [(f64, f64)] {
-        buffer.clear();
-        match self {
-            Self::Fixed(points) => buffer.extend(
-                points
-                    .iter()
-                    .map(|&(lat, lng)| (from_fixed(lat), from_fixed(lng))),
-            ),
-            Self::Exact(points) => buffer.extend_from_slice(points),
+    /// Adds a way with two points or more.
+    fn push(&mut self, way: PushedWay<'_>) {
+        let start = self.points.len();
+        self.points.extend(
+            way.points
+                .iter()
+                .map(|&(lat, lng)| (to_fixed(lat), to_fixed(lng))),
+        );
+        let points_end = chunk_index(self.points.len());
+        for (at, (&point, &(lat, lng))) in way.points.iter().zip(&self.points[start..]).enumerate()
+        {
+            if from_fixed(lat).to_bits() != point.0.to_bits()
+                || from_fixed(lng).to_bits() != point.1.to_bits()
+            {
+                self.exact_points.push(((start + at) as u32, point));
+            }
         }
-        buffer
+        match way.source_node_ids {
+            SourceNodeIds::Listed(ids) => {
+                debug_assert!(ids.is_sorted_by_key(|&(index, _)| index));
+                self.source_node_ids.extend(
+                    ids.iter()
+                        .filter(|&&(index, _)| (index as usize) < way.points.len())
+                        .map(|&(index, node_id)| (start as u32 + index, node_id)),
+                );
+            }
+            SourceNodeIds::Ends(ends) => {
+                for (index, node_id) in [start as u32, points_end - 1].into_iter().zip(ends) {
+                    self.source_node_ids
+                        .extend(node_id.map(|node_id| (index, node_id)));
+                }
+            }
+        }
+        let source_lineage_ids = match way.source_lineage_ids {
+            [] => Box::default(),
+            [id] if *id == way.osm_way_id => Box::default(),
+            lineage => {
+                let mut lineage = lineage.to_vec();
+                lineage.sort_unstable();
+                lineage.dedup();
+                if lineage == [way.osm_way_id] {
+                    Box::default()
+                } else {
+                    lineage.into_boxed_slice()
+                }
+            }
+        };
+        self.ways.push(PendingWay {
+            osm_way_id: way.osm_way_id,
+            template: way.template.0,
+            points_end,
+            source_lineage_ids,
+        });
     }
+
+    /// Moves `other`'s ways to the end of this chunk.
+    fn append(&mut self, other: Self) {
+        let start = self.points.len();
+        chunk_index(start + other.points.len());
+        let start = start as u32;
+        self.points.extend(other.points);
+        self.exact_points.extend(
+            other
+                .exact_points
+                .into_iter()
+                .map(|(at, point)| (start + at, point)),
+        );
+        self.source_node_ids.extend(
+            other
+                .source_node_ids
+                .into_iter()
+                .map(|(at, id)| (start + at, id)),
+        );
+        self.ways
+            .extend(other.ways.into_iter().map(|way| PendingWay {
+                points_end: start + way.points_end,
+                ..way
+            }));
+    }
+}
+
+fn chunk_index(index: usize) -> u32 {
+    u32::try_from(index).expect("fewer than 2^32 points in a run of ways")
+}
+
+/// A way on its way into a [`WayChunk`], from a [`TemplateWay`] or a
+/// [`SegmentWay`].
+struct PushedWay<'a> {
+    template: WayTemplate,
+    osm_way_id: i64,
+    points: &'a [(f64, f64)],
+    source_node_ids: SourceNodeIds<'a>,
+    source_lineage_ids: &'a [i64],
+}
+
+enum SourceNodeIds<'a> {
+    /// [`TemplateWay::source_node_ids`].
+    Listed(&'a [(u32, i64)]),
+    /// The first and the last point's.
+    Ends([Option<i64>; 2]),
 }
 
 /// Attributes ways can share, as [`RoadGraphBuilder::way_template`] holds
@@ -111,6 +182,20 @@ pub struct TemplateWay {
     pub source_node_ids: Vec<(u32, i64)>,
     /// Empty for `[osm_way_id]`.
     pub source_lineage_ids: Vec<i64>,
+}
+
+/// A way pushed with a [`WayTemplate`] ([`RoadGraphBuilder::push_segment_ways`]):
+/// a [`TemplateWay`] that borrows its values and has source node ids at its
+/// ends alone.
+#[derive(Debug, Clone, Copy)]
+pub struct SegmentWay<'a> {
+    pub template: WayTemplate,
+    pub osm_way_id: i64,
+    pub points: &'a [(f64, f64)],
+    pub start_source_node_id: Option<i64>,
+    pub end_source_node_id: Option<i64>,
+    /// Empty for `[osm_way_id]`.
+    pub source_lineage_ids: &'a [i64],
 }
 
 /// A template's attributes and what pushing a way with them does.
@@ -174,10 +259,10 @@ type PushOutcome = (Option<WayVerdict>, RoadType);
 pub struct RoadGraphBuilder {
     graph_id: String,
     country_code: Option<String>,
-    /// Pushed ways in fixed-size chunks: `finish` consumes them in order and
-    /// frees each chunk as it goes, instead of holding every (wide) way until
-    /// the whole graph has been built.
-    ways: Vec<Vec<PendingWay>>,
+    /// Pushed ways in chunks: `finish` consumes them in order and frees each
+    /// chunk as it goes, instead of holding every way until the whole graph has
+    /// been built.
+    ways: Vec<WayChunk>,
     /// The distinct pushed attributes (see [`PendingWay::template`]), and
     /// their indices by [`way_attrs_hash`].
     templates: Vec<Template>,
@@ -317,20 +402,56 @@ impl RoadGraphBuilder {
     /// Pushes ways in order, each as [`push_way`](Self::push_way) of it with
     /// its template's attributes would; they are prepared in parallel.
     pub fn push_template_ways(&mut self, ways: Vec<TemplateWay>) {
+        self.push_ways(ways.len(), |index| {
+            let way = &ways[index];
+            PushedWay {
+                template: way.template,
+                osm_way_id: way.osm_way_id,
+                points: &way.points,
+                source_node_ids: SourceNodeIds::Listed(&way.source_node_ids),
+                source_lineage_ids: &way.source_lineage_ids,
+            }
+        });
+    }
+
+    /// [`Self::push_template_ways`] of the `count` ways `way(index)` gives.
+    pub fn push_segment_ways<'a>(
+        &mut self,
+        count: usize,
+        way: impl Fn(usize) -> SegmentWay<'a> + Sync,
+    ) {
+        self.push_ways(count, |index| {
+            let way = way(index);
+            PushedWay {
+                template: way.template,
+                osm_way_id: way.osm_way_id,
+                points: way.points,
+                source_node_ids: SourceNodeIds::Ends([
+                    way.start_source_node_id,
+                    way.end_source_node_id,
+                ]),
+                source_lineage_ids: way.source_lineage_ids,
+            }
+        });
+    }
+
+    fn push_ways<'a>(&mut self, count: usize, way: impl Fn(usize) -> PushedWay<'a> + Sync) {
         let templates = &self.templates;
-        let prepared = ways
+        let prepared = (0..count.div_ceil(ROUTABLE_WAY_CHUNK_LEN))
             .into_par_iter()
-            .map(|way| pending_way(templates, way))
+            .map(|chunk| {
+                let start = chunk * ROUTABLE_WAY_CHUNK_LEN;
+                let ways = start..(start + ROUTABLE_WAY_CHUNK_LEN).min(count);
+                pending_chunk(templates, ways.map(&way))
+            })
             .collect::<Vec<_>>();
-        self.record_outcomes(prepared.iter().map(|(outcome, _)| *outcome));
-        for way in prepared.into_iter().filter_map(|(_, way)| way) {
+        self.record_outcomes(prepared.iter().flat_map(|(outcomes, _)| outcomes).copied());
+        for (_, chunk) in prepared {
             match self.ways.last_mut() {
-                Some(chunk) if chunk.len() < ROUTABLE_WAY_CHUNK_LEN => chunk.push(way),
-                _ => {
-                    let mut chunk = Vec::with_capacity(ROUTABLE_WAY_CHUNK_LEN);
-                    chunk.push(way);
-                    self.ways.push(chunk);
+                Some(last) if last.ways.len() + chunk.ways.len() <= ROUTABLE_WAY_CHUNK_LEN => {
+                    last.append(chunk);
                 }
+                _ => self.ways.push(chunk),
             }
         }
     }
@@ -377,7 +498,7 @@ impl RoadGraphBuilder {
         self.way_attrs = FxHashMap::default();
         let mut graph = RoadGraph::new(self.graph_id);
         graph.country_code = country_code.clone();
-        if self.ways.iter().all(Vec::is_empty) {
+        if self.ways.iter().all(|chunk| chunk.ways.is_empty()) {
             return (graph, self.report);
         }
         let ways = std::mem::take(&mut self.ways);
@@ -424,8 +545,7 @@ impl RoadGraphBuilder {
         // only a caller other than the compiler pushes.
         let node_positions = ways
             .iter()
-            .flatten()
-            .any(|way| matches!(way.points, PendingPoints::Exact(_)))
+            .any(|chunk| !chunk.exact_points.is_empty())
             .then(|| {
                 numbering
                     .nodes
@@ -456,15 +576,13 @@ impl RoadGraphBuilder {
         let chunk_counts = (0..ways.len())
             .into_par_iter()
             .map(|chunk| {
-                let mut point = layout.point_starts[chunk];
+                let flags = &flags[layout.chunk_points(chunk)];
                 let (mut infos, mut edges) = (0, 0);
-                for way in &ways[chunk] {
-                    let len = way.points.len();
-                    let segments = visit_count(&flags[point + 1..point + len]);
+                for (way, points) in ways[chunk].iter() {
+                    let segments = visit_count(&flags[points]) - 1;
                     infos += segments;
                     edges +=
                         segments * segment_templates[way.template as usize].edges_per_segment();
-                    point += len;
                 }
                 (infos, edges)
             })
@@ -480,15 +598,16 @@ impl RoadGraphBuilder {
         // A chunk of ways is planned into ready columns (segments, lengths,
         // controls, shared infos and edges) across the pool while the one
         // before it is appended to the graph in order.
+        let controls = TrafficControls::new(&self.traffic_controls);
         let planner = SegmentPlanner {
             flags: &flags,
             visit_nodes: &visit_nodes,
             node_positions: node_positions.as_deref(),
-            traffic_controls: &self.traffic_controls,
+            controls: &controls,
             templates: &templates,
             segment_templates: &segment_templates,
         };
-        let plan = |(index, chunk): (usize, Vec<PendingWay>)| {
+        let plan = |(index, chunk): (usize, WayChunk)| {
             let (first_info, first_edge) = id_starts[index];
             let batches = planner.plan(
                 &chunk,
@@ -598,40 +717,32 @@ impl RoadGraphBuilder {
     }
 }
 
-/// A pushed way's template verdict and, when it is kept, the way as `finish`
-/// reads it.
-fn pending_way(templates: &[Template], way: TemplateWay) -> (PushOutcome, Option<PendingWay>) {
-    let template = &templates[way.template.0 as usize];
-    let road_type = template.way.road_type;
-    if way.points.len() < 2 {
-        return ((None, road_type), None);
+/// Pushed ways' outcomes, in order, and those kept as `finish` reads them.
+fn pending_chunk<'a>(
+    templates: &[Template],
+    ways: impl Iterator<Item = PushedWay<'a>> + Clone,
+) -> (Vec<PushOutcome>, WayChunk) {
+    let mut outcomes = Vec::new();
+    let mut points = 0;
+    for way in ways.clone() {
+        let template = &templates[way.template.0 as usize];
+        let verdict = (way.points.len() >= 2).then_some(template.verdict);
+        if verdict.is_some_and(WayVerdict::keeps) {
+            points += way.points.len();
+        }
+        outcomes.push((verdict, template.way.road_type));
     }
-    if !template.verdict.keeps() {
-        return ((Some(template.verdict), road_type), None);
-    }
-    let mut lineage = way.source_lineage_ids;
-    if lineage.is_empty() {
-        lineage.push(way.osm_way_id);
-    }
-    lineage.sort_unstable();
-    lineage.dedup();
-    let source_lineage_ids = if lineage == [way.osm_way_id] {
-        Box::default()
-    } else {
-        lineage.into_boxed_slice()
+    let mut chunk = WayChunk {
+        ways: Vec::with_capacity(outcomes.len()),
+        points: Vec::with_capacity(points),
+        ..Default::default()
     };
-    let point_count = way.points.len();
-    let mut source_node_ids = way.source_node_ids;
-    debug_assert!(source_node_ids.is_sorted_by_key(|&(index, _)| index));
-    source_node_ids.retain(|&(index, _)| (index as usize) < point_count);
-    let pending = PendingWay {
-        template: way.template.0,
-        osm_way_id: way.osm_way_id,
-        source_lineage_ids,
-        points: PendingPoints::new(way.points),
-        source_node_ids: source_node_ids.into_boxed_slice(),
-    };
-    ((Some(template.verdict), road_type), Some(pending))
+    for (way, (verdict, _)) in ways.zip(&outcomes) {
+        if verdict.is_some_and(WayVerdict::keeps) {
+            chunk.push(way);
+        }
+    }
+    (outcomes, chunk)
 }
 
 /// Where each chunk of pending ways starts in the ways' points, flattened in
@@ -644,23 +755,31 @@ struct ChunkLayout {
 }
 
 impl ChunkLayout {
-    fn new(ways: &[Vec<PendingWay>]) -> Self {
-        let lens = ways
-            .par_iter()
-            .map(|chunk| chunk.iter().map(|way| way.points.len()).sum::<usize>())
-            .collect::<Vec<_>>();
+    fn new(ways: &[WayChunk]) -> Self {
         let mut point_starts = Vec::with_capacity(ways.len() + 1);
         let mut total = 0;
         point_starts.push(0);
-        for len in lens {
-            total += len;
+        for chunk in ways {
+            total += chunk.points.len();
             point_starts.push(total);
         }
         Self {
             point_starts,
             point_count: total,
-            way_count: ways.iter().map(Vec::len).sum(),
+            way_count: ways.iter().map(|chunk| chunk.ways.len()).sum(),
         }
+    }
+
+    /// `values`, one a point, cut into the chunks' parts.
+    fn split<'a, T>(&self, mut values: &'a mut [T]) -> Vec<&'a mut [T]> {
+        self.point_starts
+            .windows(2)
+            .map(|bounds| {
+                let (piece, rest) = std::mem::take(&mut values).split_at_mut(bounds[1] - bounds[0]);
+                values = rest;
+                piece
+            })
+            .collect()
     }
 
     fn chunk_points(&self, chunk: usize) -> Range<usize> {
@@ -681,17 +800,13 @@ const SHARED_POINT: u8 = 16;
 /// A junction of three or more motor road arms (a way's interior point is
 /// two arms, an end one), where traffic controls are placed.
 const MOTOR_JUNCTION_POINT: u8 = 32;
-/// A point that starts or ends a segment.
+/// A visit (see [`VISIT_POINT`]) that is its coordinate's first: a node.
+const NODE_POINT: u8 = 64;
+/// Another way point may share its coordinate ([`SeenPoints`]); only while the
+/// flags are made.
+const MAYBE_SHARED_POINT: u8 = 128;
+/// A point that starts or ends a segment, called a visit of its node.
 const VISIT_POINT: u8 = FIRST_POINT | LAST_POINT | BARRIER_POINT | SHARED_POINT;
-
-/// The shares [`point_flags`] sorts the points in, by a hash of their
-/// coordinate: a share's `(coordinate, point)` pairs at a time.
-const POINT_SHARE_BITS: u32 = 2;
-const POINT_SHARES: usize = 1 << POINT_SHARE_BITS;
-
-fn point_share(key: u64) -> usize {
-    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - POINT_SHARE_BITS)) as usize
-}
 
 /// How many of `flags`' points start or end a segment.
 fn visit_count(flags: &[u8]) -> usize {
@@ -701,95 +816,150 @@ fn visit_count(flags: &[u8]) -> usize {
         .count()
 }
 
-/// Every way point's coordinate key, with its index among all points, chunk
-/// by chunk.
-fn chunk_point_keys<'a>(
-    ways: &'a [Vec<PendingWay>],
-    layout: &'a ChunkLayout,
-    chunk: usize,
-) -> impl Iterator<Item = (u64, u64)> + 'a {
-    let mut index = layout.point_starts[chunk] as u64;
-    ways[chunk].iter().flat_map(move |way| {
-        let start = index;
-        index += way.points.len() as u64;
-        (0..way.points.len()).map(move |at| (point_key(way.points.fixed(at)), start + at as u64))
-    })
+/// Which coordinates came once and which again, by a hash of them, two bits a
+/// slot: a coordinate that seems to come once does, so most way points (those
+/// of a road's shape) need no sorting to be known as nobody else's.
+struct SeenPoints {
+    words: Vec<AtomicU64>,
+    slot_bits: u32,
 }
 
-/// Flags every way point ([`FIRST_POINT`] … [`MOTOR_JUNCTION_POINT`]). The
-/// coordinates are sorted one share at a time with their points: a run of
-/// more than one is a shared coordinate, and its motor arms are summed. Each
-/// run's points that start or end a segment are linked to the first of them:
-/// returns the flags and, for those points, the links, flattened in push
-/// order.
+impl SeenPoints {
+    fn new(point_count: usize) -> Self {
+        // Four to eight slots a point.
+        let slot_bits = (point_count.max(8) as u64 * 4)
+            .next_power_of_two()
+            .trailing_zeros();
+        let mut words = Vec::new();
+        words.resize_with(1 << (slot_bits - 5), AtomicU64::default);
+        Self { words, slot_bits }
+    }
+
+    /// The word of `key`'s slot and the slot's first bit in it.
+    fn slot(&self, key: u64) -> (&AtomicU64, u64) {
+        let slot = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - self.slot_bits);
+        (&self.words[(slot >> 5) as usize], 1 << (2 * (slot & 31)))
+    }
+
+    fn insert(&self, key: u64) {
+        let (word, once) = self.slot(key);
+        if word.load(Ordering::Relaxed) & once != 0
+            || word.fetch_or(once, Ordering::Relaxed) & once != 0
+        {
+            word.fetch_or(once << 1, Ordering::Relaxed);
+        }
+    }
+
+    fn came_again(&self, key: u64) -> bool {
+        let (word, once) = self.slot(key);
+        word.load(Ordering::Relaxed) & once << 1 != 0
+    }
+}
+
+/// `values` for threads that each write their own places.
+fn as_atomic_u8(values: &mut [u8]) -> &[AtomicU8] {
+    // SAFETY: an `AtomicU8` has the size and alignment of a `u8`, and the
+    // borrow is exclusive.
+    unsafe { &*(std::ptr::from_mut(values) as *const [AtomicU8]) }
+}
+
+/// [`as_atomic_u8`] of `u32`s.
+fn as_atomic_u32(values: &mut [u32]) -> &[AtomicU32] {
+    const { assert!(align_of::<AtomicU32>() == align_of::<u32>()) };
+    // SAFETY: an `AtomicU32` has the size and (asserted) alignment of a
+    // `u32`, and the borrow is exclusive.
+    unsafe { &*(std::ptr::from_mut(values) as *const [AtomicU32]) }
+}
+
+/// Flags every way point ([`FIRST_POINT`] … [`NODE_POINT`]). The coordinates
+/// that may come more than once are sorted with their points: a run of more
+/// than one is a shared coordinate, and its motor arms are summed. Each run's
+/// points that start or end a segment are linked to the first of them, the
+/// node: returns the flags and, for the other ones, the links, flattened in
+/// push order.
 fn point_flags(
-    ways: &[Vec<PendingWay>],
+    ways: &[WayChunk],
     layout: &ChunkLayout,
     templates: &[Template],
     barrier_nodes: &HashMap<i64, NodeBarrierTags>,
-) -> (Vec<u8>, Vec<u64>) {
-    let flags = (0..layout.point_count)
-        .into_par_iter()
-        .map(|_| AtomicU8::new(0))
-        .collect::<Vec<_>>();
+) -> (Vec<u8>, Vec<u32>) {
     let motor_templates = templates
         .par_iter()
         .map(|template| way_mode_mask(&template.way) & MOTOR_MODES != 0)
         .collect::<Vec<_>>();
-    ways.par_iter().enumerate().for_each(|(chunk, chunk_ways)| {
-        let mut index = layout.point_starts[chunk];
-        for way in chunk_ways {
-            let last = way.points.len() - 1;
-            let motor = if motor_templates[way.template as usize] {
-                MOTOR_WAY_POINT
-            } else {
-                0
-            };
-            for at in 0..=last {
-                let first = if at == 0 { FIRST_POINT } else { 0 };
-                let end = if at == last { LAST_POINT } else { 0 };
-                flags[index + at].store(first | end | motor, Ordering::Relaxed);
+    let closing_barriers = barrier_nodes
+        .iter()
+        .filter(|(_, tags)| barrier_node_applies(tags))
+        .map(|(node_id, _)| *node_id)
+        .collect::<FxHashSet<_>>();
+    // Points are numbered with `u32`s from here on.
+    u32::try_from(layout.point_count).expect("fewer than 2^32 way points");
+    let mut flags = vec![0u8; layout.point_count];
+    let seen = SeenPoints::new(layout.point_count);
+    ways.par_iter()
+        .zip(layout.split(&mut flags))
+        .for_each(|(chunk, flags)| {
+            for (way, points) in chunk.iter() {
+                let (first, last) = (points.start, points.end - 1);
+                if motor_templates[way.template as usize] {
+                    flags[points].fill(MOTOR_WAY_POINT);
+                }
+                flags[first] |= FIRST_POINT;
+                flags[last] |= LAST_POINT;
             }
-            for &(at, node_id) in &way.source_node_ids {
-                if barrier_nodes
-                    .get(&node_id)
-                    .is_some_and(barrier_node_applies)
-                {
-                    flags[index + at as usize].fetch_or(BARRIER_POINT, Ordering::Relaxed);
+            if !closing_barriers.is_empty() {
+                for (at, node_id) in &chunk.source_node_ids {
+                    if closing_barriers.contains(node_id) {
+                        flags[*at as usize] |= BARRIER_POINT;
+                    }
                 }
             }
-            index += way.points.len();
-        }
-    });
+            for &point in &chunk.points {
+                seen.insert(point_key(point));
+            }
+        });
     drop(motor_templates);
 
-    let links = (0..layout.point_count)
-        .into_par_iter()
-        .map(|_| AtomicU64::new(0))
-        .collect::<Vec<_>>();
-    let share_lens = (0..ways.len())
-        .into_par_iter()
-        .map(|chunk| {
-            let mut lens = [0usize; POINT_SHARES];
-            for (key, _) in chunk_point_keys(ways, layout, chunk) {
-                lens[point_share(key)] += 1;
+    // A visit nobody else's coordinate can be is a node.
+    let maybe_shared = ways
+        .par_iter()
+        .zip(layout.split(&mut flags))
+        .map(|(chunk, flags)| {
+            let mut count = 0;
+            for (&point, flag) in chunk.points.iter().zip(flags) {
+                if seen.came_again(point_key(point)) {
+                    *flag |= MAYBE_SHARED_POINT;
+                    count += 1;
+                } else if *flag & VISIT_POINT != 0 {
+                    *flag |= NODE_POINT;
+                }
             }
-            lens
+            count
         })
-        .collect::<Vec<_>>();
-    for share in 0..POINT_SHARES {
-        let chunk_lens = share_lens
+        .collect::<Vec<usize>>();
+    drop(seen);
+    let mut keyed = collect_by_chunks(&maybe_shared, |chunk| {
+        let points = layout.chunk_points(chunk);
+        let start = points.start as u32;
+        ways[chunk]
+            .points
             .iter()
-            .map(|lens| lens[share])
-            .collect::<Vec<_>>();
-        let mut keyed = collect_by_chunks(&chunk_lens, |chunk| {
-            chunk_point_keys(ways, layout, chunk).filter(move |&(key, _)| point_share(key) == share)
-        });
-        keyed.par_sort_unstable();
+            .zip(&flags[points])
+            .enumerate()
+            .filter(|(_, (_, flag))| **flag & MAYBE_SHARED_POINT != 0)
+            .map(move |(at, (&point, _))| (point_key(point), start + at as u32))
+    });
+    keyed.par_sort_unstable();
+
+    // Every point is in one run at most, so each flag and link is one
+    // thread's: the atomics only let the runs write to scattered places.
+    let mut links = vec![0u32; layout.point_count];
+    {
+        let (flags, links) = (as_atomic_u8(&mut flags), as_atomic_u32(&mut links));
         keyed
             .par_chunk_by(|left, right| left.0 == right.0)
             .for_each(|run| {
-                let flag = |point: u64| flags[point as usize].load(Ordering::Relaxed);
+                let flag = |point: u32| flags[point as usize].load(Ordering::Relaxed);
                 let shared = if run.len() > 1 {
                     let motor_arms = run
                         .iter()
@@ -809,18 +979,21 @@ fn point_flags(
                 };
                 let mut first_visit = None;
                 for &(_, point) in run {
-                    let flag = flags[point as usize].fetch_or(shared, Ordering::Relaxed) | shared;
+                    let mut flag = (flag(point) | shared) & !MAYBE_SHARED_POINT;
                     if flag & VISIT_POINT != 0 {
-                        let first = *first_visit.get_or_insert(point);
-                        links[point as usize].store(first, Ordering::Relaxed);
+                        match first_visit {
+                            None => {
+                                first_visit = Some(point);
+                                flag |= NODE_POINT;
+                            }
+                            Some(first) => links[point as usize].store(first, Ordering::Relaxed),
+                        }
                     }
+                    flags[point as usize].store(flag, Ordering::Relaxed);
                 }
             });
     }
-    (
-        flags.into_iter().map(AtomicU8::into_inner).collect(),
-        links.into_iter().map(AtomicU64::into_inner).collect(),
-    )
+    (flags, links)
 }
 
 /// A graph node before it is added: its first visit's position and the first
@@ -838,132 +1011,105 @@ struct NodeNumbering {
     visit_nodes: Vec<u32>,
 }
 
-/// A visit: a way point that starts or ends a segment.
-struct Visit<'a> {
-    /// Its index among all way points.
-    point: usize,
-    way: &'a PendingWay,
-    /// Its index in its way.
-    at: usize,
-    source_node_id: Option<i64>,
-}
-
-/// A chunk's visits, in push order.
+/// A chunk's points with a flag of `wanted`, by their index in the chunk, with
+/// their source node ids.
 fn chunk_visits<'a>(
-    ways: &'a [Vec<PendingWay>],
-    layout: &ChunkLayout,
+    chunk: &'a WayChunk,
     flags: &'a [u8],
-    chunk: usize,
-) -> impl Iterator<Item = Visit<'a>> + 'a {
-    let mut start = layout.point_starts[chunk];
-    ways[chunk].iter().flat_map(move |way| {
-        let first = start;
-        start += way.points.len();
-        let mut sources = way.source_node_ids.iter().peekable();
-        (0..way.points.len())
-            .filter(move |&at| flags[first + at] & VISIT_POINT != 0)
-            .map(move |at| {
-                while sources
-                    .next_if(|&&(source_at, _)| (source_at as usize) < at)
-                    .is_some()
-                {}
-                let source_node_id = sources
-                    .next_if(|&&(source_at, _)| source_at as usize == at)
-                    .map(|&(_, node_id)| node_id);
-                Visit {
-                    point: first + at,
-                    way,
-                    at,
-                    source_node_id,
-                }
-            })
-    })
+    wanted: u8,
+) -> impl Iterator<Item = (usize, Option<i64>)> + 'a {
+    let mut sources = chunk.source_node_ids.iter().peekable();
+    flags
+        .iter()
+        .enumerate()
+        .filter(move |(_, flag)| **flag & wanted != 0)
+        .map(move |(at, _)| {
+            while sources
+                .next_if(|&&(source_at, _)| (source_at as usize) < at)
+                .is_some()
+            {}
+            let source_node_id = sources
+                .next_if(|&&(source_at, _)| source_at as usize == at)
+                .map(|&(_, node_id)| node_id);
+            (at, source_node_id)
+        })
 }
-
-/// Marks a link that holds its visit's node id rather than a point.
-const LINKED_NODE: u64 = 1 << 63;
 
 /// Numbers the nodes in the order the ways first visit their coordinates
-/// (a way's start, then each segment's end), as the serial loop did. A
-/// visit linked to itself ([`point_flags`]' `links`) is a node's first: the
-/// first visits are numbered in push order, chunk by chunk in parallel from
-/// each chunk's count, and every other visit reads its first visit's node. A
-/// node takes its first visit's position and the smallest source node id its
-/// visits have.
+/// (a way's start, then each segment's end), as the serial loop did. The first
+/// visits ([`NODE_POINT`]) are numbered in push order, chunk by chunk in
+/// parallel from each chunk's count, and every other visit reads its first
+/// visit's node through its link ([`point_flags`]). A node takes its first
+/// visit's position and the smallest source node id its visits have.
 fn number_nodes(
-    ways: &[Vec<PendingWay>],
+    ways: &[WayChunk],
     layout: &ChunkLayout,
     flags: &[u8],
-    mut links: Vec<u64>,
+    mut links: Vec<u32>,
 ) -> NodeNumbering {
-    let is_first = |links: &[u64], visit: &Visit<'_>| links[visit.point] == visit.point as u64;
-    let counts = (0..ways.len())
-        .into_par_iter()
-        .map(|chunk| {
-            chunk_visits(ways, layout, flags, chunk).fold((0, 0), |(firsts, visits), visit| {
-                (firsts + usize::from(is_first(&links, &visit)), visits + 1)
+    let chunk_flags = |chunk: usize| &flags[layout.chunk_points(chunk)];
+    let count = |flag: u8| {
+        (0..ways.len())
+            .into_par_iter()
+            .map(|chunk| {
+                chunk_flags(chunk)
+                    .iter()
+                    .filter(|&&value| value & flag != 0)
+                    .count()
             })
-        })
-        .collect::<Vec<(usize, usize)>>();
-    let first_lens = counts.iter().map(|&(firsts, _)| firsts).collect::<Vec<_>>();
-    let visit_lens = counts.iter().map(|&(_, visits)| visits).collect::<Vec<_>>();
-    let mut nodes = collect_by_chunks(&first_lens, |chunk| {
-        chunk_visits(ways, layout, flags, chunk)
-            .filter(|visit| is_first(&links, visit))
-            .map(|visit| {
-                let (lat, lng) = visit.way.points.point(visit.at);
+            .collect::<Vec<_>>()
+    };
+    let node_lens = count(NODE_POINT);
+    let visit_lens = count(VISIT_POINT);
+    let mut nodes = collect_by_chunks(&node_lens, |chunk| {
+        chunk_visits(&ways[chunk], chunk_flags(chunk), NODE_POINT).map(
+            move |(at, source_node_id)| {
+                let (lat, lng) = ways[chunk].point(at);
                 NodeSeed {
                     lat,
                     lng,
-                    source_node_id: visit.source_node_id,
+                    source_node_id,
                 }
-            })
+            },
+        )
     });
     u32::try_from(nodes.len()).expect("fewer than 2^32 graph nodes");
 
-    // Each first visit's link becomes its node id.
-    let mut chunk_links = Vec::with_capacity(ways.len());
-    let mut rest = links.as_mut_slice();
-    for chunk in 0..ways.len() {
-        let (piece, tail) =
-            std::mem::take(&mut rest).split_at_mut(layout.chunk_points(chunk).len());
-        chunk_links.push(piece);
-        rest = tail;
-    }
-    let mut first_node = 0u64;
-    let chunk_first_nodes = first_lens
+    // A node's own link becomes its number.
+    let mut next_node = 0u32;
+    let first_nodes = node_lens
         .iter()
-        .map(|&firsts| {
-            let start = first_node;
-            first_node += firsts as u64;
-            start
+        .map(|&len| {
+            let first = next_node;
+            next_node += len as u32;
+            first
         })
         .collect::<Vec<_>>();
-    chunk_links
+    layout
+        .split(&mut links)
         .into_par_iter()
+        .zip(first_nodes)
         .enumerate()
-        .for_each(|(chunk, chunk_links)| {
-            let start = layout.point_starts[chunk];
-            let mut node = chunk_first_nodes[chunk];
-            for visit in chunk_visits(ways, layout, flags, chunk) {
-                let link = &mut chunk_links[visit.point - start];
-                if *link == visit.point as u64 {
-                    *link = node | LINKED_NODE;
+        .for_each(|(chunk, (links, mut node))| {
+            for (link, flag) in links.iter_mut().zip(chunk_flags(chunk)) {
+                if flag & NODE_POINT != 0 {
+                    *link = node;
                     node += 1;
                 }
             }
         });
-    let node_of = |visit: &Visit<'_>| {
-        let link = links[visit.point];
-        let link = if link & LINKED_NODE != 0 {
-            link
+    let node_of = |point: usize| {
+        if flags[point] & NODE_POINT != 0 {
+            links[point]
         } else {
-            links[link as usize]
-        };
-        (link & !LINKED_NODE) as u32
+            links[links[point] as usize]
+        }
     };
     let visit_nodes = collect_by_chunks(&visit_lens, |chunk| {
-        chunk_visits(ways, layout, flags, chunk).map(|visit| node_of(&visit))
+        layout
+            .chunk_points(chunk)
+            .filter(|&point| flags[point] & VISIT_POINT != 0)
+            .map(node_of)
     });
 
     // A node takes the smallest source node id any of its visits has, so it
@@ -971,14 +1117,20 @@ fn number_nodes(
     let smaller_sources = (0..ways.len())
         .into_par_iter()
         .flat_map_iter(|chunk| {
-            chunk_visits(ways, layout, flags, chunk).filter_map(|visit| {
-                let node = node_of(&visit);
-                let source_node_id = visit.source_node_id?;
-                nodes[node as usize]
-                    .source_node_id
-                    .is_none_or(|current| source_node_id < current)
-                    .then_some((node, source_node_id))
-            })
+            let start = layout.point_starts[chunk];
+            let nodes = &nodes;
+            ways[chunk]
+                .source_node_ids
+                .iter()
+                .map(move |&(at, source_node_id)| (start + at as usize, source_node_id))
+                .filter(|&(point, _)| flags[point] & (VISIT_POINT | NODE_POINT) != 0)
+                .filter_map(move |(point, source_node_id)| {
+                    let node = node_of(point);
+                    nodes[node as usize]
+                        .source_node_id
+                        .is_none_or(|current| source_node_id < current)
+                        .then_some((node, source_node_id))
+                })
         })
         .collect::<Vec<_>>();
     for (node, source_node_id) in smaller_sources {
@@ -1197,22 +1349,16 @@ impl SegmentTemplate {
     }
 }
 
-/// One segment of a way, planned: its nodes, the end of its points in its
-/// way's [`WayPlan::geometry`], its length and its end controls.
+/// One segment of a way, planned: its nodes, its first and last point in its
+/// chunk, its length and its end controls.
 struct SegmentPlan {
     start_node: u32,
     end_node: u32,
-    geometry_end: u32,
+    start: usize,
+    end: usize,
     distance: f64,
     forward_control: TrafficControl,
     backward_control: TrafficControl,
-}
-
-/// A way's segments, in order, and their points one after the other.
-#[derive(Default)]
-struct WayPlan {
-    segments: Vec<SegmentPlan>,
-    geometry: Vec<(f64, f64)>,
 }
 
 /// Where a run of ways starts: its first point and visit among all ways',
@@ -1280,7 +1426,7 @@ struct SegmentPlanner<'a> {
     /// Node positions, when a segment can't continue from its way's own
     /// point (see `finish_with_report`).
     node_positions: Option<&'a [(f64, f64)]>,
-    traffic_controls: &'a FxHashMap<(i32, i32), TrafficControlPoint>,
+    controls: &'a TrafficControls<'a>,
     templates: &'a [Template],
     segment_templates: &'a [SegmentTemplate],
 }
@@ -1288,53 +1434,71 @@ struct SegmentPlanner<'a> {
 impl SegmentPlanner<'_> {
     /// The chunk's segments, in batches of consecutive ways built in
     /// parallel, in order: the chunk starts at `first`.
-    fn plan(&self, chunk: &[PendingWay], first: SegmentIds) -> Vec<SegmentBatch> {
+    fn plan(&self, chunk: &WayChunk, first: SegmentIds) -> Vec<SegmentBatch> {
         // Where each batch's ways start.
-        let mut starts = Vec::with_capacity(chunk.len().div_ceil(SEGMENT_BATCH_WAYS));
+        let mut starts = Vec::with_capacity(chunk.ways.len().div_ceil(SEGMENT_BATCH_WAYS));
         let mut at = first;
-        for (index, way) in chunk.iter().enumerate() {
+        for (index, (way, points)) in chunk.iter().enumerate() {
             if index % SEGMENT_BATCH_WAYS == 0 {
                 starts.push(at);
             }
-            let len = way.points.len();
-            let segments = visit_count(&self.flags[at.point + 1..at.point + len]);
-            at.point += len;
-            at.visit += segments + 1;
+            let visits =
+                visit_count(&self.flags[first.point + points.start..first.point + points.end]);
+            let segments = visits - 1;
+            at.point += points.len();
+            at.visit += visits;
             at.info += segments as u64;
             at.edge += (segments
                 * self.segment_templates[way.template as usize].edges_per_segment())
                 as u64;
         }
         chunk
+            .ways
             .par_chunks(SEGMENT_BATCH_WAYS)
             .zip(starts)
-            .map(|(ways, start)| self.batch(ways, start))
+            .map(|(ways, start)| self.batch(chunk, ways, first.point, start))
             .collect()
     }
 
-    /// The segments of consecutive ways starting at `start`.
-    fn batch(&self, ways: &[PendingWay], start: SegmentIds) -> SegmentBatch {
+    /// The segments of `ways`, consecutive ones of `chunk` (whose points start
+    /// at `chunk_point`), starting at `start`.
+    fn batch(
+        &self,
+        chunk: &WayChunk,
+        ways: &[PendingWay],
+        chunk_point: usize,
+        start: SegmentIds,
+    ) -> SegmentBatch {
         let mut batch = SegmentBatch::default();
         let mut used = FxHashSet::default();
         let SegmentIds {
-            mut point,
+            point,
             mut visit,
             info: mut next_info,
             edge: mut next_edge,
         } = start;
-        let (mut plan, mut scratch) = (WayPlan::default(), PlanScratch::default());
+        let mut points_start = point - chunk_point;
+        let (mut segments, mut scratch) = (Vec::new(), PlanScratch::default());
         for pending in ways {
+            let points = points_start..pending.points_end as usize;
+            points_start = points.end;
             if self.segment_templates[pending.template as usize].pedestrian_area {
-                let mut points = Vec::new();
-                pending.points.read_into(&mut points);
-                batch
-                    .plazas
-                    .push((pending.osm_way_id, pending.template, points));
+                batch.plazas.push((
+                    pending.osm_way_id,
+                    pending.template,
+                    points.clone().map(|at| chunk.point(at)).collect(),
+                ));
             }
-            self.plan_way(pending, point, visit, &mut plan, &mut scratch);
-            point += pending.points.len();
-            visit += plan.segments.len() + 1;
-            if plan.segments.is_empty() {
+            self.plan_way(
+                chunk,
+                points,
+                chunk_point,
+                &self.visit_nodes[visit..],
+                &mut segments,
+                &mut scratch,
+            );
+            visit += segments.len() + 1;
+            if segments.is_empty() {
                 continue;
             }
             if used.insert(pending.template) {
@@ -1345,10 +1509,7 @@ impl SegmentPlanner<'_> {
             let osm_forward_mode_mask = template.osm_forward_mode_mask;
             let osm_reverse_mode_mask = template.osm_reverse_mode_mask;
             let base_cost_factor = way.road_type.cost_factor();
-            let mut geometry_start = 0usize;
-            for (segment_index, segment) in plan.segments.iter().enumerate() {
-                let geometry = &plan.geometry[geometry_start..segment.geometry_end as usize];
-                geometry_start = segment.geometry_end as usize;
+            for (segment_index, segment) in segments.iter().enumerate() {
                 let (start_node_idx, end_node_idx) = (
                     NodeIndex::new(segment.start_node as usize),
                     NodeIndex::new(segment.end_node as usize),
@@ -1364,12 +1525,23 @@ impl SegmentPlanner<'_> {
                 );
                 let shared_edge_info_id = next_info;
                 next_info += 1;
-                let info_index = batch.infos.push(
-                    shared_edge_info_id,
-                    pending.osm_way_id,
-                    geometry,
-                    pending.template,
-                );
+                let info_index = match self.node_positions {
+                    None => batch.infos.push_fixed(
+                        shared_edge_info_id,
+                        pending.osm_way_id,
+                        &chunk.points[segment.start..=segment.end],
+                        pending.template,
+                    ),
+                    Some(_) => {
+                        let points = self.segment_points(chunk, segment, segment_index > 0);
+                        batch.infos.push(
+                            shared_edge_info_id,
+                            pending.osm_way_id,
+                            &points,
+                            pending.template,
+                        )
+                    }
+                };
                 if !pending.source_lineage_ids.is_empty() {
                     batch
                         .infos
@@ -1409,7 +1581,7 @@ impl SegmentPlanner<'_> {
                     batch.edges.push(
                         from,
                         to,
-                        RoadEdge {
+                        BuiltEdge {
                             edge_id,
                             shared_edge_info_id,
                             distance_m: distance as f32,
@@ -1421,7 +1593,6 @@ impl SegmentPlanner<'_> {
                             traversal_direction: direction,
                             segment_index,
                             end_control,
-                            ..Default::default()
                         },
                     );
                     if osm_mode_mask == 0 {
@@ -1438,77 +1609,89 @@ impl SegmentPlanner<'_> {
         batch
     }
 
-    /// Plans `way` into `plan` (cleared first), with `scratch` for its
-    /// points.
+    /// The segment's points when some way point is exact: the way's own, but
+    /// for the first of a segment that `continues` another, which is its
+    /// node's.
+    fn segment_points(
+        &self,
+        chunk: &WayChunk,
+        segment: &SegmentPlan,
+        continues: bool,
+    ) -> Vec<(f64, f64)> {
+        let mut points = (segment.start..=segment.end)
+            .map(|at| chunk.point(at))
+            .collect::<Vec<_>>();
+        if let Some(positions) = self.node_positions
+            && continues
+        {
+            points[0] = positions[segment.start_node as usize];
+        }
+        points
+    }
+
+    /// Plans the segments of the way with the given `points` of `chunk`, whose
+    /// points start at `chunk_point`, and `visit_nodes` into `segments`
+    /// (cleared first).
     fn plan_way(
         &self,
-        way: &PendingWay,
-        first_point: usize,
-        first_visit: usize,
-        plan: &mut WayPlan,
+        chunk: &WayChunk,
+        points: Range<usize>,
+        chunk_point: usize,
+        visit_nodes: &[u32],
+        segments: &mut Vec<SegmentPlan>,
         scratch: &mut PlanScratch,
     ) {
-        plan.segments.clear();
-        plan.geometry.clear();
-        let flags = &self.flags[first_point..first_point + way.points.len()];
-        let mut visit_nodes = self.visit_nodes[first_visit..].iter().copied();
-        let PlanScratch {
-            points,
-            segment_points,
-            steps,
-        } = scratch;
-        let points = way.points.read_into(points);
-        let place_controls = !self.traffic_controls.is_empty();
-        segment_points.clear();
-        steps.clear();
-        segment_points.push(points[0]);
-        let mut segment_start = 0usize;
-        let mut start_node = visit_nodes.next().expect("a way starts at a node");
-        for (index, &point) in points.iter().enumerate().skip(1) {
-            // Each step's length once: the segment's length is their sum in
-            // order, as `calculate_path_distance` adds them.
-            steps.push(calculate_path_distance(&[
-                *segment_points.last().expect("a segment has a point"),
-                point,
-            ]));
-            segment_points.push(point);
+        segments.clear();
+        let flag = |at: usize| self.flags[chunk_point + at];
+        let mut start = points.start;
+        let mut previous = LengthPoint::new(chunk.point(start));
+        let mut distance = 0.0;
+        // Whether a traffic control may be at one of the segment's points.
+        let mut controlled = self.controls.may_have(chunk.points[start]);
+        for at in points.start + 1..points.end {
+            // The segment's length is its steps' sum in order, as
+            // `calculate_path_distance` adds them.
+            let point = LengthPoint::new(chunk.point(at));
+            distance += previous.distance_to(&point);
+            previous = point;
+            let control_here = self.controls.may_have(chunk.points[at]);
+            controlled |= control_here;
             // A shared point (a junction), a barrier with an effect, or the
             // way's end closes a segment.
-            if flags[index] & VISIT_POINT == 0 {
+            if flag(at) & VISIT_POINT == 0 {
                 continue;
             }
-            let end_node = visit_nodes.next().expect("a segment ends at a node");
-            let distance = steps.iter().fold(0.0, |length, step| length + step);
-            let (forward_control, backward_control) = if place_controls {
-                segment_end_controls(
-                    segment_points,
+            let mut segment = SegmentPlan {
+                start_node: visit_nodes[segments.len()],
+                end_node: visit_nodes[segments.len() + 1],
+                start,
+                end: at,
+                distance,
+                forward_control: TrafficControl::None,
+                backward_control: TrafficControl::None,
+            };
+            if controlled {
+                let PlanScratch { points, steps } = scratch;
+                points.clear();
+                points.extend(self.segment_points(chunk, &segment, !segments.is_empty()));
+                steps.clear();
+                steps.extend(points.windows(2).map(calculate_path_distance));
+                (segment.forward_control, segment.backward_control) = segment_end_controls(
+                    points,
                     steps,
                     distance,
-                    self.traffic_controls,
-                    flags[segment_start] & MOTOR_JUNCTION_POINT != 0,
-                    flags[index] & MOTOR_JUNCTION_POINT != 0,
-                )
-            } else {
-                (TrafficControl::None, TrafficControl::None)
-            };
-            plan.geometry.extend_from_slice(segment_points);
-            plan.segments.push(SegmentPlan {
-                start_node,
-                end_node,
-                geometry_end: plan.geometry.len() as u32,
-                distance,
-                forward_control,
-                backward_control,
-            });
-            start_node = end_node;
-            let continuation = match self.node_positions {
-                Some(positions) => positions[start_node as usize],
-                None => point,
-            };
-            segment_points.clear();
-            steps.clear();
-            segment_points.push(continuation);
-            segment_start = index;
+                    self.controls.points,
+                    flag(start) & MOTOR_JUNCTION_POINT != 0,
+                    flag(at) & MOTOR_JUNCTION_POINT != 0,
+                );
+            }
+            if let Some(positions) = self.node_positions {
+                previous = LengthPoint::new(positions[segment.end_node as usize]);
+            }
+            segments.push(segment);
+            start = at;
+            distance = 0.0;
+            controlled = control_here;
         }
     }
 }
@@ -1517,10 +1700,44 @@ impl SegmentPlanner<'_> {
 #[derive(Default)]
 struct PlanScratch {
     points: Vec<(f64, f64)>,
-    /// The current segment's points, and the length of each step between
-    /// them.
-    segment_points: Vec<(f64, f64)>,
+    /// The length of each step between the points.
     steps: Vec<f64>,
+}
+
+/// The traffic controls by position, with a bit per hash of a position that
+/// has one: nearly every way point has none, which a bit tells.
+struct TrafficControls<'a> {
+    points: &'a FxHashMap<(i32, i32), TrafficControlPoint>,
+    present: Vec<u64>,
+    slot_bits: u32,
+}
+
+impl<'a> TrafficControls<'a> {
+    fn new(points: &'a FxHashMap<(i32, i32), TrafficControlPoint>) -> Self {
+        let slot_bits = (points.len().max(4) as u64 * 16)
+            .next_power_of_two()
+            .trailing_zeros();
+        let mut controls = Self {
+            points,
+            present: vec![0; 1 << (slot_bits - 6)],
+            slot_bits,
+        };
+        for &position in points.keys() {
+            let slot = controls.slot(position);
+            controls.present[slot / 64] |= 1 << (slot % 64);
+        }
+        controls
+    }
+
+    fn slot(&self, position: (i32, i32)) -> usize {
+        (point_key(position).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - self.slot_bits))
+            as usize
+    }
+
+    fn may_have(&self, position: (i32, i32)) -> bool {
+        let slot = self.slot(position);
+        self.present[slot / 64] >> (slot % 64) & 1 != 0
+    }
 }
 
 /// Appends planned segments to the graph, in push order: their shared
