@@ -16,7 +16,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::RegionEdge;
 use super::bundle::Bundle;
@@ -103,6 +103,12 @@ struct Meeting {
     forward: u32,
     backward: u32,
     cost: f64,
+    /// The joined path's traversed edges, each in its owner.
+    edges: Vec<RegionEdge>,
+    /// Forward labels known to end a prefix of `edges`, and backward labels
+    /// known to start a suffix of it, so that no label is compared twice.
+    prefixes: FxHashSet<u32>,
+    suffixes: FxHashSet<u32>,
 }
 
 /// What the search did.
@@ -818,19 +824,26 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
         if f.traversed && side.restricted(f.state, Some(f.edge), b.edge) {
             return;
         }
+        let path_len = (f.path_len + b.path_len) as usize;
+        let mut tied = best
+            .as_mut()
+            .filter(|best| cost >= best.cost - tie_window(best.cost));
+        // A tie loses on edge count before any walk, and the best path met
+        // again at another of its edges changes nothing. Where the two sides
+        // overlap along a long route, that is nearly every meeting.
+        if let Some(current) = tied.as_deref_mut()
+            && (path_len > current.edges.len() || self.same_path(forward, backward, current))
+        {
+            return;
+        }
         let steps = self.steps(forward, backward);
         let seed_traversed = self.labels[self.seed_label(forward) as usize].traversed;
         let edges = self.path_edges(&steps, seed_traversed);
-        if let Some(current) = best.as_ref()
-            && cost >= current.cost - tie_window(current.cost)
+        debug_assert_eq!(edges.len(), path_len);
+        if let Some(current) = tied
+            && self.path_key(&edges) >= self.path_key(&current.edges)
         {
-            let current_steps = self.steps(current.forward, current.backward);
-            let current_seed = self.labels[self.seed_label(current.forward) as usize].traversed;
-            if self.path_key(&edges)
-                >= self.path_key(&self.path_edges(&current_steps, current_seed))
-            {
-                return;
-            }
+            return;
         }
         // A path finishes on its destination edge only once; the origin
         // seed's piece of it counts only where the two overlap.
@@ -854,7 +867,54 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'_, '_, '_, F, B> {
             forward,
             backward,
             cost,
+            edges,
+            prefixes: FxHashSet::default(),
+            suffixes: FxHashSet::default(),
         });
+    }
+
+    /// Whether the path joining `forward` and `backward` has `best`'s edges.
+    /// Walks each label once however often the path is met: a walk stops at
+    /// the first label an earlier one compared.
+    fn same_path(&self, forward: u32, backward: u32, best: &mut Meeting) -> bool {
+        let len = best.edges.len();
+        let prefix_len = self.labels[forward as usize].path_len as usize;
+        if prefix_len + self.b_labels[backward as usize].path_len as usize != len {
+            return false;
+        }
+        let mut current = forward;
+        while current != NO_LABEL && !best.prefixes.contains(&current) {
+            let label = &self.labels[current as usize];
+            if label.traversed && best.edges[label.path_len as usize - 1] != label.owner {
+                return false;
+            }
+            current = label.pred;
+        }
+        let known = current;
+        current = forward;
+        while current != known {
+            best.prefixes.insert(current);
+            current = self.labels[current as usize].pred;
+        }
+        let mut current = backward;
+        while current != NO_LABEL && !best.suffixes.contains(&current) {
+            let label = &self.b_labels[current as usize];
+            let owner = RegionEdge {
+                region: label.region,
+                edge: label.edge,
+            };
+            if best.edges[len - label.path_len as usize] != owner {
+                return false;
+            }
+            current = label.next;
+        }
+        let known = current;
+        current = backward;
+        while current != known {
+            best.suffixes.insert(current);
+            current = self.b_labels[current as usize].next;
+        }
+        true
     }
 
     fn b_destination(&self, backward: u32) -> u16 {

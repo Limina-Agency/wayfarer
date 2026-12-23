@@ -47,6 +47,15 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   container map to snap. `RequestView::grid_entries_in` lists the grid
   entries under a box.
 
+- **Long bundle routes no longer rebuild their path at every meeting**
+  (`experimental-regions`). Where the two sides of a bundle search overlap,
+  they meet again at each edge of the best path, and each meeting used to
+  walk the whole path to find that out. A meeting that is the best path
+  again, or a tie with more edges, is now dropped before any walk. Routes
+  are the same. On a 245-container Poland bundle, 1,000 random routes walk
+  1,171 paths instead of 53,280, and the search on car routes takes 12 ms
+  on average instead of 16 (p95 22 ms instead of 45).
+
 ## 0.8.0 (2026-12-13)
 
 Package format 3 written (reads 2 and 3), costing model 1, C ABI version 1
