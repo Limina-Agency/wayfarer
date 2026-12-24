@@ -570,6 +570,51 @@ fn http_limits_chunked_bodies_and_cors() {
 }
 
 #[test]
+fn clients_at_once_get_the_answers_one_gets() {
+    let route = json!({
+        "locations": [{ "point": point(A) }, { "point": point(C) }],
+        "profile": "wheeled",
+        "options": { "alternatives": { "requestedAlternativeCount": 2 } },
+    });
+    let places = [A, B, C].map(point);
+    let matrix = json!({ "sources": places, "targets": places, "profile": "wheeled" });
+    let ask = |index: usize| {
+        let reply = match index % 3 {
+            0 => post("/v1/route", route.clone()),
+            1 => post("/v1/matrix", matrix.clone()),
+            _ => get(&format!("/route/v1/driving/{A};{C}?steps=true")),
+        };
+        assert_eq!(reply.status, 200);
+        let mut body = reply.json();
+        drop_timings(&mut body);
+        body
+    };
+    let alone = [ask(0), ask(1), ask(2)];
+    std::thread::scope(|scope| {
+        for client in 0..12 {
+            let (ask, alone) = (&ask, &alone);
+            scope.spawn(move || {
+                for index in client..client + 6 {
+                    assert_eq!(ask(index), alone[index % 3]);
+                }
+            });
+        }
+    });
+}
+
+/// Takes the durations a result's diagnostics carry out of it.
+fn drop_timings(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|name, _| !name.ends_with("DurationNs"));
+            fields.values_mut().for_each(drop_timings);
+        }
+        Value::Array(items) => items.iter_mut().for_each(drop_timings),
+        _ => {}
+    }
+}
+
+#[test]
 fn timeouts_cancel_requests_and_shutdown_stops_the_server() {
     let server = start(
         Settings {

@@ -4,6 +4,7 @@
 use super::derived_columns::{ALL_TEST_PROFILES, costing_grid_graph, utc_ms};
 use super::overlays::grid_overlay;
 use super::*;
+use wayfarer_package::turn_cost;
 
 pub(super) fn small_graph(name: &str, ways: Vec<RoutableWay>) -> RoadGraph {
     let mut builder = RoadGraphBuilder::new(name);
@@ -213,7 +214,8 @@ fn far_candidates_pay_their_approach() {
 }
 
 /// Asserts that `bound` is consistent on every edge of `costs` (forward, or
-/// `reversed`): it drops by at most the edge's cost. Returns the edges checked.
+/// `reversed`): it drops by at most the edge's cost and turn floor, which the
+/// metrics count. Returns the edges checked.
 pub(super) fn assert_consistent(
     g: &SearchGraph<'_>,
     costs: &[f64],
@@ -222,10 +224,12 @@ pub(super) fn assert_consistent(
     context: &str,
 ) -> usize {
     let mut checked = 0;
+    let floors = turn_cost::turn_floors(&**g);
     for (edge, cost) in costs.iter().enumerate() {
         if !cost.is_finite() {
             continue;
         }
+        let cost = cost + f64::from(floors[edge]);
         let (mut from, mut to) = (g.edge_source(edge), g.edge_target[edge]);
         if reversed {
             std::mem::swap(&mut from, &mut to);
@@ -244,9 +248,8 @@ pub(super) fn assert_consistent(
 }
 
 /// Across every usable edge `u -> v` of a column, the CCH potential towards
-/// a target set drops by at most the edge's cost, and the potential from it
-/// rises by at most that: the bounds are consistent, which the default
-/// bidirectional stop needs to be exact.
+/// a target set drops by at most the edge's cost and turn floor, and the
+/// potential from it rises by at most that.
 #[test]
 fn cch_potentials_are_consistent() {
     let dir = tempdir().unwrap();

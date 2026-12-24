@@ -31,8 +31,10 @@ pub(crate) struct RequestBuildInput<'a> {
     /// The compact edge correlation pairs each edge with (`u32::MAX` for
     /// none): see [`wayfarer_road_graph::opposing_edge_indices`].
     pub correlation_opposing: &'a [u32],
+    /// The compact edge the adjacency rule ([`derived_opposing`]) pairs each
+    /// edge with (`u32::MAX` for none).
+    pub derived_opposing: &'a [u32],
     pub edge_shared_info: &'a [u32],
-    pub edge_flags: &'a [u8],
     /// Edge access words (`wayfarer_package::format::edge_access_word`).
     pub edge_profile_access: &'a [u16],
     /// The build bits of the profiles the package has a slot for.
@@ -51,6 +53,9 @@ pub(crate) struct RequestBuildInput<'a> {
     /// format 2's are), the bytes of a build without the groups.
     pub attribute_groups: AttributeGroups,
 }
+
+/// An attribute class of the graph that no shared info of the package has.
+pub(crate) const NO_PACKAGE_CLASS: u32 = u32::MAX;
 
 /// Built request sections, ready for the writer.
 #[derive(Default)]
@@ -74,6 +79,9 @@ pub(crate) struct RequestSections {
     component_sizes: Vec<u32>,
     shared_id_gaps: Vec<u64>,
     shared_attr_class: Vec<u32>,
+    /// Per attribute class of the graph, the package's ([`NO_PACKAGE_CLASS`]
+    /// for one it doesn't use); not written.
+    package_class_of: Vec<u32>,
     class_bytes: Vec<u8>,
     string_bytes: Vec<u8>,
     opposing_edge: Vec<u32>,
@@ -133,9 +141,10 @@ impl RequestSections {
         self.default_component
     }
 
-    /// The attribute class of each shared info.
-    pub(crate) fn shared_attr_class(&self) -> &[u32] {
-        &self.shared_attr_class
+    /// The package's attribute class of each class of the graph
+    /// ([`NO_PACKAGE_CLASS`] for one no shared info of the package has).
+    pub(crate) fn package_class_of(&self) -> &[u32] {
+        &self.package_class_of
     }
 
     pub(crate) fn class_count(&self) -> usize {
@@ -314,6 +323,44 @@ fn grid_pairs<'s, K: Ord + Send + Copy>(
     pairs
 }
 
+/// The lattice cells (row, column) that must list a shape of `points`: those
+/// of its segments' [`segment_boxes`], each once, into `cells`.
+fn lattice_cells(
+    points: impl Iterator<Item = (f64, f64)>,
+    spacing: u32,
+    cells: &mut Vec<(i32, i32)>,
+) {
+    cells.clear();
+    let cell_of = |(lat, lng)| (lattice_cell(lat, spacing), lattice_cell(lng, spacing));
+    let mut list = |(i0, j0): (i32, i32), (i1, j1): (i32, i32)| {
+        for i in i0..=i1 {
+            for j in j0..=j1 {
+                if cells.last() != Some(&(i, j)) {
+                    cells.push((i, j));
+                }
+            }
+        }
+    };
+    let mut previous = None;
+    for point in points {
+        let (tile, cell) = (detail_tile_xy(point.0, point.1), cell_of(point));
+        if let Some((from, from_tile, from_cell)) = previous.replace((point, tile, cell)) {
+            let (a, b): ((i32, i32), (i32, i32)) = (from_cell, cell);
+            if from_tile == tile {
+                // Within one detail cell: the whole box, whose corners' cells
+                // are the ends' (`lattice_cell` never decreases).
+                list((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)));
+            } else {
+                segment_boxes(from, point, |low, high| list(cell_of(low), cell_of(high)));
+            }
+        }
+    }
+    if cells.len() > 1 {
+        cells.sort_unstable();
+        cells.dedup();
+    }
+}
+
 /// Format 2's grid: 0.003° cells over the shapes' extent.
 fn dense_grid<'s>(
     entry_edges: &[(u32, u32)],
@@ -379,45 +426,94 @@ fn lattice_grid<'s>(
     shared_info: &(dyn Fn(usize) -> wayfarer_road_graph::SharedInfoRef<'s> + Sync),
 ) -> BuiltGrid {
     let spacing = REQUEST_GRID_SPACING_TICKS;
-    let side = GRID_BLOCK_CELLS as i64;
-    let pairs = grid_pairs(
-        entry_edges,
-        shared_info,
-        &|low, high| {
-            (
-                i64::from(lattice_cell(low.0, spacing))..=i64::from(lattice_cell(high.0, spacing)),
-                i64::from(lattice_cell(low.1, spacing))..=i64::from(lattice_cell(high.1, spacing)),
-            )
-        },
-        &|i, j| {
-            (
-                grid_block_key(i.div_euclid(side) as i32, j.div_euclid(side) as i32),
-                (i.rem_euclid(side) * side + j.rem_euclid(side)) as u16,
-            )
-        },
-    );
-    let mut blocks = Vec::new();
-    let mut block_cell_start = Vec::new();
-    let mut at = 0;
-    while at < pairs.len() {
-        let key = pairs[at].0.0;
-        let base = at;
-        let mut counts = [0u32; GRID_BLOCK_STARTS];
-        while at < pairs.len() && pairs[at].0.0 == key {
-            counts[usize::from(pairs[at].0.1) + 1] += 1;
-            at += 1;
+    // Each cell with an edge it lists, in the entry edges' order.
+    let lists = entry_edges
+        .par_chunks(GRID_TASK_EDGES)
+        .map(|entry_edges| {
+            let (mut listed, mut cells) = (Vec::with_capacity(2 * entry_edges.len()), Vec::new());
+            for (edge, shared) in entry_edges {
+                let shape = shared_info(*shared as usize).geometry;
+                lattice_cells(shape.iter(), spacing, &mut cells);
+                listed.extend(cells.iter().map(|cell| (*cell, *edge)));
+            }
+            listed
+        })
+        .collect::<Vec<_>>();
+    count_into_blocks(&lists)
+}
+
+/// Entry edges whose cells a task of [`lattice_grid`] lists.
+const GRID_TASK_EDGES: usize = 1 << 12;
+
+/// The grid of `lists`' (lattice cell, edge) pairs, ascending by edge: blocks
+/// by key, and a cell's edges in order. The cells are counted and the edges
+/// put in place: there are few blocks, so this reads the pairs twice where
+/// sorting them compared each some twenty times.
+fn count_into_blocks(lists: &[Vec<((i32, i32), u32)>]) -> BuiltGrid {
+    let side = GRID_BLOCK_CELLS as i32;
+    let block_of = |(i, j): (i32, i32)| (i.div_euclid(side), j.div_euclid(side));
+    let cell_of = |(i, j): (i32, i32)| (i.rem_euclid(side) * side + j.rem_euclid(side)) as usize;
+    let pairs = || lists.iter().flatten();
+    let mut keys = Vec::new();
+    let mut last = None;
+    for (cell, _) in pairs() {
+        let block = block_of(*cell);
+        if last.replace(block) != Some(block) {
+            keys.push(grid_block_key(block.0, block.1));
         }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let place_of_block = || {
+        let mut last = ((0, 0), None);
+        let keys = &keys;
+        move |cell: (i32, i32)| {
+            let block = block_of(cell);
+            match last {
+                (known, Some(place)) if known == block => place,
+                _ => {
+                    let place = keys
+                        .binary_search(&grid_block_key(block.0, block.1))
+                        .expect("every cell's block has a key");
+                    last = (block, Some(place));
+                    place
+                }
+            }
+        }
+    };
+
+    // Each cell's start in its block, and each block's among the entries.
+    let mut block_cell_start = vec![0u32; keys.len() * GRID_BLOCK_STARTS];
+    let mut place = place_of_block();
+    for (cell, _) in pairs() {
+        block_cell_start[place(*cell) * GRID_BLOCK_STARTS + cell_of(*cell) + 1] += 1;
+    }
+    let mut blocks = Vec::with_capacity(2 * keys.len());
+    let mut base = 0u64;
+    for (key, starts) in keys
+        .iter()
+        .zip(block_cell_start.as_chunks_mut::<GRID_BLOCK_STARTS>().0)
+    {
         for cell in 0..GRID_BLOCK_STARTS - 1 {
-            counts[cell + 1] += counts[cell];
+            starts[cell + 1] += starts[cell];
         }
-        blocks.extend([key, base as u64]);
-        block_cell_start.extend_from_slice(&counts);
+        blocks.extend([*key, base]);
+        base += u64::from(starts[GRID_BLOCK_STARTS - 1]);
+    }
+    let mut next = block_cell_start.clone();
+    let mut entries = vec![0u32; base as usize];
+    let mut place = place_of_block();
+    for (cell, edge) in pairs() {
+        let block = place(*cell);
+        let slot = &mut next[block * GRID_BLOCK_STARTS + cell_of(*cell)];
+        entries[blocks[2 * block + 1] as usize + *slot as usize] = *edge;
+        *slot += 1;
     }
     BuiltGrid {
         dense: None,
         blocks,
         block_cell_start,
-        entries: pairs.into_iter().map(|(_, edge)| edge).collect(),
+        entries,
     }
 }
 
@@ -471,27 +567,24 @@ pub(crate) fn build_request_sections(
 
     // Components: the road graph's component ids, and each component's node
     // count over the whole graph.
-    let size_by_component = input.component_sizes;
     let components = (0..node_count)
-        .map(|at| {
-            network
-                .node_component_id(at)
-                .filter(|component| *component != NONE_U32)
-                .unwrap_or(NONE_U32)
-        })
+        .map(|at| network.node_component_id(at).unwrap_or(NONE_U32))
         .collect::<Vec<_>>();
     let mut id_counts = FxHashMap::<u32, usize>::default();
-    let mut component_sizes = FxHashMap::<u32, u32>::default();
-    for component in &components {
-        *id_counts.entry(*component).or_default() += 1;
-        let size = (*component != NONE_U32)
-            .then(|| size_by_component.get(component).copied())
-            .flatten()
-            .and_then(|size| u32::try_from(size).ok())
-            .filter(|size| *size != NONE_U32)
-            .unwrap_or(NONE_U32);
-        component_sizes.insert(*component, size);
+    for run in components.chunk_by(|a, b| a == b) {
+        *id_counts.entry(run[0]).or_default() += run.len();
     }
+    let component_sizes = id_counts
+        .keys()
+        .map(|component| {
+            let size = (*component != NONE_U32)
+                .then(|| input.component_sizes.get(component).copied())
+                .flatten()
+                .and_then(|size| u32::try_from(size).ok())
+                .unwrap_or(NONE_U32);
+            (*component, size)
+        })
+        .collect::<Vec<_>>();
     // Most nodes share one component (the main network): store its id once
     // and the other nodes as exceptions.
     let default_component = id_counts
@@ -505,7 +598,7 @@ pub(crate) fn build_request_sections(
         .flat_map(|(node, component)| [node as u32, *component])
         .collect::<Vec<_>>();
     drop(components);
-    let mut component_sizes = component_sizes.into_iter().collect::<Vec<_>>();
+    let mut component_sizes = component_sizes;
     component_sizes.sort_unstable();
     let component_sizes = component_sizes
         .into_iter()
@@ -549,14 +642,14 @@ pub(crate) fn build_request_sections(
         ..StringsAndClasses::default()
     };
     let mut shared_attr_class = Vec::with_capacity(shared_count);
-    let mut package_class_of = vec![u32::MAX; input.shared_infos.class_count()];
+    let mut package_class_of = vec![NO_PACKAGE_CLASS; input.shared_infos.class_count()];
     let mut conditional_shared = Vec::new();
     let mut conditional_start = vec![0u32];
     let mut conditional_pool = Vec::new();
     for shared in 0..shared_count {
         let info = shared_info(shared);
         let mut class = package_class_of[info.class as usize];
-        if class == u32::MAX {
+        if class == NO_PACKAGE_CLASS {
             // `attrs` has no id, way id or geometry. Routing reads no road
             // hierarchy (since 2026-10-08), so none is stored.
             let mut stripped = info.attrs.clone();
@@ -567,10 +660,11 @@ pub(crate) fn build_request_sections(
             let leg = codec::to_vec(&stripped).map_err(|error| {
                 RoutingPackageError::Unsupported(format!("shared info encoding: {error}"))
             })?;
-            class = table.class(ClassKey {
+            let key = ClassKey {
                 attrs: SharedAttrs::from_info(info.attrs),
                 leg,
-            })?;
+            };
+            class = table.class(key, stripped)?;
             package_class_of[info.class as usize] = class;
         }
         shared_attr_class.push(class);
@@ -639,55 +733,29 @@ pub(crate) fn build_request_sections(
     // (shared info, segment, direction) (the last edge of a key wins); legs
     // report the edge's own `opposing_edge_id`. Both are stored as
     // exceptions to the adjacency rule.
-    let derived = (0..edge_count as u32)
-        .into_par_iter()
-        .map(|edge| {
-            derived_opposing(
-                input.first_out,
-                input.edge_source,
-                input.edge_target,
-                input.edge_shared_info,
-                input.edge_flags,
-                edge,
-            )
-            .unwrap_or(NONE_U32)
-        })
-        .collect::<Vec<_>>();
+    let derived = input.derived_opposing;
     // (edges, values) where `actual` differs from the rule; an opposing edge
     // the graph does not hold reads as none.
-    let exceptions = |actual: &(dyn Fn(usize) -> u64 + Sync)| -> (Vec<u32>, Vec<u32>) {
+    let exceptions = |actual: &(dyn Fn(usize) -> u32 + Sync)| -> (Vec<u32>, Vec<u32>) {
         (0..edge_count as u32)
             .into_par_iter()
             .filter_map(|edge| {
                 let actual = actual(edge as usize);
-                let value = if actual == NONE_U64 {
-                    NONE_U32
-                } else {
-                    actual
-                        .checked_sub(input.edge_id_base)
-                        .and_then(|slot| input.edge_id_lookup.get(slot as usize))
-                        .copied()
-                        .unwrap_or(NONE_U32)
-                };
-                let actual = if value == NONE_U32 { NONE_U64 } else { actual };
-                let derived = match derived[edge as usize] {
-                    NONE_U32 => NONE_U64,
-                    opposing => network.edge_id(opposing as usize),
-                };
-                (derived != actual).then_some((edge, value))
+                (derived[edge as usize] != actual).then_some((edge, actual))
             })
             .collect::<Vec<_>>()
             .into_iter()
             .unzip()
     };
-    let (opposing_edge, opposing_value) =
-        exceptions(&|edge| match input.correlation_opposing[edge] {
-            u32::MAX => NONE_U64,
-            opposing => network.edge_id(opposing as usize),
-        });
-    let (leg_opposing_edge, leg_opposing_value) =
-        exceptions(&|edge| network.edge_opposing_edge_id(edge).unwrap_or(NONE_U64));
-    drop(derived);
+    let (opposing_edge, opposing_value) = exceptions(&|edge| input.correlation_opposing[edge]);
+    let (leg_opposing_edge, leg_opposing_value) = exceptions(&|edge| {
+        network
+            .edge_opposing_edge_id(edge)
+            .and_then(|id| id.checked_sub(input.edge_id_base))
+            .and_then(|slot| input.edge_id_lookup.get(slot as usize))
+            .copied()
+            .unwrap_or(NONE_U32)
+    });
 
     // Leg record exceptions: masks the profile bits do not rebuild. Tier
     // exceptions stay empty: no hierarchy tier is stored.
@@ -703,9 +771,14 @@ pub(crate) fn build_request_sections(
             written_modes |= profile.mobility_mode_mask();
         }
     }
+    // A few masks make up a graph.
+    let mut exact_masks = FxHashMap::<u32, bool>::default();
     for edge in 0..edge_count {
         let mobility_mode_mask = network.edge_mobility_mode_mask(edge) & written_modes;
-        if !exact_mode_mask(mobility_mode_mask) {
+        let exact = *exact_masks
+            .entry(mobility_mode_mask)
+            .or_insert_with(|| exact_mode_mask(mobility_mode_mask));
+        if !exact {
             mode_mask_exceptions.extend([edge as u32, mobility_mode_mask]);
         }
     }
@@ -781,6 +854,7 @@ pub(crate) fn build_request_sections(
         component_sizes,
         shared_id_gaps,
         shared_attr_class,
+        package_class_of,
         class_start,
         class_bytes: table.class_bytes,
         string_start,
@@ -876,8 +950,11 @@ fn large_component_nodes(input: &RequestBuildInput<'_>, bit: u8, min_edges: usiz
 
 #[cfg(test)]
 mod tests {
-    use super::{DETAIL_TILE_DEG, Envelope, GeoPoint, segment_boxes};
-    use wayfarer_package::format::{REQUEST_GRID_SPACING_TICKS, lattice_cell};
+    use super::{DETAIL_TILE_DEG, Envelope, GeoPoint, count_into_blocks, segment_boxes};
+    use wayfarer_package::format::{
+        GRID_BLOCK_CELLS, GRID_BLOCK_STARTS, REQUEST_GRID_SPACING_TICKS, grid_block_key,
+        lattice_cell,
+    };
 
     type CellBox = ((i32, i32), (i32, i32));
 
@@ -911,6 +988,50 @@ mod tests {
         *state ^= *state << 25;
         *state ^= *state >> 27;
         (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    #[test]
+    fn counted_blocks_hold_the_sorted_pairs() {
+        let side = GRID_BLOCK_CELLS as i32;
+        let mut state = 7;
+        let mut lists = vec![Vec::new(); 5];
+        for edge in 0..4000u32 {
+            // Around (0, 0), so some blocks are negative.
+            let (i, j) = (next(&mut state) * 300.0, next(&mut state) * 200.0);
+            let (i, j) = (i as i32 - 150, j as i32 - 100);
+            let cells = [(i, j), (i, j + 1), (i + 1, j)];
+            lists[edge as usize / 1000].extend(cells.map(|cell| (cell, edge)));
+        }
+        let grid = count_into_blocks(&lists);
+
+        let mut sorted = lists.concat();
+        sorted.sort_by_key(|&((i, j), edge)| {
+            let key = grid_block_key(i.div_euclid(side), j.div_euclid(side));
+            (key, i.rem_euclid(side), j.rem_euclid(side), edge)
+        });
+        let edges = sorted.iter().map(|(_, edge)| *edge).collect::<Vec<_>>();
+        assert_eq!(grid.entries, edges);
+        let mut at = 0;
+        for (block, starts) in grid
+            .blocks
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(grid.block_cell_start.as_chunks::<GRID_BLOCK_STARTS>().0)
+        {
+            assert_eq!(block[1], at as u64);
+            for (cell, range) in starts.windows(2).enumerate() {
+                for _ in range[0]..range[1] {
+                    let (i, j) = sorted[at].0;
+                    let key = grid_block_key(i.div_euclid(side), j.div_euclid(side));
+                    let in_block = i.rem_euclid(side) * side + j.rem_euclid(side);
+                    assert_eq!((block[0], cell as i32), (key, in_block));
+                    at += 1;
+                }
+            }
+        }
+        assert_eq!(at, sorted.len());
+        assert!(count_into_blocks(&[]).entries.is_empty());
     }
 
     #[test]

@@ -7,8 +7,9 @@
 //! block/avoid/multiplier applies exactly as the package's columns and
 //! overrides are meant to), turn costs from
 //! `CostingPolicy::transition_cost_for_records`, and simple and complex
-//! restrictions from the road graph's resolved restrictions. The searches never
-//! read a routing package; correlation and route legs run on one built in
+//! restrictions from the road graph's resolved restrictions. The searches read
+//! a routing package only for the elevation sampled when it was built (the
+//! road graph has none) and for the order of in-edges; correlation and route legs run on one built in
 //! memory from the same road graph, as the engine's do.
 //!
 //! The search semantics are the routing package's (see `package/search.rs`,

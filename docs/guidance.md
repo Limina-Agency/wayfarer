@@ -63,3 +63,31 @@ nothing named ("Arrive at destination").
 `RouteNavigationInput::from_route` and `from_leg` fill
 `shapeSegmentSpeedLimitsKph` (left out when no edge has a limit), and each
 progress reports the active edge's `speedLimitKph`.
+
+## Lane markings on the approach
+
+For a junction maneuver, join `instructionParameters.lane_approach_edge_id`
+(a decimal string) to the directed `edgeId` in the same route leg. The zero-based `lane_approach_edge_index` identifies
+the occurrence even when a route traverses the same edge twice. Use
+that edge's `osmWayId`, when present, and `traversalDirection` to anchor
+the arrows. A joined way can lack a single OSM ID. Older responses and
+non-junction maneuvers can omit the anchor. Rust hosts can use
+`leg.lane_approach(maneuver)` for the edge, selected tag, lanes and indexes.
+
+The maneuver's `lanes` array follows the selected OSM tag from left to
+right in the direction of travel. `turn_lanes_source` names the selected
+tag and `turn_lanes` preserves its raw markings. The optional
+`lane_marked_indexes` lists **all** one-based comma-separated indexes
+with arrows matching this continue, turn or U-turn. Turns group slight, plain
+and sharp arrows on the same side. For example, a continue
+on `through|through;right|right` gives `1,2`. The entered road's
+`laneCount` describes a different edge and must not size this array.
+
+A missing group leaves the lane choice unknown. Reasons include missing
+or unrecognized markings, a conflicting known count, a maneuver without
+a matching arrow, and ambiguous forks or merges. The older `valid` and
+`lane_guidance_lane_indexes` fields retain their broader heuristic.
+Marking matches describe the immediate maneuver. Lane legality, lane
+changes, and which lane connects to a later turn require separate evidence.
+For successive turns display each approach independently. The legacy
+`lane_connectivity_available` flag can be set by turn tags alone.

@@ -24,107 +24,300 @@
 //! 3. **Exact totals.** The metric is f32 rounded down; the reported cost,
 //!    duration and distance are f64 sums over the path's edges, as the cell
 //!    search sums them (up to the order of the additions): each arc keeps
-//!    the triangle it was customized from ([`Unpacking`]), the arcs on the
-//!    searches' trees are unpacked once per request into per-arc sums, and
-//!    each tree slot accumulates them from its seed, so a cell is one
-//!    addition.
+//!    the triangle it was customized from, found when a path first needs it
+//!    ([`Triangles`]). Once the cells'
+//!    meetings are known, the arcs on the tree paths from them to their
+//!    seeds are unpacked into per-arc sums, once per matrix, and each of
+//!    those slots accumulates them from its seed, so a cell is one addition.
 //! 4. **Fallback.** A path is the query's only where the metric is: a path
 //!    over the metric through an edge whose query cost differs from the
-//!    metric's (an override), a path that takes a complex restriction's
-//!    whole sequence (checked on the unpacked path when it takes a last
-//!    turn of one), a cell whose endpoints share an edge or whose
+//!    metric's (an override the metric wasn't built for), a path that takes
+//!    a complex restriction's whole sequence (a vehicle's metric has none,
+//!    but its first edges come from the endpoint's own search; checked on
+//!    the unpacked path when it takes a last turn of one), a cell whose endpoints share an edge or whose
 //!    destination is straight out of an untraversed origin (where the cell
-//!    search waives a turn), and a cell with no path while pockets are
-//!    unblocked are left to the cell search ([`TurnCell::Search`]).
+//!    search waives a turn), and a cell with no path whose endpoints lie in
+//!    two pockets (each side folds in the returns to its own only) are left
+//!    to the cell search ([`TurnCell::Search`]). Any other cell without a
+//!    path has none but through a pocket neither endpoint lies in, which
+//!    `RoutingEngine::confine_to_own_pockets` would refuse it.
+//! 5. **Kept targets.** A target's search and sums depend on the metric and
+//!    on its own candidates and pockets alone, so the metric keeps them for
+//!    later matrices towards the same places ([`TargetCache`]). Kept or
+//!    not, a target gives the same cells, to the bit.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use wayfarer_costing::turns::state_turn_weight;
 use wayfarer_package::cch::NO_NODE;
 
 use super::cch::{CompactMetric, DirectedArcs};
 use super::columns::CostColumn;
-use super::search::SEED_TRAVERSED_FRACTION_EPSILON;
 use super::search::analysis::AnalysisPoint;
+use super::search::{SEED_TRAVERSED_FRACTION_EPSILON, tie_window};
 use super::turn_cch::turn_cost;
 use super::{EDGE_FLAG_COMPLEX_RESTRICTION_TO, SearchGraph};
 
 /// Per directed arc of a [`CompactMetric`] (up arcs first, then down), the
 /// lower vertex of the triangle its weight came from, or [`NO_NODE`] for a
-/// turn.
-pub(crate) struct Unpacking {
-    mid: Vec<u32>,
+/// turn. A matrix's paths use few of the arcs, so they are found a vertex at
+/// a time, when a path first takes an arc of it (see [`Unpacking`]).
+pub(crate) struct Triangles {
+    mid: Vec<AtomicU32>,
+    /// A bit per vertex: whether its arcs' `mid` are known.
+    known: Vec<AtomicU64>,
+    /// By vertex, those below it with an arc from or to it.
+    below: Below,
 }
 
-impl Unpacking {
-    /// The triangles of `m`'s arcs; `turn(e, f)` is the weight the metric
-    /// was customized from (infinite for no turn or a banned one).
-    pub(crate) fn build(
-        g: &SearchGraph<'_>,
-        m: &CompactMetric,
-        turn: impl Fn(u32, u32) -> f32 + Sync,
-    ) -> Self {
-        let n = m.node_count();
-        let up_in = transpose(&m.up, n);
-        let down_in = transpose(&m.down, n);
-        let turn = &turn;
-        let has_turn = &|e: u32, f: u32| g.edge_source(f as usize) == g.edge_target[e as usize];
-        let (up_in, down_in) = (&up_in, &down_in);
-        let mid_of = |arcs: &DirectedArcs, upward: bool| -> Vec<u32> {
-            (0..n)
-                .into_par_iter()
-                .with_min_len(1 << 10)
-                .flat_map_iter(|x| {
-                    let range = arcs.arcs(x);
-                    let into = if upward { down_in } else { up_in };
-                    range.map(move |a| {
-                        let (y, w) = (arcs.head[a], arcs.weight[a]);
-                        let (e, f) = if upward {
-                            (m.node[x], m.node[y as usize])
-                        } else {
-                            (m.node[y as usize], m.node[x])
-                        };
-                        if has_turn(e, f) && turn(e, f) <= w {
-                            return NO_NODE;
-                        }
-                        let (mut best, mut mid) = (f64::INFINITY, NO_NODE);
-                        // Up: x → z (down arc at z, head x) then z → y (up
-                        // arc at z, head y). Down: y → z (down arc at z,
-                        // head y) then z → x (up arc at z, head x).
-                        for (z, first) in into.of(x) {
-                            let second = if upward {
-                                find(&m.up, z as usize, y)
-                            } else {
-                                find(&m.down, z as usize, y)
-                            };
-                            let Some(second) = second else {
-                                continue;
-                            };
-                            let (a, b) = if upward {
-                                (m.down.weight[first as usize], m.up.weight[second])
-                            } else {
-                                (m.up.weight[first as usize], m.down.weight[second])
-                            };
-                            let value = f64::from(a) + f64::from(b);
-                            if value < best {
-                                best = value;
-                                mid = z;
-                            }
-                        }
-                        mid
-                    })
-                })
-                .collect()
-        };
-        let mut mid = mid_of(&m.up, true);
-        mid.extend(mid_of(&m.down, false));
-        Self { mid }
+impl Triangles {
+    pub(crate) fn new(m: &CompactMetric) -> Self {
+        let zeros = |len: usize| (0..len).into_par_iter().with_min_len(1 << 16);
+        Self {
+            mid: zeros(m.up.head.len() + m.down.head.len())
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+            known: zeros(m.node_count().div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            below: Below::of(m),
+        }
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.mid.len() * 4
+        self.mid.len() * 4 + self.known.len() * 8 + self.below.heap_bytes()
+    }
+}
+
+/// A metric's [`Triangles`], and what finding more of them takes.
+pub(crate) struct Unpacking<'a> {
+    pub g: &'a SearchGraph<'a>,
+    pub triangles: &'a Triangles,
+    /// The edge costs, profile and transition costs the metric was
+    /// customized from.
+    pub base: &'a [f32],
+    pub profile_bit: u16,
+    pub transitions: Option<crate::transitions::Transitions>,
+}
+
+impl Unpacking<'_> {
+    /// The lower vertex of the triangle of `arc`, of lower vertex `x`, or
+    /// [`NO_NODE`] for a turn.
+    #[inline]
+    fn mid(&self, m: &CompactMetric, arc: u32, x: u32) -> u32 {
+        let word = &self.triangles.known[x as usize / 64];
+        let bit = 1u64 << (x % 64);
+        if word.load(Ordering::Acquire) & bit == 0 {
+            self.find(m, x);
+            // Two threads that find them at once store the same.
+            word.fetch_or(bit, Ordering::Release);
+        }
+        self.triangles.mid[arc as usize].load(Ordering::Relaxed)
+    }
+
+    /// Finds the triangles of the arcs between `x` and the vertices above
+    /// it. Every triangle under one of them runs through a `z` below `x`.
+    ///
+    /// Up: x → z (down arc at z, head x) then z → y (up arc at z, head y).
+    /// Down: y → z (down arc at z, head y) then z → x (up arc at z, head x).
+    #[cold]
+    fn find(&self, m: &CompactMetric, x: u32) {
+        let g = self.g;
+        let barriers = self.transitions.map(|transitions| transitions.gate_s());
+        let weigh = |from: u32, f: u32| {
+            state_turn_weight(g, &m.states, self.base, self.profile_bit, barriers, from, f)
+        };
+        // The least triangle of each arc, or, of a turn that none beats, a
+        // cost that none does.
+        let least = |arcs: &DirectedArcs, upward: bool| {
+            let (mut least, mut most) = (Vec::new(), f32::NEG_INFINITY);
+            for a in arcs.arcs(x as usize) {
+                let (y, weight) = (arcs.head[a], arcs.weight[a]);
+                let (from, to) = if upward { (x, y) } else { (y, x) };
+                let (from, to) = (m.node[from as usize], m.node[to as usize]);
+                let (e, f) = (m.states.edge(from), m.states.edge(to));
+                let turns = g.edge_source(f as usize) == g.edge_target[e as usize]
+                    && m.states.next(from, f) == to
+                    && weigh(from, f) <= weight;
+                least.push(if turns {
+                    (f64::NEG_INFINITY, NO_NODE)
+                } else {
+                    most = most.max(weight);
+                    (f64::INFINITY, NO_NODE)
+                });
+            }
+            (least, most)
+        };
+        let ((mut up, up_most), (mut down, down_most)) =
+            (least(&m.up, true), least(&m.down, false));
+        let own = |arcs: &DirectedArcs| arcs.arcs(x as usize);
+        let (up_heads, down_heads) = (&m.up.head[own(&m.up)], &m.down.head[own(&m.down)]);
+        if up_most.max(down_most) >= 0.0 {
+            for z in self.triangles.below.of_vertex(x as usize) {
+                let (onward, back) = (Above::of(&m.up, *z, x), Above::of(&m.down, *z, x));
+                // No half of a triangle outweighs its arc.
+                if let Some(first) = back.own.filter(|first| *first <= up_most) {
+                    onward.offer(first, *z, up_heads, &mut up);
+                }
+                if let Some(second) = onward.own.filter(|second| *second <= down_most) {
+                    back.offer(second, *z, down_heads, &mut down);
+                }
+            }
+        }
+        let up_len = m.up.head.len();
+        for (first, least) in [(own(&m.up).start, up), (up_len + own(&m.down).start, down)] {
+            for (arc, (_, z)) in (first..).zip(least) {
+                self.triangles.mid[arc].store(z, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The arcs of one direction at a vertex to those above another, and to
+/// that one.
+struct Above<'a> {
+    heads: &'a [u32],
+    weights: &'a [f32],
+    /// The weight of the arc to the other vertex itself.
+    own: Option<f32>,
+}
+
+impl<'a> Above<'a> {
+    /// `z`'s arcs above `x`.
+    #[inline]
+    fn of(arcs: &'a DirectedArcs, z: u32, x: u32) -> Self {
+        let range = arcs.arcs(z as usize);
+        let (heads, weights) = (&arcs.head[range.clone()], &arcs.weight[range]);
+        // Most of the arcs of a `z` lead to few vertices above `x`.
+        let from = heads.iter().rposition(|y| *y <= x).map_or(0, |at| at + 1);
+        Self {
+            heads: &heads[from..],
+            weights: &weights[from..],
+            own: (from > 0 && heads[from - 1] == x).then(|| weights[from - 1]),
+        }
+    }
+
+    /// Lowers, in `least` (of the arcs with the heads `to`), those whose
+    /// triangle through `z` with the half `half` weighs less.
+    #[inline]
+    fn offer(&self, half: f32, z: u32, to: &[u32], least: &mut [(f64, u32)]) {
+        let half = f64::from(half);
+        let mut end = to.len();
+        for (y, weight) in self.heads.iter().zip(self.weights).rev() {
+            // Mostly the next one down.
+            let at = match to[..end].last() {
+                Some(last) if last == y => end - 1,
+                _ => match to[..end].binary_search(y) {
+                    Ok(at) => at,
+                    Err(_) => continue,
+                },
+            };
+            end = at;
+            let value = half + f64::from(*weight);
+            if value < least[at].0 {
+                least[at] = (value, z);
+            }
+        }
+    }
+}
+
+/// Vertices per task of [`Below::of`]'s counts.
+const BELOW_CHUNK: usize = 1 << 12;
+
+/// See [`Triangles`]: the vertices below each, ascending.
+struct Below {
+    first: Vec<u32>,
+    vertex: Vec<u32>,
+}
+
+impl Below {
+    fn of(m: &CompactMetric) -> Self {
+        let n = m.node_count();
+        // Calls `f` with every head of `x`'s arcs, up or down, once.
+        fn heads(m: &CompactMetric, x: usize, mut f: impl FnMut(u32)) {
+            let (up, down) = (&m.up.head[m.up.arcs(x)], &m.down.head[m.down.arcs(x)]);
+            let (mut i, mut j) = (0, 0);
+            while i < up.len() || j < down.len() {
+                let a = up.get(i).copied().unwrap_or(NO_NODE);
+                let b = down.get(j).copied().unwrap_or(NO_NODE);
+                f(a.min(b));
+                i += usize::from(a <= b);
+                j += usize::from(b <= a);
+            }
+        }
+        let counts = (0..n + 1)
+            .into_par_iter()
+            .with_min_len(BELOW_CHUNK)
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>();
+        (0..n)
+            .into_par_iter()
+            .with_min_len(BELOW_CHUNK)
+            .for_each(|x| {
+                heads(m, x, |y| {
+                    counts[y as usize + 1].fetch_add(1, Ordering::Relaxed);
+                });
+            });
+        let mut first = counts
+            .into_iter()
+            .map(AtomicU32::into_inner)
+            .collect::<Vec<_>>();
+        for y in 0..n {
+            first[y + 1] += first[y];
+        }
+        // Each part fills the lists of its own range of vertices, reading
+        // the arcs of all below its end: the lists come out ascending.
+        let total = first[n] as usize;
+        let mut vertex = vec![0u32; total];
+        let parts = rayon::current_num_threads();
+        let (mut tasks, mut rest, mut from) = (Vec::new(), vertex.as_mut_slice(), 0);
+        for part in 1..=parts {
+            let filled = (total * part / parts) as u32;
+            let to = if part == parts {
+                n
+            } else {
+                first.partition_point(|at| *at < filled).min(n)
+            };
+            let to = to.max(from);
+            let (lists, tail) = rest.split_at_mut((first[to] - first[from]) as usize);
+            tasks.push((from..to, lists));
+            (rest, from) = (tail, to);
+        }
+        tasks
+            .into_par_iter()
+            .with_max_len(1)
+            .for_each(|(range, lists)| {
+                let start = first[range.start];
+                let mut fill = first[range.clone()]
+                    .iter()
+                    .map(|at| at - start)
+                    .collect::<Vec<_>>();
+                for x in 0..range.end {
+                    heads(m, x, |y| {
+                        if let Some(at) = (y as usize)
+                            .checked_sub(range.start)
+                            .and_then(|y| fill.get_mut(y))
+                        {
+                            lists[*at as usize] = x as u32;
+                            *at += 1;
+                        }
+                    });
+                }
+            });
+        Self { first, vertex }
+    }
+
+    fn of_vertex(&self, x: usize) -> &[u32] {
+        &self.vertex[self.first[x] as usize..self.first[x + 1] as usize]
+    }
+
+    fn heap_bytes(&self) -> usize {
+        (self.first.len() + self.vertex.len()) * 4
     }
 }
 
@@ -138,48 +331,8 @@ fn find(arcs: &DirectedArcs, x: usize, y: u32) -> Option<usize> {
         .map(|at| range.start + at)
 }
 
-/// By head, the arcs of one direction into it: (lower vertex, arc).
-struct Transposed {
-    first: Vec<u32>,
-    tail: Vec<u32>,
-    arc: Vec<u32>,
-}
-
-impl Transposed {
-    fn of(&self, y: usize) -> impl Iterator<Item = (u32, u32)> + '_ {
-        let range = self.first[y] as usize..self.first[y + 1] as usize;
-        self.tail[range.clone()]
-            .iter()
-            .copied()
-            .zip(self.arc[range].iter().copied())
-    }
-}
-
-fn transpose(arcs: &DirectedArcs, n: usize) -> Transposed {
-    let mut first = vec![0u32; n + 1];
-    for y in &arcs.head {
-        first[*y as usize + 1] += 1;
-    }
-    for y in 0..n {
-        first[y + 1] += first[y];
-    }
-    let mut fill = first.clone();
-    let mut tail = vec![0u32; arcs.head.len()];
-    let mut arc = vec![0u32; arcs.head.len()];
-    for x in 0..n {
-        for a in arcs.arcs(x) {
-            let y = arcs.head[a] as usize;
-            let at = fill[y] as usize;
-            tail[at] = x as u32;
-            arc[at] = a as u32;
-            fill[y] += 1;
-        }
-    }
-    Transposed { first, tail, arc }
-}
-
 /// A cell's outcome.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum TurnCell {
     Path {
         /// Without approach costs and access stretches.
@@ -188,7 +341,11 @@ pub(crate) enum TurnCell {
         distance_m: f64,
         origin_index: usize,
         destination_index: usize,
+        /// The path's edges, the origin's first, if asked for.
+        edges: Option<Box<[u32]>>,
     },
+    /// No path but through the pockets of other endpoints, which are closed to
+    /// this cell.
     NoPath,
     /// Left to the cell search (see the module docs).
     Search,
@@ -197,6 +354,8 @@ pub(crate) enum TurnCell {
 /// The query a turn matrix answers: its edge costs (at least the metric's
 /// on every edge but the unblocked pockets'), durations, and restrictions.
 pub(crate) struct TurnMatrixQuery<'a> {
+    /// The durations; the stored ones of an edge the query cannot use, where
+    /// it has one: a turn out of it has the same delay whoever may use it.
     pub column: CostColumn<'a>,
     /// The query's cost of an edge.
     pub edge_cost: &'a (dyn Fn(u32) -> f32 + Sync),
@@ -207,8 +366,163 @@ pub(crate) struct TurnMatrixQuery<'a> {
     /// which the metric cannot use: a path enters one only next to its own
     /// endpoints, searched locally (see [`source_seeds`]).
     pub pockets: &'a FxHashMap<u32, u32>,
+    /// Whether the cells' edges are wanted.
+    pub edges: bool,
     /// The profile whose restrictions apply.
     pub profile_bit: u16,
+    /// The targets searched for earlier matrices of the same costs, where
+    /// the query's are the metric's own (see [`TargetCache`]).
+    pub targets: Option<&'a TargetCache>,
+}
+
+/// The targets of earlier matrices on one metric, searched and summed: a
+/// matrix towards the same places (a fleet's depots, a study's facilities)
+/// searches only its sources.
+///
+/// A target's search depends on its candidates, its metric, and what the
+/// query costs its own pockets' edges, which the metric leaves out. Only
+/// queries without costs of their own use the cache (see
+/// `matrix::RoutingEngine::matrix_cells`). Kept up to a number of bytes,
+/// those of the least recent matrices going first.
+pub(crate) struct TargetCache {
+    capacity: usize,
+    kept: Mutex<KeptTargets>,
+}
+
+#[derive(Default)]
+struct KeptTargets {
+    targets: FxHashMap<Arc<TargetKey>, KeptTarget>,
+    bytes: usize,
+    /// Counts the matrices.
+    clock: u64,
+}
+
+struct KeptTarget {
+    reach: Arc<Reach>,
+    bytes: usize,
+    used: u64,
+}
+
+/// What a target's search depends on beside its metric.
+#[derive(PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct TargetKey {
+    /// Each candidate's edge, and the bits of its fraction and approach.
+    points: Vec<(u32, u64, u64)>,
+    /// The edges of the unblocked pockets they lie in, ascending, with the
+    /// bits of their query costs and durations.
+    pockets: Vec<(u32, u32, u32)>,
+}
+
+impl TargetKey {
+    fn of(q: &TurnMatrixQuery<'_>, points: &[AnalysisPoint]) -> Self {
+        let own = own_pockets(q, points);
+        let mut pockets = Vec::new();
+        if !own.is_empty() {
+            pockets.extend(pocket_edges(q, &own).map(|edge| {
+                let (cost, duration) = ((q.edge_cost)(edge), q.column.duration(edge));
+                (edge, cost.to_bits(), duration.to_bits())
+            }));
+            pockets.sort_unstable();
+        }
+        let bits = |point: &AnalysisPoint| {
+            let (fraction, approach) = (point.fraction.to_bits(), point.approach.to_bits());
+            (point.edge, fraction, approach)
+        };
+        Self {
+            points: points.iter().map(bits).collect(),
+            pockets,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        size_of_val(self.points.as_slice()) + size_of_val(self.pockets.as_slice())
+    }
+}
+
+impl TargetCache {
+    /// Keeps up to `capacity` bytes.
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            kept: Mutex::default(),
+        }
+    }
+
+    /// Bytes of heap kept.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.kept.lock().map_or(0, |kept| kept.bytes)
+    }
+
+    /// Drops every target.
+    pub(crate) fn clear(&self) {
+        if let Ok(mut kept) = self.kept.lock() {
+            *kept = KeptTargets {
+                clock: kept.clock,
+                ..Default::default()
+            };
+        }
+    }
+
+    /// The targets of `keys` (`None`: not wanted) that are kept.
+    fn look_up(&self, keys: &[Option<Arc<TargetKey>>]) -> Vec<Option<Arc<Reach>>> {
+        let Ok(mut kept) = self.kept.lock() else {
+            return vec![None; keys.len()];
+        };
+        kept.clock += 1;
+        let clock = kept.clock;
+        keys.iter()
+            .map(|key| {
+                let target = kept.targets.get_mut(key.as_ref()?)?;
+                target.used = clock;
+                Some(target.reach.clone())
+            })
+            .collect()
+    }
+
+    /// Keeps the `reached` targets of `keys`, as many as fit beside those of
+    /// the same matrix.
+    fn keep(&self, keys: Vec<Option<Arc<TargetKey>>>, reached: &[Option<Arc<Reach>>]) {
+        let Ok(mut kept) = self.kept.lock() else {
+            return;
+        };
+        let kept = &mut *kept;
+        let clock = kept.clock;
+        // Listed once something has to go, the least recently used last.
+        let mut oldest = None;
+        for (key, reach) in keys.into_iter().zip(reached) {
+            let (Some(key), Some(reach)) = (key, reach) else {
+                continue;
+            };
+            if kept.targets.contains_key(&key) {
+                continue;
+            }
+            let bytes =
+                size_of::<(TargetKey, KeptTarget)>() + key.heap_bytes() + reach.heap_bytes();
+            while kept.bytes + bytes > self.capacity {
+                let oldest = oldest.get_or_insert_with(|| {
+                    let mut oldest = (kept.targets.iter())
+                        .filter(|(_, target)| target.used < clock)
+                        .map(|(key, target)| (Reverse(target.used), key.clone()))
+                        .collect::<Vec<_>>();
+                    oldest.sort_unstable();
+                    oldest
+                });
+                let Some((_, key)) = oldest.pop() else {
+                    return;
+                };
+                if let Some(target) = kept.targets.remove(&key) {
+                    kept.bytes -= target.bytes;
+                }
+            }
+            kept.bytes += bytes;
+            let target = KeptTarget {
+                reach: reach.clone(),
+                bytes,
+                used: clock,
+            };
+            kept.targets.insert(key, target);
+        }
+    }
 }
 
 /// One endpoint's elimination-tree search: by slot (ancestors in rank
@@ -267,20 +581,24 @@ struct Seed {
     local: Vec<u32>,
 }
 
+impl Seed {
+    /// The end of the vertex ranked `rank`.
+    fn at(rank: u32) -> Self {
+        Self {
+            rank,
+            dist: 0.0,
+            candidate: 0,
+            start: Sums::default(),
+            local: Vec::new(),
+        }
+    }
+}
+
 impl Reach {
     /// From `seeds`, upward (`upward`: over up arcs, a source's search;
     /// else down arcs, a target's).
     fn new(m: &CompactMetric, seeds: Vec<Seed>, upward: bool) -> Self {
-        let mut rank = Vec::new();
-        for seed in &seeds {
-            let mut x = seed.rank;
-            while x != NO_NODE {
-                rank.push(x);
-                x = m.parent[x as usize];
-            }
-        }
-        rank.sort_unstable();
-        rank.dedup();
+        let Ancestors { rank } = Ancestors::of(m, seeds.iter().map(|seed| seed.rank));
         let len = rank.len();
         let mut dist = vec![f64::INFINITY; len];
         let mut pred = vec![NO_SLOT; len];
@@ -331,11 +649,152 @@ impl Reach {
         }
     }
 
+    /// Adds to the `used` slots those their paths pass.
+    fn close(&self, used: &mut [bool]) {
+        for slot in (0..used.len()).rev() {
+            if used[slot] && self.pred[slot] != NO_SLOT {
+                used[self.pred[slot] as usize] = true;
+            }
+        }
+    }
+
+    /// Sums the exact totals of the `used` slots.
+    fn accumulate(&mut self, arcs: &ArcSums, used: &[bool]) {
+        let mut sums = vec![Sums::default(); self.rank.len()];
+        for slot in (0..sums.len()).filter(|slot| used[*slot]) {
+            if self.pred[slot] != NO_SLOT {
+                sums[slot] = sums[self.pred[slot] as usize].plus(arcs.get(self.arc[slot]));
+            } else if self.origin[slot] != NO_SLOT {
+                sums[slot] = self.seed(slot).start;
+            }
+        }
+        self.sums = sums;
+    }
+
+    /// The last edges (`count` or a few more, all for `usize::MAX`) of a
+    /// source's path to `slot`, in order: its local edges, then the heads
+    /// of its arcs' turns.
+    fn edges_to(
+        &self,
+        m: &CompactMetric,
+        unpacking: &Unpacking<'_>,
+        mut slot: usize,
+        count: usize,
+        out: &mut Vec<u32>,
+    ) {
+        // Backwards: every arc's second half first.
+        let start = out.len();
+        let mut pending = Vec::new();
+        while self.pred[slot] != NO_SLOT && out.len() - start < count {
+            let arc = self.arc[slot];
+            slot = self.pred[slot] as usize;
+            pending.push((arc, self.rank[slot]));
+            while let Some((arc, x)) = pending.pop() {
+                match halves(m, unpacking, arc, x) {
+                    Some((first, second, z)) => pending.extend([(first, z), (second, z)]),
+                    None => out.push(turn_of(m, arc, x).1),
+                }
+                if out.len() - start >= count {
+                    pending.clear();
+                }
+            }
+        }
+        if out.len() - start < count {
+            out.extend(self.seed(slot).local.iter().rev());
+        }
+        out[start..].reverse();
+    }
+
+    /// The edges of a target's path from `slot`, in order: the slot's own,
+    /// the heads of its arcs' turns, then its local edges.
+    fn edges_from(
+        &self,
+        m: &CompactMetric,
+        unpacking: &Unpacking<'_>,
+        mut slot: usize,
+        out: &mut Vec<u32>,
+    ) {
+        out.push(m.edge(self.rank[slot]));
+        while self.pred[slot] != NO_SLOT {
+            let arc = self.arc[slot];
+            slot = self.pred[slot] as usize;
+            unpack(m, unpacking, arc, self.rank[slot], out);
+        }
+        out.extend_from_slice(&self.seed(slot).local);
+    }
+
+    fn heap_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.rank.len() * (4 * size_of::<u32>() + size_of::<f64>() + size_of::<Sums>())
+            + (self.seeds.iter())
+                .map(|seed| size_of::<Seed>() + seed.local.capacity() * size_of::<u32>())
+                .sum::<usize>()
+    }
+
     /// The seed `slot`'s path starts (a source's) or ends (a target's) at.
     fn seed(&self, slot: usize) -> &Seed {
         &self.seeds[self.origin[slot] as usize]
     }
 }
+
+/// Some vertices and all their ancestors in the elimination tree, by rank.
+struct Ancestors {
+    rank: Vec<u32>,
+}
+
+impl Ancestors {
+    fn of(m: &CompactMetric, vertices: impl Iterator<Item = u32>) -> Self {
+        let mut rank = Vec::new();
+        let mut seen = FxHashSet::default();
+        for mut x in vertices {
+            while x != NO_NODE && seen.insert(x) {
+                rank.push(x);
+                x = m.parent[x as usize];
+            }
+        }
+        rank.sort_unstable();
+        Self { rank }
+    }
+
+    /// A lower bound on the cost between each vertex and the endpoint of
+    /// `reach`, all in one pass down the tree: from the vertex (`upward`, to
+    /// a target's search), or to it (from a source's). The bound is the
+    /// least cost less [`BOUND_SLACK`] of it, for its additions come in
+    /// another order than a [`meet`]'s.
+    fn costs(&self, m: &CompactMetric, reach: &Reach, upward: bool) -> Vec<f64> {
+        let arcs = if upward { &m.up } else { &m.down };
+        let mut cost = vec![f64::INFINITY; self.rank.len()];
+        let mut known = reach.rank.iter().zip(&reach.dist).rev().peekable();
+        for at in (0..self.rank.len()).rev() {
+            let x = self.rank[at];
+            while known.next_if(|(rank, _)| **rank > x).is_some() {}
+            let mut best = known
+                .next_if(|(rank, _)| **rank == x)
+                .map_or(f64::INFINITY, |(_, dist)| *dist);
+            let mut to = at;
+            for a in arcs.arcs(x as usize) {
+                // Heads ascend, and every head is an ancestor: search on.
+                while self.rank[to] != arcs.head[a] {
+                    to += 1;
+                }
+                best = best.min(f64::from(arcs.weight[a]) + cost[to]);
+            }
+            cost[at] = best;
+        }
+        for cost in &mut cost {
+            *cost -= cost.abs() * BOUND_SLACK;
+        }
+        cost
+    }
+
+    /// The entry of `costs` of the vertex of rank `x`.
+    fn at(&self, costs: &[f64], x: u32) -> f64 {
+        costs[self.rank.binary_search(&x).expect("one of the vertices")]
+    }
+}
+
+/// See [`Ancestors::costs`].
+const BOUND_SLACK: f64 = 1e-9;
 
 /// A local search's label: the best known way between the endpoint and an
 /// edge's end (see [`Seed`]).
@@ -393,15 +852,19 @@ impl LocalSearch {
         None
     }
 
-    fn seeds(&self, m: &CompactMetric) -> Vec<Seed> {
-        self.labels
-            .iter()
-            .map(|(edge, label)| Seed {
-                rank: m.rank[*edge as usize],
-                dist: label.dist,
-                candidate: label.candidate,
-                start: label.sums,
-                local: label.local.clone(),
+    /// The labels as a source's seeds, or a target's (`to_target`): a path
+    /// sets out on an edge itself, and comes to it or one of its copies.
+    fn seeds(&self, m: &CompactMetric, to_target: bool) -> Vec<Seed> {
+        (self.labels.iter())
+            .flat_map(|(edge, label)| {
+                let copies = if to_target { usize::MAX } else { 1 };
+                m.ranks(*edge).take(copies).map(|rank| Seed {
+                    rank,
+                    dist: label.dist,
+                    candidate: label.candidate,
+                    start: label.sums,
+                    local: label.local.clone(),
+                })
             })
             .collect()
     }
@@ -441,7 +904,7 @@ fn in_own(q: &TurnMatrixQuery<'_>, own: &[u32], edge: u32) -> bool {
 fn source_seeds(
     g: &SearchGraph<'_>,
     m: &CompactMetric,
-    unpacking: &Unpacking,
+    unpacking: &Unpacking<'_>,
     q: &TurnMatrixQuery<'_>,
     points: &[AnalysisPoint],
 ) -> Option<Vec<Seed>> {
@@ -449,12 +912,15 @@ fn source_seeds(
     // A foreign pocket's edges are closed to this endpoint.
     let open = |edge: u32| !q.pockets.contains_key(&edge) || in_own(q, &own, edge);
     let mut search = LocalSearch::default();
-    for (index, point) in points.iter().enumerate() {
+    let remaining = |point: &AnalysisPoint| (1.0 - point.fraction).clamp(0.0, 1.0);
+    let (traversed, untraversed): (Vec<_>, Vec<_>) = (points.iter().enumerate())
+        .partition(|(_, point)| remaining(point) > SEED_TRAVERSED_FRACTION_EPSILON);
+    for (index, point) in traversed.into_iter().chain(untraversed) {
         let c = f64::from((q.edge_cost)(point.edge));
         if !c.is_finite() {
             continue;
         }
-        let remaining = (1.0 - point.fraction).clamp(0.0, 1.0);
+        let remaining = remaining(point);
         let along = Sums {
             cost: c * remaining,
             duration_s: f64::from(q.column.duration(point.edge)) * remaining,
@@ -478,11 +944,17 @@ fn source_seeds(
         for f in g.first_out[node]..g.first_out[node + 1] {
             // Exactly as the cell search charges it, with no restriction.
             let first = turn_sums(g, q, point.edge, f).keeping(0);
-            if first.cost.is_finite() && open(f) {
+            let dist = at + first.cost;
+            // A point right on a junction lies on the edges out of it too. At
+            // the same cost the path starts there, without a wait at the
+            // junction in its duration.
+            let ties =
+                (search.labels.get(&f)).is_some_and(|known| known.dist <= dist + tie_window(dist));
+            if dist.is_finite() && open(f) && !ties {
                 search.offer(
                     f,
                     Label {
-                        dist: at + first.cost,
+                        dist,
                         candidate: index as u32,
                         sums: along.plus(first),
                         local: vec![f],
@@ -492,7 +964,7 @@ fn source_seeds(
         }
     }
     if own.is_empty() {
-        return Some(search.seeds(m));
+        return Some(search.seeds(m, false));
     }
     // Turns into the pockets from outside them: (from, into).
     let entries = pocket_edges(q, &own)
@@ -506,6 +978,7 @@ fn source_seeds(
                 && !g.simple_restricted(*u, *p, q.profile_bit)
         })
         .collect::<Vec<_>>();
+    let entered = Ancestors::of(m, entries.iter().flat_map(|(u, _)| m.ranks(*u)));
     for _ in 0..POCKET_ROUNDS {
         while let Some(e) = search.pop() {
             let node = g.edge_target[e as usize] as usize;
@@ -530,7 +1003,8 @@ fn source_seeds(
             }
         }
         // Returns into the pockets over the metric.
-        let reach = Reach::new(m, search.seeds(m), true);
+        let reach = Reach::new(m, search.seeds(m, false), true);
+        let bounds = entered.costs(m, &reach, false);
         let mut returned = false;
         for (u, p) in &entries {
             let into = turn_sums(g, q, *u, *p).keeping(SEARCH_COMPLEX);
@@ -538,20 +1012,13 @@ fn source_seeds(
                 .labels
                 .get(p)
                 .map_or(f64::INFINITY, |label| label.dist);
-            if !into.cost.is_finite() {
+            let bound = (m.ranks(*u))
+                .map(|rank| entered.at(&bounds, rank))
+                .fold(f64::INFINITY, f64::min);
+            if !into.cost.is_finite() || bound + into.cost >= known {
                 continue;
             }
-            let to_u = Reach::new(
-                m,
-                vec![Seed {
-                    rank: m.rank[*u as usize],
-                    dist: 0.0,
-                    candidate: 0,
-                    start: Sums::default(),
-                    local: Vec::new(),
-                }],
-                false,
-            );
+            let to_u = Reach::new(m, m.ranks(*u).map(Seed::at).collect(), false);
             // The metric is a lower bound: only a cheaper bound may return.
             let Some((bound, sslot, tslot)) = meet(&reach, &to_u) else {
                 continue;
@@ -580,7 +1047,7 @@ fn source_seeds(
             }
         }
         if !returned {
-            return Some(search.seeds(m));
+            return Some(search.seeds(m, false));
         }
     }
     None
@@ -597,7 +1064,7 @@ fn source_seeds(
 fn target_seeds(
     g: &SearchGraph<'_>,
     m: &CompactMetric,
-    unpacking: &Unpacking,
+    unpacking: &Unpacking<'_>,
     q: &TurnMatrixQuery<'_>,
     points: &[AnalysisPoint],
 ) -> Option<Vec<Seed>> {
@@ -632,7 +1099,7 @@ fn target_seeds(
         );
     }
     if own.is_empty() {
-        return Some(search.seeds(m));
+        return Some(search.seeds(m, true));
     }
     // Turns out of the pockets: (from, onto).
     let exits = pocket_edges(q, &own)
@@ -646,6 +1113,7 @@ fn target_seeds(
                 && !g.simple_restricted(*p, *v, q.profile_bit)
         })
         .collect::<Vec<_>>();
+    let left = Ancestors::of(m, exits.iter().map(|(_, v)| m.rank[*v as usize]));
     for _ in 0..POCKET_ROUNDS {
         while let Some(f) = search.pop() {
             // Only the turns into the pockets are the local search's.
@@ -678,7 +1146,8 @@ fn target_seeds(
             }
         }
         // Leaving the pockets over the metric, to come back or not.
-        let reach = Reach::new(m, search.seeds(m), false);
+        let reach = Reach::new(m, search.seeds(m, true), false);
+        let bounds = left.costs(m, &reach, true);
         let mut returned = false;
         for (p, v) in &exits {
             let onto = turn_sums(g, q, *p, *v).keeping(SEARCH_COMPLEX);
@@ -686,21 +1155,12 @@ fn target_seeds(
                 .labels
                 .get(p)
                 .map_or(f64::INFINITY, |label| label.dist);
-            if !onto.cost.is_finite() {
+            let bound = left.at(&bounds, m.rank[*v as usize]);
+            if !onto.cost.is_finite() || onto.cost + bound >= known {
                 continue;
             }
             // From `v`'s end: the turn onto it charged `q(v)` already.
-            let from_v = Reach::new(
-                m,
-                vec![Seed {
-                    rank: m.rank[*v as usize],
-                    dist: 0.0,
-                    candidate: 0,
-                    start: Sums::default(),
-                    local: Vec::new(),
-                }],
-                true,
-            );
+            let from_v = Reach::new(m, vec![Seed::at(m.rank[*v as usize])], true);
             let Some((bound, sslot, tslot)) = meet(&from_v, &reach) else {
                 continue;
             };
@@ -727,7 +1187,7 @@ fn target_seeds(
             }
         }
         if !returned {
-            return Some(search.seeds(m));
+            return Some(search.seeds(m, true));
         }
     }
     None
@@ -774,96 +1234,128 @@ fn sum_turns(g: &SearchGraph<'_>, q: &TurnMatrixQuery<'_>, edges: &[u32]) -> Sum
     })
 }
 
-/// The cells `pairs` (source, target) of a matrix whose endpoints have the
-/// candidates `sources` and `targets`.
+/// Up to this many sources, each target's search is merged with each
+/// source's; for more, the targets' searches go into buckets, which take
+/// about as long to fill as this many sources' merges.
+const MERGED_SOURCES: usize = 16;
+
+/// The cells `pairs` (source, target; the sources ascending) of a matrix
+/// whose endpoints have the candidates `sources` and `targets`.
 pub(crate) fn turn_matrix(
     g: &SearchGraph<'_>,
     m: &CompactMetric,
-    unpacking: &Unpacking,
+    unpacking: &Unpacking<'_>,
     q: &TurnMatrixQuery<'_>,
     sources: &[Vec<AnalysisPoint>],
     targets: &[Vec<AnalysisPoint>],
     pairs: &[(usize, usize)],
 ) -> Vec<TurnCell> {
-    let mut wanted_sources = vec![false; sources.len()];
-    let mut wanted_targets = vec![false; targets.len()];
-    for (s, t) in pairs {
-        wanted_sources[*s] = true;
-        wanted_targets[*t] = true;
+    // Each wanted source's pairs, and the wanted targets.
+    let rows = pairs
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|row| (row[0].0, row))
+        .collect::<Vec<_>>();
+    let mut wanted = vec![false; targets.len()];
+    for (_, t) in pairs {
+        wanted[*t] = true;
     }
-    let mut source_reach = (0..sources.len())
-        .into_par_iter()
-        .map(|s| {
-            wanted_sources[s]
-                .then(|| {
-                    source_seeds(g, m, unpacking, q, &sources[s])
-                        .map(|seeds| Reach::new(m, seeds, true))
-                })
-                .flatten()
+    let mut source_reach = rows
+        .par_iter()
+        .map(|(s, _)| {
+            source_seeds(g, m, unpacking, q, &sources[*s]).map(|seeds| Reach::new(m, seeds, true))
         })
         .collect::<Vec<_>>();
+    // Targets kept from earlier matrices, with their totals, and the rest.
+    let keys = q.targets.map(|_| {
+        (targets.par_iter().zip(&wanted))
+            .map(|(points, wanted)| wanted.then(|| Arc::new(TargetKey::of(q, points))))
+            .collect::<Vec<_>>()
+    });
+    let kept = match (q.targets, &keys) {
+        (Some(cache), Some(keys)) => cache.look_up(keys),
+        _ => vec![None; targets.len()],
+    };
     let mut target_reach = (0..targets.len())
         .into_par_iter()
         .map(|t| {
-            wanted_targets[t]
-                .then(|| {
-                    target_seeds(g, m, unpacking, q, &targets[t])
-                        .map(|seeds| Reach::new(m, seeds, false))
-                })
-                .flatten()
+            if !wanted[t] || kept[t].is_some() {
+                return None;
+            }
+            target_seeds(g, m, unpacking, q, &targets[t]).map(|seeds| Reach::new(m, seeds, false))
         })
         .collect::<Vec<_>>();
 
-    // Exact sums of every arc the trees use, unpacked.
-    let arc_sums = ArcSums::build(g, m, unpacking, q, &source_reach, &target_reach);
-    let accumulate = |reach: &mut Reach| {
-        let mut sums = vec![Sums::default(); reach.rank.len()];
-        for i in 0..reach.rank.len() {
-            sums[i] = if reach.pred[i] != NO_SLOT {
-                sums[reach.pred[i] as usize].plus(arc_sums.get(reach.arc[i]))
-            } else if reach.origin[i] != NO_SLOT {
-                reach.seed(i).start
-            } else {
-                Sums::default()
-            };
-        }
-        reach.sums = sums;
+    // Per row, the slots each wanted target's least path meets at.
+    let meetings = {
+        let reach_of = |t: usize| kept[t].as_deref().or(target_reach[t].as_ref());
+        let buckets = (rows.len() > MERGED_SOURCES)
+            .then(|| Buckets::fill(m.node_count(), (0..targets.len()).map(reach_of)));
+        rows.par_iter()
+            .zip(&source_reach)
+            .map(|((_, row), reach)| {
+                let Some(reach) = reach else {
+                    return Vec::new();
+                };
+                match &buckets {
+                    Some(buckets) => {
+                        let best = buckets.scan(reach, targets.len());
+                        row.iter().map(|(_, t)| best[*t].1).collect()
+                    }
+                    None => row
+                        .iter()
+                        .map(|(_, t)| {
+                            reach_of(*t)
+                                .and_then(|target| meet(reach, target))
+                                .map_or((NO_SLOT, NO_SLOT), |(_, s, t)| (s as u32, t as u32))
+                        })
+                        .collect::<Vec<_>>(),
+                }
+            })
+            .collect::<Vec<_>>()
     };
-    source_reach
-        .par_iter_mut()
-        .chain(target_reach.par_iter_mut())
-        .flatten()
-        .for_each(accumulate);
 
-    // Buckets: per rank, the targets that reach it.
-    let mut entries = target_reach
+    // Exact totals where a path meets. A target to keep gets all of its
+    // own: other sources meet it elsewhere.
+    let mut source_used = source_reach
         .iter()
-        .enumerate()
-        .filter_map(|(t, reach)| reach.as_ref().map(|reach| (t, reach)))
-        .flat_map(|(t, reach)| {
-            (0..reach.rank.len())
-                .filter(|slot| reach.dist[*slot].is_finite())
-                .map(move |slot| (reach.rank[slot], t as u32, slot as u32))
-        })
+        .map(|reach| vec![false; reach.as_ref().map_or(0, |reach| reach.rank.len())])
         .collect::<Vec<_>>();
-    entries.par_sort_unstable();
-    let n = m.node_count();
-    let mut first = vec![0u32; n + 1];
-    for (r, _, _) in &entries {
-        first[*r as usize + 1] += 1;
-    }
-    for x in 0..n {
-        first[x + 1] += first[x];
-    }
-    let bucket_dist = entries
+    let mut target_used = target_reach
         .iter()
-        .map(|(_, t, slot)| {
-            target_reach[*t as usize]
-                .as_ref()
-                .expect("a bucket's target searched")
-                .dist[*slot as usize]
-        })
+        .map(|reach| vec![q.targets.is_some(); reach.as_ref().map_or(0, |reach| reach.rank.len())])
         .collect::<Vec<_>>();
+    for (((_, row), met), used) in rows.iter().zip(&meetings).zip(&mut source_used) {
+        for ((_, t), (sslot, tslot)) in row.iter().zip(met) {
+            if *sslot != NO_SLOT {
+                used[*sslot as usize] = true;
+                if let Some(used) = target_used[*t].get_mut(*tslot as usize) {
+                    *used = true;
+                }
+            }
+        }
+    }
+    let mut trees = source_reach
+        .iter_mut()
+        .zip(source_used)
+        .chain(target_reach.iter_mut().zip(target_used))
+        .filter_map(|(reach, used)| Some((reach.as_mut()?, used)))
+        .collect::<Vec<_>>();
+    trees
+        .par_iter_mut()
+        .for_each(|(reach, used)| reach.close(used));
+    let arc_sums = ArcSums::build(g, m, unpacking, q, &trees);
+    trees
+        .into_par_iter()
+        .for_each(|(reach, used)| reach.accumulate(&arc_sums, &used));
+    drop(arc_sums);
+    let targets_reached = kept
+        .into_iter()
+        .zip(target_reach)
+        .map(|(kept, reach)| kept.or(reach.map(Arc::new)))
+        .collect::<Vec<_>>();
+    if let (Some(cache), Some(keys)) = (q.targets, keys) {
+        cache.keep(keys, &targets_reached);
+    }
 
     // Cells the trees do not stand for: endpoints on one edge, or a
     // destination straight out of an untraversed candidate's end (the cell
@@ -880,214 +1372,356 @@ pub(crate) fn turn_matrix(
             })
         })
     };
-    let mut by_source = vec![Vec::new(); sources.len()];
-    for (index, (s, t)) in pairs.iter().enumerate() {
-        by_source[*s].push((*t, index));
-    }
-    let mut cells = vec![TurnCell::Search; pairs.len()];
-    let filled = by_source
+    // Each endpoint's search folds in the returns to its own pockets, not
+    // those through the other's.
+    let own = |points: &[Vec<AnalysisPoint>]| -> Vec<Vec<u32>> {
+        points.iter().map(|points| own_pockets(q, points)).collect()
+    };
+    let (source_pockets, target_pockets) = (own(sources), own(targets));
+    let in_two_pockets = |s: usize, t: usize| {
+        !source_pockets[s].is_empty()
+            && !target_pockets[t].is_empty()
+            && source_pockets[s] != target_pockets[t]
+    };
+    // A path that takes a complex restriction's last turn is checked for the
+    // whole sequence on its edges. Many cells share a target's side of such
+    // a path: each is unpacked once.
+    let takes_last_turn = |sums: &Sums| sums.search & SEARCH_COMPLEX != 0;
+    let longest = longest_complex(g, q.profile_bit);
+    let mut target_sides = rows
         .par_iter()
-        .enumerate()
-        .filter(|(_, wanted)| !wanted.is_empty())
-        .map(|(s, wanted)| {
-            let mut out = Vec::with_capacity(wanted.len());
-            let Some(reach) = &source_reach[s] else {
-                return out;
-            };
-            let mut best = vec![(f64::INFINITY, NO_SLOT, NO_SLOT); targets.len()];
-            for slot in 0..reach.rank.len() {
-                let d = reach.dist[slot];
-                if !d.is_finite() {
-                    continue;
-                }
-                let r = reach.rank[slot] as usize;
-                for e in first[r] as usize..first[r + 1] as usize {
-                    let value = d + bucket_dist[e];
-                    let t = entries[e].1 as usize;
-                    if value < best[t].0 {
-                        best[t] = (value, slot as u32, entries[e].2);
-                    }
-                }
-            }
-            for (t, index) in wanted {
-                let cell = match (&target_reach[*t], best[*t]) {
-                    (None, _) => TurnCell::Search,
-                    _ if shares_edge(s, *t) => TurnCell::Search,
-                    // A pocket's local searches may miss a path: search it.
-                    (Some(_), (value, _, _)) if !value.is_finite() => {
-                        if q.pockets.is_empty() {
-                            TurnCell::NoPath
-                        } else {
-                            TurnCell::Search
-                        }
-                    }
-                    (Some(target), (_, sslot, tslot)) => {
-                        let (sslot, tslot) = (sslot as usize, tslot as usize);
-                        let path = reach.sums[sslot].plus(target.sums[tslot]);
-                        let violates = || {
-                            let mut edges = reach.seed(sslot).local.clone();
-                            path_edges(m, unpacking, reach, sslot, target, tslot, &mut edges);
-                            edges.extend_from_slice(&target.seed(tslot).local);
-                            violates_complex(g, q.profile_bit, &edges)
-                        };
-                        let search = if path.search & SEARCH_COMPLEX != 0 && !violates() {
-                            path.search & !SEARCH_COMPLEX
-                        } else {
-                            path.search
-                        };
-                        if search != 0 {
-                            TurnCell::Search
-                        } else {
-                            TurnCell::Path {
-                                cost: path.cost,
-                                duration_s: path.duration_s,
-                                distance_m: path.distance_m,
-                                origin_index: reach.seed(sslot).candidate as usize,
-                                destination_index: target.seed(tslot).candidate as usize,
-                            }
-                        }
-                    }
-                };
-                out.push((*index, cell));
-            }
-            out
+        .zip(&meetings)
+        .flat_map_iter(|((_, row), met)| row.iter().zip(met))
+        .filter(|(_, (_, tslot))| *tslot != NO_SLOT)
+        .filter_map(|((_, t), (_, tslot))| {
+            let target = targets_reached[*t].as_ref()?;
+            takes_last_turn(&target.sums[*tslot as usize]).then_some((*t, *tslot))
         })
         .collect::<Vec<_>>();
-    for (index, cell) in filled.into_iter().flatten() {
-        cells[index] = cell;
+    target_sides.par_sort_unstable();
+    target_sides.dedup();
+    let target_sides = target_sides
+        .into_par_iter()
+        .map(|(t, tslot)| {
+            let target = targets_reached[t].as_ref().expect("searched above");
+            let mut edges = Vec::new();
+            target.edges_from(m, unpacking, tslot as usize, &mut edges);
+            let violates = violates_complex(g, q.profile_bit, &edges);
+            edges.truncate(longest + 1);
+            edges.shrink_to_fit();
+            ((t, tslot), (violates, edges))
+        })
+        .collect::<FxHashMap<_, _>>();
+    let cell = |s: usize, reach: &Reach, t: usize, met: (u32, u32), sides: &mut SourceSides| {
+        let Some(target) = &targets_reached[t] else {
+            return TurnCell::Search;
+        };
+        if shares_edge(s, t) {
+            return TurnCell::Search;
+        }
+        if met.0 == NO_SLOT {
+            return if in_two_pockets(s, t) {
+                TurnCell::Search
+            } else {
+                TurnCell::NoPath
+            };
+        }
+        let (sslot, tslot) = (met.0 as usize, met.1 as usize);
+        let (from, to) = (reach.sums[sslot], target.sums[tslot]);
+        let path = from.plus(to);
+        if path.search & !SEARCH_COMPLEX != 0 {
+            return TurnCell::Search;
+        }
+        if takes_last_turn(&from)
+            && *sides.violates.entry(met.0).or_insert_with(|| {
+                let mut edges = Vec::new();
+                reach.edges_to(m, unpacking, sslot, usize::MAX, &mut edges);
+                violates_complex(g, q.profile_bit, &edges)
+            })
+        {
+            return TurnCell::Search;
+        }
+        if takes_last_turn(&to) {
+            let (violates, edges) = &target_sides[&(t, met.1)];
+            // A sequence begun on the source's side.
+            let across = || {
+                let mut path = Vec::new();
+                reach.edges_to(m, unpacking, sslot, longest, &mut path);
+                // The target's side starts at the edge the source's ends on.
+                path.extend_from_slice(&edges[1..]);
+                violates_complex(g, q.profile_bit, &path)
+            };
+            if *violates || across() {
+                return TurnCell::Search;
+            }
+        }
+        TurnCell::Path {
+            cost: path.cost,
+            duration_s: path.duration_s,
+            distance_m: path.distance_m,
+            origin_index: reach.seed(sslot).candidate as usize,
+            destination_index: target.seed(tslot).candidate as usize,
+            edges: q.edges.then(|| {
+                let mut edges = Vec::new();
+                reach.edges_to(m, unpacking, sslot, usize::MAX, &mut edges);
+                // The target's side starts at the edge the source's ends on.
+                edges.pop();
+                target.edges_from(m, unpacking, tslot, &mut edges);
+                edges.into_boxed_slice()
+            }),
+        }
+    };
+    rows.par_iter()
+        .zip(&source_reach)
+        .zip(&meetings)
+        .flat_map_iter(|(((s, row), reach), met)| {
+            let cell = &cell;
+            let mut sides = SourceSides::default();
+            row.iter().enumerate().map(move |(at, (_, t))| match reach {
+                Some(reach) => cell(*s, reach, *t, met[at], &mut sides),
+                None => TurnCell::Search,
+            })
+        })
+        .collect()
+}
+
+/// By slot, whether a source's side of a path takes a complex restriction's
+/// whole sequence.
+#[derive(Default)]
+struct SourceSides {
+    violates: FxHashMap<u32, bool>,
+}
+
+/// Per vertex (by rank), the targets whose searches reach it.
+struct Buckets {
+    first: Vec<u32>,
+    entries: Vec<Entry>,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    dist: f64,
+    target: u32,
+    slot: u32,
+}
+
+/// The least cost found and the slots (source's, target's) it meets at.
+type Meeting = (f64, (u32, u32));
+
+impl Buckets {
+    /// The buckets of `targets`' searches (`None`: not searched) over `n`
+    /// vertices.
+    fn fill<'r>(n: usize, targets: impl Iterator<Item = Option<&'r Reach>> + Clone) -> Self {
+        let reached = targets
+            .enumerate()
+            .filter_map(|(t, reach)| Some((t as u32, reach?)))
+            .flat_map(|(target, reach)| {
+                (reach.rank.iter().zip(&reach.dist).enumerate())
+                    .filter(|(_, (_, dist))| dist.is_finite())
+                    .map(move |(slot, (rank, dist))| {
+                        let slot = slot as u32;
+                        let dist = *dist;
+                        (*rank, Entry { dist, target, slot })
+                    })
+            });
+        let mut first = vec![0u32; n + 1];
+        for (rank, _) in reached.clone() {
+            first[rank as usize + 1] += 1;
+        }
+        for x in 0..n {
+            first[x + 1] += first[x];
+        }
+        let nothing = Entry {
+            dist: f64::INFINITY,
+            target: 0,
+            slot: NO_SLOT,
+        };
+        let mut entries = vec![nothing; first[n] as usize];
+        // Filled at each bucket's start, which moves on to the next's.
+        for (rank, entry) in reached {
+            let at = &mut first[rank as usize];
+            entries[*at as usize] = entry;
+            *at += 1;
+        }
+        first.rotate_right(1);
+        first[0] = 0;
+        Self { first, entries }
     }
-    cells
+
+    /// By target (of `count`), where the least path from `source` meets it.
+    fn scan(&self, source: &Reach, count: usize) -> Vec<Meeting> {
+        let mut best = vec![(f64::INFINITY, (NO_SLOT, NO_SLOT)); count];
+        for (slot, (rank, dist)) in source.rank.iter().zip(&source.dist).enumerate() {
+            if !dist.is_finite() {
+                continue;
+            }
+            let rank = *rank as usize;
+            for entry in &self.entries[self.first[rank] as usize..self.first[rank + 1] as usize] {
+                let value = dist + entry.dist;
+                let best = &mut best[entry.target as usize];
+                if value < best.0 {
+                    *best = (value, (slot as u32, entry.slot));
+                }
+            }
+        }
+        best
+    }
 }
 
 /// Exact sums of arcs, unpacked to turns: those the searches' trees use and
 /// every arc they unpack to.
 struct ArcSums {
-    /// Sorted arc ids, and their sums.
-    ids: Vec<u32>,
+    marks: ArcMarks,
+    /// By mark.
     sums: Vec<Sums>,
+}
+
+/// A set of arcs, and each one's place among them in arc order.
+struct ArcMarks {
+    words: Vec<AtomicU64>,
+    /// The marks before each word.
+    before: Vec<u32>,
+}
+
+impl ArcMarks {
+    fn new(arc_count: usize) -> Self {
+        let mut words = Vec::new();
+        words.resize_with(arc_count.div_ceil(64), AtomicU64::default);
+        Self {
+            words,
+            before: Vec::new(),
+        }
+    }
+
+    /// Marks `arc`; whether it was not yet.
+    fn mark(&self, arc: u32) -> bool {
+        let bit = 1u64 << (arc % 64);
+        let word = &self.words[arc as usize / 64];
+        // Most arcs are met again and again.
+        word.load(Ordering::Relaxed) & bit == 0 && word.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    }
+
+    /// Counts the marks, once all are made, for [`Self::at`].
+    fn count(&mut self) -> usize {
+        let mut count = 0;
+        self.before = Vec::with_capacity(self.words.len());
+        for word in &mut self.words {
+            self.before.push(count);
+            count += word.get_mut().count_ones();
+        }
+        count as usize
+    }
+
+    /// The place of a marked `arc`.
+    #[inline]
+    fn at(&self, arc: u32) -> usize {
+        let word = arc as usize / 64;
+        let below = self.words[word].load(Ordering::Relaxed) & ((1u64 << (arc % 64)) - 1);
+        self.before[word] as usize + below.count_ones() as usize
+    }
+}
+
+/// An arc of [`ArcSums`]: a turn, summed, or a shortcut's two halves, at
+/// their lower vertex.
+enum Unpacked {
+    Turn(Sums),
+    Halves(u32, u32),
 }
 
 impl ArcSums {
     fn get(&self, arc: u32) -> Sums {
-        let at = self.ids.binary_search(&arc).expect("an arc of the trees");
-        self.sums[at]
+        self.sums[self.marks.at(arc)]
     }
 
+    /// The sums of the arcs into the used slots of `trees`.
     fn build(
         g: &SearchGraph<'_>,
         m: &CompactMetric,
-        unpacking: &Unpacking,
+        unpacking: &Unpacking<'_>,
         q: &TurnMatrixQuery<'_>,
-        sources: &[Option<Reach>],
-        targets: &[Option<Reach>],
+        trees: &[(&mut Reach, Vec<bool>)],
     ) -> Self {
-        let up_len = m.up.head.len() as u32;
-        // (arc, lower vertex) of an arc id.
-        let lower_of = |arc: u32| -> usize {
-            let first = if arc < up_len {
-                &m.up.first
-            } else {
-                &m.down.first
-            };
-            let a = if arc < up_len { arc } else { arc - up_len };
-            first.partition_point(|start| *start <= a) - 1
-        };
-        // An arc's two halves (see `Unpacking::build`), or none for a turn.
-        let halves = |arc: u32, x: usize| -> Option<(u32, u32, usize)> {
-            let z = unpacking.mid[arc as usize];
-            if z == NO_NODE {
-                return None;
-            }
-            let zu = z as usize;
-            if arc < up_len {
-                let y = m.up.head[arc as usize];
-                let first = find(&m.down, zu, x as u32)? as u32 + up_len;
-                let second = find(&m.up, zu, y)? as u32;
-                Some((first, second, zu))
-            } else {
-                let y = m.down.head[(arc - up_len) as usize];
-                let first = find(&m.down, zu, y)? as u32 + up_len;
-                let second = find(&m.up, zu, x as u32)? as u32;
-                Some((first, second, zu))
-            }
-        };
-        let mut roots = sources
-            .iter()
-            .chain(targets)
-            .flatten()
-            .flat_map(|reach| reach.arc.iter().copied().filter(|arc| *arc != NO_SLOT))
-            .collect::<Vec<_>>();
-        roots.par_sort_unstable();
-        roots.dedup();
-        // Closure, with each arc's lower vertex.
-        let mut marked = std::collections::HashSet::<u32, rustc_hash::FxBuildHasher>::default();
-        let mut all = Vec::new();
-        let mut stack = roots
-            .iter()
-            .map(|arc| (*arc, lower_of(*arc)))
-            .collect::<Vec<_>>();
-        while let Some((arc, x)) = stack.pop() {
-            if !marked.insert(arc) {
-                continue;
-            }
-            all.push((arc, x));
-            if let Some((first, second, z)) = halves(arc, x) {
-                stack.push((first, z));
-                stack.push((second, z));
-            }
-        }
-        drop(marked);
-        // Children sit at lower vertices below the arc's own (descendants in
-        // the elimination tree), so ascending heights compute them first.
-        let n = m.node_count();
-        let mut height = vec![0u32; n];
-        for x in 0..n {
-            let p = m.parent[x];
-            if p != NO_NODE {
-                height[p as usize] = height[p as usize].max(height[x] + 1);
-            }
-        }
-        all.par_sort_unstable_by_key(|(arc, _)| *arc);
-        let ids = all.iter().map(|(arc, _)| *arc).collect::<Vec<_>>();
-        let mut order = (0..all.len() as u32).collect::<Vec<_>>();
-        order.par_sort_unstable_by_key(|at| height[all[*at as usize].1]);
-        let mut sums = vec![Sums::default(); all.len()];
-        let index_of = |arc: u32| ids.binary_search(&arc).expect("marked");
-        let mut start = 0;
-        while start < order.len() {
-            let level = height[all[order[start] as usize].1];
-            let mut end = start;
-            while end < order.len() && height[all[order[end] as usize].1] == level {
-                end += 1;
-            }
-            let values = order[start..end]
-                .par_iter()
-                .map(|at| {
-                    let (arc, x) = all[*at as usize];
-                    match halves(arc, x) {
-                        Some((first, second, _)) => {
-                            sums[index_of(first)].plus(sums[index_of(second)])
+        let mut marks = ArcMarks::new(m.up.head.len() + m.down.head.len());
+        // Each arc once, with its lower vertex, the trees' arcs first.
+        let mut arcs = trees
+            .par_iter()
+            .flat_map_iter(|(reach, used)| {
+                let mut found = Vec::new();
+                let mut pending = (0..reach.rank.len())
+                    .filter(|slot| used[*slot] && reach.pred[*slot] != NO_SLOT)
+                    .map(|slot| (reach.arc[slot], reach.rank[reach.pred[slot] as usize]))
+                    .collect::<Vec<_>>();
+                while let Some((arc, x)) = pending.pop() {
+                    if !marks.mark(arc) {
+                        continue;
+                    }
+                    let unpacked = match halves(m, unpacking, arc, x) {
+                        Some((first, second, z)) => {
+                            pending.push((first, z));
+                            pending.push((second, z));
+                            Unpacked::Halves(first, second)
                         }
                         None => {
-                            let (e, f) = if arc < up_len {
-                                (m.node[x], m.node[m.up.head[arc as usize] as usize])
-                            } else {
-                                (
-                                    m.node[m.down.head[(arc - up_len) as usize] as usize],
-                                    m.node[x],
-                                )
-                            };
-                            turn_sums(g, q, e, f)
+                            let (e, f) = turn_of(m, arc, x);
+                            Unpacked::Turn(turn_sums(g, q, e, f))
                         }
-                    }
-                })
-                .collect::<Vec<_>>();
-            for (at, value) in order[start..end].iter().zip(values) {
-                sums[*at as usize] = value;
-            }
-            start = end;
+                    };
+                    found.push((x, arc, unpacked));
+                }
+                found
+            })
+            .collect::<Vec<_>>();
+        // A shortcut's halves are arcs of a lower vertex: in rank order they
+        // are summed before it.
+        arcs.par_sort_unstable_by_key(|(x, _, _)| *x);
+        let mut sums = vec![Sums::default(); marks.count()];
+        for (_, arc, unpacked) in arcs {
+            sums[marks.at(arc)] = match unpacked {
+                Unpacked::Turn(turn) => turn,
+                Unpacked::Halves(first, second) => {
+                    sums[marks.at(first)].plus(sums[marks.at(second)])
+                }
+            };
         }
-        Self { ids, sums }
+        Self { marks, sums }
+    }
+}
+
+/// The two halves of the shortcut `arc` of lower vertex `x`, in path order,
+/// and their lower vertex (see [`Triangles`]); `None` for a turn.
+#[inline]
+fn halves(
+    m: &CompactMetric,
+    unpacking: &Unpacking<'_>,
+    arc: u32,
+    x: u32,
+) -> Option<(u32, u32, u32)> {
+    let z = unpacking.mid(m, arc, x);
+    if z == NO_NODE {
+        return None;
+    }
+    let up_len = m.up.head.len() as u32;
+    // Up: x to y; down: y to x.
+    let (from, to) = if arc < up_len {
+        (x, m.up.head[arc as usize])
+    } else {
+        (m.down.head[(arc - up_len) as usize], x)
+    };
+    let first = find(&m.down, z as usize, from).expect("an unpacked arc") as u32 + up_len;
+    let second = find(&m.up, z as usize, to).expect("an unpacked arc") as u32;
+    Some((first, second, z))
+}
+
+/// The edges of the turn `arc`, of lower vertex `x`, stands for.
+#[inline]
+fn turn_of(m: &CompactMetric, arc: u32, x: u32) -> (u32, u32) {
+    let up_len = m.up.head.len() as u32;
+    if arc < up_len {
+        let y = m.up.head[arc as usize];
+        (m.edge(x), m.edge(y))
+    } else {
+        let y = m.down.head[(arc - up_len) as usize];
+        (m.edge(y), m.edge(x))
     }
 }
 
@@ -1139,6 +1773,15 @@ fn complex_rows<'a>(
         })
 }
 
+/// The most edges before the last of `profile_bit`'s complex restrictions.
+fn longest_complex(g: &SearchGraph<'_>, profile_bit: u16) -> usize {
+    (0..g.complex_to.len())
+        .filter(|row| g.complex_mask.get(*row) & profile_bit != 0)
+        .map(|row| (g.complex_prefix_start[row + 1] - g.complex_prefix_start[row]) as usize)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Whether the turn `e` to `f` ends some complex restriction's sequence
 /// (the path before it decides whether it is banned).
 fn completes_complex(g: &SearchGraph<'_>, profile_bit: u16, e: u32, f: u32) -> bool {
@@ -1159,7 +1802,7 @@ fn violates_complex(g: &SearchGraph<'_>, profile_bit: u16, edges: &[u32]) -> boo
 /// at the seed's own).
 fn path_edges(
     m: &CompactMetric,
-    unpacking: &Unpacking,
+    unpacking: &Unpacking<'_>,
     source: &Reach,
     sslot: usize,
     target: &Reach,
@@ -1169,56 +1812,105 @@ fn path_edges(
     let mut up = Vec::new();
     let mut slot = sslot;
     while source.pred[slot] != NO_SLOT {
-        up.push(source.arc[slot]);
+        let arc = source.arc[slot];
         slot = source.pred[slot] as usize;
+        up.push((arc, source.rank[slot]));
     }
-    let seed = m.node[source.rank[slot] as usize];
+    let seed = m.edge(source.rank[slot]);
     if out.last() != Some(&seed) {
         out.push(seed);
     }
-    for arc in up.iter().rev() {
-        unpack(m, unpacking, *arc, out);
+    for (arc, x) in up.into_iter().rev() {
+        unpack(m, unpacking, arc, x, out);
     }
     let mut slot = tslot;
     while target.pred[slot] != NO_SLOT {
-        unpack(m, unpacking, target.arc[slot], out);
+        let arc = target.arc[slot];
         slot = target.pred[slot] as usize;
+        unpack(m, unpacking, arc, target.rank[slot], out);
     }
 }
 
-/// Appends the heads of `arc`'s turns, in path order.
-fn unpack(m: &CompactMetric, unpacking: &Unpacking, arc: u32, out: &mut Vec<u32>) {
-    let up_len = m.up.head.len() as u32;
-    let mut stack = vec![arc];
-    while let Some(arc) = stack.pop() {
-        let (x, y, upward) = if arc < up_len {
-            let x = m.up.first.partition_point(|start| *start <= arc) - 1;
-            (x, m.up.head[arc as usize] as usize, true)
-        } else {
-            let a = arc - up_len;
-            let x = m.down.first.partition_point(|start| *start <= a) - 1;
-            (x, m.down.head[a as usize] as usize, false)
-        };
-        let z = unpacking.mid[arc as usize];
-        if z == NO_NODE {
-            // Up: x to y; down: y to x.
-            out.push(m.node[if upward { y } else { x }]);
-            continue;
+/// Appends the heads of the turns of `arc`, of lower vertex `x`, in path
+/// order.
+fn unpack(m: &CompactMetric, unpacking: &Unpacking<'_>, arc: u32, x: u32, out: &mut Vec<u32>) {
+    let mut pending = vec![(arc, x)];
+    while let Some((arc, x)) = pending.pop() {
+        match halves(m, unpacking, arc, x) {
+            // Pushed in reverse: the first half pops first.
+            Some((first, second, z)) => pending.extend([(second, z), (first, z)]),
+            None => out.push(turn_of(m, arc, x).1),
         }
-        let zu = z as usize;
-        let (first, second) = if upward {
-            (
-                find(&m.down, zu, x as u32).expect("an unpacked arc") as u32 + up_len,
-                find(&m.up, zu, y as u32).expect("an unpacked arc") as u32,
-            )
-        } else {
-            (
-                find(&m.down, zu, y as u32).expect("an unpacked arc") as u32 + up_len,
-                find(&m.up, zu, x as u32).expect("an unpacked arc") as u32,
-            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(edge: u32) -> (Option<Arc<TargetKey>>, Option<Arc<Reach>>) {
+        let key = TargetKey {
+            points: vec![(edge, 0, 0)],
+            pockets: Vec::new(),
         };
-        // Pushed in reverse: the first half pops first.
-        stack.push(second);
-        stack.push(first);
+        let reach = Reach {
+            seeds: Vec::new(),
+            rank: vec![edge; 100],
+            dist: vec![0.0; 100],
+            pred: vec![NO_SLOT; 100],
+            arc: vec![NO_SLOT; 100],
+            origin: vec![NO_SLOT; 100],
+            sums: vec![Sums::default(); 100],
+        };
+        (Some(Arc::new(key)), Some(Arc::new(reach)))
+    }
+
+    /// One matrix to `edges`: which of them were kept.
+    fn matrix(cache: &TargetCache, edges: std::ops::Range<u32>) -> Vec<bool> {
+        let (keys, reached) = edges.map(target).unzip::<_, _, Vec<_>, Vec<_>>();
+        let kept = cache.look_up(&keys);
+        cache.keep(keys, &reached);
+        kept.iter().map(Option::is_some).collect()
+    }
+
+    #[test]
+    fn the_least_recent_targets_go_first_and_never_a_matrixs_own() {
+        let one = TargetCache::new(usize::MAX);
+        matrix(&one, 0..1);
+        let each = one.heap_bytes();
+        assert!(each > 100 * size_of::<Sums>());
+        let cache = TargetCache::new(4 * each);
+        assert_eq!(matrix(&cache, 0..2), [false; 2]);
+        assert_eq!(matrix(&cache, 2..4), [false; 2]);
+        assert_eq!(cache.heap_bytes(), 4 * each);
+        // 0 and 1 are used again, so 2 and 3 make room.
+        assert_eq!(matrix(&cache, 0..2), [true; 2]);
+        assert_eq!(matrix(&cache, 4..6), [false; 2]);
+        assert_eq!(matrix(&cache, 0..2), [true; 2]);
+        assert_eq!(matrix(&cache, 2..4), [false; 2]);
+        // More targets than fit: the first ones stay, matrix after matrix.
+        assert_eq!(matrix(&cache, 10..16), [false; 6]);
+        assert_eq!(
+            matrix(&cache, 10..16),
+            [true, true, true, true, false, false]
+        );
+        assert_eq!(cache.heap_bytes(), 4 * each);
+        cache.clear();
+        assert_eq!(cache.heap_bytes(), 0);
+        assert_eq!(matrix(&cache, 0..1), [false]);
+    }
+
+    #[test]
+    fn arc_marks_number_the_marked_arcs_in_order() {
+        let mut marks = ArcMarks::new(300);
+        let arcs = [0, 1, 63, 64, 130, 299];
+        for arc in arcs.iter().rev() {
+            assert!(marks.mark(*arc));
+            assert!(!marks.mark(*arc));
+        }
+        assert_eq!(marks.count(), arcs.len());
+        for (at, arc) in arcs.into_iter().enumerate() {
+            assert_eq!(marks.at(arc), at);
+        }
     }
 }

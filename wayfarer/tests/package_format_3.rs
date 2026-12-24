@@ -13,10 +13,12 @@ use wayfarer::{
     GeoPoint, MobilityProfile, RouteMatrixRequest, RoutePackageMemoryProfile, RouteRequest,
     RoutingEngine, RoutingPackage,
 };
-use wayfarer_compiler::{AttributeGroups, CancelToken, CompileRequest, StoredPotentials, compile};
+use wayfarer_compiler::{
+    AttributeGroups, CancelToken, CompileRequest, StoredPotentials, StoredTurnMetrics, compile,
+};
 use wayfarer_package::cch_order::{CELL_TREE_ENTRY_BYTES, CellTreeEntry, NO_PARENT};
 use wayfarer_package::cell_directory::{
-    CELL_ENTRY_BYTES, CELL_FLAG_SUBTREE, CELL_HASH_BYTES, CellEntry, NO_TREE_NODE,
+    CELL_ENTRY_BYTES, CELL_FLAG_SUBTREE, CELL_HASH_BYTES, CELL_LEVEL_NODES, CellEntry, NO_TREE_NODE,
 };
 use wayfarer_package::format::{
     HEADER_V3_LAYOUT_FLAGS, LAYOUT_NODES_BY_RANK, LEG_ATTRS_REVISION, NO_SLOT_COLUMN,
@@ -25,10 +27,11 @@ use wayfarer_package::format::{
     PackageFormat, PackageParams, PackageValidation, PortalEdge, PortalRef, ProfileSlot,
     REGION_HAS_NODE_OWNER, REGION_INFO_BYTES, REGION_NEIGHBOUR_BYTES, RegionInfo, RegionNeighbour,
     RoutingPackageError, SECTION_IDENTITY, SECTION_REQUIRED, Section, ValidationMode, cut_rule,
-    param_key, profile_code,
+    param_key, profile_code, turn_floor_param,
 };
 use wayfarer_package::raw::{RawPackage, RawSection, resign};
 use wayfarer_package::region;
+use wayfarer_package::turn_cost::TURN_FLOOR_REVISION;
 
 /// Monaco compiled in both formats, once.
 fn monaco() -> &'static (Vec<u8>, Vec<u8>) {
@@ -214,6 +217,15 @@ impl Correspondence {
                     match key.as_str() {
                         "edgeId" | "opposingEdgeId" | "sourceEdgeId" | "targetEdgeId" => {
                             map_number(item, &edge_id)
+                        }
+                        "lane_approach_edge_id" => {
+                            // Instruction parameters carry package-local IDs as decimal strings.
+                            let id = item.as_str().unwrap().parse::<u64>().unwrap();
+                            let edge = b.edge_for_id(id).expect("approach edge in format 3");
+                            *item = a
+                                .edge_id(self.edge[edge as usize] as usize)
+                                .to_string()
+                                .into();
                         }
                         "edgeIds" => {
                             for id in item.as_array_mut().into_iter().flatten() {
@@ -448,6 +460,7 @@ fn format_3_drops_stored_ids_and_reserved_sections_and_states_its_params() {
                     "CchFirstUp",
                     "CchUpHead",
                     "CchMetric",
+                    "CchSearchArcs",
                 ]
                 .contains(name)
             })
@@ -1904,56 +1917,163 @@ fn monaco_without_potentials() -> &'static [u8] {
     })
 }
 
-const STORED_POTENTIALS: [Section; 3] =
+/// The whole topology and a metric's every weight, which packages stored
+/// before the search arcs (`Section::CchSearchArcs`).
+const TOPOLOGY_POTENTIALS: [Section; 3] =
     [Section::CchFirstUp, Section::CchUpHead, Section::CchMetric];
 
+/// Format-3 Monaco as versions before the search arcs wrote it: the
+/// topology and the drive column's metric.
+fn format_3_with_topology_potentials() -> RawPackage {
+    static PACKAGE: OnceLock<RawPackage> = OnceLock::new();
+    PACKAGE
+        .get_or_init(|| {
+            use wayfarer_package::cch::{CchArcs, CchGraph, CustomizationArrays, customize};
+            fn bytes<const N: usize>(values: impl Iterator<Item = [u8; N]>) -> Vec<u8> {
+                values.flatten().collect()
+            }
+            let bare = monaco_without_potentials();
+            let package = open(bare).unwrap();
+            let view = package.view();
+            let graph = CchGraph {
+                first_out: view.first_out,
+                edge_target: view.edge_target,
+                lone_in_edge: view.lone_in_edge,
+                lone_in_present: view.lone_in_present,
+            };
+            let arcs = CchArcs::build(&graph, None).unwrap();
+            let arrays = CustomizationArrays::build(&graph, &arcs).unwrap();
+            let (up, down) = customize(&arcs, &arrays, &view.edge_cost[..view.edge_count]);
+            let mut raw = RawPackage::parse(bare).unwrap();
+            let mut add = |section: Section, param, bytes| {
+                raw.sections.retain(|old| old.id != section.id());
+                raw.sections.push(RawSection {
+                    id: section.id(),
+                    param,
+                    flags: section.format_3_flags(),
+                    element_bytes: section.element_bytes() as u32,
+                    bytes,
+                });
+                raw.sections.sort_by_key(|section| section.id);
+                raw.encode()
+            };
+            add(
+                Section::CchFirstUp,
+                0,
+                bytes(arcs.first_up.iter().map(|value| value.to_le_bytes())),
+            );
+            add(
+                Section::CchUpHead,
+                0,
+                bytes(arcs.up_head.iter().map(|value| value.to_le_bytes())),
+            );
+            let encoded = add(
+                Section::CchMetric,
+                1,
+                bytes(up.iter().chain(&down).map(|value| value.to_le_bytes())),
+            );
+            // The directory hashes the arcs of each cell too.
+            let directory = open(&encoded)
+                .unwrap()
+                .build_cell_directory(&CELL_LEVEL_NODES)
+                .unwrap()
+                .unwrap();
+            add(Section::CellDirectory, 0, directory.to_bytes());
+            raw
+        })
+        .clone()
+}
+
 #[test]
-fn format_3_stores_the_wheeled_potentials_outside_the_identity() {
+fn format_3_stores_search_arcs_outside_the_identity() {
     let (_, v3) = monaco();
     let bare = monaco_without_potentials();
     let (stored, built) = (open(v3).unwrap(), open(bare).unwrap());
     // Derived data: the same identity, other bytes.
     assert_eq!(stored.dataset_hash(), built.dataset_hash());
     assert_ne!(stored.content_hash(), built.content_hash());
-    for section in STORED_POTENTIALS {
-        assert!(stored.has_section(section), "{section:?}");
-        assert!(!built.has_section(section), "{section:?}");
+    assert!(stored.has_section(Section::CchSearchArcs));
+    assert!(!built.has_section(Section::CchSearchArcs));
+    // The topology is the engine's to build when it needs it.
+    for section in TOPOLOGY_POTENTIALS {
+        assert!(!stored.has_section(section), "{section:?}");
     }
-    // Neither required nor in the identity; the metric names the column
-    // wheeled routes on (column 0).
+    // Neither required nor in the identity; its parameter names the columns
+    // wheeled and foot routes run on.
     let raw = format_3();
-    for section in STORED_POTENTIALS {
-        let entry = &raw.sections[raw.position(section.id()).unwrap()];
-        assert_eq!(entry.flags, 0, "{section:?}");
-        assert_eq!(entry.element_bytes as usize, section.element_bytes());
-    }
-    let metric = &raw.sections[raw.position(Section::CchMetric.id()).unwrap()];
-    assert_eq!(metric.param, 1);
-    // Every other section is the same bytes, and the stored ones come last.
-    // (The cell directory, which hashes the stored arcs too, aside.)
-    let bare_raw = RawPackage::parse(bare).unwrap();
-    let directory = Section::CellDirectory.id();
-    let without_directory = |raw: &RawPackage| {
+    let entry = &raw.sections[raw.position(Section::CchSearchArcs.id()).unwrap()];
+    assert_eq!((entry.flags, entry.param), (0, turn_floor_param(0b11)));
+    assert_eq!(entry.element_bytes, 4);
+    // Every other section is the same bytes.
+    let without_arcs = |raw: &RawPackage| {
         raw.sections
             .iter()
-            .filter(|section| section.id != directory)
-            .cloned()
+            .filter(|section| section.id != Section::CchSearchArcs.id())
+            .map(|section| (section.id, section.param, section.bytes.clone()))
             .collect::<Vec<_>>()
     };
-    let (bare_sections, sections) = (without_directory(&bare_raw), without_directory(&raw));
-    assert_eq!(bare_sections.len() + 3, sections.len());
-    for (a, b) in bare_sections.iter().zip(&sections) {
-        assert_eq!((a.id, a.param, &a.bytes), (b.id, b.param, &b.bytes));
+    let bare_raw = RawPackage::parse(bare).unwrap();
+    assert_eq!(bare_raw.sections.len() + 1, raw.sections.len());
+    assert!(without_arcs(&bare_raw) == without_arcs(&raw));
+    // Fewer arcs than the topology has, and `verify` finds them the ones the
+    // graph gives.
+    let old = open(&format_3_with_topology_potentials().encode()).unwrap();
+    assert_eq!(old.dataset_hash(), stored.dataset_hash());
+    let topology_arcs = old.view().cch_up_head.len();
+    for column in 0..2 {
+        let arcs = stored.view().stored_search_arcs(column).unwrap();
+        assert!((1..topology_arcs).contains(&arcs.arc_count()));
     }
-    // Two weights per arc, and `verify` finds them the ones the graph gives.
-    let arcs = stored.view().cch_up_head.len();
-    assert_eq!(stored.view().cch_metric.len(), 2 * arcs);
-    assert!(stored.view().stored_cch_metric(0).is_some());
-    assert!(stored.view().stored_cch_metric(1).is_none());
+    assert!(stored.view().stored_search_arcs(2).is_none());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("routing.mrt");
     std::fs::write(&path, v3).unwrap();
     PackageFile::verify(&path).unwrap();
+}
+
+#[test]
+fn stored_search_arcs_are_checked() {
+    let id = Section::CchSearchArcs.id();
+    let invalid = |raw: &RawPackage| {
+        let error = open_error(raw);
+        assert!(error.contains("stored CCH search arcs"), "{error}");
+    };
+    // A part's end past the section, a block that starts elsewhere, a
+    // section cut short, a column the package doesn't have.
+    invalid(&with_stored(id, |bytes| bytes[3] = 0x7f));
+    invalid(&with_stored(id, |bytes| bytes[16] ^= 1));
+    invalid(&with_stored(id, |bytes| bytes.truncate(bytes.len() - 4)));
+    let mut raw = format_3();
+    let at = raw.position(id).unwrap();
+    raw.sections[at].param = turn_floor_param(0b10001);
+    invalid(&raw);
+    // Another revision's turn floors are none of this build's business.
+    let mut raw = format_3();
+    raw.sections[at].param = (TURN_FLOOR_REVISION + 1) << 16 | 0b11;
+    let other = open(&raw.encode()).unwrap();
+    assert!(!other.has_section(Section::CchSearchArcs));
+    assert_eq!(other.view().cch_search_columns, 0);
+    // Without the rank layout there are no search arcs.
+    let mut raw = format_3();
+    raw.sections
+        .retain(|section| section.id != Section::CchCellTree.id());
+    raw.header[HEADER_V3_LAYOUT_FLAGS] &= !(LAYOUT_NODES_BY_RANK as u8);
+    invalid(&raw);
+    // A weight that is not the metric's passes open, not verify. The last
+    // word is a weight of the last node with arcs.
+    let raw = with_stored(id, |bytes| {
+        let last = bytes.len() / 4 - 1;
+        set_f32(bytes, last, 1.25e6);
+    });
+    let bytes = raw.encode();
+    open(&bytes).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("changed.mrt");
+    std::fs::write(&path, &bytes).unwrap();
+    let Err(error) = PackageFile::verify(&path) else {
+        panic!("verify passed");
+    };
+    assert!(error.to_string().contains("not the one"), "{error}");
 }
 
 #[allow(deprecated)]
@@ -1961,7 +2081,10 @@ fn format_3_stores_the_wheeled_potentials_outside_the_identity() {
 fn stored_potentials_route_as_built_ones_do() {
     let (_, v3) = monaco();
     let bare = monaco_without_potentials();
-    let packages = [v3, bare].map(|bytes| Arc::new(RoutingPackage::from_bytes(bytes).unwrap()));
+    // Search arcs; none; the topology and a metric, as before them.
+    let old = format_3_with_topology_potentials().encode();
+    let packages =
+        [v3, bare, &old].map(|bytes| Arc::new(RoutingPackage::from_bytes(bytes).unwrap()));
     let engines = packages.clone().map(RoutingEngine::from_package);
     let points = points();
     let as_json = |result: &dyn erased::Json| {
@@ -1969,8 +2092,12 @@ fn stored_potentials_route_as_built_ones_do() {
         zero_timings(&mut value);
         value
     };
-    // Wheeled reads the stored metric; on foot customizes its column, and
-    // tracked an own metric, on the stored topology.
+    let without_counts = |mut value: serde_json::Value| {
+        without_search_counts(&mut value);
+        value
+    };
+    // Wheeled and on foot read their search arcs, tracked customizes an own
+    // metric; on the stored topology only wheeled finds its metric.
     for profile in [
         MobilityProfile::Default,
         MobilityProfile::Wheeled,
@@ -1979,7 +2106,7 @@ fn stored_potentials_route_as_built_ones_do() {
     ] {
         for from in &points {
             for to in &points {
-                let [a, b] = [0, 1].map(|at| {
+                let [a, b, c] = [0, 1, 2].map(|at| {
                     match engines[at].route(RouteRequest::new(*from, *to, profile)) {
                         Ok(route) => as_json(&route),
                         Err(failure) => {
@@ -1990,11 +2117,14 @@ fn stored_potentials_route_as_built_ones_do() {
                     }
                 });
                 assert_same(&a, &b, &format!("{profile:?} {from:?} -> {to:?}"));
+                // The old metric counts no turn floors.
+                let [b, c] = [b, c].map(without_counts);
+                assert_same(&c, &b, &format!("{profile:?} {from:?} -> {to:?}, topology"));
             }
         }
     }
     for profile in ["wheeled", "on_foot"] {
-        let [a, b] = [0, 1].map(|at| {
+        let [a, b, c] = [0, 1, 2].map(|at| {
             let request: RouteMatrixRequest = serde_json::from_value(serde_json::json!({
                 "sources": points.iter().map(|p| serde_json::json!({"lat": p.lat, "lng": p.lng})).collect::<Vec<_>>(),
                 "targets": points.iter().map(|p| serde_json::json!({"lat": p.lat, "lng": p.lng})).collect::<Vec<_>>(),
@@ -2004,18 +2134,30 @@ fn stored_potentials_route_as_built_ones_do() {
             as_json(&engines[at].matrix(request))
         });
         assert_same(&a, &b, &format!("the {profile} matrix"));
+        let [b, c] = [b, c].map(without_counts);
+        assert_same(&c, &b, &format!("the {profile} matrix, topology"));
     }
-    // The stored topology and metric hold no heap.
-    let [stored, built] = packages.map(|package| package.prepare_potentials().unwrap());
+    // The stored topology and metric hold no heap. Tracked routes built the
+    // topology beside the search arcs, whose columns hold none.
+    let [arcs, built, stored] = packages.map(|package| package.prepare_potentials().unwrap());
+    for stats in [&arcs, &stored] {
+        assert_eq!(
+            (stats.node_count, stats.arc_count, stats.column_count),
+            (built.node_count, built.arc_count, built.column_count)
+        );
+        assert!(
+            stats.heap_bytes < built.heap_bytes,
+            "{} >= {}",
+            stats.heap_bytes,
+            built.heap_bytes
+        );
+    }
+    // Without a request for other costs, search arcs need no topology.
+    let package = RoutingPackage::from_bytes(v3).unwrap();
+    let stats = package.prepare_potentials().unwrap();
     assert_eq!(
-        (stored.node_count, stored.arc_count, stored.column_count),
-        (built.node_count, built.arc_count, built.column_count)
-    );
-    assert!(
-        stored.heap_bytes < built.heap_bytes,
-        "{} >= {}",
-        stored.heap_bytes,
-        built.heap_bytes
+        (stats.arc_count, stats.column_count, stats.heap_bytes),
+        (0, 2, 0)
     );
 }
 
@@ -2027,30 +2169,42 @@ fn with_stored(id: u32, edit: impl FnOnce(&mut Vec<u8>)) -> RawPackage {
     raw
 }
 
+/// [`with_stored`] on [`format_3_with_topology_potentials`].
+fn with_topology(id: u32, edit: impl FnOnce(&mut Vec<u8>)) -> RawPackage {
+    let mut raw = format_3_with_topology_potentials();
+    let at = raw.position(id).unwrap();
+    edit(&mut raw.sections[at].bytes);
+    raw
+}
+
 fn set_f32(bytes: &mut [u8], index: usize, value: f32) {
     bytes[4 * index..4 * index + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 #[test]
-fn stored_potentials_are_checked() {
+fn stored_topologies_and_metrics_are_checked() {
     let metric = Section::CchMetric.id();
     let first_up = Section::CchFirstUp.id();
     let up_head = Section::CchUpHead.id();
     // Weights are not negative or NaN (infinity is an unusable arc).
     for weight in [-1.0, f32::NAN] {
-        let raw = with_stored(metric, |bytes| set_f32(bytes, 3, weight));
+        let raw = with_topology(metric, |bytes| set_f32(bytes, 3, weight));
         assert!(
             open_error(&raw).contains("stored CCH metric"),
             "{}",
             open_error(&raw)
         );
     }
-    let weights = open(&monaco().1).unwrap().view().cch_metric.to_vec();
+    let weights = open(&format_3_with_topology_potentials().encode())
+        .unwrap()
+        .view()
+        .cch_metric
+        .to_vec();
     let finite = weights
         .iter()
         .position(|weight| weight.is_finite())
         .unwrap();
-    let raw = with_stored(metric, |bytes| set_f32(bytes, finite, f32::INFINITY));
+    let raw = with_topology(metric, |bytes| set_f32(bytes, finite, f32::INFINITY));
     let bytes = raw.encode();
     open(&bytes).unwrap();
     // A weight that is not the customized one passes open, not verify.
@@ -2063,13 +2217,13 @@ fn stored_potentials_are_checked() {
     let error = error.to_string();
     assert!(error.contains("not the one"), "{error}");
     // Two weights per arc and column, of columns the package has.
-    let raw = with_stored(metric, |bytes| bytes.truncate(bytes.len() - 4));
+    let raw = with_topology(metric, |bytes| bytes.truncate(bytes.len() - 4));
     assert!(
         open_error(&raw).contains("stored CCH metric"),
         "{}",
         open_error(&raw)
     );
-    let mut raw = format_3();
+    let mut raw = format_3_with_topology_potentials();
     let at = raw.position(metric).unwrap();
     raw.sections[at].param = 1 << 5;
     assert!(
@@ -2078,7 +2232,7 @@ fn stored_potentials_are_checked() {
         open_error(&raw)
     );
     // A metric needs its topology; the topology goes without a metric.
-    let mut raw = format_3();
+    let mut raw = format_3_with_topology_potentials();
     raw.sections
         .retain(|section| section.id != first_up && section.id != up_head);
     assert!(
@@ -2086,7 +2240,7 @@ fn stored_potentials_are_checked() {
         "{}",
         open_error(&raw)
     );
-    let mut raw = format_3();
+    let mut raw = format_3_with_topology_potentials();
     raw.sections.retain(|section| section.id != metric);
     let engine =
         RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(&raw.encode()).unwrap()));
@@ -2100,13 +2254,13 @@ fn stored_potentials_are_checked() {
         .unwrap();
     // Topology: one entry per node and one more; heads strictly ascend,
     // above their node; a node's heads but its parent are its parent's.
-    let raw = with_stored(first_up, |bytes| bytes.truncate(bytes.len() - 8));
+    let raw = with_topology(first_up, |bytes| bytes.truncate(bytes.len() - 8));
     assert!(
         open_error(&raw).contains("stored CCH topology"),
         "{}",
         open_error(&raw)
     );
-    let package = open(&monaco().1).unwrap();
+    let package = open(&format_3_with_topology_potentials().encode()).unwrap();
     let view = package.view();
     let node = (0..view.node_count)
         .find(|x| view.cch_first_up[x + 1] - view.cch_first_up[*x] >= 2)
@@ -2122,7 +2276,7 @@ fn stored_potentials_are_checked() {
         (start + 1, heads[0]),
         (start + 1, view.node_count as u32),
     ] {
-        let raw = with_stored(up_head, |bytes| set_u32(bytes, index, value));
+        let raw = with_topology(up_head, |bytes| set_u32(bytes, index, value));
         assert!(
             open_error(&raw).contains("stored CCH topology"),
             "{index} {value}: {}",
@@ -2138,7 +2292,7 @@ fn stored_potentials_are_checked() {
     let missing = (view.cch_up_head[last] + 1..view.node_count as u32)
         .find(|head| parent_heads.binary_search(head).is_err());
     if let Some(missing) = missing {
-        let raw = with_stored(up_head, |bytes| set_u32(bytes, last, missing));
+        let raw = with_topology(up_head, |bytes| set_u32(bytes, last, missing));
         assert!(
             open_error(&raw).contains("stored CCH topology"),
             "{}",
@@ -2146,7 +2300,7 @@ fn stored_potentials_are_checked() {
         );
     }
     // Without the rank layout there is no stored topology.
-    let mut raw = format_3();
+    let mut raw = format_3_with_topology_potentials();
     raw.sections
         .retain(|section| section.id != Section::CchCellTree.id());
     raw.header[HEADER_V3_LAYOUT_FLAGS] &= !(LAYOUT_NODES_BY_RANK as u8);
@@ -2187,7 +2341,7 @@ fn format_3_writes_a_cell_directory_outside_the_identity() {
     assert_eq!(entry.element_bytes as usize, CELL_ENTRY_BYTES);
     // Written after the cell tree, before the stored potentials (by id).
     assert!(raw.position(Section::CchCellTree.id()).unwrap() < at);
-    assert!(raw.position(Section::CchFirstUp.id()).unwrap() > at);
+    assert!(raw.position(Section::CchSearchArcs.id()).unwrap() > at);
     // Two levels, each tiling the ranks: Monaco is one cell after the chain
     // nodes no cell owns.
     let package = open(&monaco().1).unwrap();
@@ -2280,13 +2434,8 @@ fn the_cell_directory_is_checked() {
     raw.sections
         .retain(|section| section.id != Section::CchCellTree.id());
     raw.header[HEADER_V3_LAYOUT_FLAGS] &= !(LAYOUT_NODES_BY_RANK as u8);
-    for id in [
-        Section::CchFirstUp.id(),
-        Section::CchUpHead.id(),
-        Section::CchMetric.id(),
-    ] {
-        raw.sections.retain(|section| section.id != id);
-    }
+    raw.sections
+        .retain(|section| section.id != Section::CchSearchArcs.id());
     invalid(&raw);
     // A hash that is not the cell's bytes' passes open, not verify.
     let raw = with_directory(|entries| entries[first_cell].hash = [7; CELL_HASH_BYTES]);
@@ -2648,6 +2797,8 @@ fn elevation_is_stored_in_its_optional_section_when_chosen() {
         [
             Section::Metadata.id(),
             Section::PackageParams.id(),
+            // The walking column's arcs weigh its costs with slopes.
+            Section::CchSearchArcs.id(),
             Section::SegmentElevation.id(),
         ]
     );
@@ -2704,6 +2855,124 @@ fn elevation_section_and_group_must_agree() {
     );
 }
 
+/// With elevation the walking column's search arcs weigh its costs with
+/// slopes, and say so; its stored costs stay flat. `verify` checks them, and
+/// an engine of other slopes doesn't read them.
+#[test]
+fn walking_search_arcs_weigh_slopes() {
+    use wayfarer_costing::slopes::{WALKING_SLOPE_REVISION, WalkingCosts};
+    let (bytes, _) = monaco_with_elevation();
+    let raw = RawPackage::parse(bytes).unwrap();
+    let at = raw.position(Section::CchSearchArcs.id()).unwrap();
+    let param = |slopes| wayfarer_package::search_arcs::param(0b11, slopes).unwrap();
+    assert_eq!(raw.sections[at].param, param(WALKING_SLOPE_REVISION));
+    // Beside the turn floors' revision, which both kinds of arcs name.
+    assert_eq!(param(0), turn_floor_param(0b11));
+    let (file, flat) = (open(bytes).unwrap(), open(&monaco().1).unwrap());
+    let (view, flat_view) = (file.view(), flat.view());
+    let foot = view.profiles.column(MobilityProfile::OnFoot).unwrap();
+    let wheeled = view.profiles.column(MobilityProfile::Wheeled).unwrap();
+    assert!(view.edge_cost == flat_view.edge_cost);
+    // The drive's are what they are without elevation; the walk's are not
+    // offered as the flat column's.
+    let words = |arcs: Option<wayfarer_package::search_arcs::SearchArcs<'_>>| {
+        arcs.map(|arcs| arcs.words().to_vec())
+    };
+    assert!(
+        view.stored_slope_arcs(wheeled, WALKING_SLOPE_REVISION)
+            .is_none()
+    );
+    assert_eq!(
+        words(view.stored_search_arcs(wheeled)),
+        words(flat_view.stored_search_arcs(wheeled))
+    );
+    assert!(view.stored_search_arcs(foot).is_none());
+    let sloped = view.stored_slope_arcs(foot, WALKING_SLOPE_REVISION);
+    assert!(sloped.is_some());
+    assert_ne!(words(sloped), words(flat_view.stored_search_arcs(foot)));
+    assert!(
+        view.stored_slope_arcs(foot, WALKING_SLOPE_REVISION + 1)
+            .is_none()
+    );
+    // Slopes only add to the stored costs, and do on most of these streets.
+    let stored = &view.edge_cost[foot * view.edge_count..(foot + 1) * view.edge_count];
+    let costs = WalkingCosts::new(&view, MobilityProfile::OnFoot).all();
+    assert!(costs.iter().zip(stored).all(|(cost, flat)| cost >= flat));
+    let raised = costs.iter().zip(stored).filter(|(cost, flat)| cost > flat);
+    assert!(raised.count() * 2 > view.edge_count);
+
+    let dir = tempfile::tempdir().unwrap();
+    let verify = |name: &str, raw: &RawPackage| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, raw.encode()).unwrap();
+        // The package crate checks the drive's arcs only: it doesn't know
+        // the costing.
+        PackageFile::verify(&path).unwrap();
+        RoutingPackage::verify(&path)
+    };
+    verify("stored.mrt", &raw).unwrap();
+    // A wrong weight; the last word is one of the walking column's.
+    let mut wrong = raw.clone();
+    let last = wrong.sections[at].bytes.len() / 4 - 1;
+    set_f32(&mut wrong.sections[at].bytes, last, 1.25e6);
+    let Err(error) = verify("wrong.mrt", &wrong) else {
+        panic!("verify passed");
+    };
+    assert!(error.to_string().contains("not the ones"), "{error}");
+    // Arcs of another revision are another engine's to check.
+    let mut newer = wrong.clone();
+    newer.sections[at].param = param(WALKING_SLOPE_REVISION + 1);
+    verify("newer.mrt", &newer).unwrap();
+    // Under other turn floors none of the arcs are read, sloped or not.
+    let mut floors = wrong.clone();
+    floors.sections[at].param =
+        WALKING_SLOPE_REVISION << 24 | (TURN_FLOOR_REVISION + 1) << 16 | 0b11;
+    let other = verify("floors.mrt", &floors).map(|_| open(&floors.encode()).unwrap());
+    assert!(!other.unwrap().has_section(Section::CchSearchArcs));
+    // Slopes need elevation, and a walking column's flat arcs stay readable.
+    let mut plain = format_3();
+    let plain_at = plain.position(Section::CchSearchArcs.id()).unwrap();
+    plain.sections[plain_at].param = param(WALKING_SLOPE_REVISION);
+    assert!(open_error(&plain).contains("stored CCH search arcs"));
+
+    // Walks and drives are the same whether the engine reads the arcs, builds
+    // the potentials (another revision's, or none stored) or bounds walks
+    // with flat arcs, as packages compiled before this did.
+    let mut bare = raw.clone();
+    bare.sections.remove(at);
+    let mut before = raw.clone();
+    before.sections[at] = format_3().sections[plain_at].clone();
+    verify("before.mrt", &before).unwrap();
+    let engines = [&raw, &newer, &bare, &before].map(|raw| {
+        let package = RoutingPackage::from_bytes(&raw.encode()).unwrap();
+        RoutingEngine::from_package(Arc::new(package))
+    });
+    let points = points();
+    let mut found = 0;
+    for profile in [
+        MobilityProfile::OnFoot,
+        MobilityProfile::Legged,
+        MobilityProfile::Wheeled,
+    ] {
+        for (from, to) in points
+            .iter()
+            .flat_map(|from| points.iter().map(move |to| (from, to)))
+        {
+            let [stored, others @ ..] = engines.each_ref().map(|engine| {
+                engine
+                    .route(RouteRequest::new(*from, *to, profile))
+                    .map(|route| (route.cost.to_bits(), route.edge_ids))
+                    .map_err(|failure| format!("{:?}", failure.error))
+            });
+            found += usize::from(stored.is_ok());
+            for other in others {
+                assert_eq!(stored, other, "{profile:?} {from:?} -> {to:?}");
+            }
+        }
+    }
+    assert!(found > 50, "{found}");
+}
+
 /// The group needs a terrain, and a terrain needs the group.
 #[test]
 fn elevation_requests_need_a_terrain() {
@@ -2737,6 +3006,28 @@ fn without_package_hashes(value: &mut serde_json::Value) {
             map.values_mut().for_each(without_package_hashes);
         }
         serde_json::Value::Array(items) => items.iter_mut().for_each(without_package_hashes),
+        _ => {}
+    }
+}
+
+/// Leaves out how much a search did: bounds of another tightness give the
+/// same routes with other counts.
+fn without_search_counts(value: &mut serde_json::Value) {
+    const COUNTS: [&str; 7] = [
+        "settledNodeCount",
+        "visitedEdgeCount",
+        "forwardVisitedEdgeCount",
+        "backwardVisitedEdgeCount",
+        "normalEdgeExpandedCount",
+        "inaccessibleEdgeCount",
+        "restrictedTransitionCount",
+    ];
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|key, _| !COUNTS.contains(&key.as_str()));
+            map.values_mut().for_each(without_search_counts);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(without_search_counts),
         _ => {}
     }
 }
@@ -2814,10 +3105,11 @@ fn a_virtual_seam_states_stubs_and_portals_and_routes_as_before() {
         assert_eq!(flags(section), SECTION_IDENTITY, "{section:?}");
     }
     let plain_raw = format_3();
-    assert_eq!(raw.sections.len(), plain_raw.sections.len() + 4);
+    // With the portal bounds; the search arcs leave the turns at stubs out.
+    assert_eq!(raw.sections.len(), plain_raw.sections.len() + 5);
     for section in &plain_raw.sections {
         let same = &raw.sections[raw.position(section.id).unwrap()];
-        if section.id != Section::RegionInfo.id() {
+        if ![Section::RegionInfo.id(), Section::CchSearchArcs.id()].contains(&section.id) {
             assert_eq!(same.bytes, section.bytes, "section {}", section.id);
         }
     }
@@ -2846,6 +3138,7 @@ fn a_virtual_seam_states_stubs_and_portals_and_routes_as_before() {
     let as_json = |result: &dyn erased::Json| {
         let mut value = result.json();
         zero_timings(&mut value);
+        without_search_counts(&mut value);
         without_package_hashes(&mut value);
         value
     };
@@ -3014,6 +3307,9 @@ fn region_sections_are_checked() {
         let at = raw.position(section.id()).unwrap();
         raw.sections[at].bytes.drain(..bytes);
     }
+    // Their size follows from the portals.
+    raw.sections
+        .retain(|section| section.id != Section::PortalBound.id());
     let raw = {
         let mut raw = raw;
         let at = raw.position(Section::RegionNeighbours.id()).unwrap();
@@ -3173,6 +3469,7 @@ fn a_container_compile_cuts_the_band_where_both_sides_agree() {
                     .map(|route| {
                         let mut value = erased::Json::json(&route);
                         zero_timings(&mut value);
+                        without_search_counts(&mut value);
                         without_package_hashes(&mut value);
                         value
                     });
@@ -3293,7 +3590,7 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
     // Every stored column has bounds, entering × leaving each.
     for side in [0, 1] {
         let view = &views[side];
-        assert_eq!(view.portal_bound_columns, view.cch_metric_columns);
+        assert_eq!(view.portal_bound_columns, view.cch_search_columns);
         assert_eq!(
             view.portal_bound_columns.count_ones(),
             2,
@@ -3319,7 +3616,7 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
     // distances are the plain package's (both containers hold the whole
     // extract), never more.
     let column = 0;
-    assert!(plain.view().stored_cch_metric(column).is_some());
+    assert!(plain.view().stored_search_arcs(column).is_some());
     let (overlay, found) = Overlay::new(&views, column).unwrap();
     let leaving: usize = views.iter().map(|view| view.portal_sides().1.len()).sum();
     assert_eq!((found.matched, found.unmatched), (leaving, 0));
@@ -3334,7 +3631,7 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
             .collect()
     };
     let nodes = [owned(0), owned(1)];
-    let (mut compared, mut crossing) = (0, 0);
+    let (mut compared, mut finite, mut equal, mut crossing) = (0, 0, 0, 0);
     for from_side in [0, 1] {
         for to_side in [0, 1] {
             let sources: Vec<u32> = nodes[from_side].iter().map(|(_, p)| *p).collect();
@@ -3345,20 +3642,26 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
                     let want = expected[i * targets.len() + j];
                     let got = overlay.distance(from_side, *from, to_side, *to);
                     if want.is_finite() {
+                        // Less on a path over the halo, where the turns at
+                        // the stubs count nothing.
+                        let slack = 1e-4 * want.max(1.0);
                         assert!(
-                            (got - want).abs() <= 1e-4 * want.max(1.0),
+                            got <= want + slack,
                             "{from_side}:{from} -> {to_side}:{to}: overlay {got}, plain {want}"
                         );
+                        equal += usize::from(got >= want - slack);
                     } else {
                         assert!(got.is_infinite());
                     }
                     compared += 1;
+                    finite += usize::from(want.is_finite());
                     crossing += usize::from(from_side != to_side && want.is_finite());
                 }
             }
         }
     }
     assert!(compared > 100 && crossing > 50, "{compared} {crossing}");
+    assert!(equal * 3 >= finite * 2, "{equal} of {finite} equal");
     // The manifest names both regions and the overlay's columns.
     let manifest = Manifest::new(&[
         ("west.mrt".into(), &sides[0]),
@@ -3401,7 +3704,9 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
     assert!(
         edit(&|s| s.bytes[..4].copy_from_slice(&(-1.0f32).to_le_bytes())).contains("portal bounds")
     );
-    assert!(edit(&|s| s.param = 0b100).contains("portal bounds"));
+    assert!(edit(&|s| s.param = turn_floor_param(0b100)).contains("portal bounds"));
+    // The bounds are flat: no slopes above the turn floors.
+    assert!(edit(&|s| s.param |= 1 << 24).contains("wrong element size, flags or parameter"));
     let mut bare = format_3();
     let at = RawPackage::parse(&bytes[0]).unwrap();
     let bound_section = at.sections[at.position(Section::PortalBound.id()).unwrap()].clone();
@@ -3420,19 +3725,75 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
 
 /// Routes `cases` random pairs of points (wheeled and on foot alternately)
 /// in `bundle` and in `plain`, snapped on `plain` and translated onto the
-/// containers, and checks they agree: the same cost, distance and duration
-/// by the two-directional search, the same cost by the forward one, no
+/// containers, and checks they agree: the same cost, distance and duration,
+/// the same cost with the search from the destinations started early, no
 /// unmatched crossing or unresolved replay, and every edge in its source's
 /// container. Returns the routes found, those that crossed containers and
 /// those that took the same edges.
 #[cfg(feature = "experimental-regions")]
+/// `bundle.snap` reads only the containers `containers_near` finds and
+/// gives what snapping in every container gives, at points near and between
+/// `plain`'s nodes (offset up to about 3 km), for several radii and both
+/// profiles. Returns the containers read and the containers there were,
+/// summed over the snaps at the default radius.
+#[cfg(feature = "experimental-regions")]
+fn bundle_snap_selection(
+    bundle: &wayfarer::regions::Bundle,
+    plain: &RoutingPackage,
+) -> (usize, usize) {
+    use wayfarer::SnapRequest;
+    let view = plain.file().view();
+    let mut seed = 5u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as u32
+    };
+    let (mut read, mut total) = (0, 0);
+    for case in 0..120 {
+        let (lat, lng) = view.node_lat_lng(next() % view.node_count as u32);
+        let offset = |value: u32| (f64::from(value % 2001) - 1000.0) * 3e-5;
+        let point = GeoPoint::new(lat + offset(next()), lng + offset(next()));
+        let profile = if case % 2 == 0 {
+            MobilityProfile::Wheeled
+        } else {
+            MobilityProfile::OnFoot
+        };
+        for radius in [None, Some(10), Some(400), Some(2_500), Some(50_000)] {
+            let mut request = SnapRequest::new(point, profile);
+            request.max_distance_m = radius;
+            let everywhere = bundle.snap_in(0..bundle.region_count(), &request);
+            assert_eq!(bundle.snap(&request), everywhere, "{point:?} {radius:?}");
+            let near = bundle.containers_near(point, radius.unwrap_or(75));
+            assert!(near.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(
+                everywhere.iter().all(|found| near.contains(&found.region)),
+                "{point:?} {radius:?}: {near:?}"
+            );
+            if radius.is_none() {
+                read += near.len();
+                total += bundle.region_count();
+            }
+        }
+    }
+    // Far from every container, none is read.
+    let (lat, lng) = view.node_lat_lng(0);
+    assert!(
+        bundle
+            .containers_near(GeoPoint::new(lat + 1.0, lng), 10_000)
+            .is_empty()
+    );
+    (read, total)
+}
+
 fn bundle_route_parity(
     bundle: &wayfarer::regions::Bundle,
     plain: &Arc<RoutingPackage>,
     cases: usize,
 ) -> (usize, usize, usize) {
     use wayfarer::SnapRequest;
-    use wayfarer::regions::package_route;
+    use wayfarer::regions::{BundlePath, package_route};
     let engine = RoutingEngine::from_package(plain.clone());
     let view = plain.file().view();
     let point = |node: u32| {
@@ -3481,19 +3842,27 @@ fn bundle_route_parity(
         let found = bundle
             .route(profile, &bundle_origins, &bundle_destinations)
             .unwrap();
-        // The forward search alone finds the same cost.
-        let forward = bundle
-            .route_forward(profile, &bundle_origins, &bundle_destinations)
-            .unwrap();
-        match (&forward, &found) {
-            (None, None) => {}
-            (Some(forward), Some(found)) => assert!(
-                (forward.total_cost - found.total_cost).abs() <= 1e-9 * found.total_cost.max(1.0),
-                "case {case}: {} forward, {} both ways",
-                forward.total_cost,
-                found.total_cost
-            ),
-            _ => panic!("case {case}: the forward and two-directional searches disagree"),
+        // The same with the search from the destinations at once, and soon.
+        let costs = |path: Option<BundlePath>| path.map(|path| path.total_cost);
+        for alone in [0, 5] {
+            wayfarer::internals::set_forward_alone(Some(alone));
+            let both = [
+                package_route(plain, profile, &origins, &destinations).unwrap(),
+                bundle
+                    .route(profile, &bundle_origins, &bundle_destinations)
+                    .unwrap(),
+            ];
+            wayfarer::internals::set_forward_alone(None);
+            for (path, want) in both.into_iter().zip([&expected, &found]) {
+                let (got, want) = (costs(path), costs(want.clone()));
+                assert!(
+                    match (got, want) {
+                        (Some(got), Some(want)) => (got - want).abs() <= 1e-6 * want.max(1.0),
+                        (got, want) => got == want,
+                    },
+                    "case {case}, {alone} edges alone: {got:?}, {want:?}"
+                );
+            }
         }
         match (&expected, &found) {
             (None, None) => {}
@@ -3747,6 +4116,224 @@ fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
     assert_eq!(again, routed);
     let memory = mixed.memory();
     assert_eq!((memory.state_bytes, memory.containers_held), (0, 0));
+    drop(mixed);
+    stored_landmarks_route_the_same(&report.manifest, &plain);
+    stored_portals_route_the_same(&report.manifest, &plain, &verified.trust_tokens());
+    routes_start_together_on_a_new_bundle(&report.manifest, &verified.trust_tokens());
+    a_damaged_container_fails_its_routes(&report.manifest, &verified.trust_tokens());
+}
+
+/// Landmarks stored once are read by later opens, which route the same; a
+/// file that is damaged, or of another bundle, is passed over.
+#[cfg(feature = "experimental-regions")]
+fn stored_landmarks_route_the_same(manifest: &Path, plain: &Arc<RoutingPackage>) {
+    use wayfarer::regions::Bundle;
+
+    let profiles = [MobilityProfile::Wheeled, MobilityProfile::OnFoot];
+    let measured = Bundle::open(manifest).unwrap();
+    let expected = bundle_route_parity(&measured, plain, 80);
+    let paths = profiles.map(|profile| measured.store_landmarks(profile).unwrap());
+    let stored = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+    let bytes = measured.memory().landmark_bytes;
+    assert!(bytes > 0 && paths[0] != paths[1]);
+
+    let read = Bundle::open(manifest).unwrap();
+    assert_eq!(read.memory().landmark_bytes, 0);
+    assert_eq!(bundle_route_parity(&read, plain, 80), expected);
+    assert_eq!(read.memory().landmark_bytes, bytes);
+    // Measured or read, the landmarks are the same bytes, and so again when
+    // the file there is another column's or cut short.
+    std::fs::write(&paths[0], &stored[1]).unwrap();
+    std::fs::write(&paths[1], &stored[1][..stored[1].len() / 2]).unwrap();
+    let again = Bundle::open(manifest).unwrap();
+    assert_eq!(bundle_route_parity(&again, plain, 80), expected);
+    for ((profile, path), bytes) in profiles.iter().zip(&paths).zip(&stored) {
+        for bundle in [&read, &again] {
+            assert_eq!(&bundle.store_landmarks(*profile).unwrap(), path);
+            assert_eq!(&std::fs::read(path).unwrap(), bytes);
+        }
+    }
+    // Without a manifest there is nowhere to store them.
+    let packages = (0..read.region_count())
+        .map(|region| read.package(region).clone())
+        .collect();
+    let bundle = Bundle::new(packages).unwrap();
+    assert!(bundle.store_landmarks(MobilityProfile::Wheeled).is_err());
+}
+
+/// Portals stored once are the ones a route finds itself, and a bundle that
+/// reads them routes the same, as does one whose file is damaged.
+#[cfg(feature = "experimental-regions")]
+fn stored_portals_route_the_same(
+    manifest: &Path,
+    plain: &Arc<RoutingPackage>,
+    tokens: &std::collections::BTreeMap<String, String>,
+) {
+    use wayfarer::regions::{Bundle, BundleValidation};
+
+    let trusted = BundleValidation::Trusted(tokens.clone());
+    let without = Bundle::open_with(manifest, &trusted).unwrap();
+    let expected = bundle_route_parity(&without, plain, 80);
+    let path = without.store_portals().unwrap();
+    let stored = std::fs::read(&path).unwrap();
+
+    // Read, routed on twice (the second finds everything in memory) and
+    // written again: the same file.
+    let read = Bundle::open_with(manifest, &trusted).unwrap();
+    for _ in 0..2 {
+        assert_eq!(bundle_route_parity(&read, plain, 80), expected);
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(read.store_portals().unwrap(), path);
+    assert_eq!(std::fs::read(&path).unwrap(), stored);
+
+    let mut damaged = stored.clone();
+    damaged[stored.len() / 2] ^= 1;
+    for bytes in [&damaged[..], &stored[..stored.len() / 2]] {
+        std::fs::write(&path, bytes).unwrap();
+        let bundle = Bundle::open_with(manifest, &trusted).unwrap();
+        assert_eq!(bundle_route_parity(&bundle, plain, 80), expected);
+    }
+    // Without a manifest there is nowhere to store them.
+    let packages = (0..read.region_count())
+        .map(|region| read.package(region).clone())
+        .collect();
+    assert!(Bundle::new(packages).unwrap().store_portals().is_err());
+}
+
+/// The first routes on a trusted bundle, all at once: on the threads of one
+/// rayon pool, where a thread that waits for a route's parallel work picks
+/// up the next route, and on a [`wayfarer::QueryPool`]. Each gets the route
+/// it gets alone, and none waits for ever.
+#[cfg(feature = "experimental-regions")]
+fn routes_start_together_on_a_new_bundle(
+    manifest: &Path,
+    tokens: &std::collections::BTreeMap<String, String>,
+) {
+    use rayon::prelude::*;
+    use wayfarer::regions::{Bundle, BundleValidation};
+    use wayfarer::{QueryPool, SnapRequest};
+
+    let profile = MobilityProfile::Wheeled;
+    let trusted = BundleValidation::Trusted(tokens.clone());
+    let route = |bundle: &Bundle, (from, to): (GeoPoint, GeoPoint)| {
+        let snap = |point| bundle.snap(&SnapRequest::new(point, profile));
+        let found = bundle.route(profile, &snap(from), &snap(to)).unwrap();
+        found.map(|path| (path.cost.to_bits(), path.edges))
+    };
+    let points = points();
+    let pairs = (0..64)
+        .map(|at| {
+            let (from, to) = (at % points.len(), (at * 7 + 3) % points.len());
+            (points[from], points[to])
+        })
+        .collect::<Vec<_>>();
+    let alone = Bundle::open_with(manifest, &trusted).unwrap();
+    let expected = pairs
+        .iter()
+        .map(|pair| route(&alone, *pair))
+        .collect::<Vec<_>>();
+    assert!(expected.iter().flatten().count() > 16);
+
+    let shared = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let queries = QueryPool::new(Default::default()).unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // A deadlock can't be unwound: the test run ends here.
+            let waited = finished.recv_timeout(std::time::Duration::from_secs(120));
+            if waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("routes that start together wait for ever");
+                std::process::abort();
+            }
+        });
+        for _ in 0..8 {
+            let bundle = Bundle::open_with(manifest, &trusted).unwrap();
+            let found = shared.install(|| {
+                pairs
+                    .par_iter()
+                    .with_max_len(1)
+                    .map(|pair| route(&bundle, *pair))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(found, expected);
+        }
+        let bundle = Bundle::open_with(manifest, &trusted).unwrap();
+        let found = std::thread::scope(|callers| {
+            let running = pairs
+                .iter()
+                .map(|pair| {
+                    callers.spawn(|| queries.run(|| route(&bundle, *pair)).expect("room to wait"))
+                })
+                .collect::<Vec<_>>();
+            running
+                .into_iter()
+                .map(|caller| caller.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(found, expected);
+        done.send(()).unwrap();
+    });
+}
+
+/// A trusted bundle open leaves each package's checks to the first route
+/// that reaches it: with every container's cell tree zeroed behind the
+/// token's back (same length and modification time), the bundle opens, and
+/// a route fails with the check's error rather than running.
+#[cfg(feature = "experimental-regions")]
+fn a_damaged_container_fails_its_routes(
+    manifest: &Path,
+    tokens: &std::collections::BTreeMap<String, String>,
+) {
+    use wayfarer::SnapRequest;
+    use wayfarer::regions::{Bundle, BundleError, BundleValidation};
+
+    let trusted = BundleValidation::Trusted(tokens.clone());
+    let points = points();
+    let ends = {
+        let bundle = Bundle::open_with(manifest, &trusted).unwrap();
+        let snap =
+            |point: GeoPoint| bundle.snap(&SnapRequest::new(point, MobilityProfile::Wheeled));
+        let ends = [snap(points[0]), snap(points[1])];
+        let route = bundle.route(MobilityProfile::Wheeled, &ends[0], &ends[1]);
+        assert!(route.unwrap().is_some());
+        ends
+    };
+    let mut path = manifest.to_path_buf();
+    for name in tokens.keys() {
+        path = manifest.parent().unwrap().join(name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let raw = RawPackage::parse(&bytes).unwrap();
+        let at = section_offset(&raw, &bytes, Section::CchCellTree);
+        let len = raw.sections[raw.position(Section::CchCellTree.id()).unwrap()]
+            .bytes
+            .len();
+        bytes[at..at + len].fill(0);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+    let bundle = Bundle::open_with(manifest, &trusted).unwrap();
+    for _ in 0..2 {
+        let error = bundle
+            .route(MobilityProfile::Wheeled, &ends[0], &ends[1])
+            .unwrap_err();
+        assert!(matches!(&error, BundleError::Package(_)), "{error}");
+        assert!(error.to_string().contains("cell tree"), "{error}");
+    }
+    // One package: the deferred open leaves the check, `open_with` runs it.
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let token = PackageValidation::Trusted(tokens[name].clone());
+    let package = PackageFile::open_deferred(&path, &token).unwrap();
+    assert_eq!(package.validation(), ValidationMode::Trusted);
+    assert!(package.check_deferred().is_err());
+    assert!(PackageFile::open_with(&path, &token).is_err());
+    let full = PackageFile::open_deferred(&path, &PackageValidation::Full);
+    assert!(full.is_err());
 }
 
 /// Rebuilding a bundle in place: a cancel after some containers compiled,
@@ -3909,6 +4496,9 @@ fn a_bundle_compiles_from_an_extract_cut_into_parts_and_routes_as_the_package() 
     let (routed, crossing, _) = bundle_route_parity(&bundle, &plain, 80);
     assert!(routed >= 40, "{routed} routes");
     assert!(crossing >= 10, "{crossing} routes crossed containers");
+    // Containers clipped to their halos: a snap skips most of them.
+    let (read, total) = bundle_snap_selection(&bundle, &plain);
+    assert!(read * 2 < total, "read {read} of {total} containers");
 }
 
 /// Monaco's container pair opened as a bundle routes as the plain package:
@@ -3952,6 +4542,9 @@ fn a_bundle_routes_across_containers_as_the_plain_package() {
         same_edges * 10 >= routed * 8,
         "{same_edges} of {routed} took the same edges"
     );
+
+    // Both containers hold the whole extract, so a snap reads both.
+    bundle_snap_selection(&bundle, &plain);
 
     // Snapping in the bundle keeps owned edges only, and routes.
     let points = (point(0), point(view.node_count as u32 / 2));
@@ -4010,6 +4603,16 @@ fn a_bundle_routes_across_containers_as_the_plain_package() {
     ));
 }
 
+/// The route's cost explained edge by edge adds up to what the search paid.
+fn explained(route: &wayfarer::RouteResult) {
+    let explained = route.cost_summary.total_cost;
+    assert!(
+        (explained - route.cost).abs() <= 1e-3 * route.cost,
+        "{explained} explained of {}",
+        route.cost
+    );
+}
+
 /// On a package with elevation the bicycle and the truck read grades: on
 /// a plane rising northward, a ride north takes longer than on the same
 /// roads without heights and a ride south less; `useHills` prices climbs
@@ -4064,6 +4667,8 @@ fn bicycles_and_trucks_read_grades_where_the_package_has_elevation() {
         ascent - descent > 100.0 && ascent - descent < 160.0,
         "{ascent} {descent}"
     );
+    explained(&climb);
+    explained(&descent_route);
     let back = descent_route.elevation.unwrap();
     assert!(back.descent_m - back.ascent_m > 100.0, "{back:?}");
     let wayfarer::RouteSegment::Routed(leg) = &climb.segments[0] else {
@@ -4113,4 +4718,396 @@ fn bicycles_and_trucks_read_grades_where_the_package_has_elevation() {
     let mut request = up(truck);
     request.options.costing.truck.max_grade_pct = Some(8.0);
     assert!(flat.route(request).is_err());
+}
+
+/// On a package with elevation walkers read slopes: on a plane rising
+/// northward, a walk north takes longer than the walk back over the same
+/// ways, both take at least their flat time, matrices and isochrones agree
+/// with routes, and the network export gives the times routes use. Vehicles
+/// without a hill model are unchanged.
+#[test]
+fn walkers_read_slopes_where_the_package_has_elevation() {
+    let engine = |bytes: &[u8]| {
+        RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(bytes).unwrap()))
+    };
+    let (hilly, flat) = (engine(&monaco_with_elevation().0), engine(&monaco().1));
+    assert!(hilly.package().has_elevation() && !flat.package().has_elevation());
+    let points = points();
+    // 2.1 km apart, the second 130 m higher.
+    let (south, north) = (points[1], points[4]);
+    let route = |engine: &RoutingEngine, from, to, profile| {
+        engine
+            .route(RouteRequest::new(from, to, profile))
+            .unwrap_or_else(|failure| panic!("{:?}", failure.error))
+    };
+    for profile in [MobilityProfile::OnFoot, MobilityProfile::Legged] {
+        let (up, down) = (
+            route(&hilly, south, north, profile),
+            route(&hilly, north, south, profile),
+        );
+        let flat_up = route(&flat, south, north, profile);
+        assert!(
+            up.duration_s > 1.03 * down.duration_s,
+            "{} s up, {} s down",
+            up.duration_s,
+            down.duration_s
+        );
+        assert!(
+            up.duration_s > 1.03 * flat_up.duration_s,
+            "{} s up, {} s flat",
+            up.duration_s,
+            flat_up.duration_s
+        );
+        assert!(up.elevation.unwrap().ascent_m > 100.0);
+        explained(&up);
+        explained(&down);
+        let recost = up.recosts.iter().find(|recost| recost.profile == profile);
+        let recost = recost.and_then(|recost| recost.duration_s).unwrap();
+        assert!(
+            (recost - up.duration_s).abs() <= 1e-3 * up.duration_s,
+            "recosted {recost} s, routed {} s",
+            up.duration_s
+        );
+
+        let mut request = RouteMatrixRequest::new(points.clone(), points.clone(), profile);
+        request.options.max_correlation_distance_m = RouteRequest::new(south, north, profile)
+            .options
+            .max_correlation_distance_m;
+        let hills = hilly.matrix(request.clone());
+        let mut compared = 0;
+        for (cell, flat) in hills.cells.iter().zip(&flat.matrix(request).cells) {
+            let (Some(cost), Some(flat_cost)) = (cell.cost, flat.cost) else {
+                assert_eq!(cell.cost.is_some(), flat.cost.is_some());
+                continue;
+            };
+            // Between the same two edges a slope only adds. (The search may
+            // end on another of a point's snap candidates, whose distance
+            // from the point it prices but does not report.)
+            if cell.edge_ids.first() == flat.edge_ids.first()
+                && cell.edge_ids.last() == flat.edge_ids.last()
+            {
+                assert!(cost >= flat_cost - 1e-3, "{cost}, {flat_cost} flat");
+                compared += 1;
+            }
+            if cell.source_index != cell.target_index {
+                let (from, to) = (points[cell.source_index], points[cell.target_index]);
+                let route = route(&hilly, from, to, profile);
+                assert!(
+                    (route.cost - cost).abs() <= 1e-3 * cost.max(1.0),
+                    "route {}, cell {cost}",
+                    route.cost
+                );
+            }
+        }
+        assert!(compared > 20, "{compared}");
+    }
+    let wheeled = |engine| route(engine, south, north, MobilityProfile::Wheeled);
+    assert_eq!(wheeled(&hilly).cost, wheeled(&flat).cost);
+
+    // The export: the ids are the same in both packages.
+    let request =
+        wayfarer::network::NetworkExportRequest::new().with_profile(MobilityProfile::OnFoot);
+    let edges = |engine: &RoutingEngine| {
+        engine
+            .network_edges(&request)
+            .unwrap()
+            .map(|edge| {
+                // Steps are climbing already, and a ferry does not climb.
+                let flat = edge.ferry || edge.highway.as_deref() == Some("steps");
+                let climb = edge.elevation.filter(|_| !flat);
+                (edge.edge_id, (edge.profiles[0].duration_s, climb))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (on_hills, on_flat) = (edges(&hilly), edges(&flat));
+    let mut slower = 0;
+    for (id, (duration, elevation)) in &on_hills {
+        let (Some(duration), Some(flat)) = (duration, on_flat[id].0) else {
+            assert_eq!(duration.is_some(), on_flat[id].0.is_some());
+            continue;
+        };
+        assert!(*duration >= flat, "edge {id}: {duration} s, {flat} s flat");
+        if elevation.is_some_and(|elevation| elevation.grade_pct > 4.0) {
+            assert!(*duration > flat, "edge {id} climbs for nothing");
+            slower += 1;
+        }
+    }
+    assert!(slower > 100, "{slower}");
+    // A route's time is that of its edges.
+    let walked = route(&hilly, south, north, MobilityProfile::OnFoot);
+    let wayfarer::RouteSegment::Routed(leg) = &walked.segments[0] else {
+        panic!("a routed leg")
+    };
+    let inner = &leg.edge_ids[1..leg.edge_ids.len() - 1];
+    let exported = inner.iter().filter_map(|id| on_hills[id].0).sum::<f64>();
+    assert!(
+        exported < walked.duration_s && exported > 0.9 * walked.duration_s,
+        "{exported} s over the inner edges of {} s",
+        walked.duration_s
+    );
+}
+
+/// A bundle of containers with elevation walks as the plain package with
+/// elevation does: the flat portal bounds and stored metric still bound the
+/// slope-aware costs.
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn a_bundle_with_elevation_walks_as_the_plain_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let terrain = dir.path().join("monaco.wtr");
+    std::fs::write(&terrain, rising_terrain().write()).unwrap();
+    let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+    let containers = [0, 1].map(|side| {
+        let output = dir.path().join(format!("container-{side}.mrt"));
+        let request = CompileRequest::new(&pbf, &output)
+            .attribute_groups(AttributeGroups::ELEVATION)
+            .terrain(&terrain)
+            .container(monaco_container(dir.path(), side));
+        compile(&request, &CancelToken::new(), |_| {}).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        Arc::new(RoutingPackage::from_bytes(&bytes).unwrap())
+    });
+    let bundle = wayfarer::regions::Bundle::new(containers.to_vec()).unwrap();
+    let plain = Arc::new(RoutingPackage::from_bytes(&monaco_with_elevation().0).unwrap());
+    let (routed, crossing, _) = bundle_route_parity(&bundle, &plain, 120);
+    assert!(routed >= 60, "{routed} routes");
+    assert!(crossing >= 15, "{crossing} routes crossed containers");
+}
+
+/// The stored turn metrics' sections.
+const STORED_TURNS: [Section; 5] = [
+    Section::TurnRank,
+    Section::TurnParent,
+    Section::TurnArcFirst,
+    Section::TurnArcHead,
+    Section::TurnArcWeight,
+];
+
+/// Monaco in format 3 with the turn metrics of driving and walking, once.
+fn monaco_with_turns() -> &'static [u8] {
+    static PACKAGE: OnceLock<Vec<u8>> = OnceLock::new();
+    PACKAGE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+        let output = dir.path().join("monaco-turns.mrt");
+        let request = CompileRequest::new(&pbf, &output)
+            .country("MC")
+            .stored_turn_metrics(StoredTurnMetrics(vec![
+                MobilityProfile::Wheeled,
+                MobilityProfile::OnFoot,
+            ]));
+        let result = compile(&request, &CancelToken::new(), |_| {}).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        let report = result.report;
+        assert_eq!(report.byte_len, bytes.len());
+        assert_eq!(
+            report.stored_turn_metrics_byte_len,
+            bytes.len() - monaco().1.len()
+        );
+        RoutingPackage::verify(&output).unwrap();
+        bytes
+    })
+}
+
+fn verify_turns(raw: &RawPackage) -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turns.mrt");
+    std::fs::write(&path, raw.encode()).unwrap();
+    RoutingPackage::verify(&path)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn turn_metrics_are_appended_outside_the_identity() {
+    let (plain, turns) = (&monaco().1, monaco_with_turns());
+    let (without, with) = (open(plain).unwrap(), open(turns).unwrap());
+    assert_eq!(without.dataset_hash(), with.dataset_hash());
+    let (plain, raw) = (
+        RawPackage::parse(plain).unwrap(),
+        RawPackage::parse(turns).unwrap(),
+    );
+    // The other sections, byte for byte, then the five.
+    assert_eq!(raw.sections.len(), plain.sections.len() + 5);
+    for (a, b) in plain.sections.iter().zip(&raw.sections) {
+        assert_eq!((a.id, a.param, &a.bytes), (b.id, b.param, &b.bytes));
+    }
+    for (entry, section) in raw.sections[plain.sections.len()..]
+        .iter()
+        .zip(STORED_TURNS)
+    {
+        assert_eq!((entry.id, entry.flags), (section.id(), 0));
+    }
+    // The file is the one a writer of every section writes.
+    assert_eq!(raw.encode(), turns);
+    // Once only.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("twice.mrt");
+    std::fs::write(&path, turns).unwrap();
+    let metrics = wayfarer_costing::turns::build_turn_metrics(
+        &with.view(),
+        &[wayfarer_costing::turns::StoredTurnMetric::of(
+            MobilityProfile::Wheeled,
+        )],
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert!(PackageFile::append_turn_metrics(&path, &metrics).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), turns);
+}
+
+#[test]
+fn stored_turn_metrics_route_as_built_ones_do() {
+    let open = |bytes: &[u8]| Arc::new(RoutingPackage::from_bytes(bytes).unwrap());
+    let (stored, built, plain) = (
+        open(monaco_with_turns()),
+        open(&monaco().1),
+        open(&monaco().1),
+    );
+    let profiles = [MobilityProfile::Wheeled, MobilityProfile::OnFoot];
+    built.prepare_turn_potentials(&profiles).unwrap();
+    let engines = [&stored, &built, &plain].map(|p| RoutingEngine::from_package(p.clone()));
+    let points = points();
+    let as_json = |result: &dyn erased::Json| {
+        let mut value = result.json();
+        zero_timings(&mut value);
+        value
+    };
+    for profile in profiles {
+        for (from, to) in points
+            .iter()
+            .flat_map(|a| points.iter().map(move |b| (a, b)))
+        {
+            let route = |at: usize| engines[at].route(RouteRequest::new(*from, *to, profile));
+            let what = format!("{profile:?} {from:?} -> {to:?}");
+            match (route(0), route(1), route(2)) {
+                (Ok(stored), Ok(built), Ok(plain)) => {
+                    // The same search as on built metrics, label by label.
+                    assert_same(&as_json(&stored), &as_json(&built), &what);
+                    let (a, b) = (as_json(&stored), as_json(&plain));
+                    assert_same(&a["route"], &b["route"], &what);
+                }
+                (Err(_), Err(_), Err(_)) => {}
+                _ => panic!("{what}: one fails"),
+            }
+        }
+    }
+    for profile in ["wheeled", "on_foot"] {
+        let places = points
+            .iter()
+            .cycle()
+            .take(24)
+            .map(|p| serde_json::json!({"lat": p.lat, "lng": p.lng}))
+            .collect::<Vec<_>>();
+        let [a, b] = [0, 1].map(|at| {
+            let request: RouteMatrixRequest = serde_json::from_value(serde_json::json!({
+                "sources": places, "targets": places, "profile": profile,
+            }))
+            .unwrap();
+            as_json(&engines[at].matrix(request))
+        });
+        assert_same(&a, &b, &format!("the {profile} matrix"));
+    }
+    // Nothing was built.
+    let stats = stored.prepare_turn_potentials(&[]).unwrap();
+    assert_eq!((stats.metric_count, stats.arc_count), (2, 0));
+    assert_eq!(stats.customize_ms, 0.0);
+}
+
+/// A package storing one profile's metric reads it, and builds the others when a host asks.
+#[test]
+fn missing_turn_metrics_are_built_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wheeled.mrt");
+    std::fs::write(&path, &monaco().1).unwrap();
+    let metrics = wayfarer_costing::turns::build_turn_metrics(
+        &open(&monaco().1).unwrap().view(),
+        &[wayfarer_costing::turns::StoredTurnMetric::of(
+            MobilityProfile::Wheeled,
+        )],
+        &|| Ok(()),
+    )
+    .unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+    let added = PackageFile::append_turn_metrics(&path, &metrics).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), len + added);
+    RoutingPackage::verify(&path).unwrap();
+    let package = RoutingPackage::open(&path).unwrap();
+    let wheeled = package.prepare_turn_potentials(&[]).unwrap();
+    assert_eq!((wheeled.metric_count, wheeled.arc_count), (1, 0));
+    let all = package
+        .prepare_turn_potentials(&[MobilityProfile::Wheeled, MobilityProfile::OnFoot])
+        .unwrap();
+    assert_eq!(all.metric_count, 4);
+}
+
+#[test]
+fn stored_turn_metrics_are_checked() {
+    let raw = || RawPackage::parse(monaco_with_turns()).unwrap();
+    let edited = |section: Section, edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut raw = raw();
+        let at = raw.position(section.id()).unwrap();
+        edit(&mut raw.sections[at].bytes);
+        raw
+    };
+    let set = |bytes: &mut [u8], index: usize, value: u32| {
+        bytes[4 * index..4 * index + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    verify_turns(&raw()).unwrap();
+    // What a query relies on fails the open.
+    let edges = open(monaco_with_turns()).unwrap().view().edge_count as u32;
+    type Edit<'a> = &'a dyn Fn(&mut Vec<u8>);
+    let malformed: [(Section, Edit<'_>); 10] = [
+        (Section::TurnRank, &|bytes| set(bytes, 0, edges)),
+        (Section::TurnRank, &|bytes| bytes.copy_within(0..4, 4)),
+        (Section::TurnParent, &|bytes| set(bytes, 7, 7)),
+        (Section::TurnParent, &|bytes| set(bytes, 7, edges)),
+        (Section::TurnParent, &|bytes| {
+            bytes.truncate(bytes.len() - 4)
+        }),
+        (Section::TurnArcFirst, &|bytes| set(bytes, 0, 1)),
+        (Section::TurnArcFirst, &|bytes| set(bytes, 5, u32::MAX)),
+        (Section::TurnArcHead, &|bytes| set(bytes, 0, edges)),
+        (Section::TurnArcWeight, &|bytes| set_f32(bytes, 3, -1.0)),
+        (Section::TurnArcWeight, &|bytes| set_f32(bytes, 3, f32::NAN)),
+    ];
+    for (index, (section, edit)) in malformed.into_iter().enumerate() {
+        let error = open_error(&edited(section, edit));
+        assert!(error.contains("turn metrics"), "{index}: {error}");
+    }
+    // The five come together, with one `param`.
+    for section in STORED_TURNS {
+        let mut raw = raw();
+        raw.sections.retain(|entry| entry.id != section.id());
+        open_error(&raw);
+    }
+    let mut other = raw();
+    let at = other.position(Section::TurnArcHead.id()).unwrap();
+    other.sections[at].param ^= 1;
+    open_error(&other);
+    // A weight that isn't the customized one opens, and fails the verify,
+    // either way it is off and in either direction.
+    let weights = open(monaco_with_turns()).unwrap().view().turns.weight.len();
+    for index in [0, weights / 7, weights / 3, weights / 2, weights - 1] {
+        for factor in [0.5, 2.0] {
+            let raw = edited(Section::TurnArcWeight, &|bytes| {
+                let at = 4 * index..4 * index + 4;
+                let weight = f32::from_le_bytes(bytes[at].try_into().unwrap());
+                set_f32(bytes, index, weight * factor + 1.0);
+            });
+            open(&raw.encode()).unwrap();
+            let error = verify_turns(&raw).unwrap_err();
+            assert!(error.contains("stored turn metric"), "{index}: {error}");
+        }
+    }
+    // Another revision of the turn costs opens, and its metrics are left
+    // alone.
+    let mut other = raw();
+    let at = other.position(Section::TurnRank.id()).unwrap();
+    other.sections[at].param += 1;
+    verify_turns(&other).unwrap();
+    let package = RoutingPackage::from_bytes(&other.encode()).unwrap();
+    let stats = package.prepare_turn_potentials(&[]).unwrap();
+    assert_eq!(stats.metric_count, 0);
+    assert!(stats.arc_count > 0);
 }

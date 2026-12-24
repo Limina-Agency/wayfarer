@@ -946,6 +946,7 @@ name = "wayfarer-costing"
 version = "0.8.0"
 dependencies = [
  "chrono",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror",

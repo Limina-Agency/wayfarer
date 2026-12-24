@@ -21,9 +21,9 @@ connectivity, on roads that change by the hour.
   The compiler is a library: it runs inside your app's process (from Rust, or
   `wayfarer_compile_*` in the C library), with progress, cancellation, a
   thread budget and a low-memory profile. A region the size of Małopolskie
-  (194 MiB extract) compiles in about 20 s with a memory peak of about
+  (194 MiB extract) compiles in about 16 s with a memory peak of about
   0.5 GiB on a 4-core cloud machine (0.2 took about 17 s and 1.2 GiB on an
-  8-core laptop), and a country the size of Poland in about 3.3 minutes
+  8-core laptop), and a country the size of Poland in about 3.5 minutes
   with 4.8 GiB (see Limits).
 - **Everything in-process.** No routing server, no sidecar, no tile folder:
   one file, memory-mapped, and one library call per request. The same
@@ -35,18 +35,18 @@ connectivity, on roads that change by the hour.
   Linux x86-64) with 32 third-party crates, mimalloc as its allocator among
   them, and the compiler library prints nothing, reads no environment and
   installs no allocator. Typical requests take a few
-  milliseconds: on Małopolskie on a 4-core cloud machine, drives p95 6–7 ms,
-  walks p95 21–22 ms and two alternatives p95 37–40 ms (0.2.0 on the same
-  machine: 8–11, 23–29 and 79–87 ms), and a 100×100 vehicle matrix took
-  2.2 s on an 8-core laptop with 0.2 (`benchmarks/gates`). Over random
-  points of the whole region on 4 cores, a 1,000×1,000 vehicle matrix takes
-  about 6 minutes and a 2,000×300 walking catchment cut off at 30 minutes
-  1.3 s, and larger matrices stream their cells (`benchmarks/matrix`).
+  milliseconds: on Małopolskie on a 4-core cloud machine, over the gate's
+  corpus, drives p95 6–8 ms, walks p95 5–6 ms, and two alternatives with
+  endpoint hints p95 33–37 ms driving and 26–27 ms walking
+  (`benchmarks/README.md`, "Numbers for 1.0"). Over random
+  points of the whole region on 4 cores, a first 1,000×1,000 vehicle matrix takes
+  about 4 s and a 2,000×300 walking catchment cut off at 30 minutes
+  about 0.2 s, and larger matrices stream their cells (`benchmarks/matrix`).
   Searches are bounded by CCH potentials, and the package stores their
   topology and the drive metric, so the first drive reads them in place
   instead of building them. A first request reads only the pages it needs: on Małopolskie with a
   cold page cache, the first drive reads 0.8 MiB of the package and takes
-  12–14 ms (17 MiB and 214 ms before the paged package). A package that
+  14–25 ms (17 MiB and 214 ms before the paged package). A package that
   `verify` has checked opens with its trust token without checking again (2
   ms instead of 40 ms on Małopolskie), and a memory budget bounds what a
   package keeps between requests (64 MiB by default on the Mobile profile).
@@ -79,14 +79,18 @@ overlap 0.97.
 
   | Extract | Nodes, edges | Package | Compile | Peak memory |
   |---|---|---|---|---|
-  | Małopolskie (194 MiB) | 1.07 M, 2.57 M | 220 MiB | about 20 s | 0.5 GiB |
-  | Poland (2.3 GiB) | 10.6 M, 27.3 M | 2.36 GiB | about 3.3 min | 4.8 GiB |
-  | Germany (5.5 GiB) | 23.6 M, 60.5 M | 5.47 GiB | about 12 min | 12.5 GiB |
+  | Małopolskie (194 MiB) | 1.07 M, 2.57 M | 204 MiB | about 16 s | 0.5 GiB |
+  | Poland (2.3 GiB) | 10.6 M, 27.4 M | 2.14 GiB | about 3.5 min | 4.8 GiB |
+  | Germany (5.5 GiB) | 23.7 M, 60.5 M | 5.48 GiB | about 9.5 min | 12.6 GiB |
 
-  Packages include the stored CCH topology and drive metric (the default;
-  with `--stored-potentials none` they are 170 MiB, 1.74 GiB and
-  4.03 GiB). Compile memory grows with the road network, so a compile of
-  Germany as one package needs about 13 GiB free.
+  Packages include the stored CCH search arcs for driving and walking (the
+  default; with `--stored-potentials none` they are 170 MiB, 1.74 GiB and
+  4.04 GiB; `benchmarks/README.md` has the details). Germany was measured
+  before the search arcs, with the larger topology and drive metric.
+
+  Compile memory grows
+  with the road network, so a compile of Germany as one package needs about
+  13 GiB free.
 
   A larger extract compiles as a bundle of containers, in bounded memory:
   `wayfarer partition` cuts the extract's road skeleton into containers,
@@ -94,31 +98,32 @@ overlap 0.97.
   and `wayfarer compile-bundle` compiles the containers, as many at once as
   their predicted peaks fit a memory budget, with a manifest that matches
   their portal edges (`wayfarer-cli/README.md`). Europe builds on a 4-core
-  runner held to 8 GB in about 2 h 15 min (partition 52 min, split 54 min,
-  compile 31 min, four containers at a time): 297 containers with 449 M
-  edges and under 53 GB of packages. Routing across a bundle is an
+  machine held to 8 GiB in 1 h 23 min (partition 43 min keeping the
+  roads, split from them 12 min, compile 29 min, four containers at a
+  time): 297 containers with 449 M edges and 50.5 GB of packages
+  (`benchmarks/README.md`). Routing across a bundle is an
   experimental Rust prototype (`wayfarer::regions::Bundle`, feature
   `experimental-regions`): plain requests on a stored column, without
-  overlays or SAR options, and not in the C ABI yet.
+  overlays or SAR options, and not in the C ABI yet. On Europe a verified
+  bundle opens in 4–7 s cold, and warm car routes across the continent take
+  about 160–210 ms at the median.
 - **First use of a profile.** A country package opens in under a second with
   a warm page cache (about 1.5 s cold on Poland, and 24 ms with a trust
-  token). Its first drive reads the stored potentials in place: about 40 ms
-  and 20 MiB of heap kept on Poland (5 s and 1.5 GiB in 0.7.0), and about 45
-  ms and 25 MiB on Germany. A cost column without a stored metric is
-  customized on its first route: the first walk takes about 2 s and 0.9 GiB
-  of heap on Poland (0.37 GiB kept on the Mobile profile), and about 5 s and
-  2.1 GiB on Germany. Store that column too (`--stored-potentials
-  wheeled,on_foot`), or customize it ahead of time with
-  `prepare_potentials`. `Tracked`, `Emergency` and SAR routes customize
-  their own metric on first use in the same way. Warm drives take tens of
-  milliseconds: 24–26 ms for 340–460 km across Poland, 39 ms for 570 km
+  token). Its first drive and first walk read the stored potentials in
+  place: about 25 ms and 15 MiB of heap kept on Poland (5 s and 1.5 GiB in
+  0.7.0). `Tracked`, `Emergency` and SAR routes customize their own metric
+  on first use, about 6.5 s and 1.9 GiB of heap on Poland, as does a
+  profile whose search arcs the package doesn't store
+  (`--stored-potentials`). Warm drives take tens of
+  milliseconds: 24–28 ms for 340–460 km across Poland, 42–43 ms for 570 km
   across Germany (`wayfarer/examples/open_memory.rs` measures open and first
   routes).
-- **Climbs are costed for bicycles and trucks only.** A package can store
-  climb, descent and grades per segment (`--attributes elevation`), and the
-  bicycle and truck profiles read them; the other profiles, on foot
-  included, ignore elevation, and OSM `incline` tags are stored but not
-  costed. A host that cares can add cost overlays.
+- **Climbs are costed on foot, for bicycles and for trucks, in packages with
+  elevation.** A package can store climb, descent and grades per segment
+  (`--attributes elevation`), and the walking, bicycle and truck profiles
+  read them. `Wheeled`, `Tracked` and `Emergency` ignore elevation, and OSM
+  `incline` tags are stored but not costed. A host that cares can add cost
+  overlays.
 - **SAR is for vehicles.** The SAR relaxations apply to the `Default`,
   `Wheeled`, `Tracked` and `Emergency` profiles, not `OnFoot` or `Legged`.
 - **Packages are compiled whole**: no incremental updates and no live
@@ -177,13 +182,15 @@ target/release/wayfarer info routing.mrt
 the local time conditional restrictions are evaluated in; `--time-zone`
 names another (an IANA zone such as `Europe/Warsaw`, or a POSIX TZ rule).
 
-By default a package stores the CCH topology and the `wheeled` metric, so
-the first drive doesn't build them. `--stored-potentials` picks what is
+By default a package stores the CCH search arcs of `wheeled` and `on_foot`, so
+the first drive and walk don't build them. `--stored-potentials` picks what is
 stored: `none`, or a comma-separated set of `topology`, `all` and profile
-names (`wheeled,on_foot`; each comes with the topology). On Poland the
-topology adds about 263 MiB and each metric about 365 MiB. A profile
-without a stored metric customizes one on its first route. `verify`
-rebuilds the stored topology and metrics and compares them bit for bit.
+names (`wheeled,on_foot`). On Poland the car's search arcs add 165 MiB, the
+walking ones 236 MiB and the topology 264 MiB. In a package with elevation the
+walking arcs weigh the slopes and take about a seventh more. A profile without
+search arcs, or with costs of its own, customizes a metric on its first route,
+on the stored topology or one it builds. `verify` rebuilds what is stored and
+compares it bit for bit.
 
 `compile` prints progress on stderr and the result (size, dataset hash,
 versions, counts) as JSON on stdout; `--low-memory` trades speed for memory
@@ -208,8 +215,12 @@ about 3 % to a package (7.7 MB on Małopolskie) and about 2 s to the compile,
 and `info` names the terrain it came from. The bicycle and truck profiles
 read it: climbs slow them and descents speed them up (by rider power, or by
 truck weight and engine power), `costing.bicycle.useHills` prices climbs
-beyond their time, `maxGradePct` closes steeper roads, and routes report
-their total ascent and descent (`elevation`).
+beyond their time and `maxGradePct` closes steeper roads. On foot and for
+legged robots, climbs and steep descents take longer, on a slope curve
+fitted to 2,945 km of GPS tracks: 15 % longer up a 10 % grade, 44 % longer
+up 20 %, 23 % longer down 20 %. Nothing in the request turns it on or off,
+and no stretch takes less than its flat time. Routes report their total
+ascent and descent (`elevation`).
 
 ## GIS files in and out
 
@@ -309,7 +320,8 @@ point to the road, projecting geometry onto package edges, and hazard
 scenarios and criticality scans (`wayfarer_scenario`, `wayfarer_criticality`), and
 travel-time rasters written to a GeoTIFF (`wayfarer_travel_time_raster`). The open
 options take a trust token from `wayfarer_verify` (`"validation"`) and a
-memory budget (`"memoryBudgetBytes"`), and `wayfarer_info` reports which
+memory budget (`"memoryBudgetBytes"`), the memory a large matrix may prepare
+itself in (`"matrixPreparationBytes"`), and `wayfarer_info` reports which
 checks the open ran and the memory the package holds. Errors are `{"code", "message"}` with a
 status code. Every JSON key is camelCase and every enum value snake_case;
 `schema/` has a JSON Schema for each request and result, to generate host types

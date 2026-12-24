@@ -401,8 +401,7 @@ impl<'g> NetworkCosting<'g> {
         let mut plain = costing.normalized();
         plain.conditional_restriction_eval_at_ms = None;
         plain.conditional_restriction_utc_offset_s = 0;
-        let defaults =
-            !package.is_recosted() && plain == RouteCostingOptions::default().normalized();
+        let defaults = plain == RouteCostingOptions::default().normalized();
         let timed = costing
             .conditional_restriction_eval_at_ms
             .is_some()
@@ -416,7 +415,7 @@ impl<'g> NetworkCosting<'g> {
                 profile: *profile,
                 bit: view.profile_bit(*profile),
                 mask: profile.mobility_mode_mask(),
-                stored: defaults
+                stored: (defaults && package.stored_costs_hold(*profile))
                     .then(|| package.file().column_for(*profile))
                     .flatten(),
             })

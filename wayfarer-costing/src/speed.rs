@@ -285,7 +285,4 @@ pub fn bounded(value: f64) -> f64 {
     }
 }
 
-pub fn heading_delta(a: u16, b: u16) -> u16 {
-    let raw = a.abs_diff(b);
-    raw.min(360 - raw)
-}
+pub use wayfarer_package::turn_cost::heading_delta;

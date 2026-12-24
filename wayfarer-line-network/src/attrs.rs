@@ -10,27 +10,30 @@ use super::*;
 /// distinct list.
 #[derive(Debug, Default)]
 pub(crate) struct AttrListInterner {
-    lists: HashMap<Vec<AttrPair>, Arc<[AttrPair]>>,
+    lists: FxHashSet<Arc<[AttrPair]>>,
 }
 
 type AttrPair = (String, String);
 
 impl AttrListInterner {
     pub(crate) fn intern(&mut self, list: Vec<(String, String)>) -> Arc<[(String, String)]> {
-        if let Some(existing) = self.lists.get(&list) {
-            return Arc::clone(existing);
+        match self.lists.get(&*list) {
+            Some(existing) => Arc::clone(existing),
+            None => self.insert(list.into()),
         }
-        let shared: Arc<[(String, String)]> = Arc::from(list.clone());
-        self.lists.insert(list, Arc::clone(&shared));
-        shared
     }
 
-    /// [`Self::intern`] for a borrowed list, copied only when it is new.
-    pub(crate) fn intern_slice(&mut self, list: &[(String, String)]) -> Arc<[(String, String)]> {
-        match self.lists.get(list) {
+    /// The shared copy of `list`: `list` itself when it is new.
+    pub(crate) fn intern_shared(&mut self, list: Arc<[(String, String)]>) -> Arc<[AttrPair]> {
+        match self.lists.get(&*list) {
             Some(existing) => Arc::clone(existing),
-            None => self.intern(list.to_vec()),
+            None => self.insert(list),
         }
+    }
+
+    fn insert(&mut self, list: Arc<[AttrPair]>) -> Arc<[AttrPair]> {
+        self.lists.insert(Arc::clone(&list));
+        list
     }
 }
 

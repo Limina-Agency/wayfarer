@@ -82,6 +82,7 @@ pub mod pace_calibration;
 mod package;
 mod phrasebook;
 mod queries;
+mod query_pool;
 pub mod raster;
 #[cfg(feature = "reference")]
 #[doc(hidden)]
@@ -129,6 +130,14 @@ pub mod internals {
     pub fn set_potentials(name: &str) -> bool {
         crate::debug::set_potentials(name)
     }
+
+    /// Sets how many edges a route search on this thread settles from its
+    /// origins before it also searches from its destinations (0: both at
+    /// once; `None`: the default). Any number finds the same costs. For
+    /// tests of the later side on graphs too small to start it.
+    pub fn set_forward_alone(edges: Option<usize>) {
+        crate::debug::set_forward_alone(edges);
+    }
 }
 pub use package::cch::PotentialStats;
 pub use package::turn_cch::TurnPotentialStats;
@@ -173,6 +182,7 @@ pub use overlay::{
 };
 pub use phrasebook::{GuidanceLanguage, guidance_language, guidance_languages};
 pub use queries::{MapMatchRequest, ProjectRequest, SnapRequest, SnapResult};
+pub use query_pool::{QueryPool, QueryPoolBusy, QueryPoolOptions, QueryPoolStats};
 pub use sar::{
     RouteAccessQualifier, RouteQualifiedAccess, RouteSarCapability, RouteSarOptions,
     RouteSarPolicy, RouteSarRelaxations, RouteSarReport, RouteSarUse, RouteSarUseTotal,
@@ -207,8 +217,8 @@ pub use types::{
     RouteGuidanceQualityFlag, RouteIsochroneBoundaryFragment, RouteIsochroneBucket,
     RouteIsochroneContour, RouteIsochroneDirection, RouteIsochroneMetric, RouteIsochroneOrder,
     RouteIsochroneOrigin, RouteIsochronePolygonOptions, RouteIsochroneRequest,
-    RouteIsochroneResult, RouteLane, RouteLaneIndication, RouteLeg, RouteManeuver,
-    RouteManeuverKind, RouteMatrixCell, RouteMatrixCellStatus, RouteMatrixRequest,
+    RouteIsochroneResult, RouteLane, RouteLaneApproach, RouteLaneIndication, RouteLeg,
+    RouteManeuver, RouteManeuverKind, RouteMatrixCell, RouteMatrixCellStatus, RouteMatrixRequest,
     RouteMatrixResult, RouteMatrixSummary, RouteOptions, RoutePolicySummary, RouteRecostSummary,
     RouteShapeDynamicOverlay, RouteShapeDynamicOverlayKind, RouteShapeQualityFlag,
     RouteShapeSegment, RouteSpeedPreference, RouteSpeedSource, RouteStatus,

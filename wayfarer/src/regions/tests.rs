@@ -151,13 +151,10 @@ fn check_potential(router: &SeamRouter, profile: MobilityProfile, targets: &[u32
         .with_query(profile, &[], &[], |prepared| {
             let g = prepared.view;
             let scratch: [RefCell<PotentialScratch>; 2] = Default::default();
-            let (seam, _) = prepared.bounds.potential(
-                prepared.topology,
-                &router.seam,
-                targets,
-                prepared.factor,
-                &scratch,
-            );
+            let (seam, _) =
+                prepared
+                    .bounds
+                    .potential(&router.seam, targets, prepared.factor, &scratch);
             let package_scratch: [RefCell<PotentialScratch>; 2] = Default::default();
             let plan = potential_plan(g, &prepared.query.column, &Default::default(), false)
                 .expect("a plan");
@@ -168,6 +165,7 @@ fn check_potential(router: &SeamRouter, profile: MobilityProfile, targets: &[u32
                 &package_scratch[0],
                 &package_scratch[1],
             );
+            let floors = wayfarer_package::turn_cost::turn_floors(&*g);
             for node in 0..g.node_count as u32 {
                 let (bound, distance) = (seam.get(node), exact.get(node));
                 if distance.is_finite() {
@@ -179,7 +177,9 @@ fn check_potential(router: &SeamRouter, profile: MobilityProfile, targets: &[u32
                     assert!(bound.is_infinite(), "node {node} reaches no target");
                 }
                 for edge in g.first_out[node as usize]..g.first_out[node as usize + 1] {
-                    let cost = f64::from(prepared.query.column.cost(edge));
+                    // The metrics count the turn floors.
+                    let cost = f64::from(prepared.query.column.cost(edge))
+                        + f64::from(floors[edge as usize]);
                     let head = seam.get(g.edge_target[edge as usize]);
                     if cost.is_finite() && head.is_finite() {
                         assert!(

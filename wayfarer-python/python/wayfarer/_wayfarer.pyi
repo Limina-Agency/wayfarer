@@ -75,6 +75,7 @@ class Engine:
         *,
         memory_profile: str = "desktop",
         memory_budget_bytes: int | None = None,
+        matrix_preparation_bytes: int | None = None,
         trust_token: str | None = None,
         warm_up: bool = False,
     ) -> None: ...

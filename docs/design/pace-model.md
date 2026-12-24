@@ -1,8 +1,9 @@
 # Walking pace model
 
 Status: built-in default and team calibration in `wayfarer_costing::pace` and
-`wayfarer::pace_calibration`. No route reads it yet. The SAR reach work and the terrain
-access legs (X3) take a `PaceModel`, and terrain heights arrive with format 4.
+`wayfarer::pace_calibration`. The SAR reach work and the terrain access legs (X3) take a
+`PaceModel`. Routes on foot read its built-in slope curve on packages with elevation
+([below](#routes-on-foot)).
 
 ## Model
 
@@ -60,6 +61,27 @@ Heights come from GPX `<ele>`, or from a caller-supplied elevation function (a D
 terrain files exist). Pieces with more than a fifth of their heights missing are dropped.
 Trail types are not detected: `class` names what the tracks were walked on, and the ratios
 between trail types stay those of the base model.
+
+## Routes on foot
+
+In a package compiled with `--attributes elevation`, `OnFoot` and `Legged` take their flat time
+on an edge (way type, surface, fords) times a slope factor (`wayfarer_costing::walking`):
+
+- The edge's elevation record gives its climb and descent and the grade each happens at, so the
+  edge is three stretches: one climbing, one descending, the rest flat. The factor is the time of
+  the three on the slope curve over their flat time. Grade codes end at 26 %; where the climb and
+  descent would then be longer than the edge, both are steepened until they fit.
+- The factor is never below 1: the curve's 0.8 % gain at -3 % is left out. The stored on-foot
+  column is costed before heights are sampled and stays flat, so it bounds the slope-aware costs
+  from below, and its potentials, straight-line factor and portal bounds hold unscaled. Package
+  bytes and the costing model version do not change, and packages with elevation compiled
+  before this get slope-aware walks without a recompile.
+- Steps take the longer of their stair time and a footpath's time on the slope. Ferries take none.
+- Only the slope curve applies. The engine keeps its own flat speeds (5.1 km/h on a footpath), so
+  route times are those of a brisk walker; the model's flat speed, trail factors and percentiles
+  still apply only where a `PaceModel` is passed.
+
+## Calibration check
 
 Check on real tracks: calibrating on the E4 Pieniny/Beskid Sądecki traces (971 km, 476 pieces)
 gives a team factor of 0.934 and a calibrated factor of 0.995. Babia Góra (225 km, 125 pieces)

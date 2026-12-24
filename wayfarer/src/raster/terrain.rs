@@ -21,7 +21,8 @@ use wayfarer_terrain::lattice::{TICKS_PER_DEG, div_round_i64, ticks_of_deg};
 use wayfarer_terrain::search::{Graph, MOVES};
 
 use super::RasterError;
-use super::index::{Frame, PieceIndex};
+use super::index::Frame;
+use super::tree::Tree;
 use crate::cancellation::RouteCancellation;
 use crate::portals::TerrainPricer;
 
@@ -39,7 +40,7 @@ pub(crate) struct Field {
 impl Field {
     pub(crate) fn build(
         pricer: &TerrainPricer,
-        index: &PieceIndex,
+        index: &Tree,
         frame: &Frame,
         reverse: bool,
         max_time_s: f64,

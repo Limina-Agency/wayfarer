@@ -3,7 +3,6 @@
 use super::*;
 use std::mem::MaybeUninit;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct PointKey {
@@ -30,87 +29,15 @@ pub(crate) enum BrunnelKind {
     Ferry,
 }
 
-/// Whether a point's source node, and its position under its line's snap
-/// key, occur more than once in the layer: [`REPEATED_SOURCE`] and
-/// [`REPEATED_SNAPPED`] bits.
-#[derive(Debug, Clone, Copy, Default)]
-struct PointRecurrence(u8);
-
-const REPEATED_SOURCE: u8 = 1;
-const REPEATED_SNAPPED: u8 = 2;
-
-impl PointRecurrence {
-    fn repeated_source(self) -> bool {
-        self.0 & REPEATED_SOURCE != 0
-    }
-
-    fn repeated_snapped(self) -> bool {
-        self.0 & REPEATED_SNAPPED != 0
-    }
-}
-
-/// A line point: its E7 position and source node, 16 bytes (a layer has
-/// tens of millions). Line points are the node store's `i32` E7 values, or
-/// crossings inserted between them, so they fit.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RawPoint {
-    lat: i32,
-    lng: i32,
-    /// [`NO_SOURCE_NODE`] for none.
-    source_node_id: i64,
-}
-
-const NO_SOURCE_NODE: i64 = i64::MIN;
-
-impl RawPoint {
-    pub(crate) fn new(key: PointKey, source_node_id: Option<i64>) -> Self {
-        let [lat, lng] = e7(key);
-        assert_ne!(
-            source_node_id,
-            Some(NO_SOURCE_NODE),
-            "source node id out of range"
-        );
-        Self {
-            lat,
-            lng,
-            source_node_id: source_node_id.unwrap_or(NO_SOURCE_NODE),
-        }
-    }
-
-    pub(crate) fn key(&self) -> PointKey {
-        PointKey {
-            lat: i64::from(self.lat),
-            lng: i64::from(self.lng),
-        }
-    }
-
-    pub(crate) fn source_node_id(&self) -> Option<i64> {
-        (self.source_node_id != NO_SOURCE_NODE).then_some(self.source_node_id)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RawLine {
-    pub(crate) feature_id: i64,
-    layer: SharedLineLayer,
-    pub(crate) points: Vec<RawPoint>,
-    attrs: Arc<[(String, String)]>,
-    compile_inputs: Arc<[(String, String)]>,
-    min_zoom: u8,
-    max_zoom: u8,
-    sort_order: u8,
-    routing: Option<Arc<RoadRoutingAttrs>>,
-    source_lineage_ids: Arc<[i64]>,
-    pub(crate) snap_compat: SnapCompatKey,
-}
-
 /// Lines go to the parallel passes over a layer in groups of this many, each
 /// group's items written to its own range of a vector sized once.
 pub(crate) const LINE_GROUP: usize = 1024;
 
-/// Lines whose edges are built at a time: each batch's raw lines are freed
-/// before the next, so the raw lines shrink as the edges grow.
+/// Lines whose edges are built at a time: each batch's lines and points are
+/// freed before the next, so they shrink as the edges grow. A whole number of
+/// [`LayerPoints`]' blocks.
 const EDGE_BATCH_LINES: usize = 16 * 1024;
+const _: () = assert!(EDGE_BATCH_LINES.is_multiple_of(BLOCK_LINES));
 
 pub(crate) fn line_groups(line_count: usize) -> impl IndexedParallelIterator<Item = Range<usize>> {
     (0..line_count.div_ceil(LINE_GROUP))
@@ -162,25 +89,16 @@ pub(crate) fn append_layer_network(
     inputs: Vec<SharedLineInput>,
     observer: &mut dyn FnMut(&str),
     render_products: bool,
-    batches: Option<&mut Vec<Vec<SharedTopologyEdge>>>,
+    sink: EdgeSink<'_>,
 ) {
     assert!(
-        !(render_products && batches.is_some()),
+        !render_products || matches!(sink, EdgeSink::Topology),
         "render products read the topology's own edges"
     );
     let layer = inputs.first().map(|input| input.layer);
-    // Each input becomes its raw line on its own; the collect keeps them in
-    // input order. `filter_map` then drops the empty ones in place (`flatten`
-    // would copy them all into a new vector).
-    #[allow(clippy::filter_map_identity)]
-    let mut raw_lines = inputs
-        .into_par_iter()
-        .map(raw_line_from_input)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .filter_map(|line| line)
-        .collect::<Vec<_>>();
-    if raw_lines.is_empty() {
+    let mut lines = inputs;
+    let mut points = LayerPoints::take_from(&mut lines);
+    if points.point_count() == 0 {
         return;
     }
     let layer_name = match layer {
@@ -190,53 +108,47 @@ pub(crate) fn append_layer_network(
         None => "unknown",
     };
     observer(&format!("{layer_name}_raw_lines"));
+    let planes = LinePlanes::new(&lines);
     if matches!(layer, Some(SharedLineLayer::Roads)) {
-        repair_road_crossings(&mut raw_lines, &mut network.stats);
+        repair_road_crossings(&lines, &planes, &mut points, &mut network.stats);
         observer(&format!("{layer_name}_repaired"));
     }
 
-    let line_snap_ids = line_snap_ids(&raw_lines);
-    let point_offsets = point_offsets(&raw_lines);
-    let recurrence = point_recurrence(&raw_lines, &line_snap_ids, &point_offsets);
-    let anchors = LayerAnchors::new(&raw_lines, &recurrence, &point_offsets);
-    let (anchor_nodes, node_points) = number_anchor_nodes(
-        &raw_lines,
-        &line_snap_ids,
-        &recurrence,
-        &point_offsets,
-        &anchors,
-    );
-    drop(recurrence);
-    drop(point_offsets);
-    drop(line_snap_ids);
+    let first_of_node = first_of_nodes(&points, &planes);
+    drop(planes);
+    let anchors = LayerAnchors::new(&points, &first_of_node);
+    let (anchor_nodes, node_points) = number_anchor_nodes(&points, first_of_node, &anchors);
+
+    let batches = match sink {
+        EdgeSink::Topology => None,
+        EdgeSink::Batches(batches) => Some(batches),
+        EdgeSink::Runs(runs) => {
+            runs.append(lines, points, &anchors, &anchor_nodes, &node_points);
+            observer(&format!("{layer_name}_topology_edges"));
+            return;
+        }
+    };
 
     // Edges go straight into the topology, which is sized once for them, or,
-    // when `batches` takes them, into one vector per batch of lines below: a
-    // line has an edge between each two consecutive anchors. Edge ids run on
-    // from the edges of the layers before, wherever those went.
+    // when `batches` takes them, into one vector per batch of lines below. Edge
+    // ids run on from the edges of the layers before, wherever those went.
     let appended_from = network.topology.edges.len()
         + batches
             .as_deref()
             .map_or(0, |batches| batches.iter().map(Vec::len).sum());
-    let edge_count = anchors.points.len() - raw_lines.len();
+    let edge_count = anchors.edge_count();
     let node_offset = network.topology.nodes.len() as u32;
     if batches.is_none() {
         network.topology.edges.reserve_exact(edge_count);
     }
     let mut layer_batches = Vec::new();
     // The lines' edges are written into their places a batch of lines at a
-    // time, from the last batch back: each batch is split off the raw lines
-    // and consumed in parallel, so the raw lines shrink as the edges grow,
-    // and each line's last edge takes over its shared handles.
-    while !raw_lines.is_empty() {
-        let first_line = raw_lines.len().saturating_sub(EDGE_BATCH_LINES);
-        let batch = raw_lines.split_off(first_line);
-        if raw_lines.capacity() > 2 * raw_lines.len() + EDGE_BATCH_LINES {
-            raw_lines.shrink_to_fit();
-        }
-        // Where a line's edges start among the layer's.
-        let edge_offset = |line: usize| anchors.offsets[line] - line;
-        let range = edge_offset(first_line)..edge_offset(first_line + batch.len());
+    // time, from the last batch back: each batch is drained in parallel, and
+    // its points freed, so the lines shrink as the edges grow, and each line's
+    // last edge takes over its shared handles.
+    while !lines.is_empty() {
+        let first_line = (lines.len() - 1) / EDGE_BATCH_LINES * EDGE_BATCH_LINES;
+        let range = anchors.edge_offset(first_line)..anchors.edge_offset(lines.len());
         let mut own = Vec::new();
         let mut rest = if batches.is_some() {
             own.reserve_exact(range.len());
@@ -244,30 +156,37 @@ pub(crate) fn append_layer_network(
         } else {
             &mut network.topology.edges.spare_capacity_mut()[range.clone()]
         };
-        let mut pieces = Vec::with_capacity(batch.len());
-        for line in first_line..first_line + batch.len() {
-            let (piece, tail) =
-                std::mem::take(&mut rest).split_at_mut(edge_offset(line + 1) - edge_offset(line));
+        let mut pieces = Vec::with_capacity(lines.len() - first_line);
+        for line in first_line..lines.len() {
+            let edges = anchors.edge_offset(line + 1) - anchors.edge_offset(line);
+            let (piece, tail) = std::mem::take(&mut rest).split_at_mut(edges);
             pieces.push(piece);
             rest = tail;
         }
-        batch
-            .into_par_iter()
+        lines
+            .par_drain(first_line..)
             .zip(pieces)
             .enumerate()
-            .for_each(|(offset, (raw_line, piece))| {
+            .filter(|(_, (_, piece))| !piece.is_empty())
+            .for_each(|(offset, (input, piece))| {
                 let line = first_line + offset;
-                let anchor_range = anchors.offsets[line]..anchors.offsets[line + 1];
+                let anchor_range = anchors.range(line);
                 write_line_edges(
-                    raw_line,
+                    input,
+                    points.line(line),
+                    points.range(line).start as u32,
                     &anchors.points[anchor_range.clone()],
                     &anchor_nodes[anchor_range],
                     node_offset,
                     // Edge ids run on line by line.
-                    (appended_from + edge_offset(line)) as u32,
+                    (appended_from + anchors.edge_offset(line)) as u32,
                     piece,
                 );
             });
+        if lines.capacity() > 2 * lines.len() + EDGE_BATCH_LINES {
+            lines.shrink_to_fit();
+        }
+        points.free_from(first_line);
         if batches.is_some() {
             // SAFETY: every line of the batch wrote each of its edges' slots
             // (`write_line_edges` fills its piece), and the lines' pieces
@@ -289,7 +208,8 @@ pub(crate) fn append_layer_network(
             edges.set_len(appended_from + edge_count)
         },
     }
-    drop(raw_lines);
+    drop(lines);
+    drop(points);
     drop(anchors);
     drop(anchor_nodes);
     observer(&format!("{layer_name}_topology_edges"));
@@ -329,283 +249,173 @@ pub(crate) fn append_layer_network(
     observer(&format!("{layer_name}_render_products"));
 }
 
-fn raw_line_from_input(input: SharedLineInput) -> Option<RawLine> {
-    // Already normalized and interned by `push_input`, and normalization is
-    // idempotent — re-running it here would only copy the shared list back out.
-    let snap_compat = snap_compat_key(input.layer, &input.attrs);
-    let node_chain = input
-        .node_chain
-        .into_iter()
-        .map(Some)
-        .chain(std::iter::repeat(None))
-        .take(input.geometry.len())
-        .collect::<Vec<_>>();
+/// Where [`append_layer_network`] puts a layer's edges.
+pub(crate) enum EdgeSink<'a> {
+    /// The network's topology.
+    Topology,
+    /// A vector per batch of lines.
+    Batches(&'a mut Vec<Vec<SharedTopologyEdge>>),
+    /// The compact form, nodes too: the network keeps neither.
+    Runs(&'a mut SegmentRuns),
+}
 
-    let mut points = Vec::<RawPoint>::with_capacity(input.geometry.len());
-    for ((lat, lng), source_node_id) in input.geometry.into_iter().zip(node_chain) {
-        let key = PointKey {
-            lat: to_fixed(lat),
-            lng: to_fixed(lng),
-        };
-        if points.last().map(RawPoint::key) != Some(key) {
-            points.push(RawPoint::new(key, source_node_id));
+impl EdgeSink<'_> {
+    pub(crate) fn reborrow(&mut self) -> EdgeSink<'_> {
+        match self {
+            Self::Topology => EdgeSink::Topology,
+            Self::Batches(batches) => EdgeSink::Batches(batches),
+            Self::Runs(runs) => EdgeSink::Runs(runs),
         }
     }
-    if points.len() < 2 {
-        return None;
-    }
-    points.shrink_to_fit();
-    Some(RawLine {
-        feature_id: input.feature_id,
-        layer: input.layer,
-        points,
-        attrs: input.attrs,
-        compile_inputs: input.compile_inputs,
-        min_zoom: input.min_zoom,
-        max_zoom: input.max_zoom,
-        sort_order: input.sort_order,
-        // Shared by `push_input`.
-        routing: input.routing,
-        source_lineage_ids: input.source_lineage_ids.into(),
-        snap_compat,
-    })
 }
 
-/// Each line's snap-compatibility key as a small id, so a snapped position
-/// is counted and identified by (point, id) rather than by a cloned key
-/// carrying an optional string. The ids number the layer's distinct keys in
-/// their sorted order; only their equality matters.
-fn line_snap_ids(raw_lines: &[RawLine]) -> Vec<u32> {
-    let mut keys = raw_lines
-        .par_iter()
-        .fold(FxHashSet::<&SnapCompatKey>::default, |mut keys, line| {
-            keys.insert(&line.snap_compat);
-            keys
-        })
-        .reduce(FxHashSet::default, |mut keys, more| {
-            keys.extend(more);
-            keys
-        })
-        .into_iter()
-        .collect::<Vec<_>>();
-    keys.sort_unstable();
-    let ids = keys
-        .into_iter()
-        .enumerate()
-        .map(|(id, key)| (key, id as u32))
-        .collect::<FxHashMap<_, _>>();
-    raw_lines
-        .par_iter()
-        .map(|line| ids[&line.snap_compat])
-        .collect()
-}
-
-/// Where each line's points start in the layer's points, flattened in line
-/// order; one more entry than lines, the last the point count.
-fn point_offsets(raw_lines: &[RawLine]) -> Vec<u32> {
-    let mut offsets = Vec::with_capacity(raw_lines.len() + 1);
-    let mut total = 0usize;
-    offsets.push(0);
-    for line in raw_lines {
-        total += line.points.len();
-        offsets.push(u32::try_from(total).expect("a layer's points fit in u32"));
-    }
-    offsets
-}
-
-/// The points a line may split at: its ends, and the points whose source
-/// node or snapped position recurs in the layer.
-fn line_anchors(recurrence: &[PointRecurrence]) -> impl Iterator<Item = usize> + '_ {
-    recurrence
-        .iter()
-        .enumerate()
-        .filter_map(move |(index, point)| {
-            let is_endpoint = index == 0 || index + 1 == recurrence.len();
-            (is_endpoint || point.repeated_source() || point.repeated_snapped()).then_some(index)
-        })
-}
-
-/// Every line's anchors ([`line_anchors`]), flattened in line order. A line
-/// has at least two (its ends), and an edge between each two consecutive
-/// ones.
-struct LayerAnchors {
-    /// Where each line's anchors start in `points`; one more entry than
-    /// lines, the last the anchor count.
-    offsets: Vec<usize>,
-    /// Each anchor's point index in its line.
-    points: Vec<u32>,
-}
-
-impl LayerAnchors {
-    fn new(raw_lines: &[RawLine], recurrence: &[PointRecurrence], point_offsets: &[u32]) -> Self {
-        let line_recurrence = |line: usize| {
-            &recurrence[point_offsets[line] as usize..point_offsets[line + 1] as usize]
-        };
-        let mut offsets = (0..raw_lines.len())
-            .into_par_iter()
-            .map(|line| line_anchors(line_recurrence(line)).count())
-            .collect::<Vec<_>>();
-        let group_lens = line_groups(raw_lines.len())
-            .map(|lines| offsets[lines].iter().sum())
-            .collect::<Vec<usize>>();
-        let mut total = 0;
-        for offset in &mut offsets {
-            let count = *offset;
-            debug_assert!(count >= 2, "a raw line has two distinct ends");
-            *offset = total;
-            total += count;
-        }
-        offsets.push(total);
-        u32::try_from(total).expect("a layer's anchors fit in u32");
-        let points = collect_by_line_groups(raw_lines.len(), &group_lens, |lines| {
-            lines.flat_map(|line| line_anchors(line_recurrence(line)).map(|index| index as u32))
-        });
-        Self { offsets, points }
-    }
-}
-
-/// A topology node's identity within one layer, as one sortable value: its
-/// source node, or its E7 position under its line's snap id.
-fn node_key(point: &RawPoint, snap_id: u32, prefer_snapped: bool) -> (u64, u64) {
-    let snapped = || {
-        (
-            1 << 32 | u64::from(snap_id),
-            u64::from(point.lat as u32) << 32 | u64::from(point.lng as u32),
-        )
-    };
-    if prefer_snapped {
-        snapped()
-    } else {
-        point
-            .source_node_id()
-            .map_or_else(snapped, |node_id| (0, node_id as u64))
-    }
-}
-
-fn node_key_share((high, low): (u64, u64)) -> usize {
-    share_of(low ^ high.rotate_left(32))
-}
-
-/// Numbers the layer's topology nodes. Each anchor is a node, keyed by
-/// [`node_key`]; walking the anchors line by line and along each line, a key
-/// gets the next id the first time it comes. That is the order the edges
-/// meet their nodes (start, then end, edge by edge), as consecutive edges
-/// share their anchor. Found by sorting `(key, anchor)` one share of the
-/// keys at a time: each anchor links to its key's first anchor, and one
-/// pass in anchor order numbers the first ones and reads the rest from
-/// them.
-///
-/// Returns each anchor's node id, and each node's point by id (its first
-/// anchor's).
-fn number_anchor_nodes(
-    raw_lines: &[RawLine],
-    line_snap_ids: &[u32],
-    recurrence: &[PointRecurrence],
-    point_offsets: &[u32],
-    anchors: &LayerAnchors,
-) -> (Vec<u32>, Vec<RawPoint>) {
-    let line_keys = |line: usize| {
-        let (points, snap_id) = (&raw_lines[line].points, line_snap_ids[line]);
-        let recurrence = &recurrence[point_offsets[line] as usize..];
-        let first_anchor = anchors.offsets[line];
-        anchors.points[first_anchor..anchors.offsets[line + 1]]
-            .iter()
-            .enumerate()
-            .map(move |(offset, &index)| {
-                let key = node_key(
-                    &points[index as usize],
-                    snap_id,
-                    recurrence[index as usize].repeated_snapped(),
-                );
-                (key, (first_anchor + offset) as u32)
-            })
-    };
-    let share_lens = line_groups(raw_lines.len())
-        .map(|lines| {
-            let mut lens = [0usize; RECURRENCE_SHARES];
-            for (key, _) in lines.flat_map(line_keys) {
-                lens[node_key_share(key)] += 1;
-            }
-            lens
-        })
-        .collect::<Vec<_>>();
-    let first_anchor = (0..anchors.points.len())
-        .into_par_iter()
-        .map(|_| AtomicU32::new(0))
-        .collect::<Vec<_>>();
-    for share in 0..RECURRENCE_SHARES {
-        let group_lens = share_lens
-            .iter()
-            .map(|lens| lens[share])
-            .collect::<Vec<_>>();
-        let mut keyed = collect_by_line_groups(raw_lines.len(), &group_lens, |lines| {
-            lines
-                .flat_map(line_keys)
-                .filter(|&(key, _)| node_key_share(key) == share)
-        });
-        keyed.par_sort_unstable();
-        keyed
-            .par_chunk_by(|left, right| left.0 == right.0)
-            .for_each(|run| {
-                let first = run[0].1;
-                for &(_, anchor) in run {
-                    first_anchor[anchor as usize].store(first, Ordering::Relaxed);
+impl SegmentRuns {
+    /// Appends a layer's lines, their edges a run for each of the points'
+    /// blocks, and its nodes. Each block is freed as its run is written.
+    fn append(
+        &mut self,
+        mut lines: Vec<SharedLineInput>,
+        points: LayerPoints,
+        anchors: &LayerAnchors,
+        anchor_nodes: &[u32],
+        node_points: &[RawPoint],
+    ) {
+        let first_line = self.lines.len();
+        let node_offset = self.node_source_ids.len() as u32;
+        let line_count = lines.len();
+        self.runs
+            .par_extend(points.into_blocks().map(|(block, range, points)| {
+                let block_lines = block * BLOCK_LINES..((block + 1) * BLOCK_LINES).min(line_count);
+                let edges =
+                    anchors.edge_offset(block_lines.start)..anchors.edge_offset(block_lines.end);
+                let mut run = SegmentRun {
+                    first_line: first_line + block_lines.start,
+                    line_ends: Vec::with_capacity(block_lines.len()),
+                    segments: Vec::with_capacity(edges.len()),
+                    // An edge has a point more than it adds to its line.
+                    points: Vec::with_capacity(points.len() + edges.len()),
+                };
+                for line in block_lines {
+                    let anchor_range = anchors.range(line);
+                    let line_anchors = anchors.points[anchor_range.clone()]
+                        .windows(2)
+                        .zip(anchor_nodes[anchor_range].windows(2));
+                    for (ends, nodes) in line_anchors {
+                        let place = |end: u32| end as usize - range.start;
+                        let stretch = &points[place(ends[0])..=place(ends[1])];
+                        simplified_indices(
+                            stretch.len(),
+                            |index| stretch[index].key(),
+                            |index| run.points.push(stretch[index].position.into()),
+                        );
+                        run.segments.push(RunSegment {
+                            start_node: nodes[0] + node_offset,
+                            end_node: nodes[1] + node_offset,
+                            points_end: run.points.len() as u32,
+                        });
+                    }
+                    run.line_ends.push(run.segments.len() as u32);
                 }
-            });
-    }
-    let mut node_of_anchor = first_anchor
-        .into_iter()
-        .map(AtomicU32::into_inner)
-        .collect::<Vec<_>>();
-    let mut node_points = Vec::new();
-    for (line, raw_line) in raw_lines.iter().enumerate() {
-        let line_anchors = anchors.offsets[line]..anchors.offsets[line + 1];
-        for (anchor, &index) in line_anchors.clone().zip(&anchors.points[line_anchors]) {
-            let first = node_of_anchor[anchor] as usize;
-            // An anchor after its key's first reads the id the first got.
-            node_of_anchor[anchor] = if first == anchor {
-                node_points.push(raw_line.points[index as usize]);
-                (node_points.len() - 1) as u32
-            } else {
-                node_of_anchor[first]
-            };
+                run
+            }));
+        self.node_source_ids
+            .par_extend(node_points.par_iter().map(RawPoint::source_node_id));
+        if self.lines.is_empty() {
+            self.lines = lines;
+        } else {
+            self.lines.append(&mut lines);
         }
     }
-    (node_of_anchor, node_points)
 }
 
-/// Writes a line's edges into `out`, one per stretch between consecutive
-/// anchors (`anchors`, with their nodes `anchor_nodes`), numbered on from
-/// `first_edge_id`, with their nodes numbered on from `node_offset`. The
-/// line's last edge takes over its shared handles; the others clone them.
+/// The plane each line lies in, as a small id, so a snapped position is told
+/// by (position, id) rather than by a cloned [`SnapCompatKey`]. Only the ids'
+/// equality matters.
+pub(crate) struct LinePlanes {
+    pub(crate) of_line: Vec<u32>,
+    /// Whether a plane is one of the ferries', by its id.
+    pub(crate) is_ferry: Vec<bool>,
+}
+
+impl LinePlanes {
+    pub(crate) fn new(lines: &[SharedLineInput]) -> Self {
+        // `push_input` shares each distinct tag list, so a few thousand lists
+        // are read rather than every line's.
+        let address = |line: &SharedLineInput| Arc::as_ptr(&line.attrs) as *const () as usize;
+        let lists = lines
+            .par_iter()
+            .fold(FxHashMap::default, |mut lists, line| {
+                lists.entry(address(line)).or_insert(&line.attrs);
+                lists
+            })
+            .reduce(FxHashMap::default, |mut lists, more| {
+                lists.extend(more);
+                lists
+            });
+        let mut ids = FxHashMap::<SnapCompatKey, u32>::default();
+        let mut is_ferry = Vec::new();
+        let plane_of_list = lists
+            .into_iter()
+            .map(|(address, attrs)| {
+                let key = snap_compat_key(attrs);
+                let ferry = key.brunnel == BrunnelKind::Ferry;
+                let id = *ids.entry(key).or_insert_with(|| {
+                    is_ferry.push(ferry);
+                    is_ferry.len() as u32 - 1
+                });
+                (address, id)
+            })
+            .collect::<FxHashMap<_, _>>();
+        let of_line = lines
+            .par_iter()
+            .map(|line| plane_of_list[&address(line)])
+            .collect();
+        Self { of_line, is_ferry }
+    }
+}
+
+/// Writes a line's edges into `out`, one per stretch of its `points` between
+/// consecutive anchors (`anchors`, with their nodes `anchor_nodes`), numbered
+/// on from `first_edge_id`, with their nodes numbered on from `node_offset`.
+/// `first_point` is the place of the line's first point among the layer's, as
+/// the anchors are given. The line's last edge takes over its shared handles;
+/// the others clone them.
 fn write_line_edges(
-    raw_line: RawLine,
+    line: SharedLineInput,
+    points: &[RawPoint],
+    first_point: u32,
     anchors: &[u32],
     anchor_nodes: &[u32],
     node_offset: u32,
     first_edge_id: u32,
     out: &mut [MaybeUninit<SharedTopologyEdge>],
 ) {
-    let RawLine {
+    let SharedLineInput {
         feature_id,
         layer,
-        points,
+        geometry: _,
+        node_chain: _,
+        source_lineage_ids,
         attrs,
         compile_inputs,
         min_zoom,
         max_zoom,
         sort_order,
         routing,
-        source_lineage_ids,
-        snap_compat: _,
-    } = raw_line;
+    } = line;
+    let source_lineage_ids: Arc<[i64]> = if source_lineage_ids.is_empty() {
+        Arc::new([feature_id])
+    } else {
+        source_lineage_ids.into()
+    };
     assert_eq!(
         out.len() + 1,
         anchors.len(),
         "a line has an edge per anchor pair"
     );
     let geometry = |offset: usize| {
-        let (start_index, end_index) = (anchors[offset] as usize, anchors[offset + 1] as usize);
+        let index = |anchor: u32| (anchor - first_point) as usize;
+        let (start_index, end_index) = (index(anchors[offset]), index(anchors[offset + 1]));
         debug_assert!(start_index < end_index);
         let stretch = &points[start_index..=end_index];
         let mut geometry = Vec::with_capacity(stretch.len());
@@ -658,138 +468,6 @@ fn write_line_edges(
     ));
 }
 
-/// Whether each point's source node, and its position under its line's snap
-/// key, occurs more than once in the layer, flattened in line order. Counted
-/// by sorting `(key, point)` pairs, one key at a time and one share of the
-/// keys at a time ([`RECURRENCE_SHARES`]; equal keys fall in the same share):
-/// 16 bytes for a share's points, where hash maps of counts sized to the
-/// point count took ~20 times that for all of them together. Each share's
-/// pairs are gathered and their runs marked in parallel.
-fn point_recurrence(
-    raw_lines: &[RawLine],
-    line_snap_ids: &[u32],
-    point_offsets: &[u32],
-) -> Vec<PointRecurrence> {
-    let point_count = *point_offsets.last().unwrap_or(&0) as usize;
-    let flags = (0..point_count)
-        .into_par_iter()
-        .map(|_| AtomicU8::new(0))
-        .collect::<Vec<_>>();
-    let line_points = |line: usize| {
-        let base = point_offsets[line];
-        raw_lines[line]
-            .points
-            .iter()
-            .enumerate()
-            .map(move |(index, point)| (point, base + index as u32))
-    };
-    let line_snapped = |line: usize| {
-        let snap_id = line_snap_ids[line];
-        line_points(line).map(move |(point, index)| (point, snap_id, index))
-    };
-
-    // Per line group, its points in each share: by source node, then by
-    // snapped position.
-    let share_lens = line_groups(raw_lines.len())
-        .map(|lines| {
-            let mut lens = [[0usize; RECURRENCE_SHARES]; 2];
-            for (point, snap_id, _) in lines.flat_map(line_snapped) {
-                if let Some(node_id) = point.source_node_id() {
-                    lens[0][source_share(node_id)] += 1;
-                }
-                lens[1][snapped_share(point, snap_id)] += 1;
-            }
-            lens
-        })
-        .collect::<Vec<_>>();
-
-    for share in 0..RECURRENCE_SHARES {
-        let group_lens = share_lens
-            .iter()
-            .map(|lens| lens[0][share])
-            .collect::<Vec<_>>();
-        let mut by_source = collect_by_line_groups(raw_lines.len(), &group_lens, |lines| {
-            lines
-                .flat_map(line_points)
-                .filter_map(move |(point, index)| {
-                    point
-                        .source_node_id()
-                        .filter(|node_id| source_share(*node_id) == share)
-                        .map(|node_id| (node_id, index))
-                })
-        });
-        by_source.par_sort_unstable();
-        mark_repeated(
-            &by_source,
-            |entry| entry.0,
-            |entry| entry.1,
-            &flags,
-            REPEATED_SOURCE,
-        );
-    }
-
-    for share in 0..RECURRENCE_SHARES {
-        let group_lens = share_lens
-            .iter()
-            .map(|lens| lens[1][share])
-            .collect::<Vec<_>>();
-        let mut by_snapped = collect_by_line_groups(raw_lines.len(), &group_lens, |lines| {
-            lines
-                .flat_map(line_snapped)
-                .filter(move |&(point, snap_id, _)| snapped_share(point, snap_id) == share)
-                .map(|(point, snap_id, index)| ([point.lat, point.lng], snap_id, index))
-        });
-        by_snapped.par_sort_unstable();
-        mark_repeated(
-            &by_snapped,
-            |entry| (entry.0, entry.1),
-            |entry| entry.2,
-            &flags,
-            REPEATED_SNAPPED,
-        );
-    }
-    flags
-        .into_iter()
-        .map(|flag| PointRecurrence(flag.into_inner()))
-        .collect()
-}
-
-/// Sets `bit` on the points of every run of more than one equal key in
-/// `sorted`.
-fn mark_repeated<T: Sync, K: PartialEq>(
-    sorted: &[T],
-    key: impl Fn(&T) -> K + Sync,
-    point: impl Fn(&T) -> u32 + Sync,
-    flags: &[AtomicU8],
-    bit: u8,
-) {
-    sorted
-        .par_chunk_by(|left, right| key(left) == key(right))
-        .filter(|run| run.len() > 1)
-        .for_each(|run| {
-            for entry in run {
-                flags[point(entry) as usize].fetch_or(bit, Ordering::Relaxed);
-            }
-        });
-}
-
-/// The shares [`point_recurrence`] splits each key's points into: the top
-/// [`RECURRENCE_SHARE_BITS`] bits of a multiplicative hash of the key.
-const RECURRENCE_SHARE_BITS: u32 = 2;
-const RECURRENCE_SHARES: usize = 1 << RECURRENCE_SHARE_BITS;
-
-fn share_of(key: u64) -> usize {
-    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - RECURRENCE_SHARE_BITS)) as usize
-}
-
-fn source_share(node_id: i64) -> usize {
-    share_of(node_id as u64)
-}
-
-fn snapped_share(point: &RawPoint, snap_id: u32) -> usize {
-    share_of((u64::from(point.lat as u32) << 32 | u64::from(point.lng as u32)) ^ u64::from(snap_id))
-}
-
 /// A point's E7 coordinates. Line points are the node store's `i32` E7
 /// values (or crossings inserted between them), so they fit.
 pub(crate) fn e7(point: PointKey) -> [i32; 2] {
@@ -799,7 +477,7 @@ pub(crate) fn e7(point: PointKey) -> [i32; 2] {
 
 /// The plane a line lies in. `bridge=no`, `tunnel=no` and `ford=no` are the
 /// surface, and so is `layer=0`, the default layer.
-fn snap_compat_key(_layer: SharedLineLayer, attrs: &[(String, String)]) -> SnapCompatKey {
+fn snap_compat_key(attrs: &[(String, String)]) -> SnapCompatKey {
     let layer_value = attr_value(attrs, "layer")
         .map(str::trim)
         .filter(|value| !value.is_empty() && value.parse::<i16>().ok() != Some(0))

@@ -311,6 +311,33 @@ def test_nearest_facilities(run, points):
         assert hits[0].hasGeometry()
 
 
+def test_nearest_facilities_keeps_no_hit_and_source_error_rows(run, points):
+    from qgis.core import NULL
+
+    off_network = (10.0, 10.0)
+    result = run(
+        "nearest_facilities",
+        {
+            "INCIDENTS": point_layer([points[0], off_network]),
+            "INCIDENT_ID": "name",
+            "FACILITIES": point_layer([off_network]),
+            "FACILITY_ID": "name",
+            "OUTPUT": "memory:",
+        },
+    )
+    out = features(layer_of(result, "OUTPUT"))
+    assert len(out) == 2
+    rows = {f["sourceId"]: f for f in out}
+    assert rows["p0"]["error"] == "unreachable"
+    assert rows["p1"]["error"] == "no_candidate"
+    for row in rows.values():
+        assert not row.hasGeometry()
+        assert all(
+            row[name] == NULL
+            for name in ("targetId", "rank", "cost", "distanceM", "durationS", "minutes")
+        )
+
+
 def test_service_areas_per_point_and_together(run, points):
     layer = point_layer(points[:3])
     result = run(

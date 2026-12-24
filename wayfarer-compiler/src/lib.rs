@@ -46,25 +46,29 @@ use osm_pbf_ingest::{
 };
 pub use package_build::{
     ContainerOptions, ContainerReport, ContainerRule, PackageBuildOptions, PackageBuildReport,
-    StoredPotential, StoredPotentialSet, StoredPotentials,
+    StoredPotential, StoredPotentialSet, StoredPotentials, StoredTurnMetrics,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use wayfarer_line_network::{
-    DirectionalAccessModel, RoadRoutingAttrs, SharedLineInput, SharedLineLayer, SharedLineNetwork,
-    SharedLineNetworkBuilder, SharedLineTopology, SharedTopologyEdge,
+    DirectionalAccessModel, RoadRoutingAttrs, SegmentRuns, SharedLineInput, SharedLineLayer,
+    SharedLineNetwork, SharedLineNetworkBuilder,
 };
+#[cfg(test)]
+use wayfarer_line_network::{RunSegment, SegmentRun};
+use wayfarer_package::sort::par_sort_unstable;
 use wayfarer_package::{codec, math};
 use wayfarer_road_graph::{
     DirectionalAccess, EnhanceOptions, Hazmat, NodeBarrierTags, ROAD_GRAPH_SNAPSHOT_VERSION,
     RelationMemberRefType, RoadGraph, RoadGraphBuilder, RoadGraphInputReport,
     RoadGraphPackageManifest, RoadGraphQualityManifest, RoadGraphTopologyRepairReport,
-    RoadTurnRestriction, RoadType, RoadWayFacts, RoutableWay, SharedInfoIndex, TagInterner,
-    TemplateWay, TrafficControl, TrafficControlDirection, TrafficControlPoint, WayTemplate,
+    RoadTurnRestriction, RoadType, RoadWayFacts, RoutableWay, SegmentWay, SharedInfoIndex,
+    TagInterner, TrafficControl, TrafficControlDirection, TrafficControlPoint, WayTemplate,
     enhance_road_graph_with, evaluate_road_graph_quality, resolve_turn_restrictions_with_report,
     toll_is_cash_only, vehicle_access_is_destination_only,
 };
@@ -75,6 +79,7 @@ mod job;
 mod profiling;
 mod route_memberships;
 mod time_zones;
+mod way_tags;
 
 pub use api::{
     CompileError, CompileProgress, CompileRequest, CompileResult, ContainerSpec, MemoryProfile,
@@ -86,6 +91,7 @@ pub use wayfarer_package::{AttributeGroups, CancelToken, MobilityProfile};
 use job::{Job, ProgressFn};
 use profiling::Phase;
 use route_memberships::CollectedRouteMemberships;
+use way_tags::{WayAttributePool, WayAttributes, WayTags};
 
 /// The road-graph half of a compile, as `api` resolves it from a
 /// [`CompileRequest`].
@@ -326,6 +332,19 @@ fn compile_with_job(
     road_graph.way_facts = Vec::new();
     road_graph.route_memberships = Vec::new();
     road_graph.turn_restrictions = Vec::new();
+    // The package's ids, from the graph rather than from the order it was
+    // built in. A build that numbers nodes by rank gives them itself, in one
+    // move; a snapshot holds the package order's.
+    #[cfg(feature = "road-graph-snapshot")]
+    let snapshot = request.road_graph_snapshot.is_some();
+    #[cfg(not(feature = "road-graph-snapshot"))]
+    let snapshot = false;
+    if snapshot || !package_build::numbers_nodes_by_rank(&request.package_options) {
+        let phase = Phase::start("renumber_in_package_order");
+        package_build::renumber_in_package_order(&mut road_graph)
+            .map_err(|error| CompileError::Failed(error.to_string()))?;
+        drop(phase);
+    }
     #[cfg(feature = "road-graph-snapshot")]
     if let Some(path) = &request.road_graph_snapshot {
         wayfarer_road_graph::persist_road_graph_file(path, &road_graph).map_err(|error| {
@@ -492,6 +511,10 @@ pub(crate) struct OsmRoadNetworkCollector {
     /// The last way batch, collected but not yet appended: see
     /// [`on_way_batch`](Pass2Sink::on_way_batch).
     collected: Vec<Result<CollectedWay, String>>,
+    /// The vector of the batch before, emptied, for the next one.
+    appended: Vec<Result<CollectedWay, String>>,
+    /// The attributes the ways collected so far share.
+    attributes: WayAttributePool,
     /// Ferries whose `duration` becomes their speed once their length is
     /// known, with the position of their line in `builder`.
     ferries: Vec<(usize, Box<PendingFerry>)>,
@@ -502,6 +525,8 @@ pub(crate) struct OsmRoadNetworkCollector {
     turn_restrictions: Vec<RoadTurnRestriction>,
     route_memberships: CollectedRouteMemberships,
     way_facts: EncodedWayFacts,
+    /// The lines' nodes among those to locate, once all lines are pushed.
+    node_refs: NodeRefs,
     /// The last way id appended, and whether some way id was not above the
     /// one before it: only then can a way id appear twice (a file sorted by
     /// id, as PBF extracts are, never sets it).
@@ -538,6 +563,10 @@ struct PendingFerry {
 /// finish, graph building and enrichment. Encoded, Małopolskie's 670k ways
 /// take 57 MB plus a 16-byte index entry per way.
 ///
+/// Many ways have the facts of another (most have no name), so distinct facts
+/// are kept once, without the way id: a way's offset then also tells its facts
+/// from other ones, and enrichment derives each distinct one's attributes once.
+///
 /// Between collection and enrichment the bytes wait in a scratch file
 /// ([`spill`](EncodedWayFacts::spill)): nothing reads them while the line
 /// network and the graph are built, the compile's highest steps before the
@@ -548,7 +577,13 @@ struct PendingFerry {
 struct EncodedWayFacts {
     /// `(way id, byte offset)`, sorted by way id once collection ends.
     index: Vec<(i64, u64)>,
+    /// The distinct facts' encodings, with 0 for the way id, each after its
+    /// length without the id ([`FACTS_LEN_BYTES`]). Offsets are to the
+    /// encoding.
     bytes: Vec<u8>,
+    /// The offset of the last facts of each content hash, until collection
+    /// ends.
+    by_hash: FxHashMap<u64, u64>,
     /// Where the bytes are while spilled.
     spilled: Option<PathBuf>,
     /// The spilled file once restored, and its path, removed on drop.
@@ -556,10 +591,41 @@ struct EncodedWayFacts {
 }
 
 impl EncodedWayFacts {
-    /// Appends facts already encoded with [`codec::to_vec`].
+    /// Adds facts already encoded with [`codec::to_vec`].
     fn insert_encoded(&mut self, way_id: i64, encoded: &[u8]) {
-        self.index.push((way_id, self.bytes.len() as u64));
-        self.bytes.extend_from_slice(encoded);
+        let offset = self.intern(encoded);
+        self.index.push((way_id, offset));
+    }
+
+    /// The offset of `encoded` facts, but for their way id, appended unless
+    /// equal ones are there.
+    fn intern(&mut self, encoded: &[u8]) -> u64 {
+        // The way id is the first field.
+        let (_, facts) =
+            codec::take_from_slice::<i64>(encoded).expect("encoded facts start with the way id");
+        let hash = {
+            let mut hasher = rustc_hash::FxHasher::default();
+            hasher.write(facts);
+            hasher.finish()
+        };
+        if let Some(&offset) = self.by_hash.get(&hash) {
+            let start = offset as usize;
+            let len = self.bytes[start - FACTS_LEN_BYTES..start]
+                .try_into()
+                .map(u32::from_le_bytes)
+                .expect("a length before the facts");
+            if self.bytes[start + 1..start + 1 + len as usize] == *facts {
+                return offset;
+            }
+        }
+        let len = u32::try_from(facts.len()).expect("facts under 4 GiB");
+        self.bytes.extend_from_slice(&len.to_le_bytes());
+        let offset = self.bytes.len() as u64;
+        // 0 for the way id, a byte in this encoding.
+        self.bytes.push(0);
+        self.bytes.extend_from_slice(facts);
+        self.by_hash.insert(hash, offset);
+        offset
     }
 
     /// Takes `way_id`'s place in the index now, for facts encoded later and
@@ -572,8 +638,7 @@ impl EncodedWayFacts {
 
     /// The facts for a slot [`reserve`](Self::reserve) returned.
     fn fill(&mut self, slot: usize, encoded: &[u8]) {
-        self.index[slot].1 = self.bytes.len() as u64;
-        self.bytes.extend_from_slice(encoded);
+        self.index[slot].1 = self.intern(encoded);
     }
 
     /// Sorts the index for lookup. A way id inserted more than once keeps its
@@ -591,6 +656,7 @@ impl EncodedWayFacts {
         sealed.shrink_to_fit();
         self.index = sealed;
         self.bytes.shrink_to_fit();
+        self.by_hash = FxHashMap::default();
     }
 
     /// Moves the bytes to a file in `dir` until [`restore`](Self::restore).
@@ -636,17 +702,37 @@ impl EncodedWayFacts {
         }
     }
 
-    fn get(&self, way_id: i64) -> Result<Option<RoadWayFacts>, String> {
+    /// Where `way_id`'s facts are, once sealed: equal offsets, equal facts.
+    /// `near` is a place in the index to look from, left at the way's: ways
+    /// asked for in ascending order are mostly the next one.
+    fn offset(&self, way_id: i64, near: &mut usize) -> Option<u64> {
+        const LOOK_AHEAD: usize = 8;
+        let ahead = self.index.get(*near..).unwrap_or(&[]);
+        for (step, &(id, offset)) in ahead.iter().take(LOOK_AHEAD).enumerate() {
+            if id >= way_id {
+                if id == way_id {
+                    *near += step;
+                    return Some(offset);
+                }
+                break;
+            }
+        }
+        let found = self.index.binary_search_by_key(&way_id, |(id, _)| *id);
+        *near = found.unwrap_or_else(|next| next);
+        found.ok().map(|at| self.index[at].1)
+    }
+
+    /// The facts at `offset`, with 0 for their way id.
+    fn at(&self, offset: u64) -> Result<RoadWayFacts, String> {
         debug_assert!(self.spilled.is_none(), "way facts read while spilled");
-        let Ok(position) = self.index.binary_search_by_key(&way_id, |(id, _)| *id) else {
-            return Ok(None);
-        };
-        let offset = self.index[position].1 as usize;
-        codec::take_from_slice(&self.bytes()[offset..])
-            .map(|(facts, _)| Some(facts))
-            .map_err(|error| format!("Failed to decode way facts for way {way_id}: {error}"))
+        codec::take_from_slice(&self.bytes()[offset as usize..])
+            .map(|(facts, _)| facts)
+            .map_err(|error| format!("Failed to decode way facts: {error}"))
     }
 }
+
+/// Bytes of the length before each of [`EncodedWayFacts`]' facts.
+const FACTS_LEN_BYTES: usize = size_of::<u32>();
 
 impl Drop for EncodedWayFacts {
     fn drop(&mut self) {
@@ -660,11 +746,9 @@ impl Drop for EncodedWayFacts {
 }
 
 struct CollectedRoadInputs {
-    /// The line network, its topology's edges taken out into
-    /// `topology_edges`.
+    /// The line network, its topology in `segments`.
     network: SharedLineNetwork,
-    /// The topology's edges, in edge id order, a batch at a time.
-    topology_edges: Vec<Vec<SharedTopologyEdge>>,
+    segments: SegmentRuns,
     turn_restrictions: Vec<RoadTurnRestriction>,
     route_memberships: CollectedRouteMemberships,
     barrier_node_tags: HashMap<i64, NodeBarrierTags>,
@@ -675,19 +759,14 @@ struct CollectedRoadInputs {
 
 impl OsmRoadNetworkCollector {
     /// Appends the last way batch, and returns the distinct node IDs of the
-    /// routable ways, sorted: the nodes to locate.
+    /// routable ways, sorted: the nodes to locate. Where each node of each way
+    /// is among them stays in `node_refs`.
     fn take_node_ids(&mut self) -> Result<Vec<i64>, String> {
-        let last = std::mem::take(&mut self.collected);
-        self.append(last)?;
-        let inputs = self.builder.inputs_mut();
-        let total = inputs.iter().map(|input| input.node_chain.len()).sum();
-        let mut node_ids = Vec::with_capacity(total);
-        for input in inputs.iter() {
-            node_ids.extend_from_slice(&input.node_chain);
-        }
-        node_ids.par_sort_unstable();
-        node_ids.dedup();
-        node_ids.shrink_to_fit();
+        let mut last = std::mem::take(&mut self.collected);
+        self.append(&mut last)?;
+        self.appended = Vec::new();
+        let (node_ids, node_refs) = NodeRefs::of(self.builder.inputs_mut());
+        self.node_refs = node_refs;
         Ok(node_ids)
     }
 
@@ -712,14 +791,19 @@ impl OsmRoadNetworkCollector {
         apply_junction_exits(&mut self.way_facts, &self.exit_links, &junctions)?;
         drop(junctions);
         drop(std::mem::take(&mut self.exit_links));
-        let locations = &located.locations;
+        let positions = node_positions(located.locations);
+        let node_refs = std::mem::take(&mut self.node_refs);
         let inputs = self.builder.inputs_mut();
         // The lines with nodes the file does not hold, cut there, by position.
         let cut_lines = inputs
             .par_iter_mut()
             .enumerate()
-            .filter_map(|(position, input)| place_line(locations, input).map(|cut| (position, cut)))
+            .filter_map(|(line, input)| {
+                place_line(&positions, node_refs.of_line(line), input).map(|cut| (line, cut))
+            })
             .collect::<Vec<_>>();
+        drop(positions);
+        drop(node_refs);
         let cut_line = |position: usize| {
             cut_lines
                 .binary_search_by_key(&position, |(at, _)| *at)
@@ -898,14 +982,14 @@ impl UnfinishedRoadInputs {
         // Routing consumes topology only: render products belong exclusively
         // to vector compilation and are never derived here.
         #[cfg(not(feature = "benchmark-profiling"))]
-        let (network, topology_edges) = self.builder.finish_topology_batches();
+        let (network, segments) = self.builder.finish_segment_runs(&mut |_| {});
         #[cfg(feature = "benchmark-profiling")]
-        let (network, topology_edges) = self
+        let (network, segments) = self
             .builder
-            .finish_topology_batches_with_observer(&mut |name| profiling::checkpoint(name));
+            .finish_segment_runs(&mut |name| profiling::checkpoint(name));
         Ok(CollectedRoadInputs {
             network,
-            topology_edges,
+            segments,
             turn_restrictions: self.turn_restrictions,
             route_memberships: self.route_memberships,
             barrier_node_tags: self.barrier_node_tags,
@@ -933,18 +1017,25 @@ impl Pass2Sink for OsmRoadNetworkCollector {
     fn on_way_batch(&mut self, batch: WayBatch) -> Result<(), String> {
         // The batch before this one is appended while this one is collected
         // across the pool, so the appends don't hold the decode workers up.
-        let previous = std::mem::take(&mut self.collected);
-        let (collected, appended) = rayon::join(
+        let mut previous = std::mem::take(&mut self.collected);
+        let mut collected = std::mem::take(&mut self.appended);
+        let attributes = std::mem::take(&mut self.attributes);
+        let ((), appended) = rayon::join(
             || {
                 batch
                     .ways
                     .into_par_iter()
-                    .map(collect_way)
-                    .collect::<Vec<_>>()
+                    .map_init(
+                        || attributes.take(),
+                        |taken, way| collect_way(way, &mut taken.attributes),
+                    )
+                    .collect_into_vec(&mut collected);
             },
-            || self.append(previous),
+            || self.append(&mut previous),
         );
+        self.attributes = attributes;
         self.collected = collected;
+        self.appended = previous;
         appended
     }
 
@@ -957,9 +1048,9 @@ impl Pass2Sink for OsmRoadNetworkCollector {
 
 impl OsmRoadNetworkCollector {
     /// Appends one batch's ways, in order: their facts, and their lines to
-    /// the builder.
-    fn append(&mut self, collected: Vec<Result<CollectedWay, String>>) -> Result<(), String> {
-        for way in collected {
+    /// the builder. Leaves `collected` empty.
+    fn append(&mut self, collected: &mut Vec<Result<CollectedWay, String>>) -> Result<(), String> {
+        for way in collected.drain(..) {
             let way = way?;
             if !self.way_ids_unordered && self.last_way_id.is_some_and(|last| way.way_id <= last) {
                 self.start_tracking_line_facts();
@@ -1025,18 +1116,24 @@ struct CollectedWay {
     exit_node: Option<i64>,
 }
 
-fn collect_way(way: osm_pbf_ingest::NormalizedWay) -> Result<CollectedWay, String> {
-    let facts = (way.tags.contains_key("highway") || is_ferry_line(&way.tags))
-        .then(|| road_way_facts_from_tags(way.way_id, &way.tags));
-    let encode = |facts: Option<RoadWayFacts>| {
+fn collect_way(
+    way: osm_pbf_ingest::NormalizedWay,
+    attributes: &mut WayAttributes,
+) -> Result<CollectedWay, String> {
+    let tags = WayTags::new(&way.tags);
+    let facts = (tags.contains_key("highway") || is_ferry_line(&tags))
+        .then(|| road_way_facts_from_tags(way.way_id, &tags));
+    // By reference: the facts are about 1 KB.
+    let encode = |facts: &Option<RoadWayFacts>| {
         facts
-            .map(|facts| encode_way_facts(way.way_id, &facts))
+            .as_ref()
+            .map(|facts| encode_way_facts(way.way_id, facts))
             .transpose()
     };
-    if !is_routable_line(&way.tags, way.is_closed) {
+    if !is_routable_line(&tags, way.is_closed) {
         return Ok(CollectedWay {
             way_id: way.way_id,
-            encoded_facts: encode(facts)?,
+            encoded_facts: encode(&facts)?,
             unplaced: None,
             exit_node: None,
         });
@@ -1047,24 +1144,26 @@ fn collect_way(way: osm_pbf_ingest::NormalizedWay) -> Result<CollectedWay, Strin
     let ferry_duration_s = facts
         .as_ref()
         .filter(|facts| facts.is_ferry)
-        .and_then(|_| way.tags.get("duration").and_then(osm_duration_s));
-    let (encoded_facts, ferry) = match (facts, ferry_duration_s) {
-        (Some(facts), Some(duration_s)) => (
+        .and_then(|_| tags.get("duration").and_then(osm_duration_s));
+    let (encoded_facts, ferry) = match ferry_duration_s {
+        None => (encode(&facts)?, None),
+        Some(duration_s) => (
             None,
-            Some(Box::new(PendingFerry {
-                facts,
-                duration_s,
-                slot: usize::MAX,
-            })),
+            facts.map(|facts| {
+                Box::new(PendingFerry {
+                    facts,
+                    duration_s,
+                    slot: usize::MAX,
+                })
+            }),
         ),
-        (facts, _) => (encode(facts)?, None),
     };
     let exit_node = encoded_facts
         .as_ref()
-        .and_then(|_| link_departure_node(&way.tags, &way.node_ids));
-    let road_class = road_class(&way.tags);
-    let attrs = routing_topology_attrs(&way.tags, road_class);
-    let routing = road_routing_attrs(&way.tags, road_class);
+        .and_then(|_| link_departure_node(&tags, &way.node_ids));
+    let road_class = road_class(&tags);
+    let attrs = attributes.topology(&tags, road_class);
+    let routing = attributes.routing(&tags, road_class);
     Ok(CollectedWay {
         way_id: way.way_id,
         encoded_facts,
@@ -1074,13 +1173,14 @@ fn collect_way(way: osm_pbf_ingest::NormalizedWay) -> Result<CollectedWay, Strin
                 layer: SharedLineLayer::Roads,
                 geometry: Vec::new(),
                 node_chain: way.node_ids,
-                source_lineage_ids: vec![way.way_id],
+                // None: the line's own way.
+                source_lineage_ids: Vec::new(),
                 attrs,
-                compile_inputs: Arc::from([]),
+                compile_inputs: Arc::default(),
                 min_zoom: road_min_zoom(road_class),
                 max_zoom: 14,
                 sort_order: road_sort_order(road_class),
-                routing: Some(Arc::new(routing)),
+                routing: Some(routing),
             },
             ferry,
         }),
@@ -1168,38 +1268,141 @@ fn encode_way_facts(way_id: i64, facts: &RoadWayFacts) -> Result<Vec<u8>, String
         .map_err(|error| format!("Failed to encode way facts for way {way_id}: {error}"))
 }
 
-/// Gives a line its nodes' positions as its geometry. A node the file does not
+/// Every line's nodes as places in the sorted list of their distinct IDs,
+/// line after line. The list comes from sorting the lines' node IDs, which
+/// tells each its place for little more, where finding one in the list
+/// again takes several reads from memory.
+#[derive(Default)]
+struct NodeRefs {
+    places: Vec<u32>,
+    /// Where each line's nodes start in `places`, and their count.
+    starts: Vec<u32>,
+}
+
+impl NodeRefs {
+    /// The sorted distinct node IDs of `lines`, and where their nodes are
+    /// among them.
+    fn of(lines: &[SharedLineInput]) -> (Vec<i64>, Self) {
+        let mut starts = Vec::with_capacity(lines.len() + 1);
+        let mut total = 0;
+        let (mut lowest, mut highest) = (i64::MAX, i64::MIN);
+        starts.push(0);
+        for line in lines {
+            total += line.node_chain.len();
+            starts.push(u32::try_from(total).expect("the lines' nodes are counted in u32"));
+            for &id in &line.node_chain {
+                lowest = lowest.min(id);
+                highest = highest.max(id);
+            }
+        }
+        let refs = lines
+            .iter()
+            .flat_map(|line| &line.node_chain)
+            .copied()
+            .zip(0u32..);
+        let mut found = Self {
+            places: vec![0; total],
+            starts,
+        };
+        // An ID, from the lowest, and the node's index fit in one word unless
+        // the lines have billions of nodes, and sort faster than as a pair.
+        let index_bits = usize::BITS - total.leading_zeros();
+        let id_bits = u64::BITS - highest.max(lowest).abs_diff(lowest).leading_zeros();
+        let node_ids = if id_bits + index_bits <= u64::BITS {
+            let mut words = Vec::with_capacity(total);
+            words.extend(refs.map(|(id, at)| id.abs_diff(lowest) << index_bits | u64::from(at)));
+            par_sort_unstable(&mut words);
+            let index = (1u64 << index_bits) - 1;
+            found.number(words.into_iter().map(|word| {
+                let id = lowest.wrapping_add_unsigned(word >> index_bits);
+                (id, (word & index) as u32)
+            }))
+        } else {
+            let mut refs = refs.collect::<Vec<_>>();
+            par_sort_unstable(&mut refs);
+            found.number(refs.into_iter())
+        };
+        (node_ids, found)
+    }
+
+    /// Sets the places of nodes given sorted by ID, each with its index, and
+    /// returns the distinct IDs.
+    fn number(&mut self, sorted: impl Iterator<Item = (i64, u32)>) -> Vec<i64> {
+        let mut node_ids = Vec::with_capacity(self.places.len());
+        for (id, at) in sorted {
+            if node_ids.last() != Some(&id) {
+                node_ids.push(id);
+            }
+            self.places[at as usize] = node_ids.len() as u32 - 1;
+        }
+        node_ids.shrink_to_fit();
+        node_ids
+    }
+
+    fn of_line(&self, line: usize) -> &[u32] {
+        &self.places[self.starts[line] as usize..self.starts[line + 1] as usize]
+    }
+}
+
+/// The nodes' positions in degrees, in the order of their IDs; not a number
+/// for those the file does not hold.
+fn node_positions(locations: NodeLocations) -> Vec<(f64, f64)> {
+    const CHUNK: usize = 1 << 16;
+    let ids = locations.node_ids();
+    let mut positions = vec![(f64::NAN, f64::NAN); ids.len()];
+    positions
+        .par_chunks_mut(CHUNK)
+        .zip(ids.par_chunks(CHUNK))
+        .for_each(|(positions, ids)| {
+            let mut cursor = locations.cursor();
+            for (position, &id) in positions.iter_mut().zip(ids) {
+                if let Some(located) = cursor.get(id) {
+                    *position = located;
+                }
+            }
+        });
+    positions
+}
+
+/// Gives a line its nodes' positions as its geometry: its nodes are at
+/// `places` in `positions` ([`node_positions`]). A node the file does not
 /// hold cuts the line there: the line keeps its first stretch of two or more
 /// located nodes in a row (or none, and is then dropped), and the later
 /// stretches come back as [`CutLine::pieces`]. `None` when every node was
 /// located.
-fn place_line(locations: &NodeLocations, input: &mut SharedLineInput) -> Option<CutLine> {
-    let mut cursor = locations.cursor();
-    let mut geometry = Vec::with_capacity(input.node_chain.len());
+fn place_line(
+    positions: &[(f64, f64)],
+    places: &[u32],
+    input: &mut SharedLineInput,
+) -> Option<CutLine> {
+    let is_missing = |position: &(f64, f64)| position.0.is_nan();
+    let mut geometry = places
+        .iter()
+        .map(|&place| positions[place as usize])
+        .collect::<Vec<_>>();
+    if !geometry.iter().any(is_missing) {
+        input.geometry = geometry;
+        return None;
+    }
     // Where the located nodes are cut: the number of located nodes before
     // each missing one.
     let mut cuts = Vec::new();
     let mut missing = 0;
-    input
-        .node_chain
-        .retain(|node_id| match cursor.get(*node_id) {
-            Some(position) => {
-                geometry.push(position);
-                true
+    let mut located = 0;
+    let mut nodes = geometry.iter();
+    input.node_chain.retain(|_| {
+        let is_located = nodes.next().is_some_and(|position| !is_missing(position));
+        if is_located {
+            located += 1;
+        } else {
+            missing += 1;
+            if cuts.last() != Some(&located) {
+                cuts.push(located);
             }
-            None => {
-                missing += 1;
-                if cuts.last() != Some(&geometry.len()) {
-                    cuts.push(geometry.len());
-                }
-                false
-            }
-        });
-    if missing == 0 {
-        input.geometry = geometry;
-        return None;
-    }
-    let located = geometry.len();
+        }
+        is_located
+    });
+    geometry.retain(|position| !is_missing(position));
     cuts.push(located);
     let mut stretches = Vec::new();
     let mut start = 0;
@@ -1265,7 +1468,7 @@ fn build_road_graph(
 ) -> Result<RoadGraphCompileResult, CompileError> {
     let CollectedRoadInputs {
         network,
-        topology_edges,
+        segments,
         turn_restrictions,
         route_memberships,
         barrier_node_tags,
@@ -1275,100 +1478,79 @@ fn build_road_graph(
     } = inputs;
     let phase = Phase::start("topology_to_graph_builder");
     let topology_repair_report = topology_repair_report(&network);
-    let SharedLineTopology { nodes, edges } = network.topology;
-    debug_assert!(edges.is_empty(), "the edges come in batches");
-    #[cfg_attr(not(test), allow(unused_mut))]
-    let mut topology_edges = topology_edges;
-    match segment_order {
-        SegmentOrder::Topology => {}
+    drop(network);
+    let segments = match segment_order {
+        SegmentOrder::Topology => segments,
         #[cfg(test)]
-        SegmentOrder::Shuffled(seed) => {
-            let mut edges = topology_edges.into_iter().flatten().collect::<Vec<_>>();
-            // Fisher–Yates with a splitmix64 stream.
-            let mut state = seed;
-            let mut next = || {
-                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = state;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^ (z >> 31)
-            };
-            for index in (1..edges.len()).rev() {
-                edges.swap(index, (next() % (index as u64 + 1)) as usize);
-            }
-            topology_edges = vec![edges];
-        }
-    }
-    // Topology node ids are small and dense, so they index a vector; a later
-    // node with the same id wins, as a collected map's insert did.
-    let mut node_source_ids = Vec::<Option<Option<i64>>>::new();
-    for node in &nodes {
-        let slot = node.id as usize;
-        if node_source_ids.len() <= slot {
-            node_source_ids.resize(slot + 1, None);
-        }
-        node_source_ids[slot] = Some(node.source_node_id);
-    }
-    let source_node_id_of = |node_id: u32| {
-        node_source_ids
-            .get(node_id as usize)
-            .copied()
-            .flatten()
-            .flatten()
+        SegmentOrder::Shuffled(seed) => shuffled_segments(&segments, seed),
     };
+    let SegmentRuns {
+        lines,
+        runs,
+        node_source_ids,
+    } = segments;
     let mut builder =
         RoadGraphBuilder::new(graph_id).with_country_code(country_code.map(str::to_string));
     let mut tags = TagInterner::new();
-    drop(nodes);
-    // A segment's way attributes come from its tag list and routing values,
-    // both shared handles (`SharedLineNetworkBuilder` interns them), so each
-    // distinct pair becomes a builder template once. The handles are kept
-    // with their template so their addresses stay theirs.
-    let mut templates = FxHashMap::<(usize, usize), (WayTemplate, SegmentHandles)>::default();
-    let mut rows_written = 0;
-    // The road segments (as `SharedLineTopology::road_segments` picks them),
-    // consumed a batch at a time: each segment's geometry moves to the
-    // builder, and the rest of it, and each batch's vector, is freed as the
-    // builder grows.
-    for mut batch in topology_edges {
-        batch.retain(|edge| edge.layer == SharedLineLayer::Roads && edge.routing.is_some());
-        let segment_templates = batch
-            .iter()
-            .map(|segment| {
-                let routing = segment.routing.as_ref().expect("a road segment's routing");
+    // A segment's way attributes come from its line's tag list and routing
+    // values, both shared handles (`SharedLineNetworkBuilder` interns them,
+    // and the lines keep them while their addresses are keys), so each
+    // distinct pair becomes a builder template once. Lines of other layers,
+    // or without routing values, have none.
+    let mut templates = FxHashMap::<(usize, usize), WayTemplate>::default();
+    let line_templates = lines
+        .iter()
+        .map(|line| {
+            let routing = line.routing.as_ref()?;
+            (line.layer == SharedLineLayer::Roads).then(|| {
                 let key = (
-                    Arc::as_ptr(&segment.attrs) as *const () as usize,
+                    Arc::as_ptr(&line.attrs) as *const () as usize,
                     Arc::as_ptr(routing) as usize,
                 );
-                let (template, _) = templates.entry(key).or_insert_with(|| {
-                    let template = builder.way_template(segment_way_template(
-                        &segment.attrs,
-                        routing,
-                        &mut tags,
-                    ));
-                    (template, (Arc::clone(&segment.attrs), Arc::clone(routing)))
-                });
-                *template
+                *templates.entry(key).or_insert_with(|| {
+                    builder.way_template(segment_way_template(&line.attrs, routing, &mut tags))
+                })
             })
-            .collect::<Vec<_>>();
-        let ways = batch
-            .into_par_iter()
-            .zip(segment_templates)
-            .map(|(segment, template)| {
-                let start_source_node_id = source_node_id_of(segment.start_node);
-                let end_source_node_id = source_node_id_of(segment.end_node);
-                template_way_from_segment(
-                    segment,
-                    template,
-                    start_source_node_id,
-                    end_source_node_id,
-                )
-            })
-            .collect::<Vec<_>>();
-        rows_written += ways.len();
-        builder.push_template_ways(ways);
-    }
+        })
+        .collect::<Vec<_>>();
     drop(templates);
+    let rows_written = runs
+        .iter()
+        .flat_map(|run| {
+            let starts = std::iter::once(&0).chain(&run.line_ends);
+            run.line_ends
+                .iter()
+                .zip(starts)
+                .zip(&line_templates[run.first_line..])
+        })
+        .filter(|(_, template)| template.is_some())
+        .map(|((end, start), _)| (end - start) as usize)
+        .sum();
+    let runs = runs
+        .into_iter()
+        .map(|run| (run.segments.len(), run))
+        .collect();
+    builder.push_segment_runs(runs, |run, push| {
+        let mut segments = run.segments.iter();
+        let mut line_start = 0;
+        for (line, &line_end) in (run.first_line..).zip(&run.line_ends) {
+            let input = &lines[line];
+            for segment in segments.by_ref().take((line_end - line_start) as usize) {
+                push(SegmentWay {
+                    template: line_templates[line],
+                    osm_way_id: input.feature_id,
+                    points_end: segment.points_end,
+                    start_source_node_id: node_source_ids[segment.start_node as usize],
+                    end_source_node_id: node_source_ids[segment.end_node as usize],
+                    source_lineage_ids: &input.source_lineage_ids,
+                });
+            }
+            line_start = line_end;
+        }
+        run.points
+    });
+    lines.into_par_iter().for_each(drop);
+    drop(line_templates);
     drop(node_source_ids);
     drop(phase);
 
@@ -1391,7 +1573,10 @@ fn build_road_graph(
     let turn_restrictions = filtered_turn_restrictions(turn_restrictions, &graph_way_ids);
     drop(graph_way_ids);
     way_facts.restore().map_err(CompileError::Failed)?;
-    road_graph.refresh_shared_edge_way_facts_par_with(|way_id| way_facts.get(way_id))?;
+    road_graph.refresh_shared_edge_way_facts_by_key(
+        |way_id, near| way_facts.offset(way_id, near),
+        |offset| way_facts.at(offset).map(Some),
+    )?;
     // Not read again.
     drop(way_facts);
     report_finalize_checkpoint(job, "after_apply_way_facts", rows_written)?;
@@ -1422,12 +1607,6 @@ fn build_road_graph(
         },
     );
     drop(phase);
-    // The package's ids, from the graph rather than from the order it was
-    // built in (see `package_build::renumber_in_package_order`).
-    let phase = Phase::start("renumber_in_package_order");
-    package_build::renumber_in_package_order(&mut road_graph)
-        .map_err(|error| CompileError::Failed(error.to_string()))?;
-    drop(phase);
     report_finalize_checkpoint(job, "after_enhance_road_graph", rows_written)?;
 
     let mut quality = RoadGraphQualityManifest {
@@ -1445,6 +1624,52 @@ fn build_road_graph(
         raw_turn_restriction_count,
         route_membership_count,
     })
+}
+
+/// `segments` with the edges in a pseudo-random order, each a line of its own.
+#[cfg(test)]
+fn shuffled_segments(segments: &SegmentRuns, seed: u64) -> SegmentRuns {
+    // Each edge as its line, its nodes and its points.
+    let mut edges = Vec::new();
+    for run in &segments.runs {
+        let (mut line, mut points_start) = (0, 0);
+        for (at, segment) in run.segments.iter().enumerate() {
+            while run.line_ends[line] as usize <= at {
+                line += 1;
+            }
+            let points = points_start..segment.points_end as usize;
+            points_start = points.end;
+            edges.push((run.first_line + line, *segment, &run.points[points]));
+        }
+    }
+    // Fisher–Yates with a splitmix64 stream.
+    let mut state = seed;
+    let mut next = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    for index in (1..edges.len()).rev() {
+        edges.swap(index, (next() % (index as u64 + 1)) as usize);
+    }
+    let mut shuffled = SegmentRuns {
+        node_source_ids: segments.node_source_ids.clone(),
+        ..Default::default()
+    };
+    let mut run = SegmentRun::default();
+    for (line, segment, points) in edges {
+        shuffled.lines.push(segments.lines[line].clone());
+        run.points.extend_from_slice(points);
+        run.segments.push(RunSegment {
+            points_end: run.points.len() as u32,
+            ..segment
+        });
+        run.line_ends.push(run.segments.len() as u32);
+    }
+    shuffled.runs.push(run);
+    shuffled
 }
 
 /// The road graph build's checkpoints, in order (the worker protocol's
@@ -1533,20 +1758,22 @@ fn graph_way_ids(graph: &RoadGraph) -> Vec<i64> {
             legal_info[index] = true;
         }
     }
-    let mut way_ids = graph
-        .shared_edge_infos
-        .iter()
-        .filter(|info| info.attrs.osm_forward_mode_mask | info.attrs.osm_reverse_mode_mask != 0)
-        .map(|info| info.osm_way_id)
-        .chain(
-            graph
-                .shared_edge_infos
-                .iter()
-                .zip(legal_info)
-                .filter(|(_, legal)| *legal)
-                .flat_map(|(info, _)| info.source_lineage_ids.iter().copied()),
-        )
-        .collect::<Vec<_>>();
+    // Most infos' lineage is their way itself, and a way's infos often follow
+    // each other.
+    let mut way_ids = Vec::new();
+    let mut add = |way_id: i64| {
+        if way_ids.last() != Some(&way_id) {
+            way_ids.push(way_id);
+        }
+    };
+    for (info, legal) in graph.shared_edge_infos.iter().zip(legal_info) {
+        if info.attrs.osm_forward_mode_mask | info.attrs.osm_reverse_mode_mask != 0 {
+            add(info.osm_way_id);
+        }
+        if legal {
+            info.source_lineage_ids.iter().copied().for_each(&mut add);
+        }
+    }
     way_ids.par_sort_unstable();
     way_ids.dedup();
     way_ids
@@ -1768,7 +1995,7 @@ fn barrier_node_tags_from_tags(tags: &Tags) -> Option<NodeBarrierTags> {
     })
 }
 
-fn road_way_facts_from_tags(way_id: i64, tags: &Tags) -> RoadWayFacts {
+fn road_way_facts_from_tags(way_id: i64, tags: &WayTags<'_>) -> RoadWayFacts {
     let highway = tag_owned(tags, "highway");
     RoadWayFacts {
         osm_way_id: way_id,
@@ -1883,7 +2110,7 @@ fn road_way_facts_from_tags(way_id: i64, tags: &Tags) -> RoadWayFacts {
 /// with the time of day, so with no schedule to follow it is closed, as OSRM
 /// closes it; `oneway=alternating` (one lane, directions taking turns) is
 /// passable both ways and stays two-way.
-fn directional_access_from_tags(tags: &Tags) -> DirectionalAccess {
+fn directional_access_from_tags(tags: &WayTags<'_>) -> DirectionalAccess {
     match tags.get("oneway") {
         Some("yes" | "true" | "1") => DirectionalAccess::Forward,
         Some("-1" | "reverse") => DirectionalAccess::Backward,
@@ -1898,13 +2125,10 @@ fn directional_access_from_tags(tags: &Tags) -> DirectionalAccess {
     }
 }
 
-fn tag_owned(tags: &Tags, key: &str) -> Option<String> {
-    tags.get(key).map(ToString::to_string)
+#[inline(always)]
+fn tag_owned(tags: &impl PbfTagLookup, key: &str) -> Option<String> {
+    tags.tag(key).map(ToString::to_string)
 }
-
-/// The handles a segment's way template is derived from (see
-/// [`segment_way_template`]).
-type SegmentHandles = (Arc<[(String, String)]>, Arc<RoadRoutingAttrs>);
 
 /// A road segment's way attributes, from its topology attributes and routing
 /// values: the [`RoutableWay`] the builder takes as a template, without the
@@ -2009,37 +2233,8 @@ fn segment_way_template(
     }
 }
 
-/// A road segment as the builder takes it with its way `template`: its id,
-/// lineage and points, and its end nodes' source nodes.
-fn template_way_from_segment(
-    segment: SharedTopologyEdge,
-    template: WayTemplate,
-    start_source_node_id: Option<i64>,
-    end_source_node_id: Option<i64>,
-) -> TemplateWay {
-    let last = segment.geometry.len().saturating_sub(1) as u32;
-    let mut source_node_ids = Vec::new();
-    source_node_ids.extend(start_source_node_id.map(|node_id| (0, node_id)));
-    if last > 0 {
-        source_node_ids.extend(end_source_node_id.map(|node_id| (last, node_id)));
-    }
-    TemplateWay {
-        template,
-        osm_way_id: segment.feature_id,
-        points: segment.geometry,
-        source_node_ids,
-        source_lineage_ids: segment.source_lineage_ids.to_vec(),
-    }
-}
-
 trait TagLookup {
     fn value(&self, key: &str) -> Option<&str>;
-}
-
-impl TagLookup for Tags {
-    fn value(&self, key: &str) -> Option<&str> {
-        self.get(key)
-    }
 }
 
 /// A topology segment's sorted attribute pairs. Lookups take the last pair
@@ -2062,6 +2257,7 @@ impl TagLookup for HashMap<String, String> {
     }
 }
 
+#[inline(always)]
 fn tag_is_present(tags: &impl TagLookup, key: &str) -> bool {
     tags.value(key)
         .is_some_and(|value| !value.is_empty() && value != "no")
@@ -2082,7 +2278,7 @@ fn tag_is_gate(tags: &impl TagLookup) -> bool {
 /// `key=value` for every `*:conditional` tag, sorted and deduplicated, e.g.
 /// `access:conditional=no @ (Mo-Fr 07:00-09:00)`. The value keeps its
 /// condition so costing can evaluate it at the request's time.
-fn conditional_restrictions_from_tags(tags: &Tags) -> Vec<String> {
+fn conditional_restrictions_from_tags(tags: &WayTags<'_>) -> Vec<String> {
     let mut values = tags
         .iter()
         .filter_map(|(key, value)| {
@@ -2100,7 +2296,7 @@ fn conditional_restrictions_from_tags(tags: &Tags) -> Vec<String> {
 /// Highways, ferries and shuttle trains, but not the outlines of highway
 /// areas, except pedestrian squares: the graph walks their outline and
 /// synthesizes paths across them.
-fn is_routable_line(tags: &Tags, is_closed: bool) -> bool {
+fn is_routable_line(tags: &WayTags<'_>, is_closed: bool) -> bool {
     if is_ferry_line(tags) && !tags.contains_key("highway") {
         return true;
     }
@@ -2161,7 +2357,7 @@ fn haversine_m(from: (f64, f64), to: (f64, f64)) -> f64 {
     math::haversine_m(from, to, wayfarer_package::format::EARTH_RADIUS_M)
 }
 
-fn road_class(tags: &Tags) -> &'static str {
+fn road_class(tags: &WayTags<'_>) -> &'static str {
     match tags.get("highway") {
         Some("motorway" | "motorway_link") => "motorway",
         Some("trunk" | "trunk_link") => "trunk",
@@ -2217,80 +2413,6 @@ fn road_sort_order(class: &str) -> u8 {
     }
 }
 
-/// The way tags the topology and the graph builder read before the way facts
-/// are applied: the plane tags, which keep crossing repair from joining a
-/// bridge or tunnel to the road it passes over or under, and the tags the
-/// builder derives mode masks and pedestrian squares from, so a way is kept
-/// or dropped on the same tags its facts carry.
-const TOPOLOGY_TAG_KEYS: &[&str] = &[
-    "area",
-    "bicycle",
-    "foot",
-    "highway",
-    "layer",
-    "motor_vehicle",
-    "motorcar",
-    "motorroad",
-    "oneway:bicycle",
-    "oneway:foot",
-    "route",
-    "vehicle",
-];
-
-// These are topology keys, not a vector-tile schema. `class` preserves stable
-// ordering while the source store remains authoritative for complete way tags.
-fn routing_topology_attrs(tags: &Tags, class: &str) -> Arc<[(String, String)]> {
-    let mut attrs = vec![
-        ("class".to_string(), class.to_string()),
-        ("osm_type".to_string(), "way".to_string()),
-    ];
-    if class == "service" {
-        attrs.push((
-            "subclass".to_string(),
-            tags.get("service")
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "service".to_string()),
-        ));
-    }
-    for key in TOPOLOGY_TAG_KEYS {
-        if let Some(value) = tags.get(key) {
-            attrs.push((key.to_string(), value.to_string()));
-        }
-    }
-    // `bridge=no`, `tunnel=no` and `ford=no` are the surface.
-    for key in ["bridge", "tunnel", "ford"] {
-        if let Some(value) = tags
-            .value(key)
-            .filter(|value| !value.is_empty() && *value != "no")
-        {
-            attrs.push((key.to_string(), value.to_string()));
-        }
-    }
-    attrs.into()
-}
-
-fn road_routing_attrs(tags: &Tags, road_class: &str) -> RoadRoutingAttrs {
-    RoadRoutingAttrs {
-        road_class: road_class.to_string(),
-        directional_access: match directional_access_from_tags(tags) {
-            DirectionalAccess::Both => DirectionalAccessModel::Both,
-            DirectionalAccess::Forward => DirectionalAccessModel::Forward,
-            DirectionalAccess::Backward => DirectionalAccessModel::Backward,
-            DirectionalAccess::Closed => DirectionalAccessModel::Closed,
-        },
-        access: tags.get("access").map(ToString::to_string),
-        surface: tags.get("surface").map(ToString::to_string),
-        tracktype: tags.get("tracktype").map(ToString::to_string),
-        smoothness: tags.get("smoothness").map(ToString::to_string),
-        has_ford: tag_is_present(tags, "ford"),
-        has_tunnel: tag_is_present(tags, "tunnel"),
-        access_restricted: matches!(
-            tags.get("access"),
-            Some("private" | "no" | "permit" | "customers" | "military")
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2315,12 +2437,31 @@ mod tests {
         store.insert_encoded(10, &codec::to_vec(&facts(10, "first")).unwrap());
         store.insert_encoded(20, &codec::to_vec(&facts(20, "stale")).unwrap());
         store.insert_encoded(20, &codec::to_vec(&facts(20, "second")).unwrap());
+        // The facts of way 30, once more, kept once.
+        let len = store.bytes.len();
+        store.insert_encoded(1 << 40, &codec::to_vec(&facts(1 << 40, "third")).unwrap());
+        assert_eq!(store.bytes.len(), len);
         store.seal();
 
-        assert_eq!(store.get(10).unwrap(), Some(facts(10, "first")));
-        assert_eq!(store.get(20).unwrap(), Some(facts(20, "second")));
-        assert_eq!(store.get(30).unwrap(), Some(facts(30, "third")));
-        assert_eq!(store.get(15).unwrap(), None);
+        let ways = [
+            (10, Some("first")),
+            (15, None),
+            (20, Some("second")),
+            (30, Some("third")),
+            (40, None),
+            (1 << 40, Some("third")),
+        ];
+        for near in 0..6 {
+            for (way_id, name) in ways {
+                let offset = store.offset(way_id, &mut { near });
+                assert_eq!(
+                    offset.map(|offset| store.at(offset).unwrap()),
+                    name.map(|name| facts(0, name)),
+                    "way {way_id} from {near}"
+                );
+            }
+        }
+        assert_eq!(store.offset(30, &mut 0), store.offset(1 << 40, &mut 0));
     }
 
     fn protobuf_varint(mut value: u64, output: &mut Vec<u8>) {
@@ -3681,6 +3822,186 @@ mod tests {
     }
 
     #[test]
+    fn split_packages_retain_the_direct_compilers_lane_connectivity() {
+        use crate::partition_pbf::{PbfPartitionOptions, partition_pbf};
+        use crate::split::{split_by_map, split_by_map_from_roads, split_paths};
+        use wayfarer_package::{AttributeGroups, LaneConnectivity};
+
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("lanes.osm.pbf");
+        let tags = &[("highway", "primary")];
+        let ways = [
+            FixtureWay {
+                id: 10,
+                nodes: &[1, 2],
+                tags,
+            },
+            FixtureWay {
+                id: 20,
+                nodes: &[2, 3],
+                tags: &[("highway", "secondary")],
+            },
+            FixtureWay {
+                id: 25,
+                nodes: &[3, 4],
+                tags: &[("highway", "tertiary")],
+            },
+            FixtureWay {
+                id: 30,
+                nodes: &[4, 5],
+                tags,
+            },
+        ];
+        let members = &[
+            ("from", WAY, 10),
+            ("via", WAY, 20),
+            ("via", WAY, 25),
+            ("to", WAY, 30),
+        ];
+        write_osm_pbf(
+            &input,
+            &[
+                (1, 52., 21.),
+                (2, 52., 21.02),
+                (3, 52., 21.04),
+                (4, 52., 21.06),
+                (5, 52., 21.08),
+            ],
+            &ways,
+            &[
+                FixtureRelation {
+                    id: 100,
+                    tags: &[("type", "connectivity"), ("connectivity", "1:1|2:2,(3)")],
+                    members,
+                },
+                // A missing connectivity value yields no rows.
+                FixtureRelation {
+                    id: 101,
+                    tags: &[("type", "connectivity")],
+                    members,
+                },
+                // Preserve the direct collector's existing multiple-member expansion.
+                FixtureRelation {
+                    id: 102,
+                    tags: &[("type", "connectivity"), ("connectivity", "2:1")],
+                    members: &[
+                        ("from", WAY, 10),
+                        ("from", WAY, 30),
+                        ("via", NODE, 2),
+                        ("to", WAY, 20),
+                        ("to", WAY, 30),
+                    ],
+                },
+            ],
+        );
+
+        let rows = |pbf: &Path, groups| {
+            let archive = dir.path().join("check.mrt");
+            compile(
+                &CompileRequest::new(pbf.to_owned(), archive.clone())
+                    .threads(1)
+                    .attribute_groups(groups),
+                &CancelToken::new(),
+                |_| {},
+            )
+            .unwrap();
+            let engine = package_engine(&archive);
+            let view = engine.route_graph_view();
+            let mut rows = std::collections::BTreeMap::new();
+            for i in 0..view.raw_edge_count() {
+                let info = view.edge_record_by_raw_edge_index(i).unwrap().shared_info;
+                if let Some(previous) = rows.insert(info.osm_way_id, info.lane_connectivity.clone())
+                {
+                    assert_eq!(previous, info.lane_connectivity);
+                }
+            }
+            rows
+        };
+        let groups = AttributeGroups::LANE_CONNECTIVITY;
+        let direct = rows(&input, groups);
+        let expanded = |to_way_id| LaneConnectivity {
+            to_way_id,
+            via_node_id: Some(2),
+            via_way_ids: vec![],
+            connectivity: "2:1".into(),
+        };
+        let exact = LaneConnectivity {
+            to_way_id: 30,
+            via_node_id: None,
+            via_way_ids: vec![20, 25],
+            connectivity: "1:1|2:2,(3)".into(),
+        };
+        assert_eq!(direct[&10], [expanded(20), exact, expanded(30)]);
+        assert!(direct[&20].is_empty());
+        assert_eq!(direct[&30], [expanded(20), expanded(30)]);
+        assert!(
+            rows(&input, AttributeGroups::NONE)
+                .values()
+                .all(Vec::is_empty)
+        );
+
+        let kept = dir.path().join("roads");
+        let mut options = PbfPartitionOptions::new(1);
+        options.keep_roads = Some(kept.clone());
+        options.temp_dir = dir.path().into();
+        options.threads = 1;
+        let (map, _) = partition_pbf(&input, &options, &CancelToken::new(), &|_| {}).unwrap();
+        // Prescribe the cut for this tiny graph: the outer ways live in
+        // different containers and the via way spans their common boundary.
+        use wayfarer_package::container_map::{MapNodes, PartitionReport, build_map};
+        struct FixtureNodes;
+        impl MapNodes for FixtureNodes {
+            fn pieces(&self) -> usize {
+                1
+            }
+
+            fn visit(&self, _: usize, each: &mut impl FnMut(i32, i32, u32, Option<u64>)) {
+                for (lng, owner) in [
+                    (210_000_000, 0),
+                    (210_200_000, 0),
+                    (210_400_000, 1),
+                    (210_600_000, 1),
+                    (210_800_000, 1),
+                ] {
+                    each(520_000_000, lng, owner, Some(1));
+                }
+            }
+        }
+        let map = build_map(
+            &FixtureNodes,
+            2,
+            vec![vec![1], vec![0]],
+            &map.dataset_hash,
+            2,
+            map.cell_e7,
+            &mut PartitionReport::default(),
+        );
+        let read = dir.path().join("read");
+        let reused = dir.path().join("reused");
+        split_by_map(&input, &map, 0, &read, 1).unwrap();
+        split_by_map_from_roads(&input, &map, 0, &reused, 1, &kept, &|_| {}).unwrap();
+        for split in [read, reused] {
+            let mut union = std::collections::BTreeMap::new();
+            let mut cross_partition = false;
+            for path in split_paths(&split, map.containers.len()) {
+                let part = rows(&path, groups);
+                cross_partition |= part.contains_key(&10) && !part.contains_key(&30);
+                for (way, values) in &part {
+                    assert_eq!(values, &direct[way], "{path:?}, way {way}");
+                }
+                union.extend(part);
+                assert!(
+                    rows(&path, AttributeGroups::NONE)
+                        .values()
+                        .all(Vec::is_empty)
+                );
+            }
+            assert_eq!(union, direct);
+            assert!(cross_partition, "expected the from way without the to way");
+        }
+    }
+
+    #[test]
     fn conditional_tags_reach_the_package_and_gate_access_by_time() {
         let dir = tempfile::tempdir().unwrap();
         let pbf = dir.path().join("conditional.osm.pbf");
@@ -3738,6 +4059,38 @@ mod tests {
         assert!(route_at(None).is_ok());
     }
 
+    /// Whether an ID and an index sort as one word or as a pair.
+    #[test]
+    fn node_refs_place_every_node_among_the_distinct_ids() {
+        for far in [40, 1 << 33, i64::MAX] {
+            let chains = [vec![7, -3, 7], vec![], vec![far, 12, -3], vec![i64::MIN]];
+            let lines = chains.clone().map(|node_chain| SharedLineInput {
+                feature_id: 1,
+                layer: SharedLineLayer::Roads,
+                geometry: Vec::new(),
+                node_chain,
+                source_lineage_ids: Vec::new(),
+                attrs: Arc::default(),
+                compile_inputs: Arc::default(),
+                min_zoom: 0,
+                max_zoom: 14,
+                sort_order: 0,
+                routing: None,
+            });
+            let (ids, refs) = NodeRefs::of(&lines[..3]);
+            assert_eq!(ids, [-3, 7, 12, far]);
+            for (line, chain) in chains[..3].iter().enumerate() {
+                let found = refs.of_line(line).iter().map(|&place| ids[place as usize]);
+                assert_eq!(&found.collect::<Vec<_>>(), chain);
+            }
+            let (ids, refs) = NodeRefs::of(&lines);
+            assert_eq!(ids[0], i64::MIN);
+            assert_eq!(refs.of_line(3), [0]);
+            assert_eq!(refs.of_line(0), [2, 1, 2]);
+        }
+        assert!(NodeRefs::of(&[]).0.is_empty());
+    }
+
     #[test]
     fn way_facts_collect_sorted_conditional_tags() {
         let mut tags = Tags::new();
@@ -3746,7 +4099,7 @@ mod tests {
         tags.insert("access:conditional", "no @ (Mo-Fr 07:00-09:00)");
         tags.insert("maxspeed", "50");
         tags.insert("empty:conditional", " ");
-        let facts = road_way_facts_from_tags(7, &tags);
+        let facts = road_way_facts_from_tags(7, &WayTags::new(&tags));
         assert_eq!(
             facts.conditional_restrictions,
             [
@@ -3773,7 +4126,7 @@ mod tests {
         ] {
             tags.insert(key, value);
         }
-        let facts = road_way_facts_from_tags(7, &tags);
+        let facts = road_way_facts_from_tags(7, &WayTags::new(&tags));
         assert_eq!(
             facts.hazmat_denied,
             Hazmat::ALL | Hazmat::WATER | Hazmat::ADR_C
@@ -3783,7 +4136,7 @@ mod tests {
         assert_eq!(facts.hgv.as_deref(), Some("designated"));
         assert_eq!(facts.cycleway_right.as_deref(), Some("lane"));
         tags.insert("payment:telepass", "yes");
-        assert!(!road_way_facts_from_tags(7, &tags).is_toll_cash_only);
+        assert!(!road_way_facts_from_tags(7, &WayTags::new(&tags)).is_toll_cash_only);
     }
 
     #[test]
@@ -3791,20 +4144,20 @@ mod tests {
         let mut tags = Tags::new();
         tags.insert("highway", "service");
         tags.insert("area", "yes");
-        assert!(!is_routable_line(&tags, true));
-        assert!(is_routable_line(&tags, false));
+        assert!(!is_routable_line(&WayTags::new(&tags), true));
+        assert!(is_routable_line(&WayTags::new(&tags), false));
         tags.insert("highway", "pedestrian");
-        assert!(is_routable_line(&tags, true));
+        assert!(is_routable_line(&WayTags::new(&tags), true));
         tags.insert("area:highway", "pedestrian");
-        assert!(!is_routable_line(&tags, true));
+        assert!(!is_routable_line(&WayTags::new(&tags), true));
     }
 
     #[test]
     fn folds_link_classes_for_graph_hierarchy() {
         let mut tags = Tags::new();
         tags.insert("highway", "motorway_link");
-        assert_eq!(road_class(&tags), "motorway");
-        assert_eq!(road_sort_order(road_class(&tags)), 240);
+        assert_eq!(road_class(&WayTags::new(&tags)), "motorway");
+        assert_eq!(road_sort_order(road_class(&WayTags::new(&tags))), 240);
     }
 
     /// The package compiled from `pbf` with the road segments reaching the

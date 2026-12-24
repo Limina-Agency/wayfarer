@@ -152,14 +152,14 @@
           "minimum": 0
         },
         "portalBoundColumns": {
-          "description": "The columns whose portal bounds the package stores (every column\nwith a stored CCH metric), as a bitmask.",
+          "description": "The columns whose portal bounds the package stores (every column\nwith search arcs), as a bitmask.",
           "type": "integer",
           "format": "uint32",
           "default": 0,
           "minimum": 0
         },
         "portalBoundsMs": {
-          "description": "Computing the portal bounds.",
+          "description": "Building the search arcs and the portal bounds.",
           "type": "integer",
           "format": "uint128",
           "default": 0,
@@ -533,6 +533,19 @@
           "default": 0,
           "minimum": 0
         },
+        "storedTurnMetricsByteLen": {
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "storedTurnMetricsMs": {
+          "description": "Building and appending the stored turn metrics, and their bytes.",
+          "type": "integer",
+          "format": "uint128",
+          "default": 0,
+          "minimum": 0
+        },
         "tierExceptionCount": {
           "type": "integer",
           "format": "uint",
@@ -581,6 +594,8 @@
         "cchOrderMs",
         "storedPotentialsMs",
         "storedPotentialsByteLen",
+        "storedTurnMetricsMs",
+        "storedTurnMetricsByteLen",
         "requestMs",
         "totalMs"
       ]

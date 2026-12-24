@@ -29,7 +29,8 @@ const QUEUE_PER_WORKER: usize = 16;
 pub struct ServerConfig {
     /// The address to listen on (port 0: any free port).
     pub bind: SocketAddr,
-    /// Worker threads: requests answered at once.
+    /// Worker threads: requests answered at once, and the query workers
+    /// they run on ([`App::with_query_workers`]).
     pub threads: usize,
     pub limits: Limits,
 }
@@ -54,6 +55,7 @@ pub struct Server {
 impl Server {
     /// Binds `config.bind` for `app`.
     pub fn bind(app: App, config: ServerConfig) -> std::io::Result<Self> {
+        let app = app.with_query_workers(config.threads)?;
         let listener = TcpListener::bind(config.bind)?;
         Ok(Self {
             listener,

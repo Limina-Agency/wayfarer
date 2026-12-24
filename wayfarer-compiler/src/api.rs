@@ -18,7 +18,8 @@ use wayfarer_package::container_map::ContainerMap;
 
 use crate::{
     CompileStage, ContainerOptions, ContainerRule, PackageBuildOptions, PackageBuildReport,
-    RoadGraphCompileRequest, RouteArchiveCompileRequest, StoredPotentials, compile_route_archive,
+    RoadGraphCompileRequest, RouteArchiveCompileRequest, StoredPotentials, StoredTurnMetrics,
+    compile_route_archive,
 };
 
 /// What to compile, where to, and how. The JSON form (camelCase, unknown
@@ -99,15 +100,28 @@ pub struct CompileRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profiles: Option<Vec<MobilityProfile>>,
     /// The CCH potentials the package stores, read in place by the engine
-    /// instead of built on a profile's first route: a set of `"topology"`,
-    /// `"all"` (every stored profile's metric) and profiles (`"wheeled"`,
-    /// `"on_foot"`, …: the metric of the column the profile routes on, which
-    /// it must have). `[]` stores none. Each metric adds about 8 bytes an
-    /// arc (365 MiB on Poland) and saves its profile's first route about
-    /// 0.9 GB of heap; the topology adds 263 MiB on Poland. Default:
-    /// `["wheeled"]`, or the topology alone when `wheeled` is not stored.
+    /// instead of built on a profile's first route: a set of `"all"` (every
+    /// stored profile's search arcs), profiles (`"wheeled"`, `"on_foot"`, …:
+    /// the search arcs of the column the profile routes on, which it must
+    /// have) and `"topology"` (what a profile with costs of its own, such as
+    /// `"tracked"`, customizes on; built then unless stored). `[]` stores
+    /// none. On Poland the car's search arcs add 165 MiB, the walking ones
+    /// 236 MiB (and save the first walk 3 s and 1 GB of heap), the topology
+    /// 264 MiB. Default: `["wheeled", "on_foot"]`, of those that are
+    /// stored profiles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_potentials: Option<StoredPotentials>,
+    /// The turn metrics the package stores: a set of profiles (`"wheeled"`,
+    /// `"on_foot"`, …, each with a stored cost column). An engine reads them
+    /// in place: it answers a stored vehicle profile's large matrices from
+    /// its metric (about ten times faster than cell by cell), and bounds a
+    /// stored walking profile's routes with it (long ones take about a third
+    /// less time). A metric about doubles a package (a walking one adds
+    /// more), and building it can be the compile's peak memory (see
+    /// `docs/design/stored-turn-metrics.md`). Not for a container.
+    /// Default: none.
+    #[serde(default, skip_serializing_if = "StoredTurnMetrics::is_empty")]
+    pub stored_turn_metrics: StoredTurnMetrics,
     /// The optional attribute groups the package stores for bicycle, truck
     /// and lane-level features: a set of `"bicycle"` (cycle networks and
     /// lanes, shoulders, sidepath and dismount), `"truck"` (`maxlength`,
@@ -163,6 +177,7 @@ impl CompileRequest {
             threads: None,
             profiles: None,
             stored_potentials: None,
+            stored_turn_metrics: StoredTurnMetrics::default(),
             attribute_groups: AttributeGroups::NONE,
             terrain: None,
             container: None,
@@ -213,6 +228,12 @@ impl CompileRequest {
         self
     }
 
+    /// See [`CompileRequest::stored_turn_metrics`](#structfield.stored_turn_metrics).
+    pub fn stored_turn_metrics(mut self, stored: StoredTurnMetrics) -> Self {
+        self.stored_turn_metrics = stored;
+        self
+    }
+
     /// See [`CompileRequest::stored_potentials`](#structfield.stored_potentials).
     pub fn stored_potentials(mut self, stored: StoredPotentials) -> Self {
         self.stored_potentials = Some(stored);
@@ -241,7 +262,17 @@ impl CompileRequest {
     /// without repeats, so that the same set always gives the same columns.
     /// A container's boundary is read here, so a bad one fails the request
     /// before the compile starts.
+    #[cfg(test)]
     pub(crate) fn package_build_options(&self) -> Result<PackageBuildOptions, CompileError> {
+        self.package_build_options_with(None)
+    }
+
+    /// The build's options; `map` is the map the container names, when it is
+    /// already read.
+    fn package_build_options_with(
+        &self,
+        map: Option<&std::sync::Arc<ContainerMap>>,
+    ) -> Result<PackageBuildOptions, CompileError> {
         let mut options = PackageBuildOptions::default();
         if let Some(profiles) = &self.profiles {
             let mut profiles = profiles.clone();
@@ -251,6 +282,7 @@ impl CompileRequest {
         }
         options.package_format = self.package_format;
         options.stored_potentials = self.stored_potentials.clone();
+        options.stored_turn_metrics = self.stored_turn_metrics.clone();
         options.time_zone = self
             .resolved_time_zone()
             .ok()
@@ -258,7 +290,7 @@ impl CompileRequest {
             .map(|(_, rule)| rule);
         options.attribute_groups = self.attribute_groups;
         options.terrain = self.terrain.clone();
-        // A container's portal bounds come from its stored metrics: store
+        // A container's portal bounds come from its search arcs: store
         // every column's unless the request says otherwise.
         if self.container.is_some() && options.stored_potentials.is_none() {
             options.stored_potentials = Some(StoredPotentials::all());
@@ -266,7 +298,7 @@ impl CompileRequest {
         options.container = self
             .container
             .as_ref()
-            .map(ContainerSpec::options)
+            .map(|container| container.options(map))
             .transpose()?;
         Ok(options)
     }
@@ -355,6 +387,14 @@ impl CompileRequest {
         }
         if self.container.is_some() && self.package_format != PackageFormat::V3 {
             return invalid("a container compile writes format 3");
+        }
+        if !self.stored_turn_metrics.is_empty() {
+            if self.container.is_some() {
+                return invalid("a container compile stores no turn metrics");
+            }
+            if self.package_format != PackageFormat::V3 {
+                return invalid("stored turn metrics need format 3");
+            }
         }
         Ok(())
     }
@@ -485,8 +525,11 @@ impl ContainerSpec {
     }
 
     /// The build's container options, with the map or the boundary read
-    /// and checked.
-    fn options(&self) -> Result<ContainerOptions, CompileError> {
+    /// and checked; `read` is the map when the caller has read it already.
+    fn options(
+        &self,
+        read: Option<&std::sync::Arc<ContainerMap>>,
+    ) -> Result<ContainerOptions, CompileError> {
         let invalid = |message: String| CompileError::InvalidRequest(message);
         if let Some(map_path) = &self.map {
             if self.boundary.is_some()
@@ -503,13 +546,10 @@ impl ContainerSpec {
             let container = self
                 .container
                 .ok_or_else(|| invalid("the container's map needs its container index".into()))?;
-            let text = std::fs::read_to_string(map_path).map_err(|error| {
-                invalid(format!(
-                    "cannot read the container map {map_path:?}: {error}"
-                ))
-            })?;
-            let map = ContainerMap::from_json(&text)
-                .map_err(|error| invalid(format!("the container map: {error}")))?;
+            let map = match read {
+                Some(map) => map.clone(),
+                None => std::sync::Arc::new(read_map(map_path)?),
+            };
             if container as usize >= map.containers.len() {
                 return Err(invalid(format!(
                     "the container map has {} containers, not container {container}",
@@ -518,10 +558,7 @@ impl ContainerSpec {
             }
             return Ok(ContainerOptions {
                 halo_m: self.halo_m,
-                rule: ContainerRule::Map {
-                    map: std::sync::Arc::new(map),
-                    container,
-                },
+                rule: ContainerRule::Map { map, container },
             });
         }
         if self.container.is_some() {
@@ -783,6 +820,25 @@ pub fn compile(
     })
 }
 
+/// The container map at `path`, read and checked.
+pub(crate) fn read_map(path: &Path) -> Result<ContainerMap, CompileError> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        CompileError::InvalidRequest(format!("cannot read the container map {path:?}: {error}"))
+    })?;
+    ContainerMap::from_json(&text)
+        .map_err(|error| CompileError::InvalidRequest(format!("the container map: {error}")))
+}
+
+/// [`compile`] of a request whose container names `map`, already read: a
+/// bundle's compiles share it, tens of megabytes of JSON for a continent.
+pub(crate) fn compile_with_map(
+    request: &CompileRequest,
+    map: &std::sync::Arc<ContainerMap>,
+    cancel: &CancelToken,
+) -> Result<CompileResult, CompileError> {
+    compile_resolved(request, Some(map), &|| cancel.is_cancelled(), &mut |_| {})
+}
+
 /// [`compile`], polling `should_cancel` (tests count the polls) and sending
 /// the internal reports.
 pub(crate) fn compile_reporting(
@@ -790,8 +846,17 @@ pub(crate) fn compile_reporting(
     should_cancel: &(dyn Fn() -> bool + Sync),
     on_report: &mut (dyn FnMut(&Report) + Send),
 ) -> Result<CompileResult, CompileError> {
+    compile_resolved(request, None, should_cancel, on_report)
+}
+
+fn compile_resolved(
+    request: &CompileRequest,
+    map: Option<&std::sync::Arc<ContainerMap>>,
+    should_cancel: &(dyn Fn() -> bool + Sync),
+    on_report: &mut (dyn FnMut(&Report) + Send),
+) -> Result<CompileResult, CompileError> {
     request.validate()?;
-    let package_options = request.package_build_options()?;
+    let package_options = request.package_build_options_with(map)?;
     let graph_id = request.resolved_graph_id();
     let scratch_root = match &request.scratch_dir {
         Some(dir) => dir.clone(),

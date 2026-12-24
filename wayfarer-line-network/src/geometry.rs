@@ -25,7 +25,7 @@ pub(crate) fn simplify_anchor_points(points: Vec<PointKey>) -> Vec<PointKey> {
 /// The points of a stretch that simplification keeps, by index, in order:
 /// its ends, and each inner point that is not collinear (in Mercator) with
 /// the last point kept and the next one. `point(index)` is the point at
-/// `index` of `count`; each point's Mercator position is computed once.
+/// `index` of `count`.
 pub(crate) fn simplified_indices(
     count: usize,
     point: impl Fn(usize) -> PointKey,
@@ -36,11 +36,17 @@ pub(crate) fn simplified_indices(
         return;
     }
     keep(0);
-    let mut prev = mercator_point_for_key(point(0));
-    let mut current = mercator_point_for_key(point(1));
+    let mut prev = point(0);
+    let mut current = point(1);
     for index in 1..(count - 1) {
-        let next = mercator_point_for_key(point(index + 1));
-        if !is_mercator_collinear(prev, current, next) {
+        let next = point(index + 1);
+        if bends_clearly(prev, current, next)
+            || !is_mercator_collinear(
+                mercator_point_for_key(prev),
+                mercator_point_for_key(current),
+                mercator_point_for_key(next),
+            )
+        {
             keep(index);
             prev = current;
         }
@@ -49,7 +55,40 @@ pub(crate) fn simplified_indices(
     keep(count - 1);
 }
 
-fn is_mercator_collinear(left: MercatorPoint, middle: MercatorPoint, right: MercatorPoint) -> bool {
+/// Whether three points are far enough from a line on plain E7 coordinates
+/// that [`is_mercator_collinear`] is certainly false, which needs no
+/// projection: most points of a road are.
+///
+/// Mercator's y grows by sec(latitude) times the latitude's step, and x by
+/// the longitude's. Up to 85° the secants of two latitudes `d` radians apart
+/// differ by a factor of at most exp(tan(85°) · d): under 1 + 3e-8 per E7 unit
+/// between them, up to 0.1°. So the projected cross product is at least
+/// sec · (|cross| - `uneven`), and the line between the ends at most
+/// sec · 1.03 times as long as on plain coordinates: that far from the line,
+/// the middle point is more than `MERCATOR_COLLINEAR_EPSILON`, which is
+/// 0.0036 E7 units at the equator, if it is 0.01 of them here.
+pub(crate) fn bends_clearly(left: PointKey, middle: PointKey, right: PointKey) -> bool {
+    const MAX_LAT: i64 = 850_000_000;
+    const MAX_SPAN: i64 = 1_000_000;
+    let (low, high) = (
+        left.lat.min(middle.lat).min(right.lat),
+        left.lat.max(middle.lat).max(right.lat),
+    );
+    if low < -MAX_LAT || high > MAX_LAT || high - low > MAX_SPAN {
+        return false;
+    }
+    let step = |to: PointKey| ((to.lat - left.lat) as f64, (to.lng - left.lng) as f64);
+    let ((middle_lat, middle_lng), (right_lat, right_lng)) = (step(middle), step(right));
+    let (rising, falling) = (middle_lng * right_lat, middle_lat * right_lng);
+    let uneven = 3e-8 * (high - low) as f64 * (rising.abs() + falling.abs());
+    (rising - falling).abs() > uneven + 0.01 * (right_lat.abs() + right_lng.abs())
+}
+
+pub(crate) fn is_mercator_collinear(
+    left: MercatorPoint,
+    middle: MercatorPoint,
+    right: MercatorPoint,
+) -> bool {
     let dx = right.x - left.x;
     let dy = right.y - left.y;
     let length = (dx * dx + dy * dy).sqrt();
@@ -83,7 +122,7 @@ fn haversine_m(from: (f64, f64), to: (f64, f64)) -> f64 {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct MercatorPoint {
+pub(crate) struct MercatorPoint {
     x: f64,
     y: f64,
 }
@@ -94,7 +133,7 @@ pub(crate) fn mercator_vector(from: PointKey, to: PointKey) -> (f64, f64) {
     (to.x - from.x, to.y - from.y)
 }
 
-fn mercator_point_for_key(point: PointKey) -> MercatorPoint {
+pub(crate) fn mercator_point_for_key(point: PointKey) -> MercatorPoint {
     mercator_point(from_fixed(point.lat), from_fixed(point.lng))
 }
 
@@ -107,8 +146,14 @@ fn mercator_point(lat: f64, lng: f64) -> MercatorPoint {
     }
 }
 
+/// The E7 value nearest to `value`, halves away from zero: `f64::round`, which
+/// is a call to the math library on x86-64's baseline.
 pub(crate) fn to_fixed(value: f64) -> i64 {
-    (value * SNAP_SCALE).round() as i64
+    let scaled = value * SNAP_SCALE;
+    let whole = scaled as i64;
+    // Exact: a double has no fraction left from 2^52 on.
+    let rest = scaled - whole as f64;
+    whole.saturating_add(i64::from(rest >= 0.5) - i64::from(rest <= -0.5))
 }
 
 pub(crate) fn from_fixed(value: i64) -> f64 {

@@ -11,13 +11,14 @@ use clap::Args;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use wayfarer::limits::MAX_ISOCHRONE_ORIGINS;
+use wayfarer::limits::{MAX_ISOCHRONE_ORIGINS, MAX_MATRIX_CELLS};
 use wayfarer::wire::{self, Warning};
 use wayfarer::{
     GeoPoint, GeometryFormat, MapMatchRequest, MobilityProfile, NearestDirection, NearestRequest,
-    OptimizeTripRequest, RouteAreaIsochroneRequest, RouteIsochroneContour, RouteIsochroneDirection,
-    RouteIsochroneOrigin, RouteIsochronePolygonOptions, RouteIsochroneRequest, RouteMatrixRequest,
-    RouteRequest, RoutingEngine, SnapRequest, TripEnd, TripMetric, TripStart,
+    OptimizeTripRequest, RouteAreaIsochroneRequest, RouteError, RouteIsochroneContour,
+    RouteIsochroneDirection, RouteIsochroneOrigin, RouteIsochronePolygonOptions,
+    RouteIsochroneRequest, RouteMatrixRequest, RouteRequest, RoutingEngine, SnapRequest, TripEnd,
+    TripMetric, TripStart,
 };
 use wayfarer_service::geojson::route_feature_collection;
 use wayfarer_service::{
@@ -408,6 +409,15 @@ pub(crate) fn matrix(args: MatrixArgs) -> Result<(), Failure> {
     if output.wants_layer() && args.lines.lines != LineStyle::Paths {
         request.include_edge_ids = false;
     }
+    request.validate().map_err(|error| match error {
+        RouteError::RequestTooLarge { what: "matrix cells" } => Failure::new(format!(
+            "request_too_large: {} sources × {} targets exceeds the limit of {MAX_MATRIX_CELLS} matrix cells",
+            request.sources.len(),
+            request.targets.len(),
+        )),
+        RouteError::InvalidRequest { reason } => Failure::new(format!("invalid_request:{reason}")),
+        _ => Failure::new(format!("{}: {error}", error.code())),
+    })?;
     let result = engine.matrix(request);
     // A request the engine refused fails every cell with the same reason.
     if let Some(first) = result.cells.first()

@@ -56,12 +56,14 @@ built-in E4 model sets them:
 2. `p10, p50, p90 = ratio * the model's time percentiles` (built in: 0.728,
    0.982, 1.321).
 
-Packages carry no heights yet, so every stretch is flat and only the flat speed
-and trail factors apply (`slopeApplied: false`); the slope curve applies with
-format 4. A team model makes the whole reach faster or slower and shifts
+On a package with elevation both times read its slopes (`slopeApplied: true`):
+the engine's on the built-in curve, the model's on its own, each edge walked
+both ways, so the ratio is that of flat speeds, trail factors and curves and
+the slopes stay in the search. Without elevation every stretch is flat
+(`slopeApplied: false`). A team model makes the whole reach faster or slower and shifts
 the trail-class mix. `personFactors` in the request replaces all of this, and
-profiles other than on foot use E4's flat-pace factors (1.03, 1.42, 2.10) with
-a warning. Teams in a plan take their own `pace` (or the plan's), with the
+profiles other than on foot use E4's flat-pace factors (1.03, 1.42, 2.10), or
+the built-in model's where `Legged` reads slopes, with a warning. Teams in a plan take their own `pace` (or the plan's), with the
 ratio measured on the segments' paths, times their `paceFactor`.
 
 ### 2.2 Where the person is (probability of area v1, on the network)
@@ -197,7 +199,7 @@ routes respect `no_go` and `avoid` zones (the complying run).
 | **1c (this branch)** | Off-trail starts and ends priced: the LKP, uncertainty points, destinations, team starts and segment access points (`offTrail`, section 2.2b) | X1 costed access legs (#108, on main) | 0.5 / 0.6 |
 | **1d (this branch)** | CLI `wayfarer sar reach|teams|coverage`; C ABI `wayfarer_sar_reach`, `wayfarer_sar_plan_teams`, `wayfarer_sar_coverage` (the library's `sar` build); `schema/sar-*.json`; `maxEdges` and `minEdgeProbability` trim the probability map | this crate | 0.5 / 0.6 |
 | **1e (this branch)** | Host-supplied search effort (`efforts`: POD or seconds seen per edge, grid cell or polygon); drawn segments taken as given; every public type `#[non_exhaustive]` with constructors (section 5) | this crate | 0.5 |
-| 2 | Pace on slope: switch default factors to the E4 curve basis | T2 Tobler/E4 pace in OnFoot costing, T1 elevation | 0.8 |
+| 2 (built) | Pace on slope: the engine and the pace model read slopes on packages with elevation | T2 E4 curve in OnFoot costing, T1 elevation | after 0.8 |
 | 3 | Reach and probability per terrain cell (off-network spread, S9) | incident surface / X5a | 0.9 |
 | 3b | Hazard rasters and ML layers as zones (S10) | raster reader, layer contract | 0.9 |
 | 3c | Segment boundary suggestions (S8 replacement) | linear features, DEM | 0.9 |

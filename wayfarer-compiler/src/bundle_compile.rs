@@ -4,27 +4,30 @@
 //! far as a memory budget admits them, and write the bundle's manifest.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use wayfarer_package::CancelToken;
 use wayfarer_package::container_map::ContainerMap;
-use wayfarer_package::format::PackageFile;
+use wayfarer_package::format::{PackageFile, PackageValidation, trust_token};
 
+use crate::api::{compile_with_map, read_map};
 use crate::split::{SplitReport, split_by_map, split_by_map_from_roads};
-use crate::{CompileError, CompileRequest, ContainerSpec, compile};
+use crate::{CompileError, CompileRequest, ContainerSpec};
 
 /// Predicted peak bytes per byte of a container's input
 /// (`c{index}.osm.pbf`), over [`PREDICTED_BASE_BYTES`]. The input is what a
 /// compile reads: the halo, the ways through and every piece the map gives
 /// the container, where the map's edge count is the container's own edges
-/// only (Europe's ran up to 7 times low by it). Italy's and Poland's 39
-/// containers, compiled alone with 4 threads, peaked at 0.42–1.10 times
-/// this prediction, the highest a container with sea ferries.
-const PREDICTED_BYTES_PER_INPUT_BYTE: u64 = 28;
+/// only (Europe's ran up to 7 times low by it). Europe's 297 containers
+/// (inputs of 9–60 MB), compiled alone with 4 threads, peaked at 0.58–1.04
+/// times this prediction, half of them under 0.71. A compile with 1 or 2
+/// threads takes less; one with 8 or more can take more, but gets them only
+/// where the budget admits few compiles for the threads there are.
+const PREDICTED_BYTES_PER_INPUT_BYTE: u64 = 16;
 /// Every compile's fixed share, in bytes.
-const PREDICTED_BASE_BYTES: u64 = 256 << 20;
+const PREDICTED_BASE_BYTES: u64 = 128 << 20;
 
 /// A bundle compile: every container of `map`, from `input`.
 #[derive(Debug, Clone)]
@@ -145,14 +148,7 @@ pub fn compile_bundle(
     if job.threads == 0 {
         return Err(invalid("a bundle compile needs a thread".into()));
     }
-    let text = std::fs::read_to_string(&job.map).map_err(|error| {
-        invalid(format!(
-            "cannot read the container map {:?}: {error}",
-            job.map
-        ))
-    })?;
-    let map = ContainerMap::from_json(&text)
-        .map_err(|error| invalid(format!("the container map: {error}")))?;
+    let map = Arc::new(read_map(&job.map)?);
     if map.containers.len() < 2 {
         return Err(invalid(
             "the container map has fewer than two containers".into(),
@@ -225,9 +221,8 @@ pub fn compile_bundle(
         failed: None,
     });
     let changed = Condvar::new();
-    let results: Mutex<Vec<Option<BundleContainerReport>>> = Mutex::new(vec![None; count]);
-    let map_path = std::fs::canonicalize(&job.map)
-        .map_err(|error| failed(format!("{}: {error}", job.map.display())))?;
+    let results: Mutex<Vec<Option<(BundleContainerReport, PackageValidation)>>> =
+        Mutex::new(vec![None; count]);
     let staging = Staging::create(&job.out_dir).map_err(failed)?;
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -255,7 +250,7 @@ pub fn compile_bundle(
                     on_event(&format!("compiling container {at}"));
                     let outcome = compile_container(
                         job,
-                        &map_path,
+                        &map,
                         (&staging.dir, &inputs),
                         at,
                         threads_per_compile,
@@ -269,12 +264,12 @@ pub fn compile_bundle(
                     state.running -= 1;
                     state.running_bytes -= predicted[at];
                     match outcome {
-                        Ok(report) => {
+                        Ok((report, validation)) => {
                             on_event(&format!(
                                 "container {at} compiled in {:.1} s",
                                 report.ms as f64 / 1e3
                             ));
-                            results.lock().expect("the results")[at] = Some(report);
+                            results.lock().expect("the results")[at] = Some((report, validation));
                         }
                         Err(error) => {
                             state.failed.get_or_insert(error);
@@ -289,12 +284,12 @@ pub fn compile_bundle(
     if let Some(error) = state.failed {
         return Err(error);
     }
-    let containers: Vec<BundleContainerReport> = results
+    let (containers, validations): (Vec<BundleContainerReport>, Vec<PackageValidation>) = results
         .into_inner()
         .expect("the results")
         .into_iter()
-        .map(|report| report.expect("every container compiled"))
-        .collect();
+        .map(|result| result.expect("every container compiled"))
+        .unzip();
     let compile_ms = compiled_at.elapsed().as_millis();
 
     let manifested_at = Instant::now();
@@ -302,9 +297,10 @@ pub fn compile_bundle(
     let names: Vec<String> = (0..count).map(|at| format!("c{at}.mrt")).collect();
     let files = names
         .iter()
-        .map(|name| {
+        .zip(&validations)
+        .map(|(name, validation)| {
             let staged = staging.dir.join(name);
-            PackageFile::open(&staged)
+            PackageFile::open_deferred(&staged, validation)
                 .map_err(|error| failed(format!("{}: {error}", staged.display())))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -445,19 +441,21 @@ impl Drop for Staging {
 }
 
 /// Compiles container `at` into `staging`; the report names the package's
-/// place in `out_dir`.
+/// place in `out_dir`. The compile checked the package it wrote, so the
+/// validation returned lets the manifest open it without reading it all again
+/// (a continent's packages are tens of gigabytes, long out of the page cache).
 fn compile_container(
     job: &BundleCompile,
-    map_path: &Path,
+    map: &Arc<ContainerMap>,
     (staging, inputs): (&Path, &Path),
     at: usize,
     threads: usize,
     (input_bytes, predicted_peak_bytes): (u64, u64),
     cancel: &CancelToken,
-) -> Result<BundleContainerReport, CompileError> {
+) -> Result<(BundleContainerReport, PackageValidation), CompileError> {
     let started = Instant::now();
     let package = job.out_dir.join(format!("c{at}.mrt"));
-    let mut spec = ContainerSpec::from_map(map_path, at as u32);
+    let mut spec = ContainerSpec::from_map(&job.map, at as u32);
     spec.halo_m = job.halo_m;
     let staged = staging.join(format!("c{at}.mrt"));
     let mut request = CompileRequest::new(inputs.join(format!("c{at}.osm.pbf")), &staged)
@@ -467,9 +465,13 @@ fn compile_container(
     if let Some(country) = &job.country {
         request = request.country(country.clone());
     }
-    let result = compile(&request, cancel, |_| {})?;
+    let result = compile_with_map(&request, map, cancel)?;
+    let validation = std::fs::metadata(&staged)
+        .ok()
+        .and_then(|stamp| trust_token(&result.content_hash, &stamp))
+        .map_or(PackageValidation::Full, PackageValidation::Trusted);
     let cut = result.report.container.clone().unwrap_or_default();
-    Ok(BundleContainerReport {
+    let report = BundleContainerReport {
         package,
         input_bytes,
         predicted_peak_bytes,
@@ -481,5 +483,6 @@ fn compile_container(
         portal_edges_leaving: cut.portal_edges_leaving,
         byte_len: result.byte_len,
         ms: started.elapsed().as_millis(),
-    })
+    };
+    Ok((report, validation))
 }

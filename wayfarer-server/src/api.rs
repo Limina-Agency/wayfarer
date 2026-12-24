@@ -9,6 +9,8 @@
 //! wire layer (an API version and warnings on every JSON surface) without
 //! touching the endpoints.
 
+use std::cell::Cell;
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -188,9 +190,21 @@ fn parse_request_with<T>(
 /// returns it (`wayfarer::wire::stamped`). The one place results are
 /// written.
 pub fn stamp_result<T: Serialize>(result: &T, warnings: &[Warning]) -> Result<Vec<u8>, ApiError> {
-    serde_json::to_vec(&wire::stamped(result, warnings))
-        .map_err(|error| ApiError::new(500, "internal", error.to_string()))
+    thread_local! {
+        /// The length of the last body this thread wrote. A route's takes
+        /// megabytes, which growing into copies about as much again.
+        static LAST_LENGTH: Cell<usize> = const { Cell::new(0) };
+    }
+    let expected = LAST_LENGTH.get().min(MAX_EXPECTED_LENGTH);
+    let mut body = Vec::with_capacity(expected + expected / 2);
+    serde_json::to_writer(&mut body, &wire::stamped(result, warnings))
+        .map_err(|error| ApiError::new(500, "internal", error.to_string()))?;
+    LAST_LENGTH.set(body.len());
+    Ok(body)
 }
+
+/// The longest body [`stamp_result`] makes room for in advance, in bytes.
+const MAX_EXPECTED_LENGTH: usize = 16 << 20;
 
 /// Answers operation `operation` (one of [`OPERATIONS`]) with request
 /// `body` on `engine`; `cancellation` stops it (the server's timeout and

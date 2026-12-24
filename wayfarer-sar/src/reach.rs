@@ -15,7 +15,7 @@ use crate::network::{
     Network, NetworkEdge, bearing_deg, destination, distance_m, midpoint, search_options,
     snap_radius_m, zone_overlays,
 };
-use crate::pace::{PersonFactors, PersonPercentile, footpath_ratio, pace_ratio};
+use crate::pace::{PersonFactors, PersonPercentile, footpath_ratio, pace_ratio, slope_applied};
 use crate::{SarError, SarZone, SarZoneKind, finite_positive, invalid_point, unit_interval};
 use wayfarer::pace::{PaceModel, PaceSource};
 
@@ -612,7 +612,8 @@ pub struct ReachPace {
     pub network_ratio: Option<f64>,
     /// The person factors applied, as engine-time multipliers.
     pub person_factors: PersonFactors,
-    /// Whether slope entered the pace (false until packages carry heights).
+    /// Whether slope entered the pace: the package has elevation (compiled
+    /// with `--attributes elevation`) and the profile walks.
     pub slope_applied: bool,
 }
 
@@ -686,20 +687,31 @@ pub fn predict_reach(
     let mut warnings = Vec::new();
     // Person factors: the request's own, else the pace model's on foot (its
     // ratio to the engine's time measured on the reached network below),
-    // else E4's flat-pace factors.
+    // else E4's: on the flat pace, or where the engine's times read slopes, on
+    // its curve.
     let default_pace = PaceModel::default();
     let pace = request.pace.as_ref().unwrap_or(&default_pace);
+    let slopes = slope_applied(engine, request.profile);
     let use_pace = request.person_factors.is_none() && request.profile == MobilityProfile::OnFoot;
     let mut ratio = use_pace.then(|| footpath_ratio(pace));
     let mut factors = match (request.person_factors, ratio) {
         (Some(factors), _) => factors,
         (None, Some(ratio)) => PersonFactors::from_pace(pace, ratio),
         (None, None) => {
+            let (basis, factors) = if slopes {
+                let ratio = footpath_ratio(&default_pace);
+                (
+                    "slope-aware",
+                    PersonFactors::from_pace(&default_pace, ratio),
+                )
+            } else {
+                ("flat-pace", PersonFactors::FLAT_PACE)
+            };
             warnings.push(format!(
-                "person factors are calibrated on foot only (E4); {:?} uses the flat-pace ones",
+                "person factors are calibrated on foot only (E4); {:?} uses the {basis} ones",
                 request.profile
             ));
-            PersonFactors::FLAT_PACE
+            factors
         }
     };
 
@@ -920,7 +932,7 @@ pub fn predict_reach(
             source: ratio.map(|_| pace.source.clone()),
             network_ratio: ratio,
             person_factors: factors,
-            slope_applied: false,
+            slope_applied: slopes,
         },
         origins,
         areas,
