@@ -357,27 +357,10 @@ impl CellGraph {
             .collect()
     }
 
-    /// Each arc's twin, the same edge from its other end.
-    fn twins(&self, work: &mut Workspace) {
-        let twin = &mut work.twin;
-        twin.clear();
-        twin.resize(self.head.len(), 0);
-        // A node's arcs to smaller ones come first in its list, in the order
-        // this meets them.
-        let next = &mut work.index;
-        next.clear();
-        next.extend_from_slice(&self.first);
-        for u in 0..self.len() {
-            for a in self.arcs(u) {
-                let v = self.head[a] as usize;
-                if v > u {
-                    let b = next[v];
-                    next[v] += 1;
-                    twin[a] = b;
-                    twin[b as usize] = a as u32;
-                }
-            }
-        }
+    /// The arc from `node` to its neighbour `to`.
+    fn arc_to(&self, node: u32, to: u32) -> usize {
+        let at = self.neighbours(node as usize).binary_search(&to);
+        self.first[node as usize] as usize + at.expect("a neighbour")
     }
 }
 
@@ -387,7 +370,6 @@ struct Workspace {
     index: Vec<u32>,
     queue: Vec<u32>,
     used: Vec<bool>,
-    twin: Vec<u32>,
     arrays: FlowArrays,
 }
 
@@ -501,29 +483,27 @@ fn separator(cell: &CellGraph, work: &mut Workspace) -> Vec<u32> {
             .collect()
     };
     flows.sort_unstable_by_key(|flow| (flow.disjoint, flow.direction));
-    cell.twins(work);
     // Smaller separators first, then earlier directions.
     let packed = |size: usize, flow: &InertialFlow| (size as u64) << 8 | flow.direction as u64;
     let best = AtomicU64::new(u64::MAX);
-    let cut = |flow: InertialFlow, twin: &[u32], arrays: &mut FlowArrays| {
+    let cut = |flow: InertialFlow, arrays: &mut FlowArrays| {
         if packed(flow.disjoint, &flow) >= best.load(Ordering::Relaxed) {
             return None;
         }
-        let found = flow.cut(twin, arrays);
+        let found = flow.cut(arrays);
         let rank = packed(found.len(), &flow);
         best.fetch_min(rank, Ordering::Relaxed);
         Some((rank, found))
     };
-    let Workspace { twin, arrays, .. } = work;
     let found = if parallel {
         flows
             .into_par_iter()
-            .filter_map(|flow| cut(flow, twin, &mut FlowArrays::default()))
+            .filter_map(|flow| cut(flow, &mut FlowArrays::default()))
             .min_by_key(|(rank, _)| *rank)
     } else {
         flows
             .into_iter()
-            .filter_map(|flow| cut(flow, twin, arrays))
+            .filter_map(|flow| cut(flow, &mut work.arrays))
             .min_by_key(|(rank, _)| *rank)
     };
     found.map(|(_, separator)| separator).unwrap_or_default()
@@ -540,8 +520,8 @@ struct InertialFlow<'c> {
     /// The sources with a neighbour that is none.
     sources: Vec<u32>,
     /// The arcs of paths from the sources to the sinks that have no node in
-    /// common, and how many paths they are.
-    arcs: Vec<u32>,
+    /// common, each with the node it leaves, and how many paths they are.
+    arcs: Vec<(u32, u32)>,
     disjoint: usize,
 }
 
@@ -592,7 +572,7 @@ impl<'c> InertialFlow<'c> {
                     }
                 }
                 if furthest > low {
-                    arcs.push(next as u32);
+                    arcs.push((u as u32, next as u32));
                     u = cell.head[next] as usize;
                     used[u] = true;
                     if furthest >= high {
@@ -600,11 +580,7 @@ impl<'c> InertialFlow<'c> {
                         break;
                     }
                 } else if arcs.len() > start {
-                    arcs.pop();
-                    u = match arcs[start..].last() {
-                        Some(arc) => cell.head[*arc as usize] as usize,
-                        None => *s as usize,
-                    };
+                    u = arcs.pop().map_or(u, |(from, _)| from as usize);
                 } else {
                     break;
                 }
@@ -635,19 +611,20 @@ impl<'c> InertialFlow<'c> {
     /// another. Unlike a blocking flow's, the paths need not be shortest, so
     /// a round finds many where Dinic finds about one on these graphs. The
     /// round whose distances reach no sink has found what the sources reach.
-    fn cut(&self, twin: &[u32], arrays: &mut FlowArrays) -> Vec<u32> {
+    fn cut(&self, arrays: &mut FlowArrays) -> Vec<u32> {
         let cell = self.cell;
         let FlowArrays {
             flow,
             distance,
             queue,
         } = arrays;
-        // Flow on each arc in its own direction: -1, 0 or 1 (twin = -flow).
+        // Flow on each arc in its own direction: -1, 0 or 1, and the opposite
+        // on the same edge's other arc.
         flow.clear();
         flow.resize(cell.head.len(), 0);
-        for arc in &self.arcs {
+        for (u, arc) in &self.arcs {
             flow[*arc as usize] = 1;
-            flow[twin[*arc as usize] as usize] = -1;
+            flow[cell.arc_to(cell.head[*arc as usize], *u)] = -1;
         }
         distance.clear();
         distance.extend(cell.along[self.direction].iter().map(|at| {
@@ -660,7 +637,7 @@ impl<'c> InertialFlow<'c> {
             }
         }));
         // What [`distances`] finds besides.
-        let mut last: Vec<u32> = Vec::new();
+        let mut last: Vec<(u32, u32)> = Vec::new();
         let mut full: Vec<(u32, u32)> = Vec::new();
         // The arcs of a search's path and their ends' distances.
         let mut path: Vec<(u32, u32)> = Vec::new();
@@ -673,10 +650,11 @@ impl<'c> InertialFlow<'c> {
             if last.is_empty() {
                 break;
             }
-            for arc in &last {
-                let back = twin[*arc as usize];
-                let mut next =
-                    Some(back as usize).filter(|a| distance[cell.head[*a] as usize] < FAR);
+            for (u, sink) in &last {
+                if distance[*u as usize] >= FAR {
+                    continue;
+                }
+                let mut next = Some(cell.arc_to(*sink, *u));
                 // The path so far, and the arc to go on by: `None` steps back.
                 loop {
                     let u = match next {
@@ -684,11 +662,13 @@ impl<'c> InertialFlow<'c> {
                             let u = cell.head[arc] as usize;
                             path.push((arc as u32, distance[u]));
                             if distance[u] == 0 {
-                                for (arc, from) in path.drain(..) {
-                                    let arc = arc as usize;
-                                    flow[arc] -= 1;
-                                    flow[twin[arc] as usize] += 1;
-                                    distance[cell.head[arc] as usize] = from;
+                                let mut from = *sink;
+                                for (arc, at) in path.drain(..) {
+                                    let to = cell.head[arc as usize];
+                                    flow[arc as usize] -= 1;
+                                    flow[cell.arc_to(to, from)] += 1;
+                                    distance[to as usize] = at;
+                                    from = to;
                                 }
                                 break;
                             }
@@ -751,12 +731,14 @@ const COUNTED: u32 = u32::MAX - 2;
 /// they reach in the residual graph of `flow` short of the sinks, and adds
 /// those to `queue`. `last` gets the arcs with room from them into the sinks,
 /// `full` the full ones to nodes not reached before.
+// On its own, which leaves it the registers its loop wants.
+#[inline(never)]
 fn distances(
     cell: &CellGraph,
     flow: &[i8],
     distance: &mut [u32],
     queue: &mut Vec<u32>,
-    last: &mut Vec<u32>,
+    last: &mut Vec<(u32, u32)>,
     full: &mut Vec<(u32, u32)>,
 ) {
     let mut cursor = 0;
@@ -772,7 +754,7 @@ fn distances(
             if flow[a] == 1 {
                 full.push((u, v));
             } else if *at == SINK {
-                last.push(a as u32);
+                last.push((u, v));
             } else {
                 *at = next;
                 queue.push(v);
@@ -1759,8 +1741,7 @@ mod tests {
             let mut cuts = Vec::new();
             for (direction, by) in DIRECTIONS.into_iter().enumerate() {
                 let flow = InertialFlow::new(&cell, direction, &mut work);
-                cell.twins(&mut work);
-                let mut found = flow.cut(&work.twin, &mut work.arrays);
+                let mut found = flow.cut(&mut work.arrays);
                 found.sort_unstable();
                 assert_eq!(found, plain_cut(&cell, &xyz, by), "{size} {direction}");
                 assert!(flow.disjoint <= found.len());
