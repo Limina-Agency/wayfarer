@@ -48,6 +48,7 @@ use wayfarer_road_graph::{
     SharedInfoIndex, opposing_edge_indices_of,
 };
 
+use wayfarer_costing::slopes::{WALKING_PROFILES, WALKING_SLOPE_REVISION};
 use wayfarer_costing::turns::StoredTurnMetric;
 use wayfarer_costing::{
     COSTING_MODEL_VERSION, CostModel, EdgeCostClasses, EdgeCostDecision, EdgeCostFlags,
@@ -57,6 +58,7 @@ use wayfarer_package::MobilityProfile;
 use wayfarer_package::cch::{CchArcs, CchGraph, CustomizationArrays};
 use wayfarer_package::cch_order::CellTreeEntry;
 use wayfarer_package::cell_directory::CELL_LEVEL_NODES;
+use wayfarer_package::elevation::SegmentElevation;
 use wayfarer_package::format::{
     EDGE_FLAG_BARRIER_AT_TARGET, EDGE_FLAG_COMPLEX_RESTRICTION_FIRST,
     EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_LINK, EDGE_FLAG_SHAPE_REVERSED,
@@ -1417,6 +1419,29 @@ fn build_package_from(
     // Costs and durations per column, from the road graph's records.
     let column_count = column_profiles.len();
     let costing = RouteCostingOptions::default();
+    // Edge `edge`'s cost and duration, with its elevation when given; `None`
+    // where the profile may not use it.
+    let cost_edge = |policy: &CostModel<'_>, edge: usize, elevation: Option<SegmentElevation>| {
+        let shared = edge_shared_info[edge];
+        // The fields costing reads.
+        let road_edge = RoadEdge {
+            edge_id: network.edge_id(edge),
+            distance_m: edge_length[edge],
+            mobility_mode_mask: network.edge_mobility_mode_mask(edge),
+            inferred_speed_kph: network.edge_inferred_speed_kph(edge),
+            traversal_direction: network.edge_traversal_direction(edge),
+            ..RoadEdge::default()
+        };
+        let inputs =
+            EdgeCostInputs::from_parts(&road_edge, info_of(shared).attrs, classes[shared as usize])
+                .with_elevation(elevation);
+        match policy.edge_cost_inputs(&inputs, &NoOverrides) {
+            EdgeCostDecision::Allowed(costed) => {
+                Some((costed.cost as f32, costed.duration_s as f32))
+            }
+            _ => None,
+        }
+    };
     let mut edge_cost = vec![f32::INFINITY; edge_count * column_count];
     let mut edge_duration = vec![f32::INFINITY; edge_count * column_count];
     for (column, profile) in column_profiles.iter().enumerate() {
@@ -1427,26 +1452,8 @@ fn build_package_from(
             .zip(&mut edge_duration[range])
             .enumerate()
             .for_each(|(edge, (cost, duration))| {
-                let shared = edge_shared_info[edge];
-                // The fields costing reads.
-                let road_edge = RoadEdge {
-                    edge_id: network.edge_id(edge),
-                    distance_m: edge_length[edge],
-                    mobility_mode_mask: network.edge_mobility_mode_mask(edge),
-                    inferred_speed_kph: network.edge_inferred_speed_kph(edge),
-                    traversal_direction: network.edge_traversal_direction(edge),
-                    ..RoadEdge::default()
-                };
-                let inputs = EdgeCostInputs::from_parts(
-                    &road_edge,
-                    info_of(shared).attrs,
-                    classes[shared as usize],
-                );
-                if let EdgeCostDecision::Allowed(costed) =
-                    policy.edge_cost_inputs(&inputs, &NoOverrides)
-                {
-                    *cost = costed.cost as f32;
-                    *duration = costed.duration_s as f32;
+                if let Some(costed) = cost_edge(&policy, edge, None) {
+                    (*cost, *duration) = costed;
                 }
             });
     }
@@ -1463,8 +1470,6 @@ fn build_package_from(
             report.sar_path_edge_count_by_width[class.width as usize] += 1;
         }
     }
-    drop(classes);
-    network.release_edge_columns(&[EdgeColumn::InferredSpeed]);
     writer.put(Section::EdgeDuration, edge_duration);
     clock.lap("costs")?;
 
@@ -1682,6 +1687,22 @@ fn build_package_from(
     writer.put(Section::ExactShapePoints, exact_shape_points);
     clock.lap("shapes")?;
 
+    // Which columns' CCH search arcs, and whether the topology, to store. A
+    // container's search arcs wait for its cut (`cut_container`): the turns
+    // at its stubs are its neighbours'.
+    let (mut potential_columns, potential_topology) = if nodes_by_rank {
+        StoredPotentials::of(options, &profile_columns, column_count)?
+    } else {
+        (0, false)
+    };
+    if options.container.is_some() {
+        potential_columns = 0;
+    }
+    // The walking columns' costs with slopes, which their search arcs weigh
+    // in a package with elevation (`wayfarer_costing::slopes`). A
+    // container's weigh the stored, flat costs, as its portal bounds do.
+    let mut sloped_costs = Vec::<(usize, Vec<f32>)>::new();
+
     // The `elevation` group (format 3): heights per shared info from the
     // terrain file, and where they came from in the metadata.
     if implied_ids
@@ -1722,6 +1743,30 @@ fn build_package_from(
             ms: started.elapsed().as_millis(),
         });
         writer.put(Section::SegmentElevation, words);
+        for profile in WALKING_PROFILES {
+            let column = profile_columns[profile_slot(profile)];
+            if column == NO_COLUMN
+                || potential_columns & (1 << column) == 0
+                || options.container.is_some()
+            {
+                continue;
+            }
+            let policy = CostModel::new(profile, &costing);
+            let costs = (0..edge_count)
+                .into_par_iter()
+                .map(|edge| {
+                    let record = output.records[edge_shared_info[edge] as usize];
+                    let elevation = if edge_flags[edge] & EDGE_FLAG_SHAPE_REVERSED != 0 {
+                        record.reversed()
+                    } else {
+                        record
+                    };
+                    cost_edge(&policy, edge, Some(elevation))
+                        .map_or(f32::INFINITY, |(cost, _)| cost)
+                })
+                .collect();
+            sloped_costs.push((usize::from(column), costs));
+        }
         let mut metadata = metadata.clone();
         metadata.elevation = Some(wayfarer_package::format::ElevationSource {
             terrain_hash_hex: terrain_hash,
@@ -1732,6 +1777,8 @@ fn build_package_from(
         writer.put_metadata(&metadata);
         clock.lap("elevation")?;
     }
+    drop(classes);
+    network.release_edge_columns(&[EdgeColumn::InferredSpeed]);
 
     // Node positions: unit vectors in fixed point, and E7 / exact positions
     // only when they cannot be recomputed from them. A node whose position
@@ -1924,49 +1971,49 @@ fn build_package_from(
     report.lone_edge_count = lone_in_edge.len();
 
     // Stored potentials, from the adjacency, the lone in-edges, the turns
-    // and the costs. A container's search arcs wait for its cut
-    // (`cut_container`): the turns at its stubs are its neighbours'.
-    if nodes_by_rank {
+    // and the costs.
+    if potential_columns != 0 || potential_topology {
         let potentials_started = Instant::now();
-        let (mut columns, topology) =
-            StoredPotentials::of(options, &profile_columns, column_count)?;
-        if options.container.is_some() {
-            columns = 0;
+        let turns = BuildTurns {
+            first_out: &first_out,
+            first_in: &first_in,
+            in_edges: &in_edges,
+            edge_source: &edge_source,
+            edge_target: &edge_target,
+            edge_shared_info: &edge_shared_info,
+            edge_flags: &edge_flags,
+            heading_start: &heading_start,
+            heading_end: &heading_end,
+            shared_infos: &shared_infos,
+            shared_raw: &shared_raw,
+            si_name: &si_name,
+            si_ref: &si_ref,
+            si_route_ref_start: &si_route_ref_start,
+            si_route_ref_pool: &si_route_ref_pool,
+        };
+        let graph = CchGraph {
+            first_out: &first_out,
+            edge_target: &edge_target,
+            lone_in_edge: &lone_in_edge,
+            lone_in_present: &lone_in_present,
+        };
+        let stored = stored_potentials(
+            &graph,
+            &turns,
+            &edge_cost,
+            &sloped_costs,
+            potential_columns,
+            potential_topology,
+        )?;
+        report.stored_potentials_byte_len = stored.byte_len();
+        writer.put_cch_search_arcs(stored.columns, stored.slopes, stored.search_arcs);
+        if let Some((first_up, up_head)) = stored.topology {
+            writer.put_cch_topology(first_up, up_head);
         }
-        if columns != 0 || topology {
-            let turns = BuildTurns {
-                first_out: &first_out,
-                first_in: &first_in,
-                in_edges: &in_edges,
-                edge_source: &edge_source,
-                edge_target: &edge_target,
-                edge_shared_info: &edge_shared_info,
-                edge_flags: &edge_flags,
-                heading_start: &heading_start,
-                heading_end: &heading_end,
-                shared_infos: &shared_infos,
-                shared_raw: &shared_raw,
-                si_name: &si_name,
-                si_ref: &si_ref,
-                si_route_ref_start: &si_route_ref_start,
-                si_route_ref_pool: &si_route_ref_pool,
-            };
-            let graph = CchGraph {
-                first_out: &first_out,
-                edge_target: &edge_target,
-                lone_in_edge: &lone_in_edge,
-                lone_in_present: &lone_in_present,
-            };
-            let stored = stored_potentials(&graph, &turns, &edge_cost, columns, topology)?;
-            report.stored_potentials_byte_len = stored.byte_len();
-            writer.put_cch_search_arcs(stored.columns, stored.search_arcs);
-            if let Some((first_up, up_head)) = stored.topology {
-                writer.put_cch_topology(first_up, up_head);
-            }
-            report.stored_potentials_ms = potentials_started.elapsed().as_millis();
-            clock.lap("stored potentials")?;
-        }
+        report.stored_potentials_ms = potentials_started.elapsed().as_millis();
+        clock.lap("stored potentials")?;
     }
+    drop(sloped_costs);
     drop(first_in);
     drop(in_edges);
     writer.put(Section::EdgeHeadingStart, heading_start);
@@ -2267,6 +2314,9 @@ struct StoredCch {
     /// The columns with search arcs (a bitmask), and those.
     columns: u32,
     search_arcs: Vec<u32>,
+    /// The revision of the slopes that the walking columns' arcs weigh
+    /// ([`search_arcs::param`]); 0: none.
+    slopes: u32,
     /// `first_up` and `up_head`.
     topology: Option<(Vec<u64>, Vec<u32>)>,
 }
@@ -2282,15 +2332,18 @@ impl StoredCch {
 
 /// What the engine reads of the CCH of `graph` (nodes numbered by rank):
 /// the search arcs of the cost columns in `columns` (a bitmask), and the
-/// topology when `topology` says so. The metrics are the ones the engine's
-/// own build and customization give, bit for bit, the turn floors of `turns`
-/// included, less the arcs no shortest path takes ([`search_arcs::build`]).
+/// topology when `topology` says so. The arcs of a column in `sloped` weigh
+/// the costs given there instead of its stored ones. The metrics are the ones
+/// the engine's own build and customization give, bit for bit, the turn floors
+/// of `turns` included, less the arcs no shortest path takes
+/// ([`search_arcs::build`]).
 /// A column whose arcs outgrow their layout is left out: the engine
 /// customizes it.
 fn stored_potentials(
     graph: &CchGraph<'_>,
     turns: &BuildTurns<'_>,
     edge_cost: &[f32],
+    sloped: &[(usize, Vec<f32>)],
     columns: u32,
     topology: bool,
 ) -> Result<StoredCch, RoutingPackageError> {
@@ -2305,9 +2358,16 @@ fn stored_potentials(
             .expect("a built topology has an arc for every edge");
         let mut parts = Vec::new();
         for column in (0..32).filter(|column| columns & (1 << column) != 0) {
-            let cost = &edge_cost[column * edges..(column + 1) * edges];
+            let sloped = sloped.iter().find(|(sloped, _)| *sloped == column);
+            let cost = match sloped {
+                Some((_, cost)) => cost,
+                None => &edge_cost[column * edges..(column + 1) * edges],
+            };
             if let Some(part) = search_arcs::build(&arcs, &arrays, cost, &floors) {
                 stored.columns |= 1 << column;
+                if sloped.is_some() {
+                    stored.slopes = WALKING_SLOPE_REVISION;
+                }
                 parts.push(part);
             }
         }

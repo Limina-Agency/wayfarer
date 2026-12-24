@@ -31,7 +31,9 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wayfarer_package::turn_cost;
 
-use super::{Bits, CchMetric, CchTopology, MetricArcs, NO_NODE, SearchArcs, ViaCandidate};
+use super::{
+    Bits, CchMetric, CchTopology, MetricArcs, MetricCosts, NO_NODE, SearchArcs, ViaCandidate,
+};
 use crate::package::Sections;
 use crate::query_pool::{build_shared, pooled_search_states};
 
@@ -90,7 +92,7 @@ impl Pair {
 pub(crate) fn via_plateaus(
     g: &Sections<'_>,
     metric: &CchMetric,
-    costs: &[f32],
+    costs: MetricCosts<'_>,
     source: u32,
     target: u32,
     max_ratio: f64,
@@ -273,7 +275,7 @@ fn tree_tolerance(value: f32) -> f32 {
 #[derive(Clone, Copy)]
 struct EdgeCosts<'a> {
     g: &'a Sections<'a>,
-    costs: &'a [f32],
+    costs: MetricCosts<'a>,
     /// Whether the metric counts turn floors on top of `costs`.
     floors: bool,
     /// The edges with a turn floor above zero, where [`Tables`] list them.
@@ -281,7 +283,7 @@ struct EdgeCosts<'a> {
 }
 
 impl<'a> EdgeCosts<'a> {
-    fn new(g: &'a Sections<'a>, metric: &CchMetric, costs: &'a [f32]) -> Self {
+    fn new(g: &'a Sections<'a>, metric: &CchMetric, costs: MetricCosts<'a>) -> Self {
         Self {
             g,
             costs,
@@ -292,21 +294,22 @@ impl<'a> EdgeCosts<'a> {
 
     #[inline]
     fn is_usable(self, edge: u32) -> bool {
-        self.costs[edge as usize].is_finite()
+        self.costs.cost(edge).is_finite()
     }
 
     /// Every edge's weight in the metric, and the edges whose turn floor is
     /// above zero, if it counts them.
     fn weights(self) -> (Cow<'a, [f32]>, Option<Bits>) {
+        let costs = self.costs.all();
         if !self.floors {
-            return (self.costs.into(), None);
+            return (costs, None);
         }
         let floors = turn_cost::turn_floors(self.g);
         let mut turned = Bits::new(floors.len());
         for (edge, _) in floors.iter().enumerate().filter(|(_, floor)| **floor > 0.0) {
             turned.insert(edge);
         }
-        let weights = turn_cost::with_floors(self.costs, &floors);
+        let weights = turn_cost::with_floors(&costs, &floors);
         (weights.into(), Some(turned))
     }
 
@@ -323,7 +326,7 @@ impl<'a> EdgeCosts<'a> {
     /// Whether `edge`, between nodes at these distances, is on both trees.
     #[inline]
     fn on_both_trees(self, edge: u32, [from_u, to_u]: [f32; 2], [from_w, to_w]: [f32; 2]) -> bool {
-        let cost = self.costs[edge as usize];
+        let cost = self.costs.cost(edge);
         let (ahead, behind) = (from_u + cost - from_w, to_w + cost - to_u);
         let (from_tolerance, to_tolerance) = (tree_tolerance(from_w), tree_tolerance(to_u));
         if !self.floors {

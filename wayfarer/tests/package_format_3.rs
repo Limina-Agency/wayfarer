@@ -2797,6 +2797,8 @@ fn elevation_is_stored_in_its_optional_section_when_chosen() {
         [
             Section::Metadata.id(),
             Section::PackageParams.id(),
+            // The walking column's arcs weigh its costs with slopes.
+            Section::CchSearchArcs.id(),
             Section::SegmentElevation.id(),
         ]
     );
@@ -2851,6 +2853,124 @@ fn elevation_section_and_group_must_agree() {
         "{}",
         open_error(&short)
     );
+}
+
+/// With elevation the walking column's search arcs weigh its costs with
+/// slopes, and say so; its stored costs stay flat. `verify` checks them, and
+/// an engine of other slopes doesn't read them.
+#[test]
+fn walking_search_arcs_weigh_slopes() {
+    use wayfarer_costing::slopes::{WALKING_SLOPE_REVISION, WalkingCosts};
+    let (bytes, _) = monaco_with_elevation();
+    let raw = RawPackage::parse(bytes).unwrap();
+    let at = raw.position(Section::CchSearchArcs.id()).unwrap();
+    let param = |slopes| wayfarer_package::search_arcs::param(0b11, slopes).unwrap();
+    assert_eq!(raw.sections[at].param, param(WALKING_SLOPE_REVISION));
+    // Beside the turn floors' revision, which both kinds of arcs name.
+    assert_eq!(param(0), turn_floor_param(0b11));
+    let (file, flat) = (open(bytes).unwrap(), open(&monaco().1).unwrap());
+    let (view, flat_view) = (file.view(), flat.view());
+    let foot = view.profiles.column(MobilityProfile::OnFoot).unwrap();
+    let wheeled = view.profiles.column(MobilityProfile::Wheeled).unwrap();
+    assert!(view.edge_cost == flat_view.edge_cost);
+    // The drive's are what they are without elevation; the walk's are not
+    // offered as the flat column's.
+    let words = |arcs: Option<wayfarer_package::search_arcs::SearchArcs<'_>>| {
+        arcs.map(|arcs| arcs.words().to_vec())
+    };
+    assert!(
+        view.stored_slope_arcs(wheeled, WALKING_SLOPE_REVISION)
+            .is_none()
+    );
+    assert_eq!(
+        words(view.stored_search_arcs(wheeled)),
+        words(flat_view.stored_search_arcs(wheeled))
+    );
+    assert!(view.stored_search_arcs(foot).is_none());
+    let sloped = view.stored_slope_arcs(foot, WALKING_SLOPE_REVISION);
+    assert!(sloped.is_some());
+    assert_ne!(words(sloped), words(flat_view.stored_search_arcs(foot)));
+    assert!(
+        view.stored_slope_arcs(foot, WALKING_SLOPE_REVISION + 1)
+            .is_none()
+    );
+    // Slopes only add to the stored costs, and do on most of these streets.
+    let stored = &view.edge_cost[foot * view.edge_count..(foot + 1) * view.edge_count];
+    let costs = WalkingCosts::new(&view, MobilityProfile::OnFoot).all();
+    assert!(costs.iter().zip(stored).all(|(cost, flat)| cost >= flat));
+    let raised = costs.iter().zip(stored).filter(|(cost, flat)| cost > flat);
+    assert!(raised.count() * 2 > view.edge_count);
+
+    let dir = tempfile::tempdir().unwrap();
+    let verify = |name: &str, raw: &RawPackage| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, raw.encode()).unwrap();
+        // The package crate checks the drive's arcs only: it doesn't know
+        // the costing.
+        PackageFile::verify(&path).unwrap();
+        RoutingPackage::verify(&path)
+    };
+    verify("stored.mrt", &raw).unwrap();
+    // A wrong weight; the last word is one of the walking column's.
+    let mut wrong = raw.clone();
+    let last = wrong.sections[at].bytes.len() / 4 - 1;
+    set_f32(&mut wrong.sections[at].bytes, last, 1.25e6);
+    let Err(error) = verify("wrong.mrt", &wrong) else {
+        panic!("verify passed");
+    };
+    assert!(error.to_string().contains("not the ones"), "{error}");
+    // Arcs of another revision are another engine's to check.
+    let mut newer = wrong.clone();
+    newer.sections[at].param = param(WALKING_SLOPE_REVISION + 1);
+    verify("newer.mrt", &newer).unwrap();
+    // Under other turn floors none of the arcs are read, sloped or not.
+    let mut floors = wrong.clone();
+    floors.sections[at].param =
+        WALKING_SLOPE_REVISION << 24 | (TURN_FLOOR_REVISION + 1) << 16 | 0b11;
+    let other = verify("floors.mrt", &floors).map(|_| open(&floors.encode()).unwrap());
+    assert!(!other.unwrap().has_section(Section::CchSearchArcs));
+    // Slopes need elevation, and a walking column's flat arcs stay readable.
+    let mut plain = format_3();
+    let plain_at = plain.position(Section::CchSearchArcs.id()).unwrap();
+    plain.sections[plain_at].param = param(WALKING_SLOPE_REVISION);
+    assert!(open_error(&plain).contains("stored CCH search arcs"));
+
+    // Walks and drives are the same whether the engine reads the arcs, builds
+    // the potentials (another revision's, or none stored) or bounds walks
+    // with flat arcs, as packages compiled before this did.
+    let mut bare = raw.clone();
+    bare.sections.remove(at);
+    let mut before = raw.clone();
+    before.sections[at] = format_3().sections[plain_at].clone();
+    verify("before.mrt", &before).unwrap();
+    let engines = [&raw, &newer, &bare, &before].map(|raw| {
+        let package = RoutingPackage::from_bytes(&raw.encode()).unwrap();
+        RoutingEngine::from_package(Arc::new(package))
+    });
+    let points = points();
+    let mut found = 0;
+    for profile in [
+        MobilityProfile::OnFoot,
+        MobilityProfile::Legged,
+        MobilityProfile::Wheeled,
+    ] {
+        for (from, to) in points
+            .iter()
+            .flat_map(|from| points.iter().map(move |to| (from, to)))
+        {
+            let [stored, others @ ..] = engines.each_ref().map(|engine| {
+                engine
+                    .route(RouteRequest::new(*from, *to, profile))
+                    .map(|route| (route.cost.to_bits(), route.edge_ids))
+                    .map_err(|failure| format!("{:?}", failure.error))
+            });
+            found += usize::from(stored.is_ok());
+            for other in others {
+                assert_eq!(stored, other, "{profile:?} {from:?} -> {to:?}");
+            }
+        }
+    }
+    assert!(found > 50, "{found}");
 }
 
 /// The group needs a terrain, and a terrain needs the group.
@@ -3585,6 +3705,8 @@ fn portal_bounds_make_an_overlay_that_bounds_routes_across_containers() {
         edit(&|s| s.bytes[..4].copy_from_slice(&(-1.0f32).to_le_bytes())).contains("portal bounds")
     );
     assert!(edit(&|s| s.param = turn_floor_param(0b100)).contains("portal bounds"));
+    // The bounds are flat: no slopes above the turn floors.
+    assert!(edit(&|s| s.param |= 1 << 24).contains("wrong element size, flags or parameter"));
     let mut bare = format_3();
     let at = RawPackage::parse(&bytes[0]).unwrap();
     let bound_section = at.sections[at.position(Section::PortalBound.id()).unwrap()].clone();

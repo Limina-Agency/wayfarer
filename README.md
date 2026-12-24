@@ -182,14 +182,15 @@ target/release/wayfarer info routing.mrt
 the local time conditional restrictions are evaluated in; `--time-zone`
 names another (an IANA zone such as `Europe/Warsaw`, or a POSIX TZ rule).
 
-By default a package stores the CCH search arcs of `wheeled` and `on_foot`,
-so the first drive and walk don't build them. `--stored-potentials` picks
-what is stored: `none`, or a comma-separated set of `topology`, `all` and
-profile names (`wheeled,on_foot`). On Poland the car's search arcs add 165
-MiB, the walking ones 236 MiB and the topology 264 MiB. A profile without
-search arcs, or with costs of its own, customizes a metric on its first
-route, on the stored topology or one it builds. `verify` rebuilds what is
-stored and compares it bit for bit.
+By default a package stores the CCH search arcs of `wheeled` and `on_foot`, so
+the first drive and walk don't build them. `--stored-potentials` picks what is
+stored: `none`, or a comma-separated set of `topology`, `all` and profile
+names (`wheeled,on_foot`). On Poland the car's search arcs add 165 MiB, the
+walking ones 236 MiB and the topology 264 MiB. In a package with elevation the
+walking arcs weigh the slopes and take about a seventh more. A profile without
+search arcs, or with costs of its own, customizes a metric on its first route,
+on the stored topology or one it builds. `verify` rebuilds what is stored and
+compares it bit for bit.
 
 `compile` prints progress on stderr and the result (size, dataset hash,
 versions, counts) as JSON on stdout; `--low-memory` trades speed for memory

@@ -35,6 +35,15 @@
 //!   the weights higher → lower. An arc usable one way only is infinite the
 //!   other way.
 //!
+//! # Which costs
+//!
+//! A column's arcs weigh its stored costs, except a walking profile's in a
+//! package with elevation: its stored costs are flat, what it costs a
+//! request is not, and arcs on the flat costs would bound its searches
+//! loosely in the hills. Those arcs weigh the costs with slopes, which the
+//! section's `param` says ([`param`]); only the crate that knows the costing
+//! can check them (`wayfarer_costing::slopes`).
+//!
 //! [`Section::CchSearchArcs`]: crate::format::Section::CchSearchArcs
 
 use std::ops::Range;
@@ -42,14 +51,34 @@ use std::ops::Range;
 use rayon::prelude::*;
 
 use crate::cch::{CchArcs, CustomizationArrays, NO_NODE, customize};
+use crate::format::turn_floor_param;
 use crate::turn_cost::with_floors;
 
 /// Nodes per block.
 pub const BLOCK_NODES: usize = 32;
 /// Words before a block's arcs: two bit sets and the nodes' ends.
 pub const BLOCK_HEAD: usize = 2 + BLOCK_NODES / 2;
+/// Where the slopes' revision starts in the section's `param`: above the
+/// columns and the turn floors' revision ([`turn_floor_param`]).
+const PARAM_SLOPES: u32 = 24;
 /// Blocks per parallel task.
 const TASK_BLOCKS: usize = 512;
+
+/// The section's `param`: the columns it holds (a bitmask) and the turn
+/// floors' revision ([`turn_floor_param`]), and above them which revision of
+/// the walking profiles' slopes (`wayfarer_costing::slopes`) the arcs of
+/// those profiles' columns weigh, 0 when they weigh the stored costs as every
+/// other column's do. Both count the floors. `None` when a number doesn't
+/// fit.
+pub fn param(columns: u32, slopes: u32) -> Option<u32> {
+    (columns >> 16 == 0 && slopes >> (32 - PARAM_SLOPES) == 0)
+        .then(|| slopes << PARAM_SLOPES | turn_floor_param(columns))
+}
+
+/// The columns and the slopes' revision of a [`param`].
+pub fn of_param(param: u32) -> (u32, u32) {
+    (param & 0xffff, param >> PARAM_SLOPES)
+}
 
 // -------------------------------------------------------------------------
 // Reading
@@ -124,6 +153,11 @@ impl<'a> SearchArcs<'a> {
             node_count,
             words: &section[range],
         })
+    }
+
+    /// The words they are stored in, as [`encode`] gives them.
+    pub fn words(&self) -> &'a [u32] {
+        self.words
     }
 
     /// These arcs for as long as the caller says.

@@ -29,7 +29,7 @@ const VIA_MIN_PLATEAU: f64 = 0.15;
 struct ViaPlan<'g> {
     graph: crate::package::SearchGraph<'g>,
     metric: &'g crate::package::cch::CchMetric,
-    costs: &'g [f32],
+    costs: crate::package::cch::MetricCosts<'g>,
     source: u32,
     target: u32,
     excluded: rustc_hash::FxHashSet<u32>,
@@ -1012,7 +1012,7 @@ impl RoutingEngine {
         Some(work(&ViaPlan {
             graph,
             metric: plan.metric.metric(),
-            costs: plan.metric.costs(),
+            costs: plan.metric.costs(&graph),
             source,
             target,
             excluded: primary_compact.iter().copied().collect(),

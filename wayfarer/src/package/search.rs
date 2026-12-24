@@ -19,8 +19,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use wayfarer_package::format::{ColumnPieceKinds, PieceKind};
 
 use super::cch::{
-    CchMetric, CompactPotential, GatedPotential, OwnMetric, POTENTIAL_MARGIN, PotentialGate,
-    PotentialScratch,
+    CchMetric, CompactPotential, GatedPotential, MetricCosts, OwnMetric, POTENTIAL_MARGIN,
+    PotentialGate, PotentialScratch,
 };
 use super::columns::{CostColumn, PotentialBase, metric_costs};
 use super::paged::PagedSlots;
@@ -34,7 +34,8 @@ use crate::costing::{
     JunctionTransition, TURN_COST_SECONDS_PER_METRE_EQUIVALENT, U_TURN_COST_METRE_EQUIVALENTS,
     edge_speed_mps, heading_delta,
 };
-use crate::types::CorrelatedLocation;
+use crate::types::{CorrelatedLocation, MobilityProfile};
+use wayfarer_costing::slopes::WalkingCosts;
 
 pub(crate) mod analysis;
 pub(crate) mod gates;
@@ -52,6 +53,8 @@ type PotentialScratches = [std::cell::RefCell<PotentialScratch>; 4];
 /// customized from.
 pub(crate) enum PlanMetric<'g> {
     Stored(&'g CchMetric, &'g [f32]),
+    /// A walking profile's costs with slopes.
+    Slopes(&'g CchMetric, MobilityProfile),
     Own(std::sync::Arc<OwnMetric>),
 }
 
@@ -115,15 +118,17 @@ impl<'g> PotentialPlan<'g> {
 impl PlanMetric<'_> {
     pub(crate) fn metric(&self) -> &CchMetric {
         match self {
-            Self::Stored(metric, _) => metric,
+            Self::Stored(metric, _) | Self::Slopes(metric, _) => metric,
             Self::Own(own) => &own.metric,
         }
     }
 
-    pub(crate) fn costs(&self) -> &[f32] {
+    /// The costs it was customized from, over `g`'s edges.
+    pub(crate) fn costs<'a>(&'a self, g: &'a SearchGraph<'a>) -> MetricCosts<'a> {
         match self {
-            Self::Stored(_, costs) => costs,
-            Self::Own(own) => &own.costs,
+            Self::Stored(_, costs) => MetricCosts::Stored(costs),
+            Self::Slopes(_, profile) => MetricCosts::Walking(WalkingCosts::new(g, *profile)),
+            Self::Own(own) => MetricCosts::Stored(&own.costs),
         }
     }
 }
@@ -157,6 +162,9 @@ pub(crate) fn potential_plan<'g>(
             g.edge_cost
                 .get(column * g.edge_count..(column + 1) * g.edge_count)?,
         ),
+        PotentialBase::Slopes(profile) => {
+            PlanMetric::Slopes(potentials.slope_metric(&g, profile)?, profile)
+        }
         PotentialBase::Metric(key) => {
             PlanMetric::Own(potentials.own_metric(&g, key, || metric_costs(&g, key))?)
         }
@@ -168,13 +176,13 @@ pub(crate) fn potential_plan<'g>(
     } else {
         factor
     };
-    let stored = metric.costs();
+    let base_costs = metric.costs(&g);
     let (mut below, mut opened, mut ratio) = (false, false, 1.0f64);
     for (edge, cost) in cost_overrides {
         if !cost.is_finite() {
             continue;
         }
-        let base = factor * f64::from(stored[*edge as usize]);
+        let base = factor * f64::from(base_costs.cost(*edge));
         if !base.is_finite() {
             below = true;
             opened = true;

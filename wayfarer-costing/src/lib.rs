@@ -51,6 +51,7 @@ pub mod junction;
 mod options;
 pub mod pace;
 mod policy;
+pub mod slopes;
 mod speed;
 pub mod turns;
 mod vehicles;

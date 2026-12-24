@@ -728,7 +728,7 @@ fn via_candidates_match_the_reference_listing() {
                             let mut candidates = cch::via_plateaus(
                                 &view,
                                 metric,
-                                costs,
+                                cch::MetricCosts::Stored(costs),
                                 source,
                                 target,
                                 max_ratio,
@@ -736,7 +736,13 @@ fn via_candidates_match_the_reference_listing() {
                                 excluded,
                             );
                             candidates.extend(cch::via_singles(
-                                &view, metric, costs, source, target, max_ratio, excluded,
+                                &view,
+                                metric,
+                                cch::MetricCosts::Stored(costs),
+                                source,
+                                target,
+                                max_ratio,
+                                excluded,
                             ));
                             assert_eq!(candidates, expected, "{name}: {source} -> {target}");
                             listed += candidates.len();
