@@ -38,7 +38,7 @@ use std::time::Instant;
 
 use osm_pbf_ingest::{RelationBatch, RelationMemberType};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use wayfarer_package::container_map::ContainerMap;
 
@@ -203,6 +203,88 @@ impl CellIndex {
             return &[];
         }
         &self.sets[self.cell_set[row as usize * self.columns + column as usize] as usize]
+    }
+}
+
+/// The owners of road nodes that mostly lie close to the one before: the
+/// rectangle around the last one known to have its owner throughout.
+struct Owners<'a> {
+    map: &'a ContainerMap,
+    index: &'a CellIndex,
+    /// The map's cells that hold an exception.
+    exception_cells: &'a FxHashSet<(i32, i32)>,
+    around: Rectangle,
+    owner: u16,
+}
+
+/// A grid's cell, in 1e-7 degrees; none at first.
+#[derive(Default)]
+struct Rectangle {
+    rows: std::ops::Range<i64>,
+    columns: std::ops::Range<i64>,
+}
+
+impl Rectangle {
+    /// The cell of a grid of `cell_e7` that holds a point.
+    fn around(cell_e7: i32, lat_e7: i32, lng_e7: i32) -> Self {
+        let range = |at: i32| {
+            let start = i64::from(at.div_euclid(cell_e7)) * i64::from(cell_e7);
+            start..start + i64::from(cell_e7)
+        };
+        Self {
+            rows: range(lat_e7),
+            columns: range(lng_e7),
+        }
+    }
+
+    fn holds(&self, lat_e7: i32, lng_e7: i32) -> bool {
+        self.rows.contains(&i64::from(lat_e7)) && self.columns.contains(&i64::from(lng_e7))
+    }
+}
+
+/// The cells of `map` that hold an exception.
+fn exception_cells(map: &ContainerMap) -> FxHashSet<(i32, i32)> {
+    map.exceptions
+        .iter()
+        .map(|[lat, lng, _]| (lat.div_euclid(map.cell_e7), lng.div_euclid(map.cell_e7)))
+        .collect()
+}
+
+impl<'a> Owners<'a> {
+    fn new(
+        map: &'a ContainerMap,
+        index: &'a CellIndex,
+        exception_cells: &'a FxHashSet<(i32, i32)>,
+    ) -> Self {
+        Self {
+            map,
+            index,
+            exception_cells,
+            around: Rectangle::default(),
+            owner: 0,
+        }
+    }
+
+    /// [`ContainerMap::owner`] of a road node (1e-7 degrees).
+    fn of(&mut self, lat_e7: i32, lng_e7: i32) -> u16 {
+        if self.around.holds(lat_e7, lng_e7) {
+            return self.owner;
+        }
+        // Where one container alone reaches, it owns every road node: the
+        // map covers them all, and a container reaches its own cells.
+        // Elsewhere a cell has one owner but for its exceptions.
+        let (cell_e7, owner) = match self.index.at(lat_e7, lng_e7) {
+            [only] => (self.index.cell_e7, *only),
+            _ => (self.map.cell_e7, self.map.owner(lat_e7, lng_e7).0 as u16),
+        };
+        let cell = (lat_e7.div_euclid(cell_e7), lng_e7.div_euclid(cell_e7));
+        self.owner = owner;
+        self.around = if cell_e7 == self.map.cell_e7 && self.exception_cells.contains(&cell) {
+            Rectangle::default()
+        } else {
+            Rectangle::around(cell_e7, lat_e7, lng_e7)
+        };
+        owner
     }
 }
 
@@ -391,28 +473,33 @@ fn split_in_pool(
         .collect();
     member_ways.par_sort_unstable();
     member_ways.dedup();
+    let member_ways = MemberWays::new(member_ways);
     // A way whose nodes two containers own: each needs every way through
     // the way's shared nodes, so that their junctions are junctions in its
     // compile too, however far past its halo the way's next junction lies.
     // `(node, container)` where the node's owner is another container.
-    // Where one container alone reaches, it owns every road node: the map
-    // covers them all, and a container reaches its own cells.
-    let owner_of = |slot: &[u8]| {
-        let (lat, lng) = slot_location(slot)?;
-        match index.at(lat, lng) {
-            [only] => Some(*only),
-            _ => Some(map.owner(lat, lng).0 as u16),
-        }
-    };
+    let exception_cells = exception_cells(map);
     let mut through: Vec<(u32, u16)> = coords
         .fold(
             &ways,
-            || (Vec::new(), Vec::new()),
-            |(found, nodes): &mut (NodeContainers, Vec<(usize, u16)>), way, slots| {
+            || {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Owners::new(map, &index, &exception_cells),
+                )
+            },
+            |(found, nodes, owners): &mut (NodeContainers, Vec<(usize, u16)>, Owners<'_>),
+             way,
+             slots| {
+                let mut owner_of = |slot: &[u8]| {
+                    let (lat, lng) = slot_location(slot)?;
+                    Some(owners.of(lat, lng))
+                };
                 // Nearly every way has one owner, and needs no lookup.
-                let mut owners = slots.as_chunks::<8>().0.iter().filter_map(|s| owner_of(s));
-                let first = owners.next();
-                if owners.all(|own| Some(own) == first) {
+                let mut own = slots.as_chunks::<8>().0.iter().filter_map(|s| owner_of(s));
+                let first = own.next();
+                if own.all(|own| Some(own) == first) {
                     return;
                 }
                 nodes.clear();
@@ -439,7 +526,7 @@ fn split_in_pool(
             },
             |mut a, mut b| {
                 a.0.append(&mut b.0);
-                (a.0, Vec::new())
+                a
             },
         )
         .0;
@@ -463,9 +550,10 @@ fn split_in_pool(
     let mut member_containers: Vec<(u32, u16)> = Vec::new();
     let mut spill = Spill::new(out_dir, "containers")?;
     let blocks = ways.block_count();
-    for first in (0..blocks).step_by(SPILL_BLOCKS) {
-        let batch: Vec<usize> = (first..(first + SPILL_BLOCKS).min(blocks)).collect();
-        let mut found: Vec<TaskFound> = batch
+    let mut sizes = vec![ContainerSize::default(); count];
+    let mut find = |batch: std::ops::Range<usize>| -> Result<_, String> {
+        let batch: Vec<usize> = batch.collect();
+        let found: Vec<TaskFound> = batch
             .par_chunks(TASK_BLOCKS)
             .with_max_len(1)
             .map(|blocks| {
@@ -476,6 +564,9 @@ fn split_in_pool(
                 found.ways.resize_with(count, WayWriter::default);
                 let mut tags = Vec::new();
                 let mut set: Vec<u16> = Vec::new();
+                // The index's cell around the last node, and who reaches it.
+                let mut around = Rectangle::default();
+                let mut reached: &[u16] = &[];
                 for block in blocks {
                     ways.block_tags(*block, &mut tags)?;
                     let mut tags_at = 0;
@@ -483,14 +574,17 @@ fn split_in_pool(
                         let tags_start = tags_at;
                         tags_at = tags_end(&tags, tags_at);
                         set.clear();
-                        let mut last: &[u16] = &[];
+                        let mut any = false;
                         for (node, slot) in way.refs.iter().zip(slots.as_chunks::<8>().0) {
                             let Some((lat, lng)) = slot_location(slot) else {
                                 continue;
                             };
-                            let reached = index.at(lat, lng);
-                            if !std::ptr::eq(reached, last) {
-                                last = reached;
+                            let same_cell = around.holds(lat, lng);
+                            if !same_cell {
+                                around = Rectangle::around(index.cell_e7, lat, lng);
+                                reached = index.at(lat, lng);
+                            }
+                            if !std::mem::replace(&mut any, true) || !same_cell {
                                 for container in reached {
                                     if !set.contains(container) {
                                         set.push(*container);
@@ -510,7 +604,7 @@ fn split_in_pool(
                                 &tags[tags_start..tags_at],
                             );
                         }
-                        if let Ok(member) = member_ways.binary_search(&way.id) {
+                        if let Some(member) = member_ways.position(way.id) {
                             found
                                 .members
                                 .extend(set.iter().map(|container| (member as u32, *container)));
@@ -520,23 +614,47 @@ fn split_in_pool(
                 Ok(found)
             })
             .collect::<Result<_, String>>()?;
-        for task in &mut found {
-            member_containers.append(&mut task.members);
-        }
         let encoded: Vec<Vec<u8>> = (0..count)
             .into_par_iter()
             .map(|container| encode_container_block(found.iter().map(|task| &task.ways[container])))
             .collect();
-        for bytes in &encoded {
-            spill.push(bytes)?;
+        for task in &found {
+            for (size, ways) in sizes.iter_mut().zip(&task.ways) {
+                size.ways += ways.count;
+                size.refs += ways.ref_count;
+                size.tags += ways.tags.len();
+            }
         }
+        let members: Vec<Vec<(u32, u16)>> = found.into_iter().map(|task| task.members).collect();
+        Ok((encoded, members))
+    };
+    // One batch is written while the next one's containers are found.
+    let mut waiting: Vec<Vec<u8>> = Vec::new();
+    for first in (0..blocks).step_by(SPILL_BLOCKS) {
+        let (written, found) = rayon::join(
+            || waiting.iter().try_for_each(|bytes| spill.push(bytes)),
+            || find(first..(first + SPILL_BLOCKS).min(blocks)),
+        );
+        written?;
+        let members;
+        (waiting, members) = found?;
+        member_containers.extend(members.into_iter().flatten());
     }
+    waiting.iter().try_for_each(|bytes| spill.push(bytes))?;
+    drop(waiting);
     let way_count = ways.len();
     drop(ways);
     drop(coords);
     // Each relation goes to every container one of its ways went to.
     member_containers.par_sort_unstable();
     member_containers.dedup();
+    let mut containers_of = vec![0u32; member_ways.ids.len() + 1];
+    for (member, _) in &member_containers {
+        containers_of[*member as usize + 1] += 1;
+    }
+    for at in 1..containers_of.len() {
+        containers_of[at] += containers_of[at - 1];
+    }
     let relations_per_container: Vec<Vec<u32>> = {
         let mut lists = vec![Vec::new(); count];
         let found: Vec<(u16, u32)> = (0..relations.len())
@@ -547,15 +665,12 @@ fn split_in_pool(
                     if kind != RelationMemberType::Way {
                         continue;
                     }
-                    let Ok(member) = member_ways.binary_search(&id) else {
+                    let Some(member) = member_ways.position(id) else {
                         continue;
                     };
-                    let member = member as u32;
-                    let first = member_containers.partition_point(|(m, _)| *m < member);
-                    for (_, container) in member_containers[first..]
-                        .iter()
-                        .take_while(|(m, _)| *m == member)
-                    {
+                    let containers =
+                        containers_of[member] as usize..containers_of[member + 1] as usize;
+                    for (_, container) in &member_containers[containers] {
                         if !set.contains(container) {
                             set.push(*container);
                         }
@@ -589,6 +704,7 @@ fn split_in_pool(
                     spill: &spill,
                     container,
                     count,
+                    size: sizes[container],
                 },
                 relation_indices,
             )
@@ -605,6 +721,80 @@ fn split_in_pool(
     })
 }
 
+/// Where ids are in an ascending list that is searched some hundred million
+/// times: it leaves each search a few ids.
+struct Directory {
+    first: i64,
+    /// The ids from the first on, in cells of `1 << shift` ids: where each
+    /// cell's start in the list, and the end.
+    starts: Vec<u32>,
+    shift: u32,
+}
+
+impl Directory {
+    /// Of the `len` ids that `id_at` gives.
+    fn new(len: usize, id_at: impl Fn(usize) -> i64) -> Self {
+        let mut directory = Self {
+            first: 0,
+            starts: Vec::new(),
+            shift: 0,
+        };
+        if len == 0 {
+            return directory;
+        }
+        directory.first = id_at(0);
+        // About one cell per four ids at most.
+        let reach = id_at(len - 1).wrapping_sub(directory.first) as u64;
+        while directory.shift < 63 && reach >> directory.shift > len as u64 / 4 {
+            directory.shift += 1;
+        }
+        directory
+            .starts
+            .reserve_exact((reach >> directory.shift) as usize + 2);
+        for at in 0..len {
+            let cell = (id_at(at).wrapping_sub(directory.first) as u64 >> directory.shift) as usize;
+            while directory.starts.len() <= cell {
+                directory.starts.push(at as u32);
+            }
+        }
+        directory.starts.push(len as u32);
+        directory
+    }
+
+    /// The part of the list that holds `id` wherever it is in it.
+    fn near(&self, id: i64) -> std::ops::Range<usize> {
+        if id < self.first {
+            return 0..0;
+        }
+        let cell = (id.wrapping_sub(self.first) as u64 >> self.shift) as usize;
+        match (self.starts.get(cell), self.starts.get(cell.wrapping_add(1))) {
+            (Some(from), Some(to)) => *from as usize..*to as usize,
+            _ => 0..0,
+        }
+    }
+}
+
+/// The ways that relations name, by id.
+struct MemberWays {
+    /// Ascending.
+    ids: Vec<i64>,
+    directory: Directory,
+}
+
+impl MemberWays {
+    fn new(ids: Vec<i64>) -> Self {
+        let directory = Directory::new(ids.len(), |at| ids[at]);
+        Self { ids, directory }
+    }
+
+    /// Where way `id` is in `ids`.
+    fn position(&self, id: i64) -> Option<usize> {
+        let near = self.directory.near(id);
+        let found = self.ids[near.clone()].binary_search(&id).ok()?;
+        Some(near.start + found)
+    }
+}
+
 /// `(road node, container)` pairs.
 type NodeContainers = Vec<(u32, u16)>;
 
@@ -613,6 +803,7 @@ type NodeContainers = Vec<(u32, u16)>;
 struct Through {
     /// `(node id, container)`, ascending.
     pairs: Vec<(i64, u16)>,
+    directory: Directory,
     /// A bit per [`Through::slot`] some node here falls in.
     may_hold: Vec<u64>,
 }
@@ -623,6 +814,7 @@ impl Through {
         // At least 16 bits a pair: one lookup in 16 or fewer goes further.
         let words = (pairs.len() / 4 + 1).next_power_of_two();
         let mut through = Self {
+            directory: Directory::new(pairs.len(), |at| pairs[at].0),
             pairs,
             may_hold: vec![0; words],
         };
@@ -633,9 +825,10 @@ impl Through {
         through
     }
 
+    /// Nodes with ids close by, as a way's mostly are, share a word.
     fn slot(&self, node: i64) -> usize {
-        let hash = (node as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 24;
-        hash as usize & (self.may_hold.len() * 64 - 1)
+        let hash = (node as u64 / 64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 24;
+        (hash as usize & (self.may_hold.len() - 1)) * 64 + node as usize % 64
     }
 
     /// `node`'s pairs.
@@ -644,8 +837,8 @@ impl Through {
         if self.may_hold[slot / 64] >> (slot % 64) & 1 == 0 {
             return &[];
         }
-        let first = self.pairs.partition_point(|(other, _)| *other < node);
-        let rest = &self.pairs[first..];
+        let near = &self.pairs[self.directory.near(node)];
+        let rest = &near[near.partition_point(|(other, _)| *other < node)..];
         &rest[..rest.partition_point(|(other, _)| *other == node)]
     }
 }
@@ -665,9 +858,19 @@ struct TaskFound {
 #[derive(Default)]
 struct WayWriter {
     count: usize,
+    ref_count: usize,
     bytes: Vec<u8>,
     tags: Vec<u8>,
     last: WayDeltas,
+}
+
+/// What a container's blocks hold in all: ways, their refs, and bytes of
+/// their tags inflated.
+#[derive(Default, Clone, Copy)]
+struct ContainerSize {
+    ways: usize,
+    refs: usize,
+    tags: usize,
 }
 
 /// The last way id, node id and location of a [`WayWriter`]'s ways.
@@ -685,6 +888,7 @@ impl WayWriter {
         let slots = slots.as_chunks::<8>().0;
         let (bytes, last) = (&mut self.bytes, &mut self.last);
         self.count += 1;
+        self.ref_count += way.refs.len();
         put_varint(bytes, zigzag(way.id.wrapping_sub(last.way)));
         last.way = way.id;
         let partial = slots.iter().any(|slot| slot_location(slot).is_none());
@@ -773,6 +977,7 @@ struct ContainerBlocks<'a> {
     spill: &'a Spill,
     container: usize,
     count: usize,
+    size: ContainerSize,
 }
 
 impl ContainerBlocks<'_> {
@@ -827,7 +1032,18 @@ fn write_container_through(
         tagged_ids,
         relations,
     } = *source;
-    let mut ways = ContainerWays::default();
+    let ContainerSize {
+        ways: way_count,
+        refs: ref_count,
+        tags: tag_bytes,
+    } = blocks.size;
+    let mut ways = ContainerWays {
+        ids: Vec::with_capacity(way_count),
+        refs: Vec::with_capacity(ref_count),
+        ends: Vec::with_capacity(way_count),
+        tags: Vec::with_capacity(tag_bytes),
+        nodes: Vec::with_capacity(ref_count),
+    };
     let mut inflated = Vec::new();
     blocks.each(|bytes, deflated| {
         ways.read(bytes);
@@ -849,7 +1065,9 @@ fn write_container_through(
         tags.clear();
         let mut ends = Vec::with_capacity(chunk.len());
         for (id, _, _) in chunk {
-            next_tagged += gallop(&tagged_ids[next_tagged..], *id);
+            if tagged_ids.get(next_tagged).is_some_and(|next| next < id) {
+                next_tagged += gallop(&tagged_ids[next_tagged..], *id);
+            }
             if tagged_ids.get(next_tagged) == Some(id) {
                 tagged.tags(next_tagged, &mut tags);
             }
@@ -1343,6 +1561,94 @@ mod tests {
             .filter_map(|(node, at)| at.map(|(lat, lng)| (*node, lat, lng)))
             .collect();
         assert_eq!(read.nodes, located);
+    }
+
+    #[test]
+    fn owners_near_the_last_one_are_the_maps() {
+        let (cell_e7, side) = (25_000, 24);
+        let mut next = 7u32;
+        let mut random = |below: i32| {
+            next = next.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (next >> 8) as i32 % below
+        };
+        // Runs of up to nine cells of three containers, some cells left out,
+        // around (0, 0).
+        let mut cells = Vec::new();
+        for row in -side..side {
+            let mut column = -side;
+            while column < side {
+                let last = (column + random(9)).min(side - 1);
+                if random(12) != 0 {
+                    cells.push([row, column, last, random(3)]);
+                }
+                column = last + 1;
+            }
+        }
+        let reach = side * cell_e7;
+        let mut points = Vec::new();
+        for _ in 0..20_000 {
+            let (lat, lng) = (random(2 * reach) - reach, random(2 * reach) - reach);
+            // A few points close by, as on a way.
+            points.extend((0..4).map(|_| (lat + random(9000), lng + random(9000))));
+        }
+        let mut exceptions: Vec<[i32; 3]> = points
+            .iter()
+            .step_by(997)
+            .map(|(lat, lng)| [*lat, *lng, 2])
+            .collect();
+        exceptions.sort_unstable();
+        let map = ContainerMap {
+            map_version: 1,
+            bundle_id: String::new(),
+            dataset_hash: String::new(),
+            container_edges: 1,
+            cell_e7,
+            containers: vec![
+                wayfarer_package::container_map::MapContainer {
+                    region_id: String::new(),
+                    node_count: 0,
+                    edge_count: 0,
+                    extent_e7: [0; 4],
+                    neighbours: Vec::new(),
+                };
+                3
+            ],
+            cells,
+            exceptions,
+        };
+        let index = CellIndex::new(&map, 100.0);
+        let exception_cells = exception_cells(&map);
+        let mut owners = Owners::new(&map, &index, &exception_cells);
+        for (lat, lng) in points {
+            let expected = match index.at(lat, lng) {
+                [only] => u32::from(*only),
+                _ => map.owner(lat, lng).0,
+            };
+            assert_eq!(u32::from(owners.of(lat, lng)), expected, "{lat} {lng}");
+        }
+    }
+
+    #[test]
+    fn member_ways_are_found_by_id() {
+        let spread: Vec<i64> = (0..1000).map(|at| -50 + at * at * 13).collect();
+        let lone = vec![i64::MIN, -1, 0, i64::MAX];
+        for ids in [
+            Vec::new(),
+            vec![7],
+            vec![i64::MIN, i64::MAX],
+            (3..90).collect(),
+            spread,
+            lone,
+        ] {
+            let ways = MemberWays::new(ids.clone());
+            assert!(ways.directory.starts.len() <= ids.len() / 4 + 3);
+            for (at, id) in ids.iter().enumerate() {
+                assert_eq!(ways.position(*id), Some(at));
+                for other in [id.wrapping_sub(1), id.wrapping_add(1)] {
+                    assert_eq!(ways.position(other), ids.binary_search(&other).ok());
+                }
+            }
+        }
     }
 
     #[test]
