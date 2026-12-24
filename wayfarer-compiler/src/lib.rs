@@ -3924,7 +3924,11 @@ mod tests {
         use wayfarer_package::container_map::{MapNodes, PartitionReport, build_map};
         struct FixtureNodes;
         impl MapNodes for FixtureNodes {
-            fn visit(&self, each: &mut dyn FnMut(i32, i32, u32, Option<u64>)) {
+            fn pieces(&self) -> usize {
+                1
+            }
+
+            fn visit(&self, _: usize, each: &mut impl FnMut(i32, i32, u32, Option<u64>)) {
                 for (lng, owner) in [
                     (210_000_000, 0),
                     (210_200_000, 0),

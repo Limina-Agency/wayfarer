@@ -600,48 +600,41 @@ struct Nodes<'a> {
     interiors: &'a Spill,
 }
 
-/// Blocks of ways (or of their spills) decoded at once.
+/// Blocks of ways decoded at once.
 const VISIT_BLOCKS: usize = 256;
 
+/// Skeleton nodes per piece of [`Nodes`]; the interiors spill's blocks are
+/// the other pieces.
+const MAP_PIECE: usize = 1 << 16;
+
 impl MapNodes for Nodes<'_> {
-    fn visit(&self, each: &mut dyn FnMut(i32, i32, u32, Option<u64>)) {
-        for (index, packed) in self.positions.iter().enumerate() {
-            let (lat, lng) = unpack(*packed);
-            each(
-                lat,
-                lng,
-                self.label[index],
-                Some(u64::from(self.edges[index])),
-            );
-        }
-        let blocks = self.interiors.block_count();
-        for first in (0..blocks).step_by(VISIT_BLOCKS) {
-            let found: Vec<Vec<(i32, i32, u32)>> = (first..(first + VISIT_BLOCKS).min(blocks))
-                .into_par_iter()
-                .map(|block| {
-                    let mut bytes = Vec::new();
-                    self.interiors
-                        .read(block, &mut bytes)
-                        .expect("the interiors' temporary file");
-                    let (mut found, mut at, mut last) = (Vec::new(), 0, (0i64, 0i64, 0i64));
-                    while at < bytes.len() {
-                        let before = last.0 + unzigzag(get_varint(&bytes, &mut at));
-                        let lat = last.1 + unzigzag(get_varint(&bytes, &mut at));
-                        let lng = last.2 + unzigzag(get_varint(&bytes, &mut at));
-                        last = (before, lat, lng);
-                        let own = if before == i64::from(u32::MAX) {
-                            u32::MAX
-                        } else {
-                            self.label[before as usize]
-                        };
-                        found.push((lat as i32, lng as i32, own));
-                    }
-                    found
-                })
-                .collect();
-            for (lat, lng, own) in found.into_iter().flatten() {
-                each(lat, lng, own, None);
+    fn pieces(&self) -> usize {
+        self.positions.len().div_ceil(MAP_PIECE) + self.interiors.block_count()
+    }
+
+    fn visit(&self, piece: usize, each: &mut impl FnMut(i32, i32, u32, Option<u64>)) {
+        let skeleton_pieces = self.positions.len().div_ceil(MAP_PIECE);
+        let Some(block) = piece.checked_sub(skeleton_pieces) else {
+            let start = piece * MAP_PIECE;
+            let end = (start + MAP_PIECE).min(self.positions.len());
+            for index in start..end {
+                let (lat, lng) = unpack(self.positions[index]);
+                let edges = u64::from(self.edges[index]);
+                each(lat, lng, self.label[index], Some(edges));
             }
+            return;
+        };
+        let mut bytes = Vec::new();
+        self.interiors
+            .read(block, &mut bytes)
+            .expect("the interiors' temporary file");
+        let (mut at, mut last) = (0, (0i64, 0i64, 0i64));
+        while at < bytes.len() {
+            let before = last.0 + unzigzag(get_varint(&bytes, &mut at));
+            let lat = last.1 + unzigzag(get_varint(&bytes, &mut at));
+            let lng = last.2 + unzigzag(get_varint(&bytes, &mut at));
+            last = (before, lat, lng);
+            each(lat as i32, lng as i32, self.label[before as usize], None);
         }
     }
 }
