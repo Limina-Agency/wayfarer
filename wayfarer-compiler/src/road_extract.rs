@@ -476,6 +476,64 @@ impl NodeIds {
     }
 }
 
+/// [`NodeIds::index_of`] for many ids at a time, such as the refs of every
+/// way. A continent's ids fill gigabytes and a third of the refs are far
+/// from the one before, so nearly all of a lookup is waiting for memory: a
+/// second directory, of cells of 1,024 ids, leaves a search a cache line or
+/// two, and looking a batch up one step at a time lets the processor wait
+/// for several at once.
+pub(crate) struct NodeFinder<'a> {
+    ids: &'a NodeIds,
+    /// Where each cell's ids start.
+    fine: Vec<u32>,
+}
+
+/// Ids per cell of a [`NodeFinder`] (a divisor of a bucket's), as a shift.
+const FINE_SHIFT: u32 = 10;
+
+impl<'a> NodeFinder<'a> {
+    pub(crate) fn new(ids: &'a NodeIds) -> Self {
+        const CELLS: usize = 1 << (16 - FINE_SHIFT);
+        let buckets = ids.starts.len().saturating_sub(1);
+        let mut fine = vec![0u32; buckets * CELLS + 1];
+        fine.par_chunks_exact_mut(CELLS)
+            .zip(ids.starts.par_windows(2))
+            .for_each(|(cells, range)| {
+                let low = &ids.low[range[0] as usize..range[1] as usize];
+                let mut at = 0;
+                for (cell, start) in cells.iter_mut().enumerate() {
+                    at += low[at..]
+                        .iter()
+                        .take_while(|low| usize::from(**low >> FINE_SHIFT) < cell)
+                        .count();
+                    *start = range[0] + at as u32;
+                }
+            });
+        fine[buckets * CELLS] = ids.low.len() as u32;
+        Self { ids, fine }
+    }
+
+    /// The position of each of `wanted`, all of them ids there are, into
+    /// `out` (cleared).
+    pub(crate) fn indices_of(&self, wanted: &[i64], out: &mut Vec<u32>) {
+        out.clear();
+        let first_cell = self.ids.first_bucket << (16 - FINE_SHIFT);
+        let mut ranges = [(0u32, 0u32); 512];
+        for wanted in wanted.chunks(ranges.len()) {
+            for (id, range) in wanted.iter().zip(&mut ranges) {
+                let cell = ((id >> FINE_SHIFT) - first_cell) as usize;
+                *range = (self.fine[cell], self.fine[cell + 1]);
+            }
+            out.extend(wanted.iter().zip(&ranges).map(|(id, (start, end))| {
+                let low = &self.ids.low[*start as usize..*end as usize];
+                let at = low.partition_point(|low| *low < *id as u16);
+                assert!(low[at] == *id as u16, "node {id} is no road node");
+                start + at as u32
+            }));
+        }
+    }
+}
+
 /// The distinct node ids of `ways`, and per position whether the ways refer
 /// to it more than once. Sorts at most about [`REFS_PER_PASS`] refs at once,
 /// one range of ids per pass.
@@ -673,6 +731,9 @@ fn nodes_per_pass_available() -> Option<usize> {
 /// never by node, so that a pass over the ways reads it in order.
 pub(crate) struct WayCoords {
     slots: TempSlots,
+    /// The ids of the road nodes the extract holds no location for,
+    /// ascending; empty when read back from a kept file.
+    pub missing: Vec<i64>,
 }
 
 impl WayCoords {
@@ -686,6 +747,7 @@ impl WayCoords {
     pub(crate) fn open(path: &Path, ways: &PackedWays) -> Result<Self, String> {
         Ok(Self {
             slots: TempSlots::open(path, ways.ref_count() as usize)?,
+            missing: Vec::new(),
         })
     }
 
@@ -770,6 +832,7 @@ pub(crate) fn locate_way_refs(
 ) -> Result<(WayCoords, Option<TaggedNodes>), String> {
     let mut coords = WayCoords {
         slots: TempSlots::new(ways.ref_count() as usize, dir, "refs")?,
+        missing: Vec::new(),
     };
     let mut tagged = None;
     // The pass nodes the tags the last pass would keep take the place of.
@@ -815,24 +878,32 @@ pub(crate) fn locate_way_refs(
             blocks.push(head);
             rest = tail;
         }
-        blocks
+        let missing = blocks
             .into_par_iter()
             .enumerate()
-            .for_each(|(block, slots)| {
-                let mut at = 0;
+            .flat_map_iter(|(block, slots)| {
+                let (mut at, mut missing) = (0, Vec::new());
                 ways.each_in_block(block, &mut |_, way| {
                     for id in way.refs {
-                        if (low..=high).contains(id)
-                            && let Some((lat, lng)) = locations.get_decimicro(*id)
-                        {
-                            set_slot(&mut slots[at..at + 8], lat, lng);
+                        if (low..=high).contains(id) {
+                            let slot = &mut slots[at..at + 8];
+                            if let Some((lat, lng)) = locations.get_decimicro(*id) {
+                                set_slot(slot, lat, lng);
+                            }
+                            if slot_location(slot).is_none() {
+                                missing.push(*id);
+                            }
                         }
                         at += 8;
                     }
                 });
+                missing
             });
+        coords.missing.par_extend(missing);
         start = end;
     }
+    coords.missing.par_sort_unstable();
+    coords.missing.dedup();
     if let Some(keep) = keep
         && tagged.is_none()
     {
@@ -1290,5 +1361,15 @@ mod tests {
             assert_eq!(shared[at / 64] >> (at % 64) & 1 != 0, repeated);
         }
         assert_eq!(ids.index_of(4), None);
+        let finder = NodeFinder::new(&ids);
+        let mut found = Vec::new();
+        for step in [1, 7, distinct.len() - 1] {
+            let asked: Vec<usize> = (0..distinct.len())
+                .map(|at| at * step % distinct.len())
+                .collect();
+            let wanted: Vec<i64> = asked.iter().map(|at| distinct[*at]).collect();
+            finder.indices_of(&wanted, &mut found);
+            assert!(found.iter().map(|at| *at as usize).eq(asked));
+        }
     }
 }
