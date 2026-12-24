@@ -3509,13 +3509,15 @@ mod tests {
         let graph = grid_graph(12);
         let (bytes, _) = package_bytes(&graph, &format_3_options()).unwrap();
         let whole = PackageFile::from_bytes(&bytes).unwrap();
+        let columns = whole.view().cch_search_columns;
+        assert_ne!(columns, 0);
         let (map, _) = partition(&whole, 200).unwrap();
         assert!(map.containers.len() > 1);
         let map = std::sync::Arc::new(map);
         let dir = tempfile::tempdir().unwrap();
         for container in 0..map.containers.len() {
             let (cut, seam, _) = map_package(&whole, &map, container, 500).unwrap();
-            let expected = wayfarer_package::region::with_search_arcs(&cut, 1).unwrap();
+            let expected = wayfarer_package::region::with_search_arcs(&cut, columns).unwrap();
             let options = ContainerOptions {
                 halo_m: 500,
                 rule: ContainerRule::Map {
@@ -3549,7 +3551,7 @@ mod tests {
                     report.portal_edges_entering + report.portal_edges_leaving,
                     seam.portal_edges.len()
                 );
-                assert_eq!(report.portal_bound_columns, 1);
+                assert_eq!(report.portal_bound_columns, columns);
             }
         }
     }
