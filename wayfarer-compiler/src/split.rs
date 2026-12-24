@@ -836,9 +836,8 @@ fn write_container_through(
         Ok(())
     })?;
     drop(inflated);
-    let mut out = std::io::BufWriter::new(file);
     let io = |error: std::io::Error| format!("{}: {error}", path.display());
-    pbf::write_header(&mut out).map_err(io)?;
+    let mut out = pbf::Writer::new(std::io::BufWriter::new(file)).map_err(io)?;
     let mut located = std::mem::take(&mut ways.nodes);
     located.sort_unstable_by_key(|(id, _, _)| *id);
     located.dedup_by_key(|(id, _, _)| *id);
@@ -867,7 +866,7 @@ fn write_container_through(
                 tags: &tags[std::mem::replace(&mut start, *end)..*end],
             })
             .collect();
-        pbf::write_nodes(&mut out, &nodes).map_err(io)?;
+        out.nodes(&nodes).map_err(io)?;
     }
     drop(located);
     // The ways in order, a block of the output at a time.
@@ -894,16 +893,19 @@ fn write_container_through(
                 refs: &ways.refs[std::mem::replace(&mut refs_at, *ref_end)..*ref_end],
             })
             .collect();
-        pbf::write_ways(&mut out, &chunk).map_err(io)?;
+        out.ways(&chunk).map_err(io)?;
     }
     let way_count = ways.ids.len();
     drop(ways);
     for chunk in relation_indices.chunks(pbf::OBJECTS_PER_BLOCK) {
         let decoded: Vec<Relation<'_>> =
             chunk.iter().map(|at| relations.get(*at as usize)).collect();
-        pbf::write_relations(&mut out, &decoded).map_err(io)?;
+        out.relations(&decoded).map_err(io)?;
     }
-    let file = out.into_inner().map_err(|error| io(error.into_error()))?;
+    let file = out
+        .into_inner()
+        .into_inner()
+        .map_err(|error| io(error.into_error()))?;
     file.sync_all().map_err(io)?;
     let byte_len = file.metadata().map_err(io)?.len();
     drop(file);
@@ -935,8 +937,7 @@ fn gallop(values: &[i64], value: i64) -> usize {
 mod pbf {
     use std::io::{self, Write};
 
-    use flate2::Compression;
-    use flate2::write::ZlibEncoder;
+    use flate2::{Compress, Compression, FlushCompress, Status};
     use osm_pbf_ingest::RelationMemberType;
     use rustc_hash::FxHashMap;
 
@@ -984,27 +985,8 @@ mod pbf {
         varint(buf, value);
     }
 
-    fn packed(buf: &mut Vec<u8>, field: u32, values: impl Iterator<Item = u64>) {
-        let mut data = Vec::new();
-        for value in values {
-            varint(&mut data, value);
-        }
-        if !data.is_empty() {
-            bytes(buf, field, &data);
-        }
-    }
-
-    fn packed_delta(buf: &mut Vec<u8>, field: u32, values: impl Iterator<Item = i64>) {
-        let mut last = 0i64;
-        packed(
-            buf,
-            field,
-            values.map(|value| {
-                let delta = value.wrapping_sub(last);
-                last = value;
-                zigzag(delta)
-            }),
-        );
+    fn delta(last: &mut i64, value: i64) -> u64 {
+        zigzag(value.wrapping_sub(std::mem::replace(last, value)))
     }
 
     #[derive(Default)]
@@ -1028,137 +1010,205 @@ mod pbf {
             })
         }
 
-        fn encode(&self) -> Vec<u8> {
-            let mut buf = Vec::new();
+        fn encode(&self, buf: &mut Vec<u8>) {
             for text in &self.table {
-                bytes(&mut buf, 1, text.as_bytes());
+                bytes(buf, 1, text.as_bytes());
             }
-            buf
         }
     }
 
-    fn frame(out: &mut impl Write, kind: &str, block: &[u8]) -> io::Result<()> {
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(block)?;
-        let compressed = encoder.finish()?;
-        let mut blob = Vec::with_capacity(compressed.len() + 16);
-        uint(&mut blob, 2, block.len() as u64);
-        bytes(&mut blob, 3, &compressed);
-        let mut header = Vec::new();
-        bytes(&mut header, 1, kind.as_bytes());
-        uint(&mut header, 3, blob.len() as u64);
-        out.write_all(&(header.len() as u32).to_be_bytes())?;
-        out.write_all(&header)?;
-        out.write_all(&blob)
+    /// Writes an extract to `out`. The buffers and the deflater, some
+    /// hundreds of kilobytes, serve every block of it.
+    pub(super) struct Writer<W> {
+        out: W,
+        deflater: Compress,
+        /// One packed field's values, one object, the block's group, the
+        /// strings' table, the block, the block compressed and the piece of
+        /// it the deflater has room for at a time.
+        values: Vec<u8>,
+        message: Vec<u8>,
+        group: Vec<u8>,
+        table: Vec<u8>,
+        block: Vec<u8>,
+        compressed: Vec<u8>,
+        piece: Vec<u8>,
     }
 
-    pub(super) fn write_header(out: &mut impl Write) -> io::Result<()> {
-        let mut block = Vec::new();
-        bytes(&mut block, 4, b"OsmSchema-V0.6");
-        bytes(&mut block, 4, b"DenseNodes");
-        bytes(&mut block, 5, b"Sort.Type_then_ID");
-        bytes(&mut block, 16, b"wayfarer split");
-        frame(out, "OSMHeader", &block)
-    }
+    impl<W: Write> Writer<W> {
+        /// Writes the header to `out` first.
+        pub(super) fn new(out: W) -> io::Result<Self> {
+            let mut writer = Self {
+                out,
+                deflater: Compress::new(Compression::default(), true),
+                values: Vec::new(),
+                message: Vec::new(),
+                group: Vec::new(),
+                table: Vec::new(),
+                block: Vec::new(),
+                compressed: Vec::new(),
+                piece: Vec::with_capacity(32 * 1024),
+            };
+            bytes(&mut writer.block, 4, b"OsmSchema-V0.6");
+            bytes(&mut writer.block, 4, b"DenseNodes");
+            bytes(&mut writer.block, 5, b"Sort.Type_then_ID");
+            bytes(&mut writer.block, 16, b"wayfarer split");
+            writer.frame("OSMHeader")?;
+            Ok(writer)
+        }
 
-    fn primitive_block(strings: &Strings<'_>, group: &[u8]) -> Vec<u8> {
-        let mut block = Vec::new();
-        bytes(&mut block, 1, &strings.encode());
-        bytes(&mut block, 2, group);
-        block
-    }
+        pub(super) fn into_inner(self) -> W {
+            self.out
+        }
 
-    pub(super) fn write_nodes(out: &mut impl Write, nodes: &[Node<'_>]) -> io::Result<()> {
-        let mut strings = Strings::new();
-        let mut keys_vals = Vec::new();
-        let tagged = nodes.iter().any(|node| !node.tags.is_empty());
-        if tagged {
-            for node in nodes {
-                for (key, value) in node.tags {
-                    keys_vals.push(u64::from(strings.get(key)));
-                    keys_vals.push(u64::from(strings.get(value)));
+        #[cfg(test)]
+        pub(super) fn written(&self) -> &W {
+            &self.out
+        }
+
+        #[cfg(test)]
+        pub(super) fn block(&self) -> &[u8] {
+            &self.block
+        }
+
+        /// Appends a packed field to the object.
+        fn packed(&mut self, field: u32, values: impl Iterator<Item = u64>) {
+            self.values.clear();
+            for value in values {
+                varint(&mut self.values, value);
+            }
+            if !self.values.is_empty() {
+                bytes(&mut self.message, field, &self.values);
+            }
+        }
+
+        fn packed_delta(&mut self, field: u32, values: impl Iterator<Item = i64>) {
+            let mut last = 0i64;
+            self.packed(field, values.map(|value| delta(&mut last, value)));
+        }
+
+        /// Appends the object to the group and begins another.
+        fn object(&mut self, field: u32) {
+            bytes(&mut self.group, field, &self.message);
+            self.message.clear();
+        }
+
+        /// Writes the group as a block and begins another.
+        fn primitive_block(&mut self, strings: &Strings<'_>) -> io::Result<()> {
+            self.table.clear();
+            strings.encode(&mut self.table);
+            self.block.clear();
+            bytes(&mut self.block, 1, &self.table);
+            bytes(&mut self.block, 2, &self.group);
+            self.group.clear();
+            self.frame("OSMData")
+        }
+
+        fn frame(&mut self, kind: &str) -> io::Result<()> {
+            self.deflate_block()?;
+            let mut blob = Vec::with_capacity(16);
+            uint(&mut blob, 2, self.block.len() as u64);
+            key(&mut blob, 3, 2);
+            varint(&mut blob, self.compressed.len() as u64);
+            let mut header = Vec::new();
+            bytes(&mut header, 1, kind.as_bytes());
+            uint(&mut header, 3, (blob.len() + self.compressed.len()) as u64);
+            self.out.write_all(&(header.len() as u32).to_be_bytes())?;
+            self.out.write_all(&header)?;
+            self.out.write_all(&blob)?;
+            self.out.write_all(&self.compressed)
+        }
+
+        /// As [`flate2::write::ZlibEncoder`] does it, byte for byte: which
+        /// bytes come out can depend on when the deflater learns of the end
+        /// and on where it runs out of room.
+        fn deflate_block(&mut self) -> io::Result<()> {
+            self.deflater.reset();
+            self.compressed.clear();
+            let mut status = Status::Ok;
+            while status != Status::StreamEnd {
+                let rest = &self.block[self.deflater.total_in() as usize..];
+                let flush = if rest.is_empty() {
+                    FlushCompress::Finish
+                } else {
+                    FlushCompress::None
+                };
+                self.piece.clear();
+                status = self.deflater.compress_vec(rest, &mut self.piece, flush)?;
+                self.compressed.extend_from_slice(&self.piece);
+            }
+            Ok(())
+        }
+
+        pub(super) fn nodes(&mut self, nodes: &[Node<'_>]) -> io::Result<()> {
+            let mut strings = Strings::new();
+            let mut keys_vals = Vec::new();
+            let tagged = nodes.iter().any(|node| !node.tags.is_empty());
+            if tagged {
+                for node in nodes {
+                    for (key, value) in node.tags {
+                        keys_vals.push(u64::from(strings.get(key)));
+                        keys_vals.push(u64::from(strings.get(value)));
+                    }
+                    keys_vals.push(0);
                 }
-                keys_vals.push(0);
             }
+            self.packed_delta(1, nodes.iter().map(|node| node.id));
+            self.packed_delta(8, nodes.iter().map(|node| i64::from(node.lat)));
+            self.packed_delta(9, nodes.iter().map(|node| i64::from(node.lng)));
+            self.packed(10, keys_vals.into_iter());
+            self.object(2);
+            self.primitive_block(&strings)
         }
-        let mut dense = Vec::new();
-        packed_delta(&mut dense, 1, nodes.iter().map(|node| node.id));
-        packed_delta(&mut dense, 8, nodes.iter().map(|node| i64::from(node.lat)));
-        packed_delta(&mut dense, 9, nodes.iter().map(|node| i64::from(node.lng)));
-        packed(&mut dense, 10, keys_vals.into_iter());
-        let mut group = Vec::new();
-        bytes(&mut group, 2, &dense);
-        frame(out, "OSMData", &primitive_block(&strings, &group))
-    }
 
-    pub(super) fn write_ways(out: &mut impl Write, ways: &[Way<'_>]) -> io::Result<()> {
-        let mut strings = Strings::new();
-        let mut group = Vec::new();
-        for way in ways {
-            let mut message = Vec::new();
-            uint(&mut message, 1, way.id as u64);
-            let keys: Vec<u64> = way
-                .tags
-                .iter()
-                .map(|(key, _)| u64::from(strings.get(key)))
-                .collect();
-            let values: Vec<u64> = way
-                .tags
-                .iter()
-                .map(|(_, value)| u64::from(strings.get(value)))
-                .collect();
-            packed(&mut message, 2, keys.into_iter());
-            packed(&mut message, 3, values.into_iter());
-            packed_delta(&mut message, 8, way.refs.iter().copied());
-            bytes(&mut group, 3, &message);
+        /// Begins an object with its id and tags.
+        fn tagged_object<'t>(
+            &mut self,
+            id: i64,
+            tags: &[(&'t str, &'t str)],
+            strings: &mut Strings<'t>,
+        ) {
+            uint(&mut self.message, 1, id as u64);
+            self.packed(2, tags.iter().map(|(key, _)| u64::from(strings.get(key))));
+            self.packed(
+                3,
+                tags.iter().map(|(_, value)| u64::from(strings.get(value))),
+            );
         }
-        frame(out, "OSMData", &primitive_block(&strings, &group))
-    }
 
-    pub(super) fn write_relations(
-        out: &mut impl Write,
-        relations: &[Relation<'_>],
-    ) -> io::Result<()> {
-        let mut strings = Strings::new();
-        let mut group = Vec::new();
-        for relation in relations {
-            let mut message = Vec::new();
-            uint(&mut message, 1, relation.id as u64);
-            let keys: Vec<u64> = relation
-                .tags
-                .iter()
-                .map(|(key, _)| u64::from(strings.get(key)))
-                .collect();
-            let values: Vec<u64> = relation
-                .tags
-                .iter()
-                .map(|(_, value)| u64::from(strings.get(value)))
-                .collect();
-            packed(&mut message, 2, keys.into_iter());
-            packed(&mut message, 3, values.into_iter());
-            let roles: Vec<u64> = relation
-                .members
-                .iter()
-                .map(|(_, _, role)| u64::from(strings.get(role)))
-                .collect();
-            packed(&mut message, 8, roles.into_iter());
-            packed_delta(
-                &mut message,
-                9,
-                relation.members.iter().map(|(_, id, _)| *id),
-            );
-            packed(
-                &mut message,
-                10,
-                relation.members.iter().map(|(kind, _, _)| match kind {
-                    RelationMemberType::Node => 0,
-                    RelationMemberType::Way => 1,
-                    RelationMemberType::Relation => 2,
-                }),
-            );
-            bytes(&mut group, 4, &message);
+        pub(super) fn ways(&mut self, ways: &[Way<'_>]) -> io::Result<()> {
+            let mut strings = Strings::new();
+            for way in ways {
+                self.tagged_object(way.id, way.tags, &mut strings);
+                self.packed_delta(8, way.refs.iter().copied());
+                self.object(3);
+            }
+            self.primitive_block(&strings)
         }
-        frame(out, "OSMData", &primitive_block(&strings, &group))
+
+        pub(super) fn relations(&mut self, relations: &[Relation<'_>]) -> io::Result<()> {
+            let mut strings = Strings::new();
+            for relation in relations {
+                self.tagged_object(relation.id, &relation.tags, &mut strings);
+                let members = &relation.members;
+                self.packed(
+                    8,
+                    members
+                        .iter()
+                        .map(|(_, _, role)| u64::from(strings.get(role))),
+                );
+                self.packed_delta(9, members.iter().map(|(_, id, _)| *id));
+                self.packed(
+                    10,
+                    members.iter().map(|(kind, _, _)| match kind {
+                        RelationMemberType::Node => 0,
+                        RelationMemberType::Way => 1,
+                        RelationMemberType::Relation => 2,
+                    }),
+                );
+                self.object(4);
+            }
+            self.primitive_block(&strings)
+        }
     }
 }
 
@@ -1200,6 +1250,49 @@ mod tests {
                 [lat.to_le_bytes(), lng.to_le_bytes()].concat()
             })
             .collect()
+    }
+
+    /// Whatever the deflater wrote before, a block of any size comes out as
+    /// a [`flate2::write::ZlibEncoder`] writes it, and nothing of the one
+    /// before is left in it.
+    #[test]
+    fn blocks_are_deflated_as_by_an_encoder_of_their_own() {
+        use std::io::Write;
+        let mut writer = pbf::Writer::new(Vec::new()).unwrap();
+        let mut random = 1u32;
+        let mut expected = writer.written().to_vec();
+        for count in [1, 700, 0, 8000, 3] {
+            let refs: Vec<i64> = (0..count * 9)
+                .map(|_| {
+                    random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    i64::from(random >> 12)
+                })
+                .collect();
+            let values: Vec<String> = (0..count).map(|at| format!("name {}", at % 90)).collect();
+            let tags: Vec<_> = values
+                .iter()
+                .map(|value| [("name", value.as_str())])
+                .collect();
+            let ways: Vec<pbf::Way<'_>> = (0..count as usize)
+                .map(|at| pbf::Way {
+                    id: at as i64 * 3,
+                    tags: &tags[at],
+                    refs: &refs[at * 9..at * 9 + 9],
+                })
+                .collect();
+            writer.ways(&ways).unwrap();
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(writer.block()).unwrap();
+            let compressed = encoder.finish().unwrap();
+            assert!(writer.written().ends_with(&compressed));
+            // Another writer's block after its header.
+            let mut alone = pbf::Writer::new(Vec::new()).unwrap();
+            let header = alone.written().len();
+            alone.ways(&ways).unwrap();
+            expected.extend_from_slice(&alone.written()[header..]);
+        }
+        assert_eq!(*writer.written(), expected);
     }
 
     /// A container's ways come back from its blocks as they went in, over
