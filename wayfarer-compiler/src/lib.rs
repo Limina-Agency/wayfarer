@@ -1263,11 +1263,8 @@ fn apply_junction_exits(
 }
 
 fn encode_way_facts(way_id: i64, facts: &RoadWayFacts) -> Result<Vec<u8>, String> {
-    // Room for most ways' facts: some hundred bytes, mostly absent fields.
-    let mut encoded = Vec::with_capacity(192);
-    codec::to_writer(&mut encoded, facts)
-        .map_err(|error| format!("Failed to encode way facts for way {way_id}: {error}"))?;
-    Ok(encoded)
+    codec::to_vec(facts)
+        .map_err(|error| format!("Failed to encode way facts for way {way_id}: {error}"))
 }
 
 /// Every line's nodes as places in the sorted list of their distinct IDs,
