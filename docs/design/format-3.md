@@ -856,8 +856,8 @@ slow one (europe-6's split took 53:37), with all 297 inputs byte-identical;
 keeping the roads took the partition 16 s and about 15 GB of disk.
 `wayfarer compile-bundle`
 (`wayfarer_compiler::bundle_compile`) splits, compiles the containers by
-their inputs biggest first, as many at once as their predicted peaks (256
-MiB plus 28 bytes per byte of the container's input) fit the memory budget,
+their inputs biggest first, as many at once as their predicted peaks (128
+MiB plus 16 bytes per byte of the container's input) fit the memory budget,
 and writes `manifest.json`. Poland from its extract: partition 100 s,
 then 21 containers in 162 s on 4 cores (the single package: 285 s) with a
 peak of 3.8 GiB in the split; every node is owned exactly once, all 4,746

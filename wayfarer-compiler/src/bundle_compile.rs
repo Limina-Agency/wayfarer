@@ -20,12 +20,14 @@ use crate::{CompileError, CompileRequest, ContainerSpec};
 /// (`c{index}.osm.pbf`), over [`PREDICTED_BASE_BYTES`]. The input is what a
 /// compile reads: the halo, the ways through and every piece the map gives
 /// the container, where the map's edge count is the container's own edges
-/// only (Europe's ran up to 7 times low by it). Italy's and Poland's 39
-/// containers, compiled alone with 4 threads, peaked at 0.42–1.10 times
-/// this prediction, the highest a container with sea ferries.
-const PREDICTED_BYTES_PER_INPUT_BYTE: u64 = 28;
+/// only (Europe's ran up to 7 times low by it). Europe's 297 containers
+/// (inputs of 9–60 MB), compiled alone with 4 threads, peaked at 0.58–1.04
+/// times this prediction, half of them under 0.71. A compile with 1 or 2
+/// threads takes less; one with 8 or more can take more, but gets them only
+/// where the budget admits few compiles for the threads there are.
+const PREDICTED_BYTES_PER_INPUT_BYTE: u64 = 16;
 /// Every compile's fixed share, in bytes.
-const PREDICTED_BASE_BYTES: u64 = 256 << 20;
+const PREDICTED_BASE_BYTES: u64 = 128 << 20;
 
 /// A bundle compile: every container of `map`, from `input`.
 #[derive(Debug, Clone)]
