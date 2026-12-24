@@ -973,10 +973,12 @@ struct Walk<'g> {
 /// costs the forward side alone most of the graph, and the backward side
 /// little.
 const FORWARD_ALONE: usize = 2_000;
-/// Edges the forward side settles per edge of the backward side from then on.
-/// Long walks still end sooner with one side; a pocket that needs the
-/// backward one is small.
-pub(crate) const FORWARD_SHARE: usize = 16;
+/// From then on, one step in this many goes to the side with the lower best
+/// key, and the rest to the other one, which is closer to proving the best
+/// path. Past the gap a side's bounds are tight and its keys near that
+/// path's cost at once, while the side that has the gap ahead settles every
+/// edge its bounds leave below it.
+const TRAILING_STEP: usize = 16;
 /// The least scale of the potentials under which the forward side starts
 /// alone.
 const FORWARD_ALONE_MIN_FACTOR: f64 = 0.99;
@@ -988,6 +990,30 @@ pub(crate) fn forward_alone(factor: f64) -> usize {
         crate::debug::forward_alone().unwrap_or(FORWARD_ALONE)
     } else {
         0
+    }
+}
+
+/// Which side of a search settles next where each is an A* of its own, and
+/// the forward one settles `alone` edges first.
+pub(crate) struct SideChoice {
+    alone: usize,
+    steps: usize,
+}
+
+impl SideChoice {
+    pub(crate) fn new(alone: usize) -> Self {
+        Self { alone, steps: 0 }
+    }
+
+    /// Whether the forward side is next, with the edges it settled and both
+    /// sides' best keys.
+    #[inline]
+    pub(crate) fn forward(&mut self, settled: usize, key: f64, backward_key: f64) -> bool {
+        if settled < self.alone {
+            return true;
+        }
+        self.steps += 1;
+        (key >= backward_key) != self.steps.is_multiple_of(TRAILING_STEP)
     }
 }
 
@@ -1995,6 +2021,7 @@ impl<'q> Run<'_, '_, 'q> {
         }
 
         let mut best: Option<Meeting> = None;
+        let mut choice = SideChoice::new(alone);
         let debug = crate::debug::trace();
         let (mut forward_settled, mut backward_settled, mut first_meet) = (0usize, 0usize, None);
         loop {
@@ -2020,11 +2047,12 @@ impl<'q> Run<'_, '_, 'q> {
             if stop > bound + tie_window(bound) {
                 break;
             }
-            // Balance by frontier size: key order is a poor guide when one
-            // side starts with a large seed offset (e.g. a long, slow origin
-            // edge), and correctness does not depend on the choice.
+            // Without tight bounds, balance by frontier size: key order is a
+            // poor guide there when one side starts with a large seed offset
+            // (e.g. a long, slow origin edge). Correctness does not depend on
+            // the choice.
             let forward = if alone > 0 {
-                forward_settled < alone || forward_settled <= FORWARD_SHARE * backward_settled
+                choice.forward(forward_settled, forward_top, backward_top)
             } else {
                 self.state.heap.len() <= self.state.b_heap.len()
             };

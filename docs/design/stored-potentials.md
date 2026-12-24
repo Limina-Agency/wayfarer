@@ -341,7 +341,9 @@ stops when its two sides' keys add up to the best path needs consistent
 bounds. The route search doesn't use that rule under potentials: each side is
 an A* of its own, labels are queued again when they improve, and either
 side's best key ends the search. With bounds this tight a second side mostly
-repeats the first, so it starts only after 2,000 edges.
+repeats the first, so it starts only after 2,000 edges. From then on 15 of
+16 steps go to the side with the higher best key, which is closer to
+ending the search.
 
 **Costs that don't count turns so.** Where the engine scales a stored column
 by a factor above 1, the turns don't scale with it, so the factor is capped at 1.
