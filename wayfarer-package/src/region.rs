@@ -716,7 +716,7 @@ fn band_min_cut(
 /// An up-down shortest path meets at a common elimination-tree ancestor, so
 /// each source's search up its ancestors (along the up weights) meets each
 /// target's (along the down weights) at the ancestors they share. Sources and
-/// targets are searched [`LANES`] at a time: portals next to each other share
+/// targets are searched eight at a time: portals next to each other share
 /// most of their ancestors.
 pub fn cch_distances(
     view: &Sections<'_>,
