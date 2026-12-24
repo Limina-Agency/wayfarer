@@ -13,14 +13,15 @@
 //! state (f64), then per landmark those to it, then the BLAKE3 hash of
 //! everything before it.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use crate::keyed_file;
 
 /// The file's first bytes; the last four are the layout's version.
 pub const MAGIC: [u8; 8] = *b"WFLM\x01\0\0\0";
 
-const HEADER_BYTES: usize = 8 + 32 + 8 + 8;
-const HASH_BYTES: usize = 32;
+/// The body's counts.
+const COUNT_BYTES: usize = 8 + 8;
 
 /// Overlay distances from and to a set of landmark states.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,12 +36,7 @@ pub struct StoredLandmarks {
 
 /// The file of `column`'s landmarks for the bundle of `manifest`.
 pub fn path(manifest: &Path, column: usize) -> PathBuf {
-    let mut name = manifest
-        .file_stem()
-        .map(std::ffi::OsStr::to_os_string)
-        .unwrap_or_default();
-    name.push(format!(".landmarks-{column}.bin"));
-    manifest.with_file_name(name)
+    keyed_file::path(manifest, &format!("landmarks-{column}"))
 }
 
 /// What landmarks are measured on: the column, the way they are chosen
@@ -56,12 +52,7 @@ pub fn key<'a>(
     hasher.update(b"wayfarer bundle landmarks");
     hasher.update(&(column as u64).to_le_bytes());
     hasher.update(&rule.to_le_bytes());
-    for (region_id, content_hash, states) in containers {
-        hasher.update(region_id);
-        hasher.update(&(content_hash.len() as u64).to_le_bytes());
-        hasher.update(content_hash.as_bytes());
-        hasher.update(&(states as u64).to_le_bytes());
-    }
+    keyed_file::key_containers(&mut hasher, containers);
     *hasher.finalize().as_bytes()
 }
 
@@ -71,60 +62,27 @@ impl StoredLandmarks {
     pub fn write(&self, path: &Path, key: &[u8; 32], states: usize) -> std::io::Result<()> {
         debug_assert_eq!(self.from.len(), self.count * states);
         debug_assert_eq!(self.to.len(), self.count * states);
-        let mut bytes =
-            Vec::with_capacity(HEADER_BYTES + (self.from.len() + self.to.len()) * 8 + HASH_BYTES);
-        bytes.extend_from_slice(&MAGIC);
-        bytes.extend_from_slice(key);
-        bytes.extend_from_slice(&(self.count as u64).to_le_bytes());
-        bytes.extend_from_slice(&(states as u64).to_le_bytes());
+        let mut body = Vec::with_capacity(COUNT_BYTES + (self.from.len() + self.to.len()) * 8);
+        body.extend_from_slice(&(self.count as u64).to_le_bytes());
+        body.extend_from_slice(&(states as u64).to_le_bytes());
         for value in self.from.iter().chain(&self.to) {
-            bytes.extend_from_slice(&value.to_le_bytes());
+            body.extend_from_slice(&value.to_le_bytes());
         }
-        let hash = blake3::hash(&bytes);
-        bytes.extend_from_slice(hash.as_bytes());
-        let (temp, mut file) = crate::temp_file::create_beside(path, "tmp")?;
-        let written = file
-            .write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| {
-                drop(file);
-                std::fs::rename(&temp, path)
-            });
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temp);
-        }
-        written
+        keyed_file::write(path, &MAGIC, key, &body)
     }
 
     /// The landmarks at `path` for `states` states; `None` when there is no
     /// readable file, or it is damaged or was measured on something other
     /// than `key` names.
     pub fn read(path: &Path, key: &[u8; 32], states: usize) -> Option<Self> {
-        let mut file = std::fs::File::open(path).ok()?;
-        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        let mut header = [0u8; HEADER_BYTES];
-        std::io::Read::read_exact(&mut file, &mut header).ok()?;
+        let body = keyed_file::read(path, &MAGIC, key)?;
+        let (counts, rows) = body.split_at_checked(COUNT_BYTES)?;
         let count = |at: usize| {
-            usize::try_from(u64::from_le_bytes(header[at..at + 8].try_into().unwrap())).ok()
+            usize::try_from(u64::from_le_bytes(counts[at..at + 8].try_into().ok()?)).ok()
         };
-        if header[..8] != MAGIC || header[8..40] != *key || count(48)? != states {
-            return None;
-        }
-        let landmarks = count(40)?;
+        let landmarks = count(0)?;
         let row_bytes = landmarks.checked_mul(states)?.checked_mul(8)?;
-        let expected = row_bytes
-            .checked_mul(2)?
-            .checked_add(HEADER_BYTES + HASH_BYTES)?;
-        if len != expected {
-            return None;
-        }
-        let mut body = vec![0u8; len - HEADER_BYTES];
-        std::io::Read::read_exact(&mut file, &mut body).ok()?;
-        let (rows, hash) = body.split_at(2 * row_bytes);
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&header);
-        hasher.update(rows);
-        if hasher.finalize().as_bytes()[..] != *hash {
+        if count(8)? != states || rows.len() != row_bytes.checked_mul(2)? {
             return None;
         }
         let values = |bytes: &[u8]| {
@@ -173,18 +131,7 @@ mod tests {
         assert_eq!(StoredLandmarks::read(&path, &key_of(1, "bc"), 3), None);
         assert_eq!(StoredLandmarks::read(&path, &of, 4), None);
 
-        // Any changed byte, a cut or longer file: not read.
-        let bytes = std::fs::read(&path).unwrap();
-        for at in 0..bytes.len() {
-            let mut changed = bytes.clone();
-            changed[at] ^= 1;
-            std::fs::write(&path, &changed).unwrap();
-            assert_eq!(StoredLandmarks::read(&path, &of, 3), None, "byte {at}");
-        }
-        for len in [0, 8, HEADER_BYTES, bytes.len() - 1] {
-            std::fs::write(&path, &bytes[..len]).unwrap();
-            assert_eq!(StoredLandmarks::read(&path, &of, 3), None, "{len} bytes");
-        }
+        keyed_file::assert_only_whole(&path, || StoredLandmarks::read(&path, &of, 3).is_some());
         // Written over, it reads again, and leaves no other file behind.
         landmarks.write(&path, &of, 3).unwrap();
         assert_eq!(StoredLandmarks::read(&path, &of, 3), Some(landmarks));

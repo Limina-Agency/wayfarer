@@ -143,6 +143,32 @@ impl<'a> SearchArcs<'a> {
         self.node_count
     }
 
+    /// The index entries of the blocks `nodes` lie in (to read them ahead).
+    pub fn index_of(&self, nodes: Range<u32>) -> &'a [u32] {
+        let nodes = nodes.start as usize..(nodes.end as usize).min(self.node_count);
+        self.words
+            .get(nodes.start / BLOCK_NODES..nodes.end.div_ceil(BLOCK_NODES))
+            .unwrap_or(&[])
+    }
+
+    /// Where the block `node` lies in starts and ends, in words from the
+    /// part's start ([`Self::words_at`]).
+    pub fn block_of(&self, node: u32) -> Range<usize> {
+        let block = node as usize / BLOCK_NODES;
+        let end = if block + 1 < self.node_count.div_ceil(BLOCK_NODES) {
+            self.words[block + 1] as usize
+        } else {
+            self.words.len()
+        };
+        self.words[block] as usize..end
+    }
+
+    /// The words at `range` of the column's part (to read them ahead); none
+    /// when they are out of bounds.
+    pub fn words_at(&self, range: Range<usize>) -> &'a [u32] {
+        self.words.get(range).unwrap_or(&[])
+    }
+
     #[inline(always)]
     fn node(&self, node: u32) -> NodeArcs<'a> {
         let words = self.words;

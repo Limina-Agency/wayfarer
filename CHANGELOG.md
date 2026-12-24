@@ -9,6 +9,28 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **A bundle's first routes wait less for the disk**
+  (`experimental-regions`). A cold route found its containers one after
+  another and waited for the disk at every step. Once its overlay is done,
+  the containers it will cross are known: their potentials are now prepared
+  side by side, and the way each potential points is read ahead of the
+  search. The overlay's bounds and each container's restriction data are
+  read side by side too. `Bundle::store_portals()` writes what every route
+  reads around the containers' portals, and where to read on from there, to
+  a file beside the manifest (`manifest.portals.bin`, 3 MB for Europe's 297
+  containers), so that a route asks for just those parts, in one go. Call it
+  once, after `Bundle::verify`; it is checked and passed over as the
+  landmarks' file is, and without it a route finds these parts itself. On
+  Europe, with both files, a cold page cache and 4 cores, the first long
+  route takes 0.43 to 0.53 s instead of 1.3 to 1.5 s, the 17 after it 0.18
+  to 0.19 s on average instead of 0.35 to 0.39 s, and short routes 30 ms
+  instead of 60. In memory long routes take 49 to 50 ms instead of 53 to 55,
+  on four threads rather than one, and short ones as long as before. Routes
+  are the same.
+- **Fixed: first routes on a bundle could wait for each other for ever**
+  (`experimental-regions`) when they ran inside one rayon pool: a thread
+  waiting for a container's checks could pick up another route that needed
+  the same ones. Found by reading the code, not seen in a run.
 - **Car routes take a third of the time, on packages and bundles.** The
   stored search arcs now count the least cost of the turns along a path
   (`docs/design/stored-potentials.md` section 12), so searches know most of

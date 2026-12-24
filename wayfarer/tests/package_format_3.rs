@@ -3996,6 +3996,8 @@ fn a_bundle_compiles_from_one_extract_and_routes_as_the_package() {
     assert_eq!((memory.state_bytes, memory.containers_held), (0, 0));
     drop(mixed);
     stored_landmarks_route_the_same(&report.manifest, &plain);
+    stored_portals_route_the_same(&report.manifest, &plain, &verified.trust_tokens());
+    routes_start_together_on_a_new_bundle(&report.manifest, &verified.trust_tokens());
     a_damaged_container_fails_its_routes(&report.manifest, &verified.trust_tokens());
 }
 
@@ -4035,6 +4037,124 @@ fn stored_landmarks_route_the_same(manifest: &Path, plain: &Arc<RoutingPackage>)
         .collect();
     let bundle = Bundle::new(packages).unwrap();
     assert!(bundle.store_landmarks(MobilityProfile::Wheeled).is_err());
+}
+
+/// Portals stored once are the ones a route finds itself, and a bundle that
+/// reads them routes the same, as does one whose file is damaged.
+#[cfg(feature = "experimental-regions")]
+fn stored_portals_route_the_same(
+    manifest: &Path,
+    plain: &Arc<RoutingPackage>,
+    tokens: &std::collections::BTreeMap<String, String>,
+) {
+    use wayfarer::regions::{Bundle, BundleValidation};
+
+    let trusted = BundleValidation::Trusted(tokens.clone());
+    let without = Bundle::open_with(manifest, &trusted).unwrap();
+    let expected = bundle_route_parity(&without, plain, 80);
+    let path = without.store_portals().unwrap();
+    let stored = std::fs::read(&path).unwrap();
+
+    // Read, routed on twice (the second finds everything in memory) and
+    // written again: the same file.
+    let read = Bundle::open_with(manifest, &trusted).unwrap();
+    for _ in 0..2 {
+        assert_eq!(bundle_route_parity(&read, plain, 80), expected);
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(read.store_portals().unwrap(), path);
+    assert_eq!(std::fs::read(&path).unwrap(), stored);
+
+    let mut damaged = stored.clone();
+    damaged[stored.len() / 2] ^= 1;
+    for bytes in [&damaged[..], &stored[..stored.len() / 2]] {
+        std::fs::write(&path, bytes).unwrap();
+        let bundle = Bundle::open_with(manifest, &trusted).unwrap();
+        assert_eq!(bundle_route_parity(&bundle, plain, 80), expected);
+    }
+    // Without a manifest there is nowhere to store them.
+    let packages = (0..read.region_count())
+        .map(|region| read.package(region).clone())
+        .collect();
+    assert!(Bundle::new(packages).unwrap().store_portals().is_err());
+}
+
+/// The first routes on a trusted bundle, all at once: on the threads of one
+/// rayon pool, where a thread that waits for a route's parallel work picks
+/// up the next route, and on a [`wayfarer::QueryPool`]. Each gets the route
+/// it gets alone, and none waits for ever.
+#[cfg(feature = "experimental-regions")]
+fn routes_start_together_on_a_new_bundle(
+    manifest: &Path,
+    tokens: &std::collections::BTreeMap<String, String>,
+) {
+    use rayon::prelude::*;
+    use wayfarer::regions::{Bundle, BundleValidation};
+    use wayfarer::{QueryPool, SnapRequest};
+
+    let profile = MobilityProfile::Wheeled;
+    let trusted = BundleValidation::Trusted(tokens.clone());
+    let route = |bundle: &Bundle, (from, to): (GeoPoint, GeoPoint)| {
+        let snap = |point| bundle.snap(&SnapRequest::new(point, profile));
+        let found = bundle.route(profile, &snap(from), &snap(to)).unwrap();
+        found.map(|path| (path.cost.to_bits(), path.edges))
+    };
+    let points = points();
+    let pairs = (0..64)
+        .map(|at| {
+            let (from, to) = (at % points.len(), (at * 7 + 3) % points.len());
+            (points[from], points[to])
+        })
+        .collect::<Vec<_>>();
+    let alone = Bundle::open_with(manifest, &trusted).unwrap();
+    let expected = pairs
+        .iter()
+        .map(|pair| route(&alone, *pair))
+        .collect::<Vec<_>>();
+    assert!(expected.iter().flatten().count() > 16);
+
+    let shared = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let queries = QueryPool::new(Default::default()).unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // A deadlock can't be unwound: the test run ends here.
+            let waited = finished.recv_timeout(std::time::Duration::from_secs(120));
+            if waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("routes that start together wait for ever");
+                std::process::abort();
+            }
+        });
+        for _ in 0..8 {
+            let bundle = Bundle::open_with(manifest, &trusted).unwrap();
+            let found = shared.install(|| {
+                pairs
+                    .par_iter()
+                    .with_max_len(1)
+                    .map(|pair| route(&bundle, *pair))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(found, expected);
+        }
+        let bundle = Bundle::open_with(manifest, &trusted).unwrap();
+        let found = std::thread::scope(|callers| {
+            let running = pairs
+                .iter()
+                .map(|pair| {
+                    callers.spawn(|| queries.run(|| route(&bundle, *pair)).expect("room to wait"))
+                })
+                .collect::<Vec<_>>();
+            running
+                .into_iter()
+                .map(|caller| caller.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(found, expected);
+        done.send(()).unwrap();
+    });
 }
 
 /// A trusted bundle open leaves each package's checks to the first route
