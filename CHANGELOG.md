@@ -352,6 +352,24 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   Packages are byte-identical: Monaco, Małopolskie and Poland compile to the
   same bytes as with 0.5.0, in the same time and peak memory (Poland about
   3:40 and 4.9 GiB on 4 cores, both versions).
+- **A compile takes less than half the CPU time and about 40 % less
+  memory.** The line network finds crossings and shared nodes in buckets
+  instead of sorting every point, the graph builder takes road segments in
+  flat runs, enhancement and costing work out what follows from an
+  attribute class once per class, the graph is renumbered once instead of
+  twice, a container is cut before its package is written instead of after,
+  and the node order drops the directions of a cell that can't be its cut.
+  Packages are byte-identical. A typical container of Europe (1.5 million
+  edges) compiled on one thread takes 8.7 s of CPU instead of 20.1 and
+  420 MB instead of 690. `compile-bundle` also parses the container map once
+  instead of once per container, and no longer reads every package again to
+  write the manifest.
+- **`wayfarer partition` does the work around its dissections on every
+  thread.** Building the road skeleton, the coarse cut into parts and the map
+  were mostly serial, and two parts are now dissected at once where memory
+  allows. On Europe under 8 GiB, 4 cores, everything after the node locations
+  takes 313 s instead of 586 s, with the same map. The split from kept roads
+  takes about a fifth less time, with the same inputs.
 - **`compile-bundle` admits about twice as many compiles at once.** A
   container's predicted peak memory is 128 MiB plus 16 bytes per byte of its
   input instead of 256 MiB plus 28: Europe's 297 containers peak at 0.58 to
