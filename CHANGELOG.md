@@ -25,7 +25,10 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
     package and 75 instead of 217 on the bundle.
 
   Costs are the same; of routes equally good within one part in ten
-  million another may be picked. Search arcs and
+  million another may be picked. Alternatives are looked for with those
+  turns counted, so some differ: on 300 Czech routes as many are found, the
+  same ones for 257, and they cost 19.6 % more than the best route on
+  average instead of 20.1 %. Search arcs and
   portal bounds of packages compiled before this are skipped, and a bundle
   needs its bounds: compile its containers again, or add current ones with
   `examples/store_search_arcs`. `Bundle::route_forward` and
