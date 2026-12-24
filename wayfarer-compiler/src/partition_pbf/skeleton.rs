@@ -104,8 +104,8 @@ pub(super) struct Skeleton {
     pub positions: Vec<u64>,
     /// The pairs each node is in, repeats counted: the size of containers.
     pub edges: Vec<u16>,
-    /// The pairs `(a, b)` with `a < b`, in way order.
-    pub pairs: Spill,
+    /// The pairs in way order, packed ([`PairWriter`]).
+    pairs: Spill,
     pub pair_count: usize,
     /// Every other located node, in runs between two skeleton nodes: per
     /// run the one before it on its way and its length, then each node's
@@ -114,7 +114,7 @@ pub(super) struct Skeleton {
 }
 
 /// What one block of ways leaves: its pairs, their count and its interiors.
-type BlockFound = (Vec<u8>, usize, Vec<u8>);
+type BlockFound = (PairWriter, usize, Vec<u8>);
 
 impl Skeleton {
     /// `None` once `cancelled`. The pairs and the other nodes go to
@@ -131,7 +131,7 @@ impl Skeleton {
         let edges: Vec<AtomicU16> = (0..nodes.count).map(|_| AtomicU16::new(0)).collect();
         type Lookups = (Vec<i64>, Vec<u32>);
         let sweep = |(refs, found): &mut Lookups, block: usize| -> BlockFound {
-            let (mut pairs, mut pair_count) = (Vec::new(), 0usize);
+            let (mut pairs, mut pair_count) = (PairWriter::default(), 0usize);
             let mut inner = InteriorWriter::default();
             // Every ref's position, then its skeleton index, a block at a
             // time ([`NodeFinder`]).
@@ -159,11 +159,9 @@ impl Skeleton {
                     if let Some(before) = previous {
                         inner.end_run(before);
                         if before != index {
-                            let (a, b) = (before.min(index), before.max(index));
-                            pairs.extend_from_slice(&a.to_le_bytes());
-                            pairs.extend_from_slice(&b.to_le_bytes());
+                            pairs.push(before, index);
                             pair_count += 1;
-                            for node in [a, b] {
+                            for node in [before, index] {
                                 let _ = edges[node as usize].try_update(
                                     Ordering::Relaxed,
                                     Ordering::Relaxed,
@@ -215,6 +213,91 @@ impl Skeleton {
     pub(super) fn position(&self, index: u32) -> (i32, i32) {
         unpack(self.positions[index as usize])
     }
+
+    /// What `each` makes of every [`VISIT_BLOCKS`] blocks of pairs, in
+    /// parallel, in order.
+    pub(super) fn map_pairs<T: Send>(
+        &self,
+        each: impl Fn(PairBlocks<'_>) -> Result<T, String> + Sync + Send,
+    ) -> Result<Vec<T>, String> {
+        let blocks = self.pairs.block_count();
+        (0..blocks.div_ceil(VISIT_BLOCKS))
+            .into_par_iter()
+            .map(|piece| {
+                let first = piece * VISIT_BLOCKS;
+                each(PairBlocks {
+                    spill: &self.pairs,
+                    blocks: first..(first + VISIT_BLOCKS).min(blocks),
+                })
+            })
+            .collect()
+    }
+
+    /// Every pair `(a, b)`, `a < b`, folded in parallel.
+    pub(super) fn fold_pairs<T: Send>(
+        &self,
+        init: impl Fn() -> T + Sync + Send,
+        each: impl Fn(&mut T, u32, u32) + Sync + Send,
+        merge: impl Fn(T, T) -> T,
+    ) -> Result<T, String> {
+        let found = self.map_pairs(|blocks| {
+            let mut found = init();
+            blocks.each(&mut |a, b| each(&mut found, a.min(b), a.max(b)))?;
+            Ok(found)
+        })?;
+        Ok(found.into_iter().reduce(merge).unwrap_or_else(init))
+    }
+}
+
+/// Some consecutive blocks of [`Skeleton::pairs`].
+pub(super) struct PairBlocks<'a> {
+    spill: &'a Spill,
+    blocks: std::ops::Range<usize>,
+}
+
+impl PairBlocks<'_> {
+    pub(super) fn each(self, each: &mut impl FnMut(u32, u32)) -> Result<(), String> {
+        let mut bytes = Vec::new();
+        for block in self.blocks {
+            self.spill.read(block, &mut bytes)?;
+            each_pair(&bytes, &mut *each);
+        }
+        Ok(())
+    }
+}
+
+/// Packs pairs of nodes as deltas: on a way, a pair starts where the one
+/// before it ends, and most nodes are near by number (a pair of Europe's
+/// takes 3 to 4 bytes).
+#[derive(Default)]
+pub(super) struct PairWriter {
+    bytes: Vec<u8>,
+    last: i64,
+}
+
+impl PairWriter {
+    pub(super) fn push(&mut self, a: u32, b: u32) {
+        let (a, b) = (i64::from(a), i64::from(b));
+        put_varint(&mut self.bytes, zigzag(a - self.last));
+        put_varint(&mut self.bytes, zigzag(b - a));
+        self.last = b;
+    }
+
+    /// The pairs for [`each_pair`].
+    pub(super) fn finish(mut self) -> Vec<u8> {
+        self.bytes.shrink_to_fit();
+        self.bytes
+    }
+}
+
+/// Calls `each` with the pairs a [`PairWriter`] packed, as they were pushed.
+pub(super) fn each_pair(bytes: &[u8], mut each: impl FnMut(u32, u32)) {
+    let (mut at, mut last) = (0, 0i64);
+    while at < bytes.len() {
+        let a = last + unzigzag(get_varint(bytes, &mut at));
+        last = a + unzigzag(get_varint(bytes, &mut at));
+        each(a as u32, last as u32);
+    }
 }
 
 /// Appends blocks to the spills of the pairs and the interiors: the pairs
@@ -226,7 +309,7 @@ fn push_blocks(
 ) -> Result<usize, String> {
     let mut count = 0;
     for (block_pairs, block_count, inner) in found {
-        pairs.push(block_pairs)?;
+        pairs.push(&block_pairs.bytes)?;
         interiors.push(inner)?;
         count += block_count;
     }
@@ -350,5 +433,17 @@ mod tests {
             .flat_map(|(before, run)| run.iter().map(|at| (*before, *at)))
             .collect();
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn pairs_read_back_as_they_were_pushed() {
+        let pairs = [(7, 9), (9, 4), (u32::MAX - 1, 0), (0, 1), (5, 5)];
+        let mut writer = PairWriter::default();
+        for (a, b) in pairs {
+            writer.push(a, b);
+        }
+        let mut found = Vec::new();
+        each_pair(&writer.finish(), |a, b| found.push((a, b)));
+        assert_eq!(found, pairs);
     }
 }

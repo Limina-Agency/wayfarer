@@ -40,14 +40,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use wayfarer_package::CancelToken;
-use wayfarer_package::cch_order::{NodeGraph, cell_major_order_down_to};
-use wayfarer_package::container_map::{
-    ContainerMap, DissectedGraph, MAP_CELL_E7, PartitionReport, build_map, partition_graph,
-};
-use wayfarer_package::format::{fixed_xyz, unit_xyz};
+use wayfarer_package::container_map::{ContainerMap, MAP_CELL_E7, build_map};
 
 use crate::KEPT_NODES;
 use crate::road_extract::{
@@ -55,9 +50,11 @@ use crate::road_extract::{
     read_road_ways, road_node_ids,
 };
 
+mod parts;
 mod skeleton;
 
-use skeleton::{Nodes, Skeleton, SkeletonNodes, unpack};
+use parts::{Containers, Parts, cut_into_parts};
+use skeleton::{Nodes, Skeleton, SkeletonNodes};
 
 /// The side of the coarse grid that groups skeleton nodes before a big
 /// skeleton is cut into parts: 0.02°.
@@ -65,9 +62,6 @@ pub const COARSE_CELL_E7: i32 = 200_000;
 /// The default [`PbfPartitionOptions::part_edges`]: a skeleton about one and
 /// a half times Poland's.
 pub const DEFAULT_PART_EDGES: u64 = 40_000_000;
-
-/// Marks a skeleton node's part in the label array until its part is cut.
-const PART_BIT: u32 = 1 << 31;
 
 /// How [`partition_pbf`] cuts an extract.
 #[derive(Debug, Clone)]
@@ -152,16 +146,6 @@ pub fn partition_pbf(
         .build()
         .map_err(|error| error.to_string())?;
     pool.install(|| partition_in_pool(input, options, cancel, on_event))
-}
-
-type Pairs = Vec<(u32, u32)>;
-
-fn cell_of((lat, lng): (i32, i32), side: i32) -> u64 {
-    (u64::from(lat.div_euclid(side) as u32) << 32) | u64::from(lng.div_euclid(side) as u32)
-}
-
-fn xyz_of((lat, lng): (i32, i32)) -> [i32; 3] {
-    fixed_xyz(unit_xyz(f64::from(lat) * 1e-7, f64::from(lng) * 1e-7))
 }
 
 fn partition_in_pool(
@@ -270,36 +254,23 @@ fn partition_in_pool(
         }
         None => drop((coords, ways)),
     }
-    let mut pairs: Pairs = Vec::with_capacity(skeleton.pair_count);
-    let mut bytes = Vec::new();
-    for block in 0..skeleton.pairs.block_count() {
-        skeleton.pairs.read(block, &mut bytes)?;
-        pairs.extend(bytes.as_chunks::<8>().0.iter().map(|pair| {
-            (
-                u32::from_le_bytes(pair[0..4].try_into().expect("four bytes")),
-                u32::from_le_bytes(pair[4..8].try_into().expect("four bytes")),
-            )
-        }));
-    }
-    drop(bytes);
-    let Skeleton {
-        positions, edges, ..
-    } = &skeleton;
 
-    // Each skeleton node's part, marked, until its part is cut.
-    let total_edges: u64 = edges.par_iter().map(|edges| u64::from(*edges)).sum();
-    let mut label = vec![PART_BIT; positions.len()];
+    // Each skeleton node's part.
+    let total_edges: u64 = skeleton
+        .edges
+        .par_iter()
+        .map(|edges| u64::from(*edges))
+        .sum();
+    let mut part_of = vec![0u32; skeleton.positions.len()];
     let part_count = if total_edges > options.part_edges.max(container_edges) {
         on_event("cutting the skeleton into parts");
         let (parts, cells) = cut_into_parts(
-            &pairs,
-            positions,
-            edges,
+            &skeleton,
             options.part_edges,
             options.coarse_cell_e7.max(1),
-            &mut label,
+            &mut part_of,
             &is_cancelled,
-        )
+        )?
         .ok_or_else(cancelled)?;
         report.coarse_cell_count = cells;
         parts
@@ -313,113 +284,17 @@ fn partition_in_pool(
     }
 
     let dissected_at = Instant::now();
-    let mut count = 0u32;
-    let mut partition_report = PartitionReport::default();
-    for part in 0..part_count as u32 {
-        if part_count > 1 {
-            on_event(&format!("dissecting part {} of {part_count}", part + 1));
-        } else {
-            on_event("dissecting the road skeleton");
-        }
-        let mark = PART_BIT | part;
-        let members: Vec<u32> = (0..positions.len() as u32)
-            .into_par_iter()
-            .filter(|index| label[*index as usize] == mark)
-            .collect();
-        let local = |index: u32| -> u32 { members.binary_search(&index).expect("a member") as u32 };
-        let mut part_pairs: Pairs = pairs
-            .par_iter()
-            .filter(|(a, b)| label[*a as usize] == mark && label[*b as usize] == mark)
-            .map(|(a, b)| {
-                let (a, b) = (local(*a), local(*b));
-                (a.min(b), a.max(b))
-            })
-            .collect();
-        part_pairs.par_sort_unstable();
-        // Two stretches joining one pair: the compiler splits them with
-        // nodes of its own, which can't end a cut pair.
-        let glue: Vec<(u32, u32)> = part_pairs
-            .chunk_by(|a, b| a == b)
-            .filter(|run| run.len() > 1)
-            .map(|run| run[0])
-            .collect();
-        let graph = NodeGraph::from_pairs(members.len(), part_pairs);
-        let xyz: Vec<i32> = members
-            .par_iter()
-            .flat_map_iter(|index| xyz_of(skeleton.position(*index)))
-            .collect();
-        let edges_of = |node: u32| u64::from(edges[members[node as usize] as usize]);
-        let (order, tree) =
-            cell_major_order_down_to(&graph, &xyz, &edges_of, container_edges, &is_cancelled)
-                .ok_or_else(cancelled)?;
-        drop(xyz);
-        let position_of = |node: u32| skeleton.position(members[node as usize]);
-        let (part_label, part_containers) = partition_graph(
-            &DissectedGraph {
-                graph: &graph,
-                tree: &tree,
-                order: Some(&order),
-                edges: &edges_of,
-                position: &position_of,
-                synthetic: &|_| false,
-                glue: &glue,
-            },
-            container_edges,
-            &mut partition_report,
-        );
-        drop((order, tree, graph));
-        for (index, own) in members.iter().zip(part_label) {
-            label[*index as usize] = count + own;
-        }
-        count += part_containers as u32;
-        if cancel.is_cancelled() {
-            return Err(cancelled());
-        }
-    }
-    // Containers numbered by their smallest skeleton node.
-    let mut number = vec![u32::MAX; count as usize];
-    let mut next = 0u32;
-    for own in &mut label {
-        let slot = &mut number[*own as usize];
-        if *slot == u32::MAX {
-            *slot = next;
-            next += 1;
-        }
-        *own = *slot;
-    }
-    drop(number);
-    let count = count as usize;
-    // Neighbours: containers that share a pair.
-    let (neighbour_pairs, cut_pairs) = pairs
-        .par_iter()
-        .fold(
-            || (FxHashSet::default(), 0usize),
-            |(mut found, mut cut), (a, b)| {
-                let (own, other) = (label[*a as usize], label[*b as usize]);
-                if own != other {
-                    cut += 1;
-                    found.insert((own, other));
-                    found.insert((other, own));
-                }
-                (found, cut)
-            },
-        )
-        .reduce(
-            || (FxHashSet::default(), 0usize),
-            |(mut a, cut_a), (b, cut_b)| {
-                a.extend(b);
-                (a, cut_a + cut_b)
-            },
-        );
-    drop(pairs);
-    let mut neighbours = vec![Vec::new(); count];
-    for (own, other) in neighbour_pairs {
-        neighbours[own as usize].push(other);
-    }
+    let parts = Parts::new(&skeleton, part_of, part_count)?;
+    let Containers {
+        label,
+        neighbours,
+        cut_pairs,
+        report: mut partition_report,
+    } = parts
+        .cut(&skeleton, container_edges, &is_cancelled, on_event)
+        .ok_or_else(cancelled)?;
+    let count = neighbours.len();
     report.dissect_ms = dissected_at.elapsed().as_millis();
-    if cancel.is_cancelled() {
-        return Err(cancelled());
-    }
 
     let mapped_at = Instant::now();
     on_event("writing the map");
@@ -448,378 +323,6 @@ fn partition_in_pool(
     Ok((map, report))
 }
 
-/// Cuts the skeleton into parts of at most about `part_edges` edges, by the
-/// graph of its nodes' coarse grid cells (see the module docs), and marks
-/// each node's part in `label`: the part count and the cells.
-fn cut_into_parts(
-    pairs: &[(u32, u32)],
-    positions: &[u64],
-    edges: &[u16],
-    part_edges: u64,
-    side: i32,
-    label: &mut [u32],
-    is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> Option<(usize, usize)> {
-    // The cells, in key order, and each skeleton node's.
-    let mut keys: Vec<u64> = positions
-        .par_iter()
-        .fold(FxHashSet::default, |mut found, packed| {
-            found.insert(cell_of(unpack(*packed), side));
-            found
-        })
-        .reduce(FxHashSet::default, |mut a, b| {
-            a.extend(b);
-            a
-        })
-        .into_iter()
-        .collect();
-    keys.par_sort_unstable();
-    let node_cell: Vec<u32> = positions
-        .par_iter()
-        .map(|packed| {
-            keys.binary_search(&cell_of(unpack(*packed), side))
-                .expect("a cell") as u32
-        })
-        .collect();
-    let mut weight = vec![0u64; keys.len()];
-    for (index, cell) in node_cell.iter().enumerate() {
-        weight[*cell as usize] += u64::from(edges[index]);
-    }
-    // The skeleton pairs that join two cells (their repeats are glued
-    // below), and the pairs of cells they join.
-    let crossing: Pairs = pairs
-        .par_iter()
-        .copied()
-        .filter(|(a, b)| node_cell[*a as usize] != node_cell[*b as usize])
-        .collect();
-    let cell_pairs: Pairs = crossing
-        .par_iter()
-        .map(|(a, b)| {
-            let (from, to) = (node_cell[*a as usize], node_cell[*b as usize]);
-            (from.min(to), from.max(to))
-        })
-        .collect();
-    if is_cancelled() {
-        return None;
-    }
-    let cells = keys.len();
-    let centre = |cell: usize| -> (i32, i32) {
-        let key = keys[cell];
-        let (row, column) = ((key >> 32) as u32 as i32, key as u32 as i32);
-        (row * side + side / 2, column * side + side / 2)
-    };
-    let graph = NodeGraph::from_pairs(cells, cell_pairs);
-    let xyz: Vec<i32> = (0..cells).flat_map(|cell| xyz_of(centre(cell))).collect();
-    let edges_of = |cell: u32| weight[cell as usize];
-    let (order, tree) =
-        cell_major_order_down_to(&graph, &xyz, &edges_of, part_edges, is_cancelled)?;
-    let position_of = |cell: u32| centre(cell as usize);
-    let (part, part_count) = partition_graph(
-        &DissectedGraph {
-            graph: &graph,
-            tree: &tree,
-            order: Some(&order),
-            edges: &edges_of,
-            position: &position_of,
-            synthetic: &|_| false,
-            glue: &[],
-        },
-        part_edges,
-        &mut PartitionReport::default(),
-    );
-    for (index, cell) in node_cell.iter().enumerate() {
-        label[index] = PART_BIT | part[*cell as usize];
-    }
-    if is_cancelled() {
-        return None;
-    }
-    refine_parts(pairs, &node_cell, &graph, &part, label);
-    // A pair two stretches join is split by nodes the compiler makes, so
-    // its ends go to one part: each group of glued nodes to its smallest
-    // node's.
-    let mut crossing = crossing;
-    crossing.par_sort_unstable();
-    let mut group: FxHashMap<u32, u32> = FxHashMap::default();
-    fn find(group: &mut FxHashMap<u32, u32>, mut node: u32) -> u32 {
-        while let Some(up) = group.get(&node).copied() {
-            if up == node {
-                break;
-            }
-            node = up;
-        }
-        node
-    }
-    for run in crossing.chunk_by(|a, b| a == b) {
-        if run.len() < 2 {
-            continue;
-        }
-        let (a, b) = run[0];
-        let (ra, rb) = (find(&mut group, a), find(&mut group, b));
-        group.entry(ra).or_insert(ra);
-        group.entry(rb).or_insert(rb);
-        if ra != rb {
-            group.insert(ra.max(rb), ra.min(rb));
-        }
-    }
-    let nodes: Vec<u32> = group.keys().copied().collect();
-    for node in nodes {
-        let root = find(&mut group, node);
-        label[node as usize] = label[root as usize];
-    }
-    Some((part_count, cells))
-}
-
-/// Coarse cells this many steps or fewer from a boundary between two parts
-/// are refined.
-const REFINE_DEPTH: usize = 2;
-
-/// Moves each boundary between two parts to a minimum cut of the skeleton
-/// pairs near it: the skeleton nodes in the coarse cells of either part
-/// within [`REFINE_DEPTH`] of the boundary are given to one part or the
-/// other by a maximum flow from the nodes next to the first part's other
-/// nodes to those next to the second's, every pair one unit (a repeated
-/// pair, glued, never cut).
-fn refine_parts(
-    pairs: &[(u32, u32)],
-    node_cell: &[u32],
-    graph: &NodeGraph,
-    cell_part: &[u32],
-    label: &mut [u32],
-) {
-    let cells = graph.node_count();
-    // Pairs of parts that meet, and the cells to refine for each.
-    let mut meeting: Vec<(u32, u32)> = Vec::new();
-    for cell in 0..cells as u32 {
-        for next in graph.neighbours(cell) {
-            let (own, other) = (cell_part[cell as usize], cell_part[*next as usize]);
-            if own < other {
-                meeting.push((own, other));
-            }
-        }
-    }
-    meeting.sort_unstable();
-    meeting.dedup();
-    let band_of = |(first, second): (u32, u32)| -> Vec<u32> {
-        let in_pair = |cell: u32| {
-            let part = cell_part[cell as usize];
-            part == first || part == second
-        };
-        let mut depth = vec![u32::MAX; 0];
-        depth.resize(cells, u32::MAX);
-        let mut queue: Vec<u32> = (0..cells as u32)
-            .filter(|cell| {
-                let own = cell_part[*cell as usize];
-                (own == first || own == second)
-                    && graph.neighbours(*cell).iter().any(|next| {
-                        let other = cell_part[*next as usize];
-                        other != own && (other == first || other == second)
-                    })
-            })
-            .collect();
-        for cell in &queue {
-            depth[*cell as usize] = 0;
-        }
-        let mut at = 0;
-        while at < queue.len() {
-            let cell = queue[at];
-            at += 1;
-            let next_depth = depth[cell as usize] + 1;
-            if next_depth as usize > REFINE_DEPTH {
-                continue;
-            }
-            for next in graph.neighbours(cell) {
-                if depth[*next as usize] == u32::MAX && in_pair(*next) {
-                    depth[*next as usize] = next_depth;
-                    queue.push(*next);
-                }
-            }
-        }
-        queue.sort_unstable();
-        queue
-    };
-    let bands: Vec<Vec<u32>> = meeting.par_iter().map(|pair| band_of(*pair)).collect();
-    let mut in_band = vec![false; cells];
-    for band in &bands {
-        for cell in band {
-            in_band[*cell as usize] = true;
-        }
-    }
-    // Every skeleton pair with an end in a band, repeats kept.
-    let mut pairs: Pairs = pairs
-        .par_iter()
-        .copied()
-        .filter(|(a, b)| {
-            in_band[node_cell[*a as usize] as usize] || in_band[node_cell[*b as usize] as usize]
-        })
-        .collect();
-    pairs.par_sort_unstable();
-    let runs: Vec<((u32, u32), u32)> = pairs
-        .chunk_by(|a, b| a == b)
-        .map(|run| (run[0], run.len() as u32))
-        .collect();
-    drop(pairs);
-    for ((first, second), band) in meeting.into_iter().zip(bands) {
-        let (first, second) = (PART_BIT | first, PART_BIT | second);
-        let in_this_band = |node: u32| {
-            band.binary_search(&node_cell[node as usize]).is_ok()
-                && (label[node as usize] == first || label[node as usize] == second)
-        };
-        let mut local: FxHashMap<u32, u32> = FxHashMap::default();
-        let mut nodes: Vec<u32> = Vec::new();
-        let mut local_of = |node: u32, nodes: &mut Vec<u32>| -> u32 {
-            *local.entry(node).or_insert_with(|| {
-                nodes.push(node);
-                nodes.len() as u32 - 1
-            })
-        };
-        // Arcs as (from, to, capacity), the terminals named after.
-        let mut arcs: Vec<(u32, u32, i32, bool)> = Vec::new();
-        for ((a, b), repeats) in &runs {
-            let (inside_a, inside_b) = (in_this_band(*a), in_this_band(*b));
-            let capacity = if *repeats > 1 { FLOW_INFINITE } else { 1 };
-            match (inside_a, inside_b) {
-                (true, true) => {
-                    let (a, b) = (local_of(*a, &mut nodes), local_of(*b, &mut nodes));
-                    arcs.push((a, b, capacity, false));
-                }
-                (true, false) | (false, true) => {
-                    let (inside, outside) = if inside_a { (*a, *b) } else { (*b, *a) };
-                    let side = label[outside as usize];
-                    if side == first || side == second {
-                        let inside = local_of(inside, &mut nodes);
-                        arcs.push((inside, u32::from(side == second), FLOW_INFINITE, true));
-                    }
-                }
-                (false, false) => {}
-            }
-        }
-        if !arcs.iter().any(|arc| arc.3 && arc.1 == 0)
-            || !arcs.iter().any(|arc| arc.3 && arc.1 == 1)
-        {
-            continue;
-        }
-        let n = nodes.len() as u32;
-        let (source, sink) = (n, n + 1);
-        let edges: Vec<(u32, u32, i32)> = arcs
-            .into_iter()
-            .map(|(a, b, capacity, terminal)| {
-                if terminal {
-                    (a, if b == 0 { source } else { sink }, capacity)
-                } else {
-                    (a, b, capacity)
-                }
-            })
-            .collect();
-        let source_side = min_cut_source_side(n as usize + 2, &edges, source, sink);
-        for (at, node) in nodes.iter().enumerate() {
-            label[*node as usize] = if source_side[at] { first } else { second };
-        }
-    }
-}
-
-const FLOW_INFINITE: i32 = 1 << 28;
-
-/// The nodes on the source side of a minimum cut of the undirected graph
-/// `edges` (each with its capacity both ways): those the source reaches in
-/// the residual graph of a maximum flow (Dinic).
-fn min_cut_source_side(n: usize, edges: &[(u32, u32, i32)], source: u32, sink: u32) -> Vec<bool> {
-    let mut first = vec![0u32; n + 1];
-    for (a, b, _) in edges {
-        first[*a as usize + 1] += 1;
-        first[*b as usize + 1] += 1;
-    }
-    for at in 0..n {
-        first[at + 1] += first[at];
-    }
-    let arcs = first[n] as usize;
-    let mut head = vec![0u32; arcs];
-    let mut twin = vec![0u32; arcs];
-    let mut residual = vec![0i32; arcs];
-    let mut fill = first.clone();
-    for (a, b, capacity) in edges {
-        let (p, q) = (fill[*a as usize], fill[*b as usize]);
-        fill[*a as usize] += 1;
-        fill[*b as usize] += 1;
-        head[p as usize] = *b;
-        head[q as usize] = *a;
-        twin[p as usize] = q;
-        twin[q as usize] = p;
-        residual[p as usize] = *capacity;
-        residual[q as usize] = *capacity;
-    }
-    let mut level = vec![u32::MAX; n];
-    let mut current = vec![0u32; n];
-    let levels = |level: &mut Vec<u32>, residual: &[i32]| -> bool {
-        level.fill(u32::MAX);
-        level[source as usize] = 0;
-        let mut queue = vec![source];
-        let mut at = 0;
-        while at < queue.len() {
-            let node = queue[at] as usize;
-            at += 1;
-            for arc in first[node]..first[node + 1] {
-                let next = head[arc as usize] as usize;
-                if residual[arc as usize] > 0 && level[next] == u32::MAX {
-                    level[next] = level[node] + 1;
-                    queue.push(next as u32);
-                }
-            }
-        }
-        level[sink as usize] != u32::MAX
-    };
-    while levels(&mut level, &residual) {
-        current.copy_from_slice(&first[..n]);
-        // Blocking flow by depth-first search with an explicit stack.
-        loop {
-            let mut path: Vec<u32> = Vec::new();
-            let mut node = source as usize;
-            let found = loop {
-                if node == sink as usize {
-                    break true;
-                }
-                let mut advanced = false;
-                while current[node] < first[node + 1] {
-                    let arc = current[node] as usize;
-                    let next = head[arc] as usize;
-                    if residual[arc] > 0 && level[next] == level[node] + 1 {
-                        path.push(arc as u32);
-                        node = next;
-                        advanced = true;
-                        break;
-                    }
-                    current[node] += 1;
-                }
-                if advanced {
-                    continue;
-                }
-                // A dead end: retreat.
-                level[node] = u32::MAX;
-                match path.pop() {
-                    Some(arc) => {
-                        node = head[twin[arc as usize] as usize] as usize;
-                        current[node] += 1;
-                    }
-                    None => break false,
-                }
-            };
-            if !found {
-                break;
-            }
-            let push = path
-                .iter()
-                .map(|arc| residual[*arc as usize])
-                .min()
-                .unwrap_or(0);
-            for arc in &path {
-                residual[*arc as usize] -= push;
-                residual[twin[*arc as usize] as usize] += push;
-            }
-        }
-    }
-    levels(&mut level, &residual);
-    level.iter().map(|level| *level != u32::MAX).collect()
-}
-
 /// The blake3 of a file, as 64 hex digits.
 fn hash_file(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
@@ -833,35 +336,4 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
         hasher.update(&buffer[..read]);
     }
     Ok(hasher.finalize().to_hex().to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_minimum_cut_keeps_the_side_the_source_reaches() {
-        let (source, sink) = (4, 5);
-        let inf = FLOW_INFINITE;
-        let square = [
-            (0, 2, 1),
-            (2, 3, 1),
-            (1, 3, 1),
-            (source, 0, inf),
-            (3, sink, inf),
-        ];
-        let mut edges = square.to_vec();
-        edges.push((0, 1, 1));
-        assert_eq!(
-            min_cut_source_side(6, &edges, source, sink),
-            vec![true, false, false, false, true, false]
-        );
-        // A glued pair is never cut.
-        edges.pop();
-        edges.push((0, 1, inf));
-        assert_eq!(
-            min_cut_source_side(6, &edges, source, sink),
-            vec![true, true, false, false, true, false]
-        );
-    }
 }
