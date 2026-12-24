@@ -4212,7 +4212,7 @@ fn routes_start_together_on_a_new_bundle(
 ) {
     use rayon::prelude::*;
     use wayfarer::regions::{Bundle, BundleValidation};
-    use wayfarer::{QueryPool, SnapRequest};
+    use wayfarer::{QueryPool, QueryPoolOptions, SnapRequest};
 
     let profile = MobilityProfile::Wheeled;
     let trusted = BundleValidation::Trusted(tokens.clone());
@@ -4239,9 +4239,14 @@ fn routes_start_together_on_a_new_bundle(
         .num_threads(4)
         .build()
         .unwrap();
-    let queries = QueryPool::new(Default::default()).unwrap();
+    // Room for every route, however few cores there are.
+    let options = QueryPoolOptions::default().with_max_waiting(pairs.len());
+    let queries = QueryPool::new(options).unwrap();
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
+        // Dropped when an assertion fails, so that the watch below ends too
+        // and the failure is reported.
+        let done = done;
         scope.spawn(move || {
             // A deadlock can't be unwound: the test run ends here.
             let waited = finished.recv_timeout(std::time::Duration::from_secs(120));
