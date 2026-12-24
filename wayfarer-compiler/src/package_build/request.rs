@@ -426,50 +426,94 @@ fn lattice_grid<'s>(
     shared_info: &(dyn Fn(usize) -> wayfarer_road_graph::SharedInfoRef<'s> + Sync),
 ) -> BuiltGrid {
     let spacing = REQUEST_GRID_SPACING_TICKS;
-    let side = GRID_BLOCK_CELLS as i32;
-    let mut pairs = entry_edges
-        .par_iter()
-        .fold(
-            || (Vec::new(), Vec::new()),
-            |(mut pairs, mut cells), (edge, shared)| {
+    // Each cell with an edge it lists, in the entry edges' order.
+    let lists = entry_edges
+        .par_chunks(GRID_TASK_EDGES)
+        .map(|entry_edges| {
+            let (mut listed, mut cells) = (Vec::with_capacity(2 * entry_edges.len()), Vec::new());
+            for (edge, shared) in entry_edges {
                 let shape = shared_info(*shared as usize).geometry;
                 lattice_cells(shape.iter(), spacing, &mut cells);
-                pairs.extend(cells.iter().map(|(i, j)| {
-                    let key = grid_block_key(i.div_euclid(side), j.div_euclid(side));
-                    let cell = (i.rem_euclid(side) * side + j.rem_euclid(side)) as u16;
-                    ((key, cell), *edge)
-                }));
-                (pairs, cells)
-            },
-        )
-        .map(|(pairs, _)| pairs)
-        .reduce(Vec::new, |mut pairs, mut more| {
-            pairs.append(&mut more);
-            pairs
-        });
-    pairs.par_sort_unstable();
-    let mut blocks = Vec::new();
-    let mut block_cell_start = Vec::new();
-    let mut at = 0;
-    while at < pairs.len() {
-        let key = pairs[at].0.0;
-        let base = at;
-        let mut counts = [0u32; GRID_BLOCK_STARTS];
-        while at < pairs.len() && pairs[at].0.0 == key {
-            counts[usize::from(pairs[at].0.1) + 1] += 1;
-            at += 1;
+                listed.extend(cells.iter().map(|cell| (*cell, *edge)));
+            }
+            listed
+        })
+        .collect::<Vec<_>>();
+    count_into_blocks(&lists)
+}
+
+/// Entry edges whose cells a task of [`lattice_grid`] lists.
+const GRID_TASK_EDGES: usize = 1 << 12;
+
+/// The grid of `lists`' (lattice cell, edge) pairs, ascending by edge: blocks
+/// by key, and a cell's edges in order. The cells are counted and the edges
+/// put in place: there are few blocks, so this reads the pairs twice where
+/// sorting them compared each some twenty times.
+fn count_into_blocks(lists: &[Vec<((i32, i32), u32)>]) -> BuiltGrid {
+    let side = GRID_BLOCK_CELLS as i32;
+    let block_of = |(i, j): (i32, i32)| (i.div_euclid(side), j.div_euclid(side));
+    let cell_of = |(i, j): (i32, i32)| (i.rem_euclid(side) * side + j.rem_euclid(side)) as usize;
+    let pairs = || lists.iter().flatten();
+    let mut keys = Vec::new();
+    let mut last = None;
+    for (cell, _) in pairs() {
+        let block = block_of(*cell);
+        if last.replace(block) != Some(block) {
+            keys.push(grid_block_key(block.0, block.1));
         }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let place_of_block = || {
+        let mut last = ((0, 0), None);
+        let keys = &keys;
+        move |cell: (i32, i32)| {
+            let block = block_of(cell);
+            match last {
+                (known, Some(place)) if known == block => place,
+                _ => {
+                    let place = keys
+                        .binary_search(&grid_block_key(block.0, block.1))
+                        .expect("every cell's block has a key");
+                    last = (block, Some(place));
+                    place
+                }
+            }
+        }
+    };
+
+    // Each cell's start in its block, and each block's among the entries.
+    let mut block_cell_start = vec![0u32; keys.len() * GRID_BLOCK_STARTS];
+    let mut place = place_of_block();
+    for (cell, _) in pairs() {
+        block_cell_start[place(*cell) * GRID_BLOCK_STARTS + cell_of(*cell) + 1] += 1;
+    }
+    let mut blocks = Vec::with_capacity(2 * keys.len());
+    let mut base = 0u64;
+    for (key, starts) in keys
+        .iter()
+        .zip(block_cell_start.as_chunks_mut::<GRID_BLOCK_STARTS>().0)
+    {
         for cell in 0..GRID_BLOCK_STARTS - 1 {
-            counts[cell + 1] += counts[cell];
+            starts[cell + 1] += starts[cell];
         }
-        blocks.extend([key, base as u64]);
-        block_cell_start.extend_from_slice(&counts);
+        blocks.extend([*key, base]);
+        base += u64::from(starts[GRID_BLOCK_STARTS - 1]);
+    }
+    let mut next = block_cell_start.clone();
+    let mut entries = vec![0u32; base as usize];
+    let mut place = place_of_block();
+    for (cell, edge) in pairs() {
+        let block = place(*cell);
+        let slot = &mut next[block * GRID_BLOCK_STARTS + cell_of(*cell)];
+        entries[blocks[2 * block + 1] as usize + *slot as usize] = *edge;
+        *slot += 1;
     }
     BuiltGrid {
         dense: None,
         blocks,
         block_cell_start,
-        entries: pairs.into_iter().map(|(_, edge)| edge).collect(),
+        entries,
     }
 }
 
@@ -906,8 +950,11 @@ fn large_component_nodes(input: &RequestBuildInput<'_>, bit: u8, min_edges: usiz
 
 #[cfg(test)]
 mod tests {
-    use super::{DETAIL_TILE_DEG, Envelope, GeoPoint, segment_boxes};
-    use wayfarer_package::format::{REQUEST_GRID_SPACING_TICKS, lattice_cell};
+    use super::{DETAIL_TILE_DEG, Envelope, GeoPoint, count_into_blocks, segment_boxes};
+    use wayfarer_package::format::{
+        GRID_BLOCK_CELLS, GRID_BLOCK_STARTS, REQUEST_GRID_SPACING_TICKS, grid_block_key,
+        lattice_cell,
+    };
 
     type CellBox = ((i32, i32), (i32, i32));
 
@@ -941,6 +988,50 @@ mod tests {
         *state ^= *state << 25;
         *state ^= *state >> 27;
         (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    #[test]
+    fn counted_blocks_hold_the_sorted_pairs() {
+        let side = GRID_BLOCK_CELLS as i32;
+        let mut state = 7;
+        let mut lists = vec![Vec::new(); 5];
+        for edge in 0..4000u32 {
+            // Around (0, 0), so some blocks are negative.
+            let (i, j) = (next(&mut state) * 300.0, next(&mut state) * 200.0);
+            let (i, j) = (i as i32 - 150, j as i32 - 100);
+            let cells = [(i, j), (i, j + 1), (i + 1, j)];
+            lists[edge as usize / 1000].extend(cells.map(|cell| (cell, edge)));
+        }
+        let grid = count_into_blocks(&lists);
+
+        let mut sorted = lists.concat();
+        sorted.sort_by_key(|&((i, j), edge)| {
+            let key = grid_block_key(i.div_euclid(side), j.div_euclid(side));
+            (key, i.rem_euclid(side), j.rem_euclid(side), edge)
+        });
+        let edges = sorted.iter().map(|(_, edge)| *edge).collect::<Vec<_>>();
+        assert_eq!(grid.entries, edges);
+        let mut at = 0;
+        for (block, starts) in grid
+            .blocks
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(grid.block_cell_start.as_chunks::<GRID_BLOCK_STARTS>().0)
+        {
+            assert_eq!(block[1], at as u64);
+            for (cell, range) in starts.windows(2).enumerate() {
+                for _ in range[0]..range[1] {
+                    let (i, j) = sorted[at].0;
+                    let key = grid_block_key(i.div_euclid(side), j.div_euclid(side));
+                    let in_block = i.rem_euclid(side) * side + j.rem_euclid(side);
+                    assert_eq!((block[0], cell as i32), (key, in_block));
+                    at += 1;
+                }
+            }
+        }
+        assert_eq!(at, sorted.len());
+        assert!(count_into_blocks(&[]).entries.is_empty());
     }
 
     #[test]
