@@ -30,6 +30,11 @@
 //! edge's stub names the neighbour that owns it, so a container may have
 //! several.
 
+use std::cmp::Reverse;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
+
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
@@ -375,11 +380,153 @@ impl ContainerMap {
 
 /// The nodes of a dataset a map is cut from, for [`build_map`]: per node
 /// its position, its container, and the edges leaving it (`None` for a
-/// point that is no graph node, such as a shape point of a way). Each call
-/// of `visit` is one pass over the nodes, calling `each` with
-/// `(lat_e7, lng_e7, container, edges)`.
-pub trait MapNodes {
-    fn visit(&self, each: &mut dyn FnMut(i32, i32, u32, Option<u64>));
+/// point that is no graph node, such as a shape point of a way). They come
+/// in pieces, visited in parallel and more than once.
+pub trait MapNodes: Sync {
+    fn pieces(&self) -> usize;
+    /// One pass over the nodes of piece `piece`, calling `each` with
+    /// `(lat_e7, lng_e7, container, edges)`.
+    fn visit(&self, piece: usize, each: &mut impl FnMut(i32, i32, u32, Option<u64>));
+}
+
+/// Cells a side of an [`OwnerGrid`]'s tiles, and the same as a shift.
+const TILE_SIDE: i32 = 1 << TILE_SHIFT;
+const TILE_SHIFT: u32 = 4;
+/// An [`OwnerGrid`] cell without nodes, and one with nodes of more than one
+/// container; any other holds its container plus one.
+const EMPTY_CELL: u32 = 0;
+const MIXED_CELL: u32 = u32::MAX;
+
+/// The number of an [`OwnerGrid`]'s shards, as a shift.
+const SHARD_BITS: u32 = 6;
+
+/// Each occupied cell's container, filled by all threads at once. The cells
+/// are held in square tiles, those with nodes only: four bytes a cell, where
+/// a hash map of them takes 17 or more (a continent has tens of millions).
+struct OwnerGrid {
+    cell_e7: i32,
+    /// The tiles by [`cell_key`] of their row and column, under a lock per
+    /// shard.
+    shards: Vec<RwLock<FxHashMap<u64, Arc<OwnerTile>>>>,
+}
+
+/// A tile's cells, row by row.
+type OwnerTile = [AtomicU32; (TILE_SIDE * TILE_SIDE) as usize];
+
+/// The tiles a pass over nodes came to lately, by [`hash_bits`] of their
+/// key: the next node is mostly in one of them, and needs no lock.
+struct RecentTiles(Vec<Option<(u64, Arc<OwnerTile>)>>);
+
+const RECENT_TILES_BITS: u32 = 8;
+
+impl RecentTiles {
+    fn new() -> Self {
+        Self(vec![None; 1 << RECENT_TILES_BITS])
+    }
+}
+
+/// `bits` bits of a hash of `key`.
+fn hash_bits(key: u64, bits: u32) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits)) as usize
+}
+
+impl OwnerGrid {
+    fn new(cell_e7: i32) -> Self {
+        Self {
+            cell_e7,
+            shards: (0..1 << SHARD_BITS).map(|_| RwLock::default()).collect(),
+        }
+    }
+
+    /// The row and column of the cell a point lies in.
+    fn cell_of(&self, lat: i32, lng: i32) -> (i32, i32) {
+        (lat.div_euclid(self.cell_e7), lng.div_euclid(self.cell_e7))
+    }
+
+    /// Records a node of container `own` in a cell.
+    fn add(&self, recent: &mut RecentTiles, (row, column): (i32, i32), own: u32) {
+        let place = ((row & (TILE_SIDE - 1)) << TILE_SHIFT) | (column & (TILE_SIDE - 1));
+        let key = cell_key(row >> TILE_SHIFT, column >> TILE_SHIFT);
+        let slot = &mut recent.0[hash_bits(key, RECENT_TILES_BITS)];
+        let tile = match slot {
+            Some((held, tile)) if *held == key => tile,
+            _ => &slot.insert((key, self.tile(key))).1,
+        };
+        let cell = &tile[place as usize];
+        // Its own already, for nearly every node: only read.
+        if cell.load(Ordering::Relaxed) == own + 1 {
+            return;
+        }
+        match cell.compare_exchange(EMPTY_CELL, own + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {}
+            Err(held) if held == own + 1 => {}
+            Err(_) => cell.store(MIXED_CELL, Ordering::Relaxed),
+        }
+    }
+
+    fn tile(&self, key: u64) -> Arc<OwnerTile> {
+        let shard = &self.shards[hash_bits(key, SHARD_BITS)];
+        if let Some(tile) = shard.read().expect("no panic under the lock").get(&key) {
+            return Arc::clone(tile);
+        }
+        let mut tiles = shard.write().expect("no panic under the lock");
+        let new = || Arc::new([const { AtomicU32::new(EMPTY_CELL) }; _]);
+        Arc::clone(tiles.entry(key).or_insert_with(new))
+    }
+
+    /// The tiles by row, then column.
+    fn into_tiles(self) -> Vec<(i32, i32, Arc<OwnerTile>)> {
+        let mut tiles: Vec<_> = self
+            .shards
+            .into_iter()
+            .flat_map(|shard| shard.into_inner().expect("no panic under the lock"))
+            .map(|(key, tile)| ((key >> 32) as u32 as i32, key as u32 as i32, tile))
+            .collect();
+        tiles.par_sort_unstable_by_key(|(row, column, _)| (*row, *column));
+        tiles
+    }
+}
+
+/// The cells with nodes of more than one container, few of all of them,
+/// behind a bit per hash that most other cells fail.
+struct MixedCells {
+    may_hold: Vec<u64>,
+    bits: u32,
+    /// Each one's [`cell_key`], and once voted its owner.
+    owner: FxHashMap<u64, u32>,
+}
+
+impl MixedCells {
+    fn new(tiles: &[(i32, i32, Arc<OwnerTile>)]) -> Self {
+        let keys: Vec<u64> = tiles
+            .par_iter()
+            .flat_map_iter(|(row, column, tile)| {
+                (0..TILE_SIDE * TILE_SIDE)
+                    .filter(|place| tile[*place as usize].load(Ordering::Relaxed) == MIXED_CELL)
+                    .map(move |place| {
+                        let (r, c) = (place >> TILE_SHIFT, place & (TILE_SIDE - 1));
+                        cell_key((row << TILE_SHIFT) | r, (column << TILE_SHIFT) | c)
+                    })
+            })
+            .collect();
+        // 32 to 64 bits a cell.
+        let bits = (keys.len() * 32 + 64).next_power_of_two().ilog2();
+        let mut may_hold = vec![0u64; 1 << (bits - 6)];
+        for key in &keys {
+            let at = hash_bits(*key, bits);
+            may_hold[at / 64] |= 1 << (at % 64);
+        }
+        Self {
+            may_hold,
+            bits,
+            owner: keys.into_iter().map(|key| (key, UNSET)).collect(),
+        }
+    }
+
+    fn holds(&self, key: u64) -> bool {
+        let at = hash_bits(key, self.bits);
+        self.may_hold[at / 64] >> (at % 64) & 1 != 0 && self.owner.contains_key(&key)
+    }
 }
 
 /// The map of a labelled dataset: containers `0..count` with their
@@ -387,7 +534,7 @@ pub trait MapNodes {
 /// the lower container), and every node its cell's owner doesn't own an
 /// exception. Fills the report's cell counts.
 pub fn build_map(
-    nodes: &dyn MapNodes,
+    nodes: &impl MapNodes,
     count: usize,
     neighbours: Vec<Vec<u32>>,
     dataset_hash: &str,
@@ -395,99 +542,163 @@ pub fn build_map(
     cell_e7: i32,
     report: &mut PartitionReport,
 ) -> ContainerMap {
-    let mut containers: Vec<MapContainer> = (0..count)
-        .map(|at| MapContainer {
-            region_id: id(
-                dataset_hash,
-                container_edges,
-                format!("container {at}").as_bytes(),
-            ),
-            node_count: 0,
-            edge_count: 0,
-            extent_e7: [i32::MAX, i32::MAX, i32::MIN, i32::MIN],
-            neighbours: Vec::new(),
+    // Each container's nodes, edges and extent, and each cell's container.
+    #[derive(Clone, Copy)]
+    struct Totals {
+        nodes: u64,
+        edges: u64,
+        extent: [i32; 4],
+    }
+    let none = Totals {
+        nodes: 0,
+        edges: 0,
+        extent: [i32::MAX, i32::MAX, i32::MIN, i32::MIN],
+    };
+    let grid = OwnerGrid::new(cell_e7);
+    let totals: Vec<Totals> = (0..nodes.pieces())
+        .into_par_iter()
+        .fold(
+            || (vec![none; count], RecentTiles::new()),
+            |(mut totals, mut recent), piece| {
+                nodes.visit(piece, &mut |lat, lng, own, edges| {
+                    let container = &mut totals[own as usize];
+                    if let Some(edges) = edges {
+                        container.nodes += 1;
+                        container.edges += edges;
+                    }
+                    let box_ = &mut container.extent;
+                    *box_ = [
+                        box_[0].min(lat),
+                        box_[1].min(lng),
+                        box_[2].max(lat),
+                        box_[3].max(lng),
+                    ];
+                    grid.add(&mut recent, grid.cell_of(lat, lng), own);
+                });
+                (totals, recent)
+            },
+        )
+        .map(|(totals, _)| totals)
+        .reduce(
+            || vec![none; count],
+            |mut all, more| {
+                for (into, from) in all.iter_mut().zip(more) {
+                    into.nodes += from.nodes;
+                    into.edges += from.edges;
+                    let (a, b) = (into.extent, from.extent);
+                    into.extent = [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ];
+                }
+                all
+            },
+        );
+    let containers = totals
+        .into_iter()
+        .zip(neighbours)
+        .enumerate()
+        .map(|(at, (totals, mut neighbours))| {
+            neighbours.sort_unstable();
+            neighbours.dedup();
+            MapContainer {
+                region_id: id(
+                    dataset_hash,
+                    container_edges,
+                    format!("container {at}").as_bytes(),
+                ),
+                node_count: totals.nodes,
+                edge_count: totals.edges,
+                extent_e7: if totals.extent[0] > totals.extent[2] {
+                    [0; 4]
+                } else {
+                    totals.extent
+                },
+                neighbours,
+            }
         })
         .collect();
-    // Each occupied cell's container and node count while it has one; a
-    // cell of two or more (rare) is marked `MIXED` and counted by container
-    // in `mixed`. A continent has tens of millions of cells.
-    const MIXED: u32 = u32::MAX;
-    let mut owner: FxHashMap<u64, (u32, u32)> = FxHashMap::default();
-    let mut mixed: FxHashMap<(u64, u32), u32> = FxHashMap::default();
-    nodes.visit(&mut |lat, lng, own, edges| {
-        let container = &mut containers[own as usize];
-        if let Some(edges) = edges {
-            container.node_count += 1;
-            container.edge_count += edges;
-        }
-        let box_ = &mut container.extent_e7;
-        *box_ = [
-            box_[0].min(lat),
-            box_[1].min(lng),
-            box_[2].max(lat),
-            box_[3].max(lng),
-        ];
-        let key = cell_key(lat.div_euclid(cell_e7), lng.div_euclid(cell_e7));
-        let entry = owner.entry(key).or_insert((own, 0));
-        if entry.0 == own {
-            entry.1 += 1;
-        } else {
-            if entry.0 != MIXED {
-                mixed.insert((key, entry.0), entry.1);
-                *entry = (MIXED, 0);
-            }
-            *mixed.entry((key, own)).or_default() += 1;
-        }
-    });
-    for (container, mut set) in containers.iter_mut().zip(neighbours) {
-        if container.extent_e7[0] > container.extent_e7[2] {
-            container.extent_e7 = [0; 4];
-        }
-        set.sort_unstable();
-        set.dedup();
-        container.neighbours = set;
+    // The nodes in cells of more than one container, a few in a thousand:
+    // they decide those cells' owners, and the exceptions are among them.
+    let key_of = |lat: i32, lng: i32| {
+        let (row, column) = (lat.div_euclid(cell_e7), lng.div_euclid(cell_e7));
+        cell_key(row, column)
+    };
+    let tiles = grid.into_tiles();
+    let mut mixed = MixedCells::new(&tiles);
+    report.mixed_cells = mixed.owner.len();
+    let mut contested: Vec<[i32; 3]> = (0..nodes.pieces())
+        .into_par_iter()
+        .fold(Vec::new, |mut found, piece| {
+            nodes.visit(piece, &mut |lat, lng, own, _| {
+                if mixed.holds(key_of(lat, lng)) {
+                    found.push([lat, lng, own as i32]);
+                }
+            });
+            found
+        })
+        .reduce(Vec::new, |mut all, mut more| {
+            all.append(&mut more);
+            all
+        });
+    // Each such cell's owner: the most nodes, then the lower container.
+    let mut votes: FxHashMap<(u64, u32), u32> = FxHashMap::default();
+    for [lat, lng, own] in &contested {
+        *votes.entry((key_of(*lat, *lng), *own as u32)).or_default() += 1;
     }
-    // Each cell's owner: the most nodes, then the lower container.
-    report.mixed_cells = 0;
-    for ((key, own), votes) in mixed {
-        let entry = owner.get_mut(&key).expect("a mixed cell");
-        if entry.0 == MIXED {
-            report.mixed_cells += 1;
-            *entry = (own, votes);
-        } else if (votes, std::cmp::Reverse(own)) > (entry.1, std::cmp::Reverse(entry.0)) {
-            *entry = (own, votes);
-        }
+    let mut most: FxHashMap<u64, (u32, Reverse<u32>)> = FxHashMap::default();
+    for ((key, own), votes) in votes {
+        let best = most.entry(key).or_insert((0, Reverse(own)));
+        *best = (*best).max((votes, Reverse(own)));
     }
-    report.occupied_cells = owner.len();
-    let mut exceptions: Vec<[i32; 3]> = Vec::new();
-    nodes.visit(&mut |lat, lng, own, _| {
-        let key = cell_key(lat.div_euclid(cell_e7), lng.div_euclid(cell_e7));
-        if owner[&key].0 != own {
-            exceptions.push([lat, lng, own as i32]);
-        }
-    });
-    exceptions.sort_unstable();
+    for (key, (_, Reverse(own))) in most {
+        mixed.owner.insert(key, own);
+    }
+    let owner_of = |row: i32, column: i32| mixed.owner[&cell_key(row, column)];
+    contested.retain(|[lat, lng, own]| mixed.owner[&key_of(*lat, *lng)] != *own as u32);
+    let mut exceptions = contested;
+    exceptions.par_sort_unstable();
     exceptions.dedup_by(|next, kept| next[0] == kept[0] && next[1] == kept[1]);
-    let mut occupied: Vec<(i32, i32, u32)> = owner
-        .into_iter()
-        .map(|(key, (own, _))| ((key >> 32) as u32 as i32, key as u32 as i32, own))
-        .collect();
-    occupied.sort_unstable();
+    exceptions.shrink_to_fit();
     // Runs per row: a gap between two cells of one container is theirs; a
     // gap between two containers is split in the middle, the left one
     // taking the odd cell.
-    let mut cells: Vec<[i32; 4]> = Vec::new();
-    for (row, column, own) in occupied {
-        match cells.last_mut() {
-            Some(last) if last[0] == row && last[3] as u32 == own => last[2] = column,
-            Some(last) if last[0] == row => {
-                let left_end = last[2] + (column - last[2]) / 2;
-                last[2] = left_end;
-                cells.push([row, left_end + 1, column, own as i32]);
+    let rows: Vec<(Vec<[i32; 4]>, usize)> = tiles
+        .par_chunk_by(|a, b| a.0 == b.0)
+        .map(|tiles| {
+            let (mut runs, mut occupied): (Vec<[i32; 4]>, _) = (Vec::new(), 0);
+            for tile_row in 0..TILE_SIDE {
+                let row = (tiles[0].0 << TILE_SHIFT) | tile_row;
+                let first = runs.len();
+                for (_, tile_column, tile) in tiles {
+                    for place in 0..TILE_SIDE {
+                        let column = (tile_column << TILE_SHIFT) | place;
+                        let cell = &tile[((tile_row << TILE_SHIFT) | place) as usize];
+                        let own = match cell.load(Ordering::Relaxed) {
+                            EMPTY_CELL => continue,
+                            MIXED_CELL => owner_of(row, column),
+                            held => held - 1,
+                        } as i32;
+                        occupied += 1;
+                        match runs[first..].last_mut() {
+                            Some(last) if last[3] == own => last[2] = column,
+                            Some(last) => {
+                                let left_end = last[2] + (column - last[2]) / 2;
+                                last[2] = left_end;
+                                runs.push([row, left_end + 1, column, own]);
+                            }
+                            None => runs.push([row, column, column, own]),
+                        }
+                    }
+                }
             }
-            _ => cells.push([row, column, column, own as i32]),
-        }
-    }
+            (runs, occupied)
+        })
+        .collect();
+    report.occupied_cells = rows.iter().map(|(_, occupied)| occupied).sum();
+    let cells = rows.into_iter().flat_map(|(runs, _)| runs).collect();
     ContainerMap {
         map_version: MAP_VERSION,
         bundle_id: id(dataset_hash, container_edges, b"bundle"),
@@ -510,9 +721,9 @@ pub struct DissectedGraph<'a> {
     /// The order (rank → node); `None` when nodes are numbered by rank.
     pub order: Option<&'a [u32]>,
     /// Edges leaving each node: the size of containers.
-    pub edges: &'a dyn Fn(u32) -> u64,
+    pub edges: &'a (dyn Fn(u32) -> u64 + Sync),
     /// Each node's position in E7.
-    pub position: &'a dyn Fn(u32) -> (i32, i32),
+    pub position: &'a (dyn Fn(u32) -> (i32, i32) + Sync),
     /// Nodes the compiler made (no OSM node): glued to their neighbours so
     /// that none ends a cut pair.
     pub synthetic: &'a dyn Fn(u32) -> bool,
@@ -578,7 +789,8 @@ pub fn partition_graph(
     report.cells = count as usize;
     // Separators and chains: the container that reaches them first, in
     // breadth-first order from every labelled node.
-    let mut queue: std::collections::VecDeque<u32> = (0..node_count as u32)
+    let starts: Vec<u32> = (0..node_count as u32)
+        .into_par_iter()
         .filter(|node| {
             label[*node as usize] != UNSET
                 && graph
@@ -587,6 +799,7 @@ pub fn partition_graph(
                     .any(|next| label[*next as usize] == UNSET)
         })
         .collect();
+    let mut queue = std::collections::VecDeque::from(starts);
     while let Some(node) = queue.pop_front() {
         for next in graph.neighbours(node) {
             if label[*next as usize] == UNSET {
@@ -679,25 +892,11 @@ pub fn partition_graph(
     drop(group);
     // Sizes, extents and shared pairs per container.
     let count = count as usize;
-    let mut size = vec![0u64; count];
-    let mut extent: Vec<Option<[i32; 4]>> = vec![None; count];
-    let mut shared: Vec<FxHashMap<u32, u64>> = vec![FxHashMap::default(); count];
-    for node in 0..node_count as u32 {
-        let own = label[node as usize];
-        size[own as usize] += edges(node);
-        let (lat, lng) = position(node);
-        let box_ = &mut extent[own as usize];
-        *box_ = Some(match *box_ {
-            None => [lat, lng, lat, lng],
-            Some([a, b, c, d]) => [a.min(lat), b.min(lng), c.max(lat), d.max(lng)],
-        });
-        for next in graph.neighbours(node) {
-            let other = label[*next as usize];
-            if other != own {
-                *shared[own as usize].entry(other).or_default() += 1;
-            }
-        }
-    }
+    let Totals {
+        mut size,
+        mut extent,
+        mut shared,
+    } = Totals::of(dissected, &label, count);
     // Merge containers below a quarter of the target, smallest first, into
     // the neighbour they share the most pairs with (an isolated one into the
     // container holding the most nodes nearest it, or with no container big
@@ -804,6 +1003,81 @@ pub fn partition_graph(
     (label, next as usize)
 }
 
+/// What each container of a label holds.
+struct Totals {
+    /// Its nodes' edges.
+    size: Vec<u64>,
+    extent: Vec<Option<[i32; 4]>>,
+    /// The containers it shares node pairs with, and how many pairs.
+    shared: Vec<FxHashMap<u32, u64>>,
+}
+
+impl Totals {
+    fn of(dissected: &DissectedGraph<'_>, label: &[u32], count: usize) -> Self {
+        const PIECE: usize = 1 << 16;
+        // One piece's containers, few, by label: the runs of nodes of one.
+        type Runs = Vec<(u32, u64, [i32; 4])>;
+        type PairCounts = FxHashMap<(u32, u32), u64>;
+        let found: Vec<(Runs, PairCounts)> = label
+            .par_chunks(PIECE)
+            .enumerate()
+            .map(|(piece, labels)| {
+                let mut slot_of: FxHashMap<u32, usize> = FxHashMap::default();
+                let mut runs: Runs = Vec::new();
+                let mut shared = PairCounts::default();
+                let mut slot = usize::MAX;
+                for (node, own) in ((piece * PIECE) as u32..).zip(labels) {
+                    let (lat, lng) = (dissected.position)(node);
+                    if runs.get(slot).is_none_or(|run| run.0 != *own) {
+                        slot = *slot_of.entry(*own).or_insert_with(|| {
+                            runs.push((*own, 0, [lat, lng, lat, lng]));
+                            runs.len() - 1
+                        });
+                    }
+                    let (_, size, box_) = &mut runs[slot];
+                    *size += (dissected.edges)(node);
+                    *box_ = [
+                        box_[0].min(lat),
+                        box_[1].min(lng),
+                        box_[2].max(lat),
+                        box_[3].max(lng),
+                    ];
+                    for next in dissected.graph.neighbours(node) {
+                        let other = label[*next as usize];
+                        if other != *own {
+                            *shared.entry((*own, other)).or_default() += 1;
+                        }
+                    }
+                }
+                (runs, shared)
+            })
+            .collect();
+        let mut totals = Self {
+            size: vec![0; count],
+            extent: vec![None; count],
+            shared: vec![FxHashMap::default(); count],
+        };
+        for (runs, shared) in found {
+            for (own, size, box_) in runs {
+                totals.size[own as usize] += size;
+                let extent = &mut totals.extent[own as usize];
+                *extent = Some(extent.map_or(box_, |[a, b, c, d]| {
+                    [
+                        a.min(box_[0]),
+                        b.min(box_[1]),
+                        c.max(box_[2]),
+                        d.max(box_[3]),
+                    ]
+                }));
+            }
+            for ((own, other), pairs) in shared {
+                *totals.shared[own as usize].entry(other).or_default() += pairs;
+            }
+        }
+        totals
+    }
+}
+
 /// [`NearestCells`]' cell side, in 1e-7 degrees: 0.02°.
 const NEAREST_CELL_E7: i32 = 200_000;
 
@@ -811,10 +1085,13 @@ const NEAREST_CELL_E7: i32 = 200_000;
 /// ([`NEAREST_CELL_E7`]), for the merge of pieces no container shares a
 /// pair with.
 struct NearestCells {
-    /// (row, column) → container, ties to the smallest.
-    cells: FxHashMap<(i32, i32), u32>,
-    /// The occupied rows and columns, min and max.
-    bounds: [i32; 4],
+    /// The occupied cells' columns and containers (ties to the smallest),
+    /// by row then column.
+    cells: Vec<(i32, u32)>,
+    /// The first occupied row, and where each row from it on starts in
+    /// `cells`, and the end.
+    first_row: i32,
+    row_starts: Vec<usize>,
 }
 
 impl NearestCells {
@@ -838,21 +1115,26 @@ impl NearestCells {
                 *slot = (own, nodes);
             }
         }
-        let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-        for (row, column) in best.keys() {
-            bounds = [
-                bounds[0].min(*row),
-                bounds[1].min(*column),
-                bounds[2].max(*row),
-                bounds[3].max(*column),
-            ];
+        let mut cells: Vec<(i32, i32, u32)> = best
+            .into_iter()
+            .map(|((row, column), (own, _))| (row, column, own))
+            .collect();
+        cells.sort_unstable();
+        let first_row = cells.first().map_or(0, |cell| cell.0);
+        let mut row_starts = Vec::new();
+        for (at, (row, _, _)) in cells.iter().enumerate() {
+            while row_starts.len() as i64 <= i64::from(*row) - i64::from(first_row) {
+                row_starts.push(at);
+            }
         }
+        row_starts.push(cells.len());
         Self {
-            cells: best
+            cells: cells
                 .into_iter()
-                .map(|(cell, (own, _))| (cell, own))
+                .map(|(_, column, own)| (column, own))
                 .collect(),
-            bounds,
+            first_row,
+            row_starts,
         }
     }
 
@@ -874,40 +1156,33 @@ impl NearestCells {
             let dx = ((f64::from(c) + 0.5) * side - f64::from(lng)) * scale;
             dy * dy + dx * dx
         };
-        // Rings of cells around the point's, until no farther ring can hold
-        // a nearer centre than the best found.
-        let reach = (row - self.bounds[0])
-            .abs()
-            .max((row - self.bounds[2]).abs())
-            .max((column - self.bounds[1]).abs())
-            .max((column - self.bounds[3]).abs());
+        // Rows from the point's outwards, until no farther row can hold a
+        // nearer centre than the best found; in a row, the occupied cells on
+        // either side of the point's column are the nearest.
+        let rows = self.row_starts.len() as i32 - 1;
+        let at = row - self.first_row;
         let mut best: Option<(f64, u32)> = None;
-        for ring in 0..=reach {
-            let nearest_possible = (f64::from(ring) - 1.0).max(0.0) * side * scale;
+        for step in 0..=at.abs().max((rows - 1 - at).abs()) {
+            let nearest_possible = (f64::from(step) - 1.0).max(0.0) * side;
             if best.is_some_and(|(found, _)| nearest_possible * nearest_possible > found) {
                 break;
             }
-            let mut visit = |r: i32, c: i32| {
-                if let Some(own) = self.cells.get(&(r, c)) {
-                    let candidate = (distance((r, c)), *own);
-                    if best.is_none_or(|found| {
-                        candidate.0 < found.0 || (candidate.0 == found.0 && candidate.1 < found.1)
-                    }) {
+            for at in [at - step, at + step] {
+                if !(0..rows).contains(&at) {
+                    continue;
+                }
+                let cells =
+                    &self.cells[self.row_starts[at as usize]..self.row_starts[at as usize + 1]];
+                let right = cells.partition_point(|(other, _)| *other < column);
+                for side in [right.checked_sub(1), Some(right)] {
+                    let Some((column, own)) = side.and_then(|at| cells.get(at)) else {
+                        continue;
+                    };
+                    let candidate = (distance((at + self.first_row, *column)), *own);
+                    if best.is_none_or(|found| candidate < found) {
                         best = Some(candidate);
                     }
                 }
-            };
-            if ring == 0 {
-                visit(row, column);
-                continue;
-            }
-            for c in column - ring..=column + ring {
-                visit(row - ring, c);
-                visit(row + ring, c);
-            }
-            for r in row - ring + 1..row + ring {
-                visit(r, column - ring);
-                visit(r, column + ring);
             }
         }
         best.map(|(_, own)| own)
@@ -994,10 +1269,16 @@ pub fn partition(
         view: &'a crate::format::Sections<'g>,
         label: &'a [u32],
     }
+    const PIECE: usize = 1 << 16;
     impl MapNodes for Nodes<'_, '_> {
-        fn visit(&self, each: &mut dyn FnMut(i32, i32, u32, Option<u64>)) {
+        fn pieces(&self) -> usize {
+            self.view.node_count.div_ceil(PIECE)
+        }
+
+        fn visit(&self, piece: usize, each: &mut impl FnMut(i32, i32, u32, Option<u64>)) {
             let first_out = self.view.first_out;
-            for node in 0..self.view.node_count as u32 {
+            let end = ((piece + 1) * PIECE).min(self.view.node_count);
+            for node in (piece * PIECE) as u32..end as u32 {
                 let (lat, lng) = self.view.node_e7(node);
                 let edges = first_out[node as usize + 1] - first_out[node as usize];
                 each(lat, lng, self.label[node as usize], Some(u64::from(edges)));
@@ -1370,11 +1651,63 @@ mod tests {
         assert_eq!(label[22], label[11]);
     }
 
+    #[test]
+    fn the_nearest_cell_is_the_nearest_of_all_of_them() {
+        let mut state = 7u64;
+        let mut next = |below: i64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((state >> 33) as i64 % below) as i32
+        };
+        let side = NEAREST_CELL_E7;
+        // Sparse cells about (0, 0), one node each.
+        let nodes: Vec<((i32, i32), u32)> = (0..60)
+            .map(|node| {
+                let (row, column) = (next(40) - 20, next(90) - 45);
+                ((row * side + side / 2, column * side + side / 2), node / 3)
+            })
+            .collect();
+        let cells = NearestCells::new(nodes.len(), &|node| Some(nodes[node as usize]));
+        for _ in 0..2000 {
+            // Some of them on the cells' edges, or far outside.
+            let point = match next(3) {
+                0 => ((next(60) - 30) * side, (next(120) - 60) * side),
+                1 => (next(80_000_000) - 40_000_000, next(90_000_000) - 45_000_000),
+                _ => (next(8_000_000) - 4_000_000, next(18_000_000) - 9_000_000),
+            };
+            let scale = crate::math::cos((f64::from(point.0) * 1e-7).to_radians()).max(0.01);
+            let distance = |(lat, lng): (i32, i32)| {
+                let dy = f64::from(lat) - f64::from(point.0);
+                let dx = (f64::from(lng) - f64::from(point.1)) * scale;
+                dy * dy + dx * dx
+            };
+            let expected = nodes
+                .iter()
+                .map(|(centre, _)| {
+                    let owners = nodes.iter().filter(|(other, _)| other == centre);
+                    let own = owners.map(|(_, own)| *own).min().unwrap();
+                    (distance(*centre), own)
+                })
+                .min_by(|a, b| a.partial_cmp(b).unwrap());
+            assert_eq!(
+                cells.nearest(point),
+                expected.map(|(_, own)| own),
+                "{point:?}"
+            );
+        }
+        assert_eq!(NearestCells::new(1, &|_| None).nearest((0, 0)), None);
+    }
+
     struct Points(Vec<(i32, i32, u32, u64)>);
 
     impl MapNodes for Points {
-        fn visit(&self, each: &mut dyn FnMut(i32, i32, u32, Option<u64>)) {
-            for (lat, lng, own, edges) in &self.0 {
+        fn pieces(&self) -> usize {
+            self.0.len().div_ceil(3)
+        }
+
+        fn visit(&self, piece: usize, each: &mut impl FnMut(i32, i32, u32, Option<u64>)) {
+            for (lat, lng, own, edges) in self.0.chunks(3).nth(piece).unwrap() {
                 each(*lat, *lng, *own, (*edges > 0).then_some(*edges));
             }
         }
@@ -1416,5 +1749,91 @@ mod tests {
         let text = map.to_json();
         assert_eq!(map.hash(), *blake3::hash(text.as_bytes()).as_bytes());
         assert_eq!(ContainerMap::from_json(&text).unwrap(), map);
+    }
+
+    #[test]
+    fn a_built_map_splits_crowded_cells_by_majority_on_every_side_of_zero() {
+        // Points around (0, 0) in a few containers, several a cell.
+        let mut state = 1u64;
+        let mut next = |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((state >> 33) % below) as i32
+        };
+        let points: Vec<(i32, i32, u32, u64)> = (0..6000)
+            .map(|_| {
+                let (lat, lng) = (next(400) - 200, next(900) - 450);
+                let own = (next(8) / 7 + (lng + 450) / 150) as u32;
+                (lat, lng, own, u64::from(own))
+            })
+            .collect();
+        let mut counts: std::collections::BTreeMap<(i32, i32), FxHashMap<u32, u32>> =
+            Default::default();
+        for (lat, lng, own, _) in &points {
+            let cell = (lat.div_euclid(10), lng.div_euclid(10));
+            *counts.entry(cell).or_default().entry(*own).or_default() += 1;
+        }
+        let owners: Vec<((i32, i32), u32)> = counts
+            .iter()
+            .map(|(cell, votes)| {
+                let (own, _) = votes
+                    .iter()
+                    .max_by_key(|(own, votes)| (**votes, Reverse(**own)))
+                    .unwrap();
+                (*cell, *own)
+            })
+            .collect();
+        let mut report = PartitionReport::default();
+        let map = build_map(
+            &Points(points.clone()),
+            7,
+            vec![Vec::new(); 7],
+            "hash",
+            10,
+            10,
+            &mut report,
+        );
+        assert_eq!(report.occupied_cells, counts.len());
+        let mixed = counts.values().filter(|votes| votes.len() > 1).count();
+        assert_eq!(report.mixed_cells, mixed);
+        assert!(mixed > 100);
+        for ((row, column), own) in &owners {
+            assert_eq!(map.run_at(*row, *column).unwrap()[3] as u32, *own);
+        }
+        let mut exceptions: Vec<[i32; 3]> = points
+            .iter()
+            .filter(|(lat, lng, own, _)| {
+                let cell = (lat.div_euclid(10), lng.div_euclid(10));
+                let at = owners.binary_search_by_key(&cell, |(cell, _)| *cell);
+                owners[at.unwrap()].1 != *own
+            })
+            .map(|(lat, lng, own, _)| [*lat, *lng, *own as i32])
+            .collect();
+        exceptions.sort_unstable();
+        exceptions.dedup_by(|next, kept| next[..2] == kept[..2]);
+        assert_eq!(map.exceptions, exceptions);
+        for (own, container) in map.containers.iter().enumerate() {
+            let own: Vec<_> = points
+                .iter()
+                .filter(|point| point.2 == own as u32)
+                .collect();
+            assert_eq!(
+                container.node_count as usize,
+                own.iter().filter(|p| p.3 > 0).count()
+            );
+            assert_eq!(
+                container.edge_count,
+                own.iter().map(|point| point.3).sum::<u64>()
+            );
+            assert_eq!(
+                container.extent_e7[0],
+                own.iter().map(|p| p.0).min().unwrap()
+            );
+            assert_eq!(
+                container.extent_e7[3],
+                own.iter().map(|p| p.1).max().unwrap()
+            );
+        }
     }
 }
