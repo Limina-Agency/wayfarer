@@ -266,6 +266,30 @@ With the landmarks stored beside the manifest (`Bundle::store_landmarks`,
 routes 12.0–12.6 s. Reading them takes 16–20 ms; measuring them took 1.8 s
 for a car and 3.0 s on foot.
 
+With search arcs and bounds that count turns (`examples/store_search_arcs`
+run on the 297 containers for the car and walking columns, about 9 GB more), and
+then with the portals stored as well (`Bundle::store_portals`, 3 MB) and the
+containers a route will cross prepared side by side. Three rounds of
+alternating builds from a cold page cache, all on these containers, landmarks
+stored but for the first build, which measures them. This was another machine
+than in the tables above, so compare within this table only:
+
+| | 0.8 before all of this | Search arcs and one-ended search | Portals stored too |
+|---|---|---|---|
+| trusted open, cold | 3.5–3.8 s | 0.13–0.18 s | 0.14–0.18 s |
+| first long route after it | 2.3–2.5 s | 1.3–1.5 s | 0.43–0.53 s |
+| the 17 long routes after that, mean | 501–553 ms | 350–389 ms | 178–192 ms |
+| the open and all 18 routes | 14.6–15.5 s | 7.4–8.3 s | 3.6–3.9 s |
+| the same routes in memory, median of repeats | 174–176 ms | 53–55 ms | 49–50 ms |
+| short routes, the first after a cold open | 1,223–1,262 ms | 186–197 ms | 90–92 ms |
+| short routes, the next 47, mean | 59–62 ms | 59–61 ms | 30–31 ms |
+| short routes in memory, median of repeats | 11.8–11.9 ms | 2.6–2.7 ms | 2.7–2.8 ms |
+
+The last two builds give the same routes and settle the same edges on 336 car
+pairs (named, random and local) and 90 walks. Against the build before them
+the car routes cost the same within one part in ten million, and 6 of the 325
+take another way of that cost.
+
 The 9 random pairs and 2 local pairs that fail are the same as in earlier
 runs: an endpoint on a small one-way pocket, on an island without a ferry,
 or with no car road within 1 km. The production endpoint policy, which

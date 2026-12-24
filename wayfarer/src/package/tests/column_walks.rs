@@ -257,6 +257,38 @@ fn stored_search_arcs_give_exact_node_distances() {
     }
 }
 
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn reads_ahead_of_potentials_name_what_they_read() {
+    let dir = tempdir().unwrap();
+    for (name, graph) in [
+        ("grid", grid_graph()),
+        ("one-way", one_way_grid(5, 9)),
+        ("restricted", randomly_restricted_grid(7)),
+    ] {
+        let fixture = persist_with_search_arcs(&graph, &dir.path().join(format!("{name}.mrt")));
+        let file = &fixture.package.file;
+        let view = file.view();
+        let potentials = fixture.package.cch.prepare(&view).expect("potentials");
+        for column in 0..potentials.stored_column_count() {
+            let metric = potentials.stored_metric(&view, column).unwrap();
+            cch::check_reads_ahead(metric, file, |nodes| {
+                let stored = potentials.stored_ancestors(&view, nodes, 16);
+                let of = |lists: &[wayfarer_package::bundle_portals::Ancestors]| {
+                    let mut lists = lists.iter().filter(|list| list.columns >> column & 1 != 0);
+                    let runs = lists.next().expect("the column's").runs.clone();
+                    assert!(lists.next().is_none());
+                    runs
+                };
+                Some(of(&stored))
+            });
+            let cost = &view.edge_cost[column * view.edge_count..(column + 1) * view.edge_count];
+            let whole = potentials.topology(&view).unwrap().customize(&view, cost);
+            cch::check_reads_ahead(&whole, file, |_| None);
+        }
+    }
+}
+
 /// A `side` x `side` grid of two-node ways, each one-way either way or
 /// two-way at random (half the one-ways motorways), some doubled by a second
 /// way, plus a small separate
