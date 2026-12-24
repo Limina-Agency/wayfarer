@@ -2748,13 +2748,18 @@ impl PackageFile {
         let Some(deferred) = &self.deferred else {
             return Ok(());
         };
+        if let Some(found) = deferred.get() {
+            return found.clone().map_err(RoutingPackageError::Invalid);
+        }
+        // Not inside `get_or_init`: the checks run on rayon's threads, and
+        // one that waits for them can pick up another route that needs the
+        // same package checked.
+        let found = self.check_trusted().map_err(|error| match error {
+            RoutingPackageError::Invalid(what) => what,
+            other => other.to_string(),
+        });
         deferred
-            .get_or_init(|| {
-                self.check_trusted().map_err(|error| match error {
-                    RoutingPackageError::Invalid(what) => what,
-                    other => other.to_string(),
-                })
-            })
+            .get_or_init(|| found)
             .clone()
             .map_err(RoutingPackageError::Invalid)
     }
@@ -2878,7 +2883,12 @@ impl PackageFile {
     /// cell holds, which a route's search reaches first).
     fn check_trusted(&self) -> Result<(), RoutingPackageError> {
         // The directory's check reads the adjacency at every cell's start.
-        self.read_ahead::<u32>(Section::NodeFirstOut, 0..self.counts.node_count + 1);
+        self.read_ahead_pages(
+            [Section::NodeFirstOut],
+            self.stored_cell_entries()
+                .flatten()
+                .map(|entry| entry.node_start),
+        );
         if self.layout.nodes_by_rank
             && !crate::cch_order::is_cell_tree(&self.cell_tree(), self.counts.node_count)
         {
@@ -2902,6 +2912,22 @@ impl PackageFile {
         for index in top_runs() {
             self.read_ahead_ranges(&directory.ranges(top, index));
         }
+        // A twin can lie anywhere in the package, and its edge is checked
+        // against it.
+        let twins = self.slice::<u32>(Section::EdgeTwin);
+        self.read_ahead_pages(
+            [
+                Section::EdgeTwin,
+                Section::EdgeTarget,
+                Section::EdgeSharedInfo,
+            ],
+            top_runs()
+                .map(|index| directory.ranges(top, index).edges)
+                .filter_map(|edges| twins.get(edges.start as usize..edges.end as usize))
+                .flatten()
+                .filter(|twin| **twin != NO_TWIN)
+                .map(|twin| u64::from(*twin)),
+        );
         for index in top_runs() {
             self.check_cell(&directory, top, index)?;
         }
@@ -2926,6 +2952,40 @@ impl PackageFile {
         }
         #[cfg(not(unix))]
         let _ = (section, elements, std::mem::size_of::<T>());
+    }
+
+    /// [`Self::read_ahead`] of the pages that hold `elements` (four bytes
+    /// each) of every one of `sections`. Elements far from each other each
+    /// cost a fault otherwise, which reads far more around it than its page.
+    fn read_ahead_pages<const N: usize>(
+        &self,
+        sections: [Section; N],
+        elements: impl Iterator<Item = u64>,
+    ) {
+        const PAGE_ELEMENTS: usize = 4096 / size_of::<u32>();
+        let mut pages = elements
+            .map(|element| element as usize / PAGE_ELEMENTS)
+            .collect::<Vec<_>>();
+        pages.sort_unstable();
+        pages.dedup();
+        for run in pages.chunk_by(|a, b| a + 1 == *b) {
+            let elements = run[0] * PAGE_ELEMENTS..(run[run.len() - 1] + 1) * PAGE_ELEMENTS;
+            for section in sections {
+                self.read_ahead::<u32>(section, elements.clone());
+            }
+        }
+    }
+
+    /// Hints for reading parts of the package before they are used.
+    #[doc(hidden)]
+    pub fn ahead(&self) -> crate::read_ahead::ReadAhead<'_> {
+        #[cfg(unix)]
+        return crate::read_ahead::ReadAhead::new(match &self.storage {
+            Storage::Mapped(map) => Some(map),
+            Storage::Owned(_) => None,
+        });
+        #[cfg(not(unix))]
+        crate::read_ahead::ReadAhead::new()
     }
 
     /// [`Self::read_ahead`] of what [`Self::check_cell`] reads of an entry
@@ -3872,23 +3932,29 @@ impl PackageFile {
     /// ([`crate::cell_directory::check_entries`]). `open` refuses a package
     /// whose directory doesn't.
     pub fn cell_directory(&self) -> Option<crate::cell_directory::CellDirectory> {
-        use crate::cell_directory::{CELL_ENTRY_BYTES, CellEntry};
         if !self.has_section(Section::CellDirectory) {
             return None;
         }
-        let (offset, len) = self.sections[Section::CellDirectory as usize];
-        let entries = self.storage.bytes()[offset..offset + len]
-            .as_chunks::<CELL_ENTRY_BYTES>()
-            .0
-            .iter()
-            .map(CellEntry::from_bytes)
-            .collect::<Option<Vec<_>>>()?;
+        let entries = self.stored_cell_entries().collect::<Option<Vec<_>>>()?;
         crate::cell_directory::check_entries(
             entries,
             self.cell_totals(),
             &self.cell_tree(),
             self.slice::<u32>(Section::NodeFirstOut),
         )
+    }
+
+    /// The cell directory's entries as stored, unchecked: `None` for one
+    /// that doesn't parse.
+    fn stored_cell_entries(
+        &self,
+    ) -> impl Iterator<Item = Option<crate::cell_directory::CellEntry>> + '_ {
+        let (offset, len) = self.sections[Section::CellDirectory as usize];
+        self.storage.bytes()[offset..offset + len]
+            .as_chunks::<{ crate::cell_directory::CELL_ENTRY_BYTES }>()
+            .0
+            .iter()
+            .map(crate::cell_directory::CellEntry::from_bytes)
     }
 
     /// Where a cell directory's levels end: the package's totals.
@@ -5557,7 +5623,13 @@ pub struct ColumnPieceKinds<'g> {
     tree: &'g [u64],
 }
 
-impl ColumnPieceKinds<'_> {
+impl<'g> ColumnPieceKinds<'g> {
+    /// The words `node`'s marks are read from.
+    pub(crate) fn words_of(&self, node: u32) -> [&'g [u64]; 2] {
+        let word = node as usize / 64;
+        [self.chain, self.tree].map(|bits| bits.get(word..word + 1).unwrap_or(&[]))
+    }
+
     #[inline]
     pub fn kind(&self, node: u32) -> PieceKind {
         let (word, bit) = (node as usize / 64, 1u64 << (node % 64));

@@ -963,6 +963,33 @@ order, and ends in a BLAKE3 checksum. A reader that finds no file, another
 hash or a bad checksum measures the landmarks itself, so a rebuilt container
 never routes on old ones.
 
+A search that reaches its containers one by one waits for a cold disk at
+every step. After the overlay the containers are known: its best
+path, followed from the best meeting by the labels, enters nearly all of
+those the search uses (94 of 100 over 60 random European routes, and none
+it doesn't). Their potentials are made side by side before the search, which
+then finds them as if it had made them itself. In each, a walk follows the
+edges the potential prices best and so reads what the search reads next; a
+container whose walk found everything in memory isn't walked again. Reads
+are asked for ahead (`madvise`) in blocks of 16 KB: a page fault reads 128
+KB around itself, of which a route used a quarter.
+
+What a route reads around a container's portals is the same for every
+route, and lies all over the package. `Bundle::store_portals` writes it to
+`<manifest>.portals.bin`, per container:
+
+- each portal edge's source node (u32), and each leaving one's turn floor
+  (f32);
+- per cost column with search arcs, the blocks that a potential from or
+  towards those nodes can read, as runs of ranks and of words (four u32 a
+  run, runs less than 8,192 words apart joined). Columns stored as a metric
+  on the CCH topology share one list, of arcs instead of words;
+- per column with portal bounds, the nodes of the chains and dead ends that
+  a portal edge touches (u32), which searches don't walk through.
+
+The file is derived data keyed and checked as the landmarks' is; the turn
+floors' revision is part of the key.
+
 `CchFirstUp` is u64 because arc counts reach 2^31 between Europe and the
 planet (section 10); the engine's in-memory `UP_BIT` packing is its own business.
 

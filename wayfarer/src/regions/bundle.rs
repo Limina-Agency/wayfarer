@@ -56,22 +56,24 @@ use std::cell::{OnceCell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wayfarer_package::bundle::Manifest;
 use wayfarer_package::bundle_landmarks::{self, StoredLandmarks};
+use wayfarer_package::bundle_portals::{self, ContainerPortals};
 use wayfarer_package::format::{
     GRID_BLOCK_CELLS, PackageValidation, PortalRef, RoutingPackageError,
     RoutingPackageVerification, ValidationMode, grid_block_key, lattice_cell,
 };
 use wayfarer_package::lat_lng_envelope_for_radius;
 use wayfarer_package::request::RequestGrid;
-use wayfarer_package::turn_cost::entry_turn_floor;
+use wayfarer_package::turn_cost::{TURN_FLOOR_REVISION, entry_turn_floor};
 
 use super::bounds::Ordered;
+use super::bundle_ahead::Corridor;
 use super::{RegionEdge, SeamError, bundle_search, with_plain_query};
 use crate::limits::MAX_CORRELATION_DISTANCE_M;
 use crate::package::SearchGraph;
@@ -81,6 +83,7 @@ use crate::package::search::{
     SearchCounters, SearchOutcome, SearchPath, SearchQuery, approach_costs, forward_alone,
     run as run_package, tie_window,
 };
+use crate::query_pool::Builds;
 use crate::types::{CompactEdgeHint, CorrelatedLocation, MobilityProfile, RouteCostingOptions};
 use crate::{GeoPoint, RoutePackageMemoryProfile, RoutingEngine, RoutingPackage, SnapRequest};
 
@@ -113,11 +116,20 @@ const START_ATTEMPTS: usize = 8;
 /// before are measured again ([`Bundle::store_landmarks`]).
 const LANDMARK_RULE: u32 = 1;
 
+/// How what is stored about the portals is found
+/// ([`Bundle::store_portals`]): raise it with any change to that.
+const PORTAL_RULE: u32 = 1;
+
+/// Arcs between two ancestors that are read along with them rather than
+/// apart: a disk reads their 32 KB in about the time a read of its own
+/// takes to start.
+const ANCESTOR_GAP: u32 = 8 << 10;
+
 /// The landmarks' bounds are lowered by this share against rounding.
 const HEURISTIC_MARGIN: f64 = 1.0 - 1e-9;
 
 /// No entering state (a leaving edge no neighbour lists).
-const NO_STATE: u32 = u32::MAX;
+pub(super) const NO_STATE: u32 = u32::MAX;
 
 /// Bytes of per-container route memory (potential scratch and label pages)
 /// a pooled route state keeps between routes by default; see
@@ -372,40 +384,35 @@ pub(super) struct Region {
     /// Portal edges (package edges), entering and leaving, in
     /// `PortalEdge` order (sorted by edge): the rows and columns of the
     /// portal bounds.
-    entering: Vec<u32>,
-    leaving: Vec<u32>,
-    /// The sources of `entering` and of `leaving`, read on first use
-    /// ([`Self::sources`]).
-    sources: OnceLock<PortalSources>,
+    pub(super) entering: Vec<u32>,
+    pub(super) leaving: Vec<u32>,
+    /// The sources of `entering` and of `leaving` ([`Self::portals`]).
+    portals: OnceLock<ContainerPortals>,
+    /// The columns (a bitmask) on which a route found all it read of the
+    /// container in memory: later ones don't ask the disk for it first
+    /// (module `bundle_ahead`).
+    pub(super) in_memory: AtomicU32,
     /// By leaving column: the region and entering row it crosses into.
     crosses_into: Vec<Option<(usize, usize)>>,
     /// By entering row: the region and leaving column it comes from.
     comes_from: Vec<Option<(usize, usize)>>,
     /// By leaving column: the overlay state it crosses into
     /// ([`Bundle::first_state`] plus the row), or [`NO_STATE`].
-    crosses_into_state: Vec<u32>,
+    pub(super) crosses_into_state: Vec<u32>,
     /// By column: the portal bounds transposed (leaving × entering), for
     /// the forward overlay's walk down a column, made on first use.
-    transposed: Box<[OnceLock<Box<[f32]>>]>,
+    pub(super) transposed: Box<[OnceLock<Box<[f32]>>]>,
     /// By column, made on first use: see [`Bundle::border_pieces`].
     border_pieces: Box<[OnceLock<FxHashSet<u32>>]>,
-}
-
-/// The source nodes of a container's portal edges.
-struct PortalSources {
-    entering: Vec<u32>,
-    leaving: Vec<u32>,
-    /// By leaving column: the least cost of the turn onto the edge, which
-    /// the container it crosses into can't see.
-    leaving_floors: Vec<f32>,
 }
 
 impl Region {
     /// The portal edges' sources. Finding them reads the edges' twins all
     /// over the package, so opening a bundle leaves it to the first route
-    /// that needs the container's.
-    fn sources(&self) -> &PortalSources {
-        self.sources.get_or_init(|| {
+    /// that needs the container's, unless they are stored
+    /// ([`Bundle::store_portals`]), and then with more about them.
+    pub(super) fn portals(&self) -> &ContainerPortals {
+        get_or_compute(&self.portals, || {
             let view = self.package.file().view();
             // Side by side: on a cold package each waits for the disk.
             let of = |edges: &[u32]| {
@@ -415,7 +422,7 @@ impl Region {
                     .map(|edge| view.edge_source(*edge as usize))
                     .collect()
             };
-            PortalSources {
+            ContainerPortals {
                 entering: of(&self.entering),
                 leaving: of(&self.leaving),
                 leaving_floors: self
@@ -424,6 +431,8 @@ impl Region {
                     .with_min_len(16)
                     .map(|edge| entry_turn_floor(&view, *edge))
                     .collect(),
+                ancestors: Vec::new(),
+                border: Vec::new(),
             }
         })
     }
@@ -431,13 +440,35 @@ impl Region {
     /// By leaving column: the edge's source, the least cost of the turn onto
     /// it, and the overlay state it crosses into, or [`NO_STATE`].
     fn leaving_states(&self) -> impl Iterator<Item = (u32, f64, u32)> {
-        let sources = self.sources();
-        sources
+        let portals = self.portals();
+        portals
             .leaving
             .iter()
-            .zip(&sources.leaving_floors)
+            .zip(&portals.leaving_floors)
             .zip(&self.crosses_into_state)
             .map(|((source, onto), into)| (*source, f64::from(*onto), *into))
+    }
+
+    /// The nodes [`Bundle::border_pieces`] names, ascending, found by
+    /// reading the edges around every portal.
+    fn find_border_pieces(&self, column: usize) -> Vec<u32> {
+        let view = self.package.view();
+        let Some(kinds) = view.piece_kinds.column(column) else {
+            return Vec::new();
+        };
+        let cost = &view.edge_cost[column * view.edge_count..(column + 1) * view.edge_count];
+        let ends = self.entering.iter().chain(&self.leaving).flat_map(|edge| {
+            [
+                view.edge_source(*edge as usize),
+                view.edge_target[*edge as usize],
+            ]
+        });
+        let usable = |edge: u32| cost[edge as usize].is_finite();
+        let mut nodes = bundle_search::piece_nodes(&view, kinds, usable, ends)
+            .into_iter()
+            .collect::<Vec<_>>();
+        nodes.sort_unstable();
+        nodes
     }
 
     fn summary(&self) -> BundleRegionSummary {
@@ -455,6 +486,19 @@ impl Region {
             validation: self.package.validation(),
         }
     }
+}
+
+/// `cell`'s value, computed first if it has none. Unlike
+/// `OnceLock::get_or_init`, `compute` may run rayon jobs: a pool's thread
+/// that waits for its job can pick up another route, which must not find
+/// the cell being filled further up its own stack. Two threads that need
+/// the value at once may both compute it; the first one's stays.
+pub(super) fn get_or_compute<T>(cell: &OnceLock<T>, compute: impl FnOnce() -> T) -> &T {
+    if let Some(value) = cell.get() {
+        return value;
+    }
+    let value = compute();
+    cell.get_or_init(|| value)
 }
 
 /// One side of a container's portal edges, as [`Bundle::new`] matches them:
@@ -488,15 +532,21 @@ pub struct Bundle {
     /// The overlay's states (entering portal edges) numbered across the
     /// containers: container `r`'s rows from `first_state[r]`; one more
     /// entry holds the count.
-    first_state: Vec<u32>,
+    pub(super) first_state: Vec<u32>,
     /// By overlay state: its container.
-    state_region: Vec<u32>,
+    pub(super) state_region: Vec<u32>,
     /// The overlay's labels and heaps, pooled.
     overlay: Mutex<Vec<OverlayLabels>>,
     /// By column: the overlay's landmarks, read or chosen on first use.
     landmarks: Box<[OnceLock<Landmarks>]>,
-    /// The manifest the bundle opened from, which its stored landmarks sit
-    /// beside ([`Self::store_landmarks`]).
+    /// The columns whose landmarks are being made.
+    landmark_builds: Builds<usize>,
+    /// Set once the stored portals were looked for ([`Self::store_portals`]).
+    portals_read: OnceLock<()>,
+    /// By profile bit: set once [`Self::prepare_profile`] ran.
+    pub(super) prepared_profiles: [OnceLock<()>; 16],
+    /// The manifest the bundle opened from, which its stored landmarks and
+    /// portals sit beside ([`Self::store_landmarks`]).
     manifest: Option<PathBuf>,
     /// Which containers' request grids cover each grid block, made on the
     /// first snap ([`Self::containers_near`]).
@@ -678,7 +728,8 @@ impl Bundle {
             }
             regions.push(Region {
                 region_id: info.region_id,
-                sources: OnceLock::new(),
+                portals: OnceLock::new(),
+                in_memory: AtomicU32::new(0),
                 crosses_into: vec![None; leaving.edges.len()],
                 comes_from: vec![None; entering.edges.len()],
                 crosses_into_state: vec![NO_STATE; leaving.edges.len()],
@@ -733,6 +784,9 @@ impl Bundle {
             state_region,
             overlay: Mutex::new(Vec::new()),
             landmarks: (0..32).map(|_| OnceLock::new()).collect(),
+            landmark_builds: Builds::default(),
+            portals_read: OnceLock::new(),
+            prepared_profiles: [const { OnceLock::new() }; 16],
             manifest: None,
             snap_index: OnceLock::new(),
         })
@@ -913,6 +967,73 @@ impl Bundle {
         Ok(path)
     }
 
+    /// Stores what every route reads around the containers' portals, and
+    /// where a potential from them reads, in a file beside the manifest the
+    /// bundle opened from ([`bundle_portals::path`], 3 MB for Europe's 297
+    /// containers), so that a first route through a container knows what to
+    /// read of it, and returns the file's path.
+    /// As [`Self::store_landmarks`]: run once, routes are the same either
+    /// way, and a file made from other packages or damaged is ignored.
+    pub fn store_portals(&self) -> Result<PathBuf, BundleError> {
+        let Some(manifest) = &self.manifest else {
+            return Err(BundleError::Manifest(
+                "the bundle was not opened from a manifest to store portals beside".into(),
+            ));
+        };
+        let containers = self
+            .regions
+            .par_iter()
+            .map(|region| {
+                let view = region.package.view();
+                let potentials = view.cch.ok_or(SeamError::NoPotentials)?;
+                let portals = region.portals();
+                let nodes = [&portals.entering[..], &portals.leaving[..]].concat();
+                Ok(ContainerPortals {
+                    ancestors: potentials.stored_ancestors(&view, &nodes, ANCESTOR_GAP),
+                    border: (0..region.border_pieces.len())
+                        .filter(|column| view.portal_bounds(*column).is_some())
+                        .map(|column| (column as u32, region.find_border_pieces(column)))
+                        .collect(),
+                    ..portals.clone()
+                })
+            })
+            .collect::<Result<Vec<_>, BundleError>>()?;
+        let path = bundle_portals::path(manifest);
+        bundle_portals::write(&path, &self.portal_key(), &containers)
+            .map_err(RoutingPackageError::Io)?;
+        Ok(path)
+    }
+
+    /// Takes the portals [`Self::store_portals`] stored, on the first call.
+    fn read_stored_portals(&self) {
+        self.portals_read.get_or_init(|| {
+            let read = self.manifest.as_deref().and_then(|manifest| {
+                let path = bundle_portals::path(manifest);
+                bundle_portals::read(&path, &self.portal_key(), self.regions.len())
+            });
+            for (region, portals) in self.regions.iter().zip(read.unwrap_or_default()) {
+                if portals.entering.len() == region.entering.len()
+                    && portals.leaving.len() == region.leaving.len()
+                {
+                    let _ = region.portals.set(portals);
+                }
+            }
+        });
+    }
+
+    fn portal_key(&self) -> [u8; 32] {
+        bundle_portals::key(
+            PORTAL_RULE << 16 | TURN_FLOOR_REVISION,
+            self.regions.iter().map(|region| {
+                (
+                    &region.region_id,
+                    region.package.content_hash(),
+                    region.entering.len() + region.leaving.len(),
+                )
+            }),
+        )
+    }
+
     /// The column `profile`'s plain routes use, the same in every
     /// container, and each container's portal bounds for it.
     fn overlay_column(
@@ -1044,9 +1165,7 @@ impl Bundle {
     pub fn containers_near(&self, point: GeoPoint, radius_m: u32) -> Vec<usize> {
         let radius_m = radius_m.min(MAX_CORRELATION_DISTANCE_M);
         let (min_lat, min_lng, max_lat, max_lng) = lat_lng_envelope_for_radius(point, radius_m);
-        let index = self
-            .snap_index
-            .get_or_init(|| SnapIndex::new(&self.regions));
+        let index = get_or_compute(&self.snap_index, || SnapIndex::new(&self.regions));
         let mut found = index.covering(min_lat, min_lng, max_lat, max_lng);
         found.retain(|at| {
             let file = self.regions[*at].package.file();
@@ -1127,18 +1246,14 @@ impl Bundle {
     pub(super) fn border_pieces(&self, region: usize, column: usize) -> &FxHashSet<u32> {
         let here = &self.regions[region];
         here.border_pieces[column].get_or_init(|| {
-            let view = here.package.view();
-            let Some(kinds) = view.piece_kinds.column(column) else {
-                return FxHashSet::default();
-            };
-            let cost = &view.edge_cost[column * view.edge_count..(column + 1) * view.edge_count];
-            let ends = here.entering.iter().chain(&here.leaving).flat_map(|edge| {
-                [
-                    view.edge_source(*edge as usize),
-                    view.edge_target[*edge as usize],
-                ]
+            let stored = here.portals.get().and_then(|portals| {
+                let mut columns = portals.border.iter();
+                columns.find(|(of, _)| *of as usize == column)
             });
-            bundle_search::piece_nodes(&view, kinds, |edge| cost[edge as usize].is_finite(), ends)
+            match stored {
+                Some((_, nodes)) => nodes.iter().copied().collect(),
+                None => here.find_border_pieces(column).into_iter().collect(),
+            }
         })
     }
 
@@ -1166,6 +1281,8 @@ impl Bundle {
             }
         }
         let started = crate::clock::Stopwatch::start();
+        self.read_stored_portals();
+        self.prepare_profile(profile);
         let handles = self
             .regions
             .iter()
@@ -1338,6 +1455,7 @@ impl Bundle {
         let scale = factor * POTENTIAL_MARGIN;
         let outcome = loop {
             let (forward, mut overlay) = self.guidance(
+                &sides,
                 &guides,
                 &bounds,
                 column,
@@ -1486,8 +1604,10 @@ impl Bundle {
     /// Without a meeting there is no route over the overlay and no radius:
     /// it runs to the end without a heuristic, and an infinite bound proves
     /// a node useless.
+    #[allow(clippy::too_many_arguments)]
     fn guidance<'s, 'a>(
         &'s self,
+        sides: &[bundle_search::Side<'_>],
         guides: &'s [Guide<'a>],
         bounds: &[&[f32]],
         column: usize,
@@ -1523,7 +1643,7 @@ impl Bundle {
             if !to[at].is_empty() {
                 let plain = CchPotential::new(guide.metric, &to[at], false, 1.0, scratch[0][at]);
                 let first = self.first_state[at];
-                for (row, source) in region.sources().entering.iter().enumerate() {
+                for (row, source) in region.portals().entering.iter().enumerate() {
                     let value = plain.get(*source);
                     if value.is_finite() {
                         forward.improve(first + row as u32, value);
@@ -1557,6 +1677,8 @@ impl Bundle {
         };
         let mut reached = 0;
         let mut meeting = direct;
+        // The state of the best meeting, unless it is `direct`.
+        let mut met = None;
         if radius != Some(f64::INFINITY) {
             let landmarks = self.landmarks(column, bounds);
             let mut from_sources = std::mem::take(&mut forward.ahead);
@@ -1573,15 +1695,30 @@ impl Bundle {
             // start's key is at most its meeting).
             let mut ahead = |state: usize| from_sources[state];
             forward.rekey(&mut ahead);
+            let mut asked = false;
             loop {
                 let key = forward.top();
                 if key.is_infinite() || key > radius_of(meeting) {
                     break;
                 }
+                if !asked && self.next_bounds_missing(&forward, column) {
+                    asked = true;
+                    let targets = forward_seeds
+                        .iter()
+                        .map(|state| (*state, forward.label[*state as usize]));
+                    let near = starts.keys().copied().collect::<Vec<_>>();
+                    let to_targets = LandmarkBound::new(landmarks, targets, true, &near);
+                    self.read_bounds_ahead(column, bounds, &from_sources, |to| {
+                        to_targets.fill(landmarks, to);
+                    });
+                }
                 let state = self.settle(&mut forward, &mut ahead, bounds, column, false);
                 reached += 1;
                 if let Some(start) = starts.get(&state) {
-                    meeting = meeting.min(forward.label[state as usize] + start);
+                    let through = forward.label[state as usize] + start;
+                    if through < meeting {
+                        (meeting, met) = (through, Some(state));
+                    }
                 }
             }
             forward.ahead = from_sources;
@@ -1618,6 +1755,23 @@ impl Bundle {
                         .any(|into| *into != NO_STATE && forward.settled[*into as usize])
             })
             .count();
+        let failed = OnceLock::new();
+        if radius.is_finite() {
+            let path = met.map_or_else(Vec::new, |met| {
+                self.overlay_path(met, &forward.label, bounds)
+            });
+            Corridor {
+                bundle: self,
+                sides,
+                guides,
+                overlay: &forward,
+                failed: &failed,
+                column,
+                targets: &to,
+                sources: &from,
+            }
+            .prepare(&path, scratch[0]);
+        }
         let potential = Guided {
             bundle: self,
             guides,
@@ -1626,7 +1780,7 @@ impl Bundle {
             reversed: false,
             overlay: forward,
             built: (0..self.regions.len()).map(|_| OnceCell::new()).collect(),
-            failed: OnceCell::new(),
+            failed,
         };
         (
             potential,
@@ -1679,7 +1833,7 @@ impl Bundle {
                 reversed: true,
                 overlay: backward,
                 built: (0..self.regions.len()).map(|_| OnceCell::new()).collect(),
-                failed: OnceCell::new(),
+                failed: OnceLock::new(),
             },
             reached,
         )
@@ -1762,9 +1916,20 @@ impl Bundle {
         state
     }
 
+    /// Whether [`Self::settle`] will be the first to read the bounds that
+    /// lead to `side`'s next state.
+    fn next_bounds_missing(&self, side: &OverlayLabels, column: usize) -> bool {
+        side.heap.peek().is_some_and(|Reverse((_, state, _))| {
+            let at = self.state_region[*state as usize] as usize;
+            let row = (*state - self.first_state[at]) as usize;
+            self.regions[at].comes_from[row]
+                .is_some_and(|(from, _)| self.regions[from].transposed[column].get().is_none())
+        })
+    }
+
     /// Container `region`'s portal bounds for `column` (stored, checked by
     /// the caller) transposed: by leaving column, the entering rows.
-    fn transposed(&self, region: usize, column: usize) -> &[f32] {
+    pub(super) fn transposed(&self, region: usize, column: usize) -> &[f32] {
         let here = &self.regions[region];
         here.transposed[column].get_or_init(|| {
             let view = here.package.file().view();
@@ -1786,7 +1951,14 @@ impl Bundle {
     /// portal bounds for it), on first use read from the file
     /// [`Self::store_landmarks`] wrote, or without one chosen and measured.
     fn landmarks(&self, column: usize, bounds: &[&[f32]]) -> &Landmarks {
-        self.landmarks[column].get_or_init(|| {
+        let landmarks = &self.landmarks[column];
+        if let Some(landmarks) = landmarks.get() {
+            return landmarks;
+        }
+        // Choosing them takes seconds: routes that need them at once wait
+        // for one to do it, where a thread can wait.
+        let _turn = self.landmark_builds.turn(column);
+        get_or_compute(landmarks, || {
             self.stored_landmarks(column)
                 .unwrap_or_else(|| self.choose_landmarks(column, bounds))
         })
@@ -2086,7 +2258,7 @@ impl LandmarkBound {
 /// One side of the overlay: a label per state, whether it is settled,
 /// the heap of (key, state, label), and room for a landmarks' bound.
 #[derive(Default)]
-struct OverlayLabels {
+pub(super) struct OverlayLabels {
     label: Vec<f64>,
     settled: Vec<bool>,
     heap: BinaryHeap<Reverse<(Ordered, u32, Ordered)>>,
@@ -2218,14 +2390,15 @@ fn find_edge(
 /// What guides the search in one container: the column's CCH
 /// metric, scaled to the query's costs by `factor`.
 #[derive(Clone, Copy)]
-struct Guide<'a> {
-    metric: &'a CchMetric,
-    factor: f64,
+pub(super) struct Guide<'a> {
+    pub(super) metric: &'a CchMetric,
+    pub(super) factor: f64,
 }
 
 /// Each container's potential (see the module docs), built when the search
 /// first reaches the container: a route across many containers touches few
-/// of them.
+/// of them. Those to the targets were mostly prepared by then
+/// ([`Corridor::prepare`]), and building one finds it in its scratch.
 struct Guided<'s, 'a> {
     bundle: &'s Bundle,
     guides: &'s [Guide<'a>],
@@ -2238,7 +2411,7 @@ struct Guided<'s, 'a> {
     built: Vec<OnceCell<Option<CchPotential<'a>>>>,
     /// The first container the search reached whose deferred checks failed
     /// ([`RoutingPackage::check_deferred`]): the route fails with it.
-    failed: OnceCell<RoutingPackageError>,
+    failed: OnceLock<RoutingPackageError>,
 }
 
 impl<'a> Guided<'_, 'a> {
@@ -2256,31 +2429,18 @@ impl<'a> Guided<'_, 'a> {
             .map_or(f64::INFINITY, |potential| potential.get(node))
     }
 
-    /// The targets, and each leaving source at the label of the settled
-    /// state it crosses into; reversed, the sources and each entering source
-    /// at its own state's label. `None` without either.
+    /// The potential from its seeds ([`potential_seeds`]); `None` without
+    /// any.
     fn build(&self, at: usize) -> Option<CchPotential<'a>> {
-        let region = &self.bundle.regions[at];
-        if let Err(error) = region.package.check_deferred() {
-            let _ = self.failed.set(error);
-            return None;
-        }
-        let mut seeds = self.ends[usize::from(self.reversed)][at].clone();
-        if self.reversed {
-            let first = self.bundle.first_state[at] as usize;
-            for (row, source) in region.sources().entering.iter().enumerate() {
-                if self.overlay.settled[first + row] {
-                    seeds.push((*source, self.overlay.label[first + row] * OFFSET_MARGIN));
-                }
-            }
-        } else {
-            for (source, onto, into) in region.leaving_states() {
-                if into != NO_STATE && self.overlay.settled[into as usize] {
-                    let bound = onto + self.overlay.label[into as usize];
-                    seeds.push((source, bound * OFFSET_MARGIN));
-                }
-            }
-        }
+        let ends = &self.ends[usize::from(self.reversed)][at];
+        let seeds = potential_seeds(
+            self.bundle,
+            &self.overlay,
+            &self.failed,
+            ends,
+            at,
+            self.reversed,
+        );
         if seeds.is_empty() {
             return None;
         }
@@ -2293,6 +2453,43 @@ impl<'a> Guided<'_, 'a> {
             self.scratch[at],
         ))
     }
+}
+
+/// What container `at`'s potential starts from: its `ends` (the targets) and
+/// each leaving source at the label of the settled state it crosses into;
+/// reversed, its `ends` (the sources) and each entering source at its own
+/// state's label. Runs the checks a trusted open left; without them passed
+/// there are no seeds, and the route fails with what they put in `failed`.
+pub(super) fn potential_seeds(
+    bundle: &Bundle,
+    overlay: &OverlayLabels,
+    failed: &OnceLock<RoutingPackageError>,
+    ends: &[(u32, f64)],
+    at: usize,
+    reversed: bool,
+) -> Vec<(u32, f64)> {
+    let region = &bundle.regions[at];
+    if let Err(error) = region.package.check_deferred() {
+        let _ = failed.set(error);
+        return Vec::new();
+    }
+    let mut seeds = ends.to_vec();
+    if reversed {
+        let first = bundle.first_state[at] as usize;
+        for (row, source) in region.portals().entering.iter().enumerate() {
+            if overlay.settled[first + row] {
+                seeds.push((*source, overlay.label[first + row] * OFFSET_MARGIN));
+            }
+        }
+    } else {
+        for (source, onto, into) in region.leaving_states() {
+            if into != NO_STATE && overlay.settled[into as usize] {
+                let bound = onto + overlay.label[into as usize];
+                seeds.push((source, bound * OFFSET_MARGIN));
+            }
+        }
+    }
+    seeds
 }
 
 /// The production search on one package (bidirectional, as a plain route

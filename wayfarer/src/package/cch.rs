@@ -61,6 +61,11 @@ pub(crate) use wayfarer_package::turn_metric::DirectedArcs;
 #[cfg(test)]
 use wayfarer_package::cch_order::is_permutation;
 use wayfarer_package::turn_cch::TurnStates;
+#[cfg(feature = "experimental-regions")]
+use wayfarer_package::{
+    bundle_portals::{AncestorRun, Ancestors},
+    read_ahead::ReadAhead,
+};
 
 mod plateaus;
 
@@ -407,6 +412,41 @@ impl CchPotentials {
             };
             CchMetric::new(arcs, false, self.keep_customization)
         })
+    }
+
+    /// What a potential from or towards any of `nodes` reads of the package
+    /// before its first value, by stored column, joined where at most `gap`
+    /// arcs (or words of search arcs) lie between two parts. Nothing for a
+    /// column whose hierarchy the package doesn't store, or with more arcs
+    /// than a run can name.
+    #[cfg(feature = "experimental-regions")]
+    pub(crate) fn stored_ancestors(
+        &self,
+        g: &Sections<'_>,
+        nodes: &[u32],
+        gap: u32,
+    ) -> Vec<Ancestors> {
+        let mut found = Vec::new();
+        let mut on_topology = 0;
+        for column in 0..self.stored_column_count() {
+            let columns = 1 << column;
+            match g.stored_search_arcs(column) {
+                Some(arcs) => found.extend(
+                    search_ancestor_runs(&arcs, nodes, gap).map(|runs| Ancestors { columns, runs }),
+                ),
+                None if g.stored_cch_metric(column).is_some() => on_topology |= columns,
+                None => {}
+            }
+        }
+        if on_topology != 0
+            && let Some(topology) = self.topology(g).filter(|t| t.first_up.is_stored())
+        {
+            found.extend(topology.ancestor_runs(nodes, gap).map(|runs| Ancestors {
+                columns: on_topology,
+                runs,
+            }));
+        }
+        found
     }
 
     /// The package's stored cost columns.
@@ -1118,7 +1158,7 @@ impl PotentialScratch {
     /// The nodes of `rank`'s elimination-tree path without a potential yet,
     /// from `rank` up, into `path`.
     #[inline]
-    fn open_path(&mut self, rank: u32, parent: impl Fn(u32) -> u32) {
+    fn open_path(&mut self, rank: u32, mut parent: impl FnMut(u32) -> u32) {
         self.path.clear();
         let mut x = rank;
         while x != NO_NODE && self.pot[self.at(x)].is_nan() {
@@ -1201,6 +1241,65 @@ impl<'a> CchPotential<'a> {
         }
     }
 
+    /// Asks for what [`Self::new`] reads for targets whose ancestors are in
+    /// `ancestors` ([`CchPotentials::stored_ancestors`]).
+    #[cfg(feature = "experimental-regions")]
+    pub(crate) fn read_ahead_new(
+        metric: &CchMetric,
+        reversed: bool,
+        ancestors: &[AncestorRun],
+        ahead: &ReadAhead<'_>,
+    ) {
+        for run in ancestors {
+            let arcs = run.arcs[0] as usize..run.arcs[1] as usize;
+            match &metric.arcs {
+                MetricArcs::Topology { topology, up, down } => {
+                    let [first, end] = run.ranks.map(|rank| rank as usize);
+                    let toward = if reversed { up } else { down };
+                    ahead.range(topology.first_up.get(first..end + 1).unwrap_or(&[]));
+                    ahead.range(topology.up_head.get(arcs.clone()).unwrap_or(&[]));
+                    ahead.range(toward.get(arcs).unwrap_or(&[]));
+                }
+                MetricArcs::Search(search) => {
+                    ahead.range(search.index_of(run.ranks[0]..run.ranks[1]));
+                    ahead.range(search.words_at(arcs));
+                }
+            }
+        }
+    }
+
+    /// [`Self::get`], asking for each part it reads just before, in three of
+    /// `ahead`'s streams. What a node's arcs lead to is only known once they
+    /// are read, so a chain of new nodes still waits for each.
+    #[cfg(feature = "experimental-regions")]
+    pub(crate) fn get_ahead(&self, node: u32, ahead: &mut ReadAhead<'_>) -> f64 {
+        let s = &mut *self.scratch.borrow_mut();
+        let r = self.metric.rank(node);
+        if s.pot[s.at(r)].is_nan() {
+            match &self.metric.arcs {
+                MetricArcs::Topology { topology, up, down } => {
+                    let away = if self.reversed { down } else { up };
+                    s.open_path(r, |x| {
+                        let at = x as usize;
+                        ahead.blocks(0, &topology.first_up[at..at + 2]);
+                        let arcs = topology.up(at);
+                        ahead.blocks(1, &away[arcs.clone()]);
+                        ahead.blocks(2, &topology.up_head[arcs]);
+                        topology.parent(at)
+                    });
+                    pot_on_topology(s, topology, away, r);
+                }
+                MetricArcs::Search(arcs) => {
+                    pot_on_search_arcs(s, arcs, self.reversed, r, |x| {
+                        ahead.blocks(0, arcs.index_of(x..x + 1));
+                        ahead.blocks(1, arcs.words_at(arcs.block_of(x)));
+                    });
+                }
+            }
+        }
+        self.scaled(s.pot[s.at(r)])
+    }
+
     /// The potential towards `targets` (at 0) and `seeds` (node, offset in
     /// request costs): `min(pot(v), min over seeds of d(v, u) + offset)`.
     pub(crate) fn with_offsets(
@@ -1237,9 +1336,15 @@ impl<'a> CchPotential<'a> {
                 MetricArcs::Topology { topology, up, down } => {
                     pot_on_topology(s, topology, if self.reversed { down } else { up }, r)
                 }
-                MetricArcs::Search(arcs) => pot_on_search_arcs(s, arcs, self.reversed, r),
+                MetricArcs::Search(arcs) => pot_on_search_arcs(s, arcs, self.reversed, r, |_| {}),
             };
         }
+        self.scaled(value)
+    }
+
+    /// The potential of an unscaled distance.
+    #[inline]
+    fn scaled(&self, value: f64) -> f64 {
         if value < f64::INFINITY {
             value * self.factor
         } else {
@@ -1344,12 +1449,21 @@ fn init_on_search_arcs(
 
 /// [`pot_on_topology`] on search arcs, `down` the direction away from `r`:
 /// at every node its arcs lead up to, depth first, each arc followed once.
-fn pot_on_search_arcs(s: &mut PotentialScratch, arcs: &SearchArcs<'_>, down: bool, r: u32) -> f64 {
+/// Calls `before` with each of these nodes before its arcs are read.
+#[inline(always)]
+fn pot_on_search_arcs(
+    s: &mut PotentialScratch,
+    arcs: &SearchArcs<'_>,
+    down: bool,
+    r: u32,
+    mut before: impl FnMut(u32),
+) -> f64 {
     // The nodes on the way to the one being done: the node, its next arc,
     // and the least cost over the arcs before that.
     s.open.clear();
     let mut node = r;
     let (mut next, mut best) = (0, s.b[s.at(r)]);
+    before(r);
     loop {
         let mut above = None;
         let stopped = arcs.walk_from(node, down, next, |y, w| {
@@ -1368,6 +1482,7 @@ fn pot_on_search_arcs(s: &mut PotentialScratch, arcs: &SearchArcs<'_>, down: boo
             true
         });
         if let (Some(arc), Some(y)) = (stopped, above) {
+            before(y);
             s.open.push((node, arc, best));
             (node, next, best) = (y, 0, s.b[s.at(y)]);
             continue;
@@ -1379,6 +1494,67 @@ fn pot_on_search_arcs(s: &mut PotentialScratch, arcs: &SearchArcs<'_>, down: boo
         };
         (node, next, best) = (below, arc, least);
     }
+}
+
+/// The blocks of every node that `arcs` lead up to from `nodes`, either way,
+/// as runs (see [`CchPotentials::stored_ancestors`]).
+#[cfg(feature = "experimental-regions")]
+fn search_ancestor_runs(
+    arcs: &SearchArcs<'_>,
+    nodes: &[u32],
+    gap: u32,
+) -> Option<Vec<AncestorRun>> {
+    use wayfarer_package::search_arcs::BLOCK_NODES;
+
+    let mut seen = nodes.iter().copied().collect::<rustc_hash::FxHashSet<_>>();
+    let mut open = seen.iter().copied().collect::<Vec<_>>();
+    while let Some(node) = open.pop() {
+        arcs.for_each_both(node, |head, _, _| {
+            if seen.insert(head) {
+                open.push(head);
+            }
+        });
+    }
+    let size = BLOCK_NODES as u32;
+    let blocks = seen
+        .into_iter()
+        .map(|node| node / size)
+        .collect::<rustc_hash::FxHashSet<_>>();
+    joined_runs(
+        blocks
+            .into_iter()
+            .map(|block| {
+                let first = block * size;
+                ([first, first + size], arcs.block_of(first))
+            })
+            .collect(),
+        gap,
+    )
+}
+
+/// Runs of ranks with where their arcs lie, ascending, joined where at most
+/// `gap` lies between two; `None` for arcs beyond what a run can name.
+#[cfg(feature = "experimental-regions")]
+fn joined_runs(
+    mut parts: Vec<([u32; 2], std::ops::Range<usize>)>,
+    gap: u32,
+) -> Option<Vec<AncestorRun>> {
+    parts.sort_unstable_by_key(|(ranks, _)| *ranks);
+    let mut runs = Vec::<AncestorRun>::new();
+    for (ranks, arcs) in parts {
+        let arcs = [
+            u32::try_from(arcs.start).ok()?,
+            u32::try_from(arcs.end).ok()?,
+        ];
+        match runs.last_mut() {
+            Some(run) if arcs[0] - run.arcs[1] <= gap => {
+                run.ranks[1] = ranks[1];
+                run.arcs[1] = arcs[1];
+            }
+            _ => runs.push(AncestorRun { ranks, arcs }),
+        }
+    }
+    Some(runs)
 }
 
 /// Rounds of gate offsets (see [`GatedPotential`]).
@@ -1742,6 +1918,24 @@ impl CchTopology {
         self.order.node(rank)
     }
 
+    /// `nodes` and all their ancestors as runs of ranks with their arcs.
+    #[cfg(feature = "experimental-regions")]
+    fn ancestor_runs(&self, nodes: &[u32], gap: u32) -> Option<Vec<AncestorRun>> {
+        let mut seen = rustc_hash::FxHashSet::default();
+        for node in nodes {
+            let mut x = self.order.rank(*node);
+            while x != NO_NODE && seen.insert(x) {
+                x = self.parent(x as usize);
+            }
+        }
+        joined_runs(
+            seen.into_iter()
+                .map(|x| ([x, x + 1], self.up(x as usize)))
+                .collect(),
+            gap,
+        )
+    }
+
     /// The elimination-tree parent of rank `rank` (`None` at a root). Nodes
     /// in different subtrees of one node share no edge: every edge joins a
     /// node to one of its ancestors.
@@ -2086,6 +2280,52 @@ pub(crate) fn via_candidates_reference(
         plateau: 0.0,
     }));
     candidates
+}
+
+/// Checks for `metric`, from a few sets of nodes and either way, that a
+/// potential's first reads lie in the runs [`CchPotentials::stored_ancestors`]
+/// names (`ancestors`, where the metric is stored), and that
+/// [`CchPotential::get_ahead`] gives what [`CchPotential::get`] does.
+#[cfg(all(test, feature = "experimental-regions"))]
+pub(crate) fn check_reads_ahead(
+    metric: &CchMetric,
+    file: &wayfarer_package::format::PackageFile,
+    ancestors: impl Fn(&[u32]) -> Option<Vec<AncestorRun>>,
+) {
+    let n = metric.node_count() as u32;
+    let ahead = &mut file.ahead();
+    for (start, step) in [(0, n), (1, 7), (n / 2, 3), (0, 1)] {
+        let nodes = (start..n).step_by(step as usize).collect::<Vec<_>>();
+        let targets = nodes.iter().map(|node| (*node, 0.0)).collect::<Vec<_>>();
+        let runs = ancestors(&nodes);
+        for reversed in [false, true] {
+            let [plain, hinted] = [(); 2].map(|()| RefCell::new(PotentialScratch::default()));
+            let plain = CchPotential::new(metric, &targets, reversed, 1.0, &plain);
+            if let Some(runs) = &runs {
+                CchPotential::read_ahead_new(metric, reversed, runs, ahead);
+                let s = plain.scratch.borrow();
+                for rank in (0..n).filter(|rank| s.b[s.at(*rank)].is_finite()) {
+                    let run = runs
+                        .iter()
+                        .find(|run| (run.ranks[0]..run.ranks[1]).contains(&rank))
+                        .expect("a run holds the node");
+                    if let MetricArcs::Search(arcs) = &metric.arcs {
+                        let block = arcs.block_of(rank);
+                        assert!(run.arcs[0] as usize <= block.start);
+                        assert!(block.end <= run.arcs[1] as usize);
+                        assert!(!arcs.words_at(block).is_empty());
+                        assert_eq!(arcs.index_of(rank..rank + 1).len(), 1);
+                    }
+                }
+            }
+            let hinted = CchPotential::new(metric, &targets, reversed, 1.0, &hinted);
+            for node in (0..n).rev() {
+                let expected = plain.get(node).to_bits();
+                assert_eq!(hinted.get_ahead(node, ahead).to_bits(), expected);
+                assert_eq!(hinted.get_ahead(node, ahead).to_bits(), expected);
+            }
+        }
+    }
 }
 
 /// Compares the potentials of every stored column, both directions, from
