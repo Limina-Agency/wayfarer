@@ -31,7 +31,7 @@ fn trace() -> bool {
     cfg!(feature = "debug-env") && std::env::var_os("WAYFARER_DEBUG").is_some()
 }
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::Instant;
 
@@ -442,43 +442,30 @@ where
 /// The road graph's normalized identity tokens (corridor turn discounts
 /// compare names, refs and route refs by them). Token equality is exactly
 /// the trimmed, ASCII-case-insensitive string equality the turn costing
-/// applies, and tokens are numbered in a fixed order over the shared infos.
+/// applies, and tokens are numbered in the order they are first asked for.
+#[derive(Default)]
 struct TokenInterner {
-    normalized: HashMap<String, u32>,
+    normalized: FxHashMap<String, u32>,
+    /// The value looked up, normalized: a new string only for a new token.
+    scratch: String,
 }
 
 impl TokenInterner {
-    fn from_shared_infos<'a>(shared_edge_infos: impl Iterator<Item = &'a SharedEdgeInfo>) -> Self {
-        let mut interner = Self {
-            normalized: HashMap::new(),
-        };
-        for info in shared_edge_infos {
-            interner.intern(info.ref_name.as_deref());
-            interner.intern(info.name.as_deref());
-            for route_ref in &info.route_refs {
-                interner.intern(Some(route_ref));
-            }
-        }
-        interner
-    }
-
-    fn normalize(value: Option<&str>) -> Option<String> {
+    /// `value`'s token, or `None` for an absent or blank one.
+    fn token(&mut self, value: Option<&str>) -> Option<u32> {
         let trimmed = value?.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
-    }
-
-    fn intern(&mut self, value: Option<&str>) {
-        let Some(normalized) = Self::normalize(value) else {
-            return;
-        };
-        if !self.normalized.contains_key(&normalized) {
-            let token = u32::try_from(self.normalized.len()).expect("token table overflow");
-            self.normalized.insert(normalized, token);
+        if trimmed.is_empty() {
+            return None;
         }
-    }
-
-    fn token(&self, value: Option<&str>) -> Option<u32> {
-        Self::normalize(value).and_then(|normalized| self.normalized.get(&normalized).copied())
+        self.scratch.clear();
+        self.scratch.push_str(trimmed);
+        self.scratch.make_ascii_lowercase();
+        if let Some(token) = self.normalized.get(&self.scratch) {
+            return Some(*token);
+        }
+        let token = u32::try_from(self.normalized.len()).expect("token table overflow");
+        self.normalized.insert(self.scratch.clone(), token);
+        Some(token)
     }
 }
 
@@ -1422,12 +1409,36 @@ fn build_package_from(
     // follow from the package (not from every shared info the graph holds,
     // in the graph's build order).
     let mut class_used = vec![false; class_facts.len()];
-    let interner = TokenInterner::from_shared_infos(
-        shared_graph_class
-            .iter()
-            .filter(|class| !std::mem::replace(&mut class_used[**class as usize], true))
-            .map(|class| graph_classes.get(*class)),
-    );
+    let class_count = class_facts.len();
+    let mut interner = TokenInterner::default();
+    let (mut class_ref, mut class_name) =
+        (vec![NO_TOKEN; class_count], vec![NO_TOKEN; class_count]);
+    let mut route_ref_tokens = vec![Vec::new(); class_count];
+    for class in &shared_graph_class {
+        let at = *class as usize;
+        if std::mem::replace(&mut class_used[at], true) {
+            continue;
+        }
+        let attrs = graph_classes.get(*class);
+        class_ref[at] = interner
+            .token(attrs.ref_name.as_deref())
+            .unwrap_or(NO_TOKEN);
+        class_name[at] = interner.token(attrs.name.as_deref()).unwrap_or(NO_TOKEN);
+        let mut tokens = (attrs.route_refs.iter())
+            .filter_map(|route_ref| interner.token(Some(route_ref)))
+            .collect::<Vec<_>>();
+        tokens.sort_unstable();
+        tokens.dedup();
+        route_ref_tokens[at] = tokens;
+    }
+    drop(interner);
+    drop(class_used);
+    let mut class_route_ref_start = vec![0u32];
+    let mut class_route_ref_pool = Vec::new();
+    for tokens in route_ref_tokens {
+        class_route_ref_pool.extend(tokens);
+        class_route_ref_start.push(class_route_ref_pool.len() as u32);
+    }
     // Way ids: `u32`, and the others (synthetic negative ids) apart.
     let (mut si_way_wide_shared, mut si_way_wide) = (Vec::new(), Vec::new());
     let si_way = (0..shared_count as u32)
@@ -1447,34 +1458,6 @@ fn build_package_from(
     writer.put(Section::SharedInfoWay, si_way);
     writer.put(Section::SharedInfoWayWideShared, si_way_wide_shared);
     writer.put(Section::SharedInfoWayWide, si_way_wide);
-    // The classes no shared info of the package uses keep no token.
-    let used_attrs = |class: usize| class_used[class].then(|| graph_classes.get(class as u32));
-    let class_token = |value: fn(&SharedEdgeInfo) -> Option<&str>| {
-        (0..class_facts.len())
-            .map(|class| {
-                used_attrs(class)
-                    .and_then(|attrs| interner.token(value(attrs)))
-                    .unwrap_or(NO_TOKEN)
-            })
-            .collect::<Vec<_>>()
-    };
-    let class_name = class_token(|attrs| attrs.name.as_deref());
-    let class_ref = class_token(|attrs| attrs.ref_name.as_deref());
-    let mut class_route_ref_start = vec![0u32];
-    let mut class_route_ref_pool = Vec::new();
-    for class in 0..class_facts.len() {
-        let mut tokens = used_attrs(class)
-            .into_iter()
-            .flat_map(|attrs| &attrs.route_refs)
-            .filter_map(|route_ref| interner.token(Some(route_ref)))
-            .collect::<Vec<_>>();
-        tokens.sort_unstable();
-        tokens.dedup();
-        class_route_ref_pool.extend(tokens);
-        class_route_ref_start.push(class_route_ref_pool.len() as u32);
-    }
-    drop(class_used);
-    drop(interner);
     clock.lap("edge fields")?;
 
     // Costs and durations per column, from the road graph's records.
@@ -2800,6 +2783,27 @@ impl Write for ProgressFile<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tokens_are_numbered_by_first_use_and_ignore_case_and_blanks() {
+        let mut interner = TokenInterner::default();
+        let values = ["A 1", " a 1 ", "", "  ", "E 40", "É", "é", "a 1", "e 40"];
+        assert_eq!(
+            values.map(|value| interner.token(Some(value))),
+            [
+                Some(0),
+                Some(0),
+                None,
+                None,
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(0),
+                Some(1)
+            ]
+        );
+        assert_eq!(interner.token(None), None);
+    }
+
     #[test]
     fn opposing_edges_pair_as_the_road_graph_does() {
         for graph in [curved_graph(), compact_layout_graph(), grid_graph(5)] {
