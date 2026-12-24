@@ -1671,14 +1671,15 @@ mod tests {
         // The tagged road nodes, as the locate read keeps them.
         let alone = TaggedNodes::of_road_nodes(&ids, std::mem::take(&mut located.tagged_nodes));
         let same_tags = |a: &TaggedNodes, b: &TaggedNodes| {
-            let (mut got, mut want) = (Vec::new(), Vec::new());
-            let mut kept = 0;
-            for at in 0..ids.len() {
-                assert_eq!(a.tags(at, &mut got), b.tags(at, &mut want), "node {at}");
-                assert_eq!(got, want);
-                kept += usize::from(!got.is_empty());
+            assert_eq!(a.at, b.at);
+            for index in 0..a.at.len() {
+                let (mut got, mut want) = (Vec::new(), Vec::new());
+                a.tags(index, &mut got);
+                b.tags(index, &mut want);
+                assert_eq!(got, want, "node {}", a.at[index]);
+                assert!(!got.is_empty());
             }
-            kept
+            a.at.len()
         };
         let kept = same_tags(&tagged, &alone);
         assert!(kept > 10, "{kept}");
@@ -1696,11 +1697,11 @@ mod tests {
                 &|| false,
             )
             .unwrap();
-            (coords.slots.map.to_vec(), tagged)
+            ((coords.slots.map.to_vec(), coords.missing), tagged)
         };
         let (once, no_tags) = refs_of(usize::MAX, None);
         assert!(no_tags.is_none());
-        assert!(once.chunks(8).any(|slot| slot_location(slot).is_some()));
+        assert!(once.0.chunks(8).any(|slot| slot_location(slot).is_some()));
         let (passes, no_tags) = refs_of(500, None);
         assert!(passes == once && no_tags.is_none());
         for nodes_per_pass in [usize::MAX, 500] {
