@@ -1,7 +1,8 @@
 //! Cutting the skeleton: into parts first when it is big, then each part
 //! into containers.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -614,35 +615,43 @@ impl Parts {
     ) -> Option<Containers> {
         let part_count = self.pairs.len();
         let label: Vec<AtomicU32> = self.members.iter().map(|_| AtomicU32::new(0)).collect();
-        let mut count = 0u32;
+        // The biggest part first, so that the last ones end together.
+        let mut parts: Vec<(usize, Vec<Vec<u8>>)> = self.pairs.into_iter().enumerate().collect();
+        let nodes_of = |part: usize| (self.starts[part + 1] - self.starts[part]) as usize;
+        parts.sort_by_key(|(part, _)| nodes_of(*part));
+        let at_once = parts_at_once(parts.last().map_or(0, |(part, _)| nodes_of(*part)));
+        let cutting = Cutting {
+            skeleton,
+            starts: &self.starts,
+            members: &self.members,
+            container_edges,
+            is_cancelled,
+            on_event,
+            label: &label,
+            started: AtomicUsize::new(0),
+            count: AtomicU32::new(0),
+            parts: Mutex::new(parts),
+            done: Mutex::new((
+                Shared::default(),
+                vec![PartitionReport::default(); part_count],
+            )),
+        };
+        rayon::scope(|scope| {
+            for _ in 0..at_once {
+                scope.spawn(|scope| cutting.cut_next(scope));
+            }
+        });
+        let count = cutting.count.into_inner();
+        let (mut shared, reports) = cutting.done.into_inner().expect("no panic under the lock");
+        if is_cancelled() {
+            return None;
+        }
         let mut report = PartitionReport::default();
-        let mut shared = Shared::default();
-        for (part, pairs) in self.pairs.into_iter().enumerate() {
-            if part_count > 1 {
-                on_event(&format!("dissecting part {} of {part_count}", part + 1));
-            } else {
-                on_event("dissecting the road skeleton");
-            }
-            let members = &self.members[self.starts[part] as usize..self.starts[part + 1] as usize];
-            let (own, containers, own_report) =
-                cut_part(skeleton, members, pairs, container_edges, is_cancelled)?;
-            let (own_label, own_shared) = own;
-            let first = count;
-            members.par_iter().zip(own_label).for_each(|(node, own)| {
-                label[*node as usize].store(first + own, Ordering::Relaxed);
-            });
-            count += containers as u32;
-            shared
-                .0
-                .extend(own_shared.0.iter().map(|(a, b)| (first + a, first + b)));
-            shared.1 += own_shared.1;
-            report.cells = own_report.cells;
-            report.merged += own_report.merged;
-            report.filled_nodes += own_report.filled_nodes;
-            report.moved_nodes += own_report.moved_nodes;
-            if is_cancelled() {
-                return None;
-            }
+        for own in reports {
+            report.cells = own.cells;
+            report.merged += own.merged;
+            report.filled_nodes += own.filled_nodes;
+            report.moved_nodes += own.moved_nodes;
         }
         let mut label: Vec<u32> = label.into_iter().map(AtomicU32::into_inner).collect();
         for (a, b) in &self.between {
@@ -663,6 +672,83 @@ impl Parts {
             cut_pairs: shared.1,
             report,
         })
+    }
+}
+
+/// About what cutting a part takes per node of it while it goes on: its
+/// graph and the dissection's copies of it, its nodes' places and order.
+const CUT_BYTES_PER_NODE: u64 = 120;
+
+/// How many parts of up to `nodes` nodes to cut at once: a dissection keeps
+/// about two threads busy, so half as many as there are threads, if they
+/// fit in half the memory available.
+fn parts_at_once(nodes: usize) -> usize {
+    let wanted = rayon::current_num_threads().div_ceil(2);
+    let room = crate::memory::memory_available().map_or(wanted, |bytes| {
+        (bytes / 2 / (nodes as u64 * CUT_BYTES_PER_NODE).max(1)) as usize
+    });
+    wanted.min(room).max(1)
+}
+
+/// The parts being cut, some at once ([`Parts::cut`]).
+struct Cutting<'a> {
+    skeleton: &'a Skeleton,
+    starts: &'a [u32],
+    members: &'a [u32],
+    container_edges: u64,
+    is_cancelled: &'a (dyn Fn() -> bool + Sync),
+    on_event: &'a (dyn Fn(&str) + Sync),
+    /// Each skeleton node's container, as numbered so far.
+    label: &'a [AtomicU32],
+    started: AtomicUsize,
+    /// The containers so far.
+    count: AtomicU32,
+    /// The parts not begun, with their pairs; the last is next.
+    parts: Mutex<Vec<(usize, Vec<Vec<u8>>)>>,
+    /// The containers that share pairs, and what each part's cut did.
+    done: Mutex<(Shared, Vec<PartitionReport>)>,
+}
+
+impl Cutting<'_> {
+    /// Cuts the next part, then goes on with the one after it as another
+    /// task: a thread that takes this one up while it waits within another
+    /// part goes back to that part in between.
+    fn cut_next<'s>(&'s self, scope: &rayon::Scope<'s>) {
+        let next = self.parts.lock().expect("no panic under the lock").pop();
+        let Some((part, pairs)) = next else {
+            return;
+        };
+        match self.starts.len() - 1 {
+            1 => (self.on_event)("dissecting the road skeleton"),
+            of => {
+                let at = self.started.fetch_add(1, Ordering::Relaxed) + 1;
+                (self.on_event)(&format!("dissecting part {at} of {of}"));
+            }
+        }
+        let members = &self.members[self.starts[part] as usize..self.starts[part + 1] as usize];
+        let Some(cut) = cut_part(
+            self.skeleton,
+            members,
+            pairs,
+            self.container_edges,
+            self.is_cancelled,
+        ) else {
+            return;
+        };
+        let first = self.count.fetch_add(cut.count as u32, Ordering::Relaxed);
+        members.par_iter().zip(cut.label).for_each(|(node, own)| {
+            self.label[*node as usize].store(first + own, Ordering::Relaxed);
+        });
+        {
+            let mut done = self.done.lock().expect("no panic under the lock");
+            let ((shared, cut_pairs), reports) = &mut *done;
+            shared.extend(cut.shared.0.iter().map(|(a, b)| (first + a, first + b)));
+            *cut_pairs += cut.shared.1;
+            reports[part] = cut.report;
+        }
+        if !(self.is_cancelled)() {
+            scope.spawn(|scope| self.cut_next(scope));
+        }
     }
 }
 
@@ -689,9 +775,14 @@ fn number_by_first(label: &mut [u32], count: usize) -> Vec<u32> {
     number
 }
 
-/// A part cut: its nodes' containers with the containers that share pairs,
-/// the container count and what the cut did.
-type CutPart = ((Vec<u32>, Shared), usize, PartitionReport);
+/// A part cut into `count` containers.
+struct CutPart {
+    /// Each of its nodes' container.
+    label: Vec<u32>,
+    count: usize,
+    shared: Shared,
+    report: PartitionReport,
+}
 
 /// Cuts the part of the skeleton nodes `members` with `pairs` between them
 /// ([`Parts::pairs`]); `None` once cancelled.
@@ -762,7 +853,12 @@ fn cut_part(
             shared
         })
         .reduce(Shared::default, merge_shared);
-    Some(((label, shared), count, report))
+    Some(CutPart {
+        label,
+        count,
+        shared,
+        report,
+    })
 }
 
 #[cfg(test)]
