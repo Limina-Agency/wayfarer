@@ -31,8 +31,8 @@ use crate::package::columns::{ColumnHandle, CostColumn};
 use crate::package::paged::PagedSlots;
 use crate::package::restrictions::{ComplexAutomata, ROOT};
 use crate::package::search::{
-    FORWARD_SHARE, PATH_HASH_BASE, U_TURN_COST, approach_costs, chain_continuation,
-    chain_predecessor, opposing_edge, path_hash_edge, tie_window,
+    PATH_HASH_BASE, SideChoice, U_TURN_COST, approach_costs, chain_continuation, chain_predecessor,
+    opposing_edge, path_hash_edge, tie_window,
 };
 use crate::types::{CorrelatedLocation, MobilityProfile};
 
@@ -566,6 +566,7 @@ impl<'s, F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'s, '_, '_, F, 
         }
 
         let mut best: Option<Meeting> = None;
+        let mut choice = SideChoice::new(q.forward_alone);
         let (mut forward_settled, mut backward_settled) = (0usize, 0usize);
         // An exhausted side has joined every path through its labels.
         while let (Some(forward_top), Some(backward_top)) = (
@@ -579,8 +580,7 @@ impl<'s, F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'s, '_, '_, F, 
                 break;
             }
             let forward = if q.forward_alone > 0 {
-                forward_settled < q.forward_alone
-                    || forward_settled <= FORWARD_SHARE * backward_settled
+                choice.forward(forward_settled, forward_top, backward_top)
             } else {
                 self.heap.len() <= self.b_heap.len()
             };
