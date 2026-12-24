@@ -37,14 +37,15 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 - **Routes with alternatives take a third of the time on large packages.**
   Finding them swept the whole network, for the paths from the start and
   those to the target. Now only the parts a long enough shared stretch can
-  cross are swept, on every core of the query. Routes are the same. With
-  two alternatives on Poland, 4 cores, the median is 71 ms instead of 221
-  and 4 clients get 20 routes a second instead of 10; on Małopolskie 18 ms
-  instead of 27, and 83 a second instead of 66. The tables this needs are
-  made by the second such request on a profile, which takes about 1.2 s
-  longer on Poland, and add about 90 to 120 MiB to the peak there. The first
-  request, and every one on the mobile memory profile, sweeps the network as
-  before.
+  cross are swept, on every core of the query. Routes are the same. With two
+  alternatives on Poland, 4 cores, the median is 71 ms instead of 221 and 4
+  clients get 20 routes a second instead of 10; on Małopolskie 18 ms instead
+  of 27, and 83 a second instead of 66. With 16 clients there and no
+  `QueryPool`, the slowest of 1,000 takes 2 to 3 s instead of 5 to 7. The
+  tables this needs are made by the second such request on a profile, which
+  takes about 1.2 s longer on Poland, and add 90 to 250 MiB to the peak
+  there, the most with 4 clients. The first request, and every one on the
+  mobile memory profile, sweeps the network as before.
 - **`wayfarer-server` answers more requests a second, for more memory.** It
   allocates with mimalloc (feature `mimalloc`, on by default) and makes room
   for the whole answer before writing it. On Małopolskie with 4 clients,

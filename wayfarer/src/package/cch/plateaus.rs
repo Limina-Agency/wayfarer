@@ -24,7 +24,7 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use rayon::prelude::*;
@@ -214,7 +214,7 @@ impl Query<'_> {
                 .pooled()
                 .unwrap_or_else(|| Pair::unreached(metric.node_count())),
             ends: [source, target].map(|rank| parts.place(rank)),
-            blocks: Vec::with_capacity(parts.blocks.len()),
+            blocks: vec![State::Open; parts.blocks.len()],
             cells_settled: vec![false; parts.cells.len()],
             swept: Vec::new(),
         };
@@ -1116,42 +1116,51 @@ impl<A: Arcs> Trees<'_, A> {
                 State::Swept
             }
         };
-        let sweep_block = |(index, block): (usize, &Block)| {
-            let has_end = self.ends.iter().any(|end| end.block == Some(index));
-            let block_state = state(&block.own, limits.block_depths[index], has_end);
-            if block_state != State::Swept {
-                return (block_state, Vec::new(), Vec::new());
-            }
+        // One task per thread, which take the blocks in turn: with a task for
+        // each block, a thread that waits for the last ones would find others'
+        // work far more often, and this query wait for all of that.
+        let next = AtomicUsize::new(0);
+        let sweep_blocks = |_: usize| {
             let mut crossings = Crossings::new(limits, grid);
-            self.sweep(parts.nodes_of(&block.own), &mut crossings);
-            let mut cells = Vec::with_capacity(block.cells.len());
-            for index in block.cells.clone().map(|cell| cell as usize) {
-                let cell = &parts.cells[index];
-                let has_end = self.ends.iter().any(|end| end.cell == Some(index));
-                let cell_state = state(cell, limits.depths[index], has_end);
-                cells.push(cell_state);
-                if cell_state == State::Swept {
-                    self.sweep(parts.nodes_of(cell), &mut crossings);
+            let (mut block_states, mut cell_states) = (Vec::new(), Vec::new());
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(block) = parts.blocks.get(index) else {
+                    return (block_states, cell_states, crossings.tails);
+                };
+                let has_end = self.ends.iter().any(|end| end.block == Some(index));
+                let block_state = state(&block.own, limits.block_depths[index], has_end);
+                block_states.push((index, block_state));
+                if block_state != State::Swept {
+                    continue;
+                }
+                self.sweep(parts.nodes_of(&block.own), &mut crossings);
+                for index in block.cells.clone().map(|cell| cell as usize) {
+                    let cell = &parts.cells[index];
+                    let has_end = self.ends.iter().any(|end| end.cell == Some(index));
+                    let cell_state = state(cell, limits.depths[index], has_end);
+                    cell_states.push((index, cell_state));
+                    if cell_state == State::Swept {
+                        self.sweep(parts.nodes_of(cell), &mut crossings);
+                    }
                 }
             }
-            (block_state, cells, crossings.tails)
         };
-        // A task each: most have little to do, and some a lot.
-        let blocks = parts
-            .blocks
-            .par_iter()
-            .enumerate()
+        let swept = (0..rayon::current_num_threads())
+            .into_par_iter()
             .with_max_len(1)
-            .map(sweep_block)
+            .map(sweep_blocks)
             .collect::<Vec<_>>();
         let mut tails = crossings.tails;
-        for (block, (block_state, cells, crossings)) in parts.blocks.iter().zip(blocks) {
-            self.blocks.push(block_state);
-            for (cell, cell_state) in block.cells.clone().zip(cells) {
-                if cell_state == State::Swept {
-                    self.swept.push(cell);
+        for (block_states, cell_states, crossings) in swept {
+            for (block, state) in block_states {
+                self.blocks[block] = state;
+            }
+            for (cell, state) in cell_states {
+                if state == State::Swept {
+                    self.swept.push(cell as u32);
                 }
-                self.cells_settled[cell as usize] = cell_state != State::Open;
+                self.cells_settled[cell] = state != State::Open;
             }
             tails.extend(crossings);
         }
