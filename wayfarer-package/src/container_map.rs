@@ -721,9 +721,9 @@ pub struct DissectedGraph<'a> {
     /// The order (rank → node); `None` when nodes are numbered by rank.
     pub order: Option<&'a [u32]>,
     /// Edges leaving each node: the size of containers.
-    pub edges: &'a dyn Fn(u32) -> u64,
+    pub edges: &'a (dyn Fn(u32) -> u64 + Sync),
     /// Each node's position in E7.
-    pub position: &'a dyn Fn(u32) -> (i32, i32),
+    pub position: &'a (dyn Fn(u32) -> (i32, i32) + Sync),
     /// Nodes the compiler made (no OSM node): glued to their neighbours so
     /// that none ends a cut pair.
     pub synthetic: &'a dyn Fn(u32) -> bool,
@@ -789,7 +789,8 @@ pub fn partition_graph(
     report.cells = count as usize;
     // Separators and chains: the container that reaches them first, in
     // breadth-first order from every labelled node.
-    let mut queue: std::collections::VecDeque<u32> = (0..node_count as u32)
+    let starts: Vec<u32> = (0..node_count as u32)
+        .into_par_iter()
         .filter(|node| {
             label[*node as usize] != UNSET
                 && graph
@@ -798,6 +799,7 @@ pub fn partition_graph(
                     .any(|next| label[*next as usize] == UNSET)
         })
         .collect();
+    let mut queue = std::collections::VecDeque::from(starts);
     while let Some(node) = queue.pop_front() {
         for next in graph.neighbours(node) {
             if label[*next as usize] == UNSET {
@@ -890,25 +892,11 @@ pub fn partition_graph(
     drop(group);
     // Sizes, extents and shared pairs per container.
     let count = count as usize;
-    let mut size = vec![0u64; count];
-    let mut extent: Vec<Option<[i32; 4]>> = vec![None; count];
-    let mut shared: Vec<FxHashMap<u32, u64>> = vec![FxHashMap::default(); count];
-    for node in 0..node_count as u32 {
-        let own = label[node as usize];
-        size[own as usize] += edges(node);
-        let (lat, lng) = position(node);
-        let box_ = &mut extent[own as usize];
-        *box_ = Some(match *box_ {
-            None => [lat, lng, lat, lng],
-            Some([a, b, c, d]) => [a.min(lat), b.min(lng), c.max(lat), d.max(lng)],
-        });
-        for next in graph.neighbours(node) {
-            let other = label[*next as usize];
-            if other != own {
-                *shared[own as usize].entry(other).or_default() += 1;
-            }
-        }
-    }
+    let Totals {
+        mut size,
+        mut extent,
+        mut shared,
+    } = Totals::of(dissected, &label, count);
     // Merge containers below a quarter of the target, smallest first, into
     // the neighbour they share the most pairs with (an isolated one into the
     // container holding the most nodes nearest it, or with no container big
@@ -1015,6 +1003,81 @@ pub fn partition_graph(
     (label, next as usize)
 }
 
+/// What each container of a label holds.
+struct Totals {
+    /// Its nodes' edges.
+    size: Vec<u64>,
+    extent: Vec<Option<[i32; 4]>>,
+    /// The containers it shares node pairs with, and how many pairs.
+    shared: Vec<FxHashMap<u32, u64>>,
+}
+
+impl Totals {
+    fn of(dissected: &DissectedGraph<'_>, label: &[u32], count: usize) -> Self {
+        const PIECE: usize = 1 << 16;
+        // One piece's containers, few, by label: the runs of nodes of one.
+        type Runs = Vec<(u32, u64, [i32; 4])>;
+        type PairCounts = FxHashMap<(u32, u32), u64>;
+        let found: Vec<(Runs, PairCounts)> = label
+            .par_chunks(PIECE)
+            .enumerate()
+            .map(|(piece, labels)| {
+                let mut slot_of: FxHashMap<u32, usize> = FxHashMap::default();
+                let mut runs: Runs = Vec::new();
+                let mut shared = PairCounts::default();
+                let mut slot = usize::MAX;
+                for (node, own) in ((piece * PIECE) as u32..).zip(labels) {
+                    let (lat, lng) = (dissected.position)(node);
+                    if runs.get(slot).is_none_or(|run| run.0 != *own) {
+                        slot = *slot_of.entry(*own).or_insert_with(|| {
+                            runs.push((*own, 0, [lat, lng, lat, lng]));
+                            runs.len() - 1
+                        });
+                    }
+                    let (_, size, box_) = &mut runs[slot];
+                    *size += (dissected.edges)(node);
+                    *box_ = [
+                        box_[0].min(lat),
+                        box_[1].min(lng),
+                        box_[2].max(lat),
+                        box_[3].max(lng),
+                    ];
+                    for next in dissected.graph.neighbours(node) {
+                        let other = label[*next as usize];
+                        if other != *own {
+                            *shared.entry((*own, other)).or_default() += 1;
+                        }
+                    }
+                }
+                (runs, shared)
+            })
+            .collect();
+        let mut totals = Self {
+            size: vec![0; count],
+            extent: vec![None; count],
+            shared: vec![FxHashMap::default(); count],
+        };
+        for (runs, shared) in found {
+            for (own, size, box_) in runs {
+                totals.size[own as usize] += size;
+                let extent = &mut totals.extent[own as usize];
+                *extent = Some(extent.map_or(box_, |[a, b, c, d]| {
+                    [
+                        a.min(box_[0]),
+                        b.min(box_[1]),
+                        c.max(box_[2]),
+                        d.max(box_[3]),
+                    ]
+                }));
+            }
+            for ((own, other), pairs) in shared {
+                *totals.shared[own as usize].entry(other).or_default() += pairs;
+            }
+        }
+        totals
+    }
+}
+
 /// [`NearestCells`]' cell side, in 1e-7 degrees: 0.02°.
 const NEAREST_CELL_E7: i32 = 200_000;
 
@@ -1022,10 +1085,13 @@ const NEAREST_CELL_E7: i32 = 200_000;
 /// ([`NEAREST_CELL_E7`]), for the merge of pieces no container shares a
 /// pair with.
 struct NearestCells {
-    /// (row, column) → container, ties to the smallest.
-    cells: FxHashMap<(i32, i32), u32>,
-    /// The occupied rows and columns, min and max.
-    bounds: [i32; 4],
+    /// The occupied cells' columns and containers (ties to the smallest),
+    /// by row then column.
+    cells: Vec<(i32, u32)>,
+    /// The first occupied row, and where each row from it on starts in
+    /// `cells`, and the end.
+    first_row: i32,
+    row_starts: Vec<usize>,
 }
 
 impl NearestCells {
@@ -1049,21 +1115,26 @@ impl NearestCells {
                 *slot = (own, nodes);
             }
         }
-        let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-        for (row, column) in best.keys() {
-            bounds = [
-                bounds[0].min(*row),
-                bounds[1].min(*column),
-                bounds[2].max(*row),
-                bounds[3].max(*column),
-            ];
+        let mut cells: Vec<(i32, i32, u32)> = best
+            .into_iter()
+            .map(|((row, column), (own, _))| (row, column, own))
+            .collect();
+        cells.sort_unstable();
+        let first_row = cells.first().map_or(0, |cell| cell.0);
+        let mut row_starts = Vec::new();
+        for (at, (row, _, _)) in cells.iter().enumerate() {
+            while row_starts.len() as i64 <= i64::from(*row) - i64::from(first_row) {
+                row_starts.push(at);
+            }
         }
+        row_starts.push(cells.len());
         Self {
-            cells: best
+            cells: cells
                 .into_iter()
-                .map(|(cell, (own, _))| (cell, own))
+                .map(|(_, column, own)| (column, own))
                 .collect(),
-            bounds,
+            first_row,
+            row_starts,
         }
     }
 
@@ -1085,40 +1156,33 @@ impl NearestCells {
             let dx = ((f64::from(c) + 0.5) * side - f64::from(lng)) * scale;
             dy * dy + dx * dx
         };
-        // Rings of cells around the point's, until no farther ring can hold
-        // a nearer centre than the best found.
-        let reach = (row - self.bounds[0])
-            .abs()
-            .max((row - self.bounds[2]).abs())
-            .max((column - self.bounds[1]).abs())
-            .max((column - self.bounds[3]).abs());
+        // Rows from the point's outwards, until no farther row can hold a
+        // nearer centre than the best found; in a row, the occupied cells on
+        // either side of the point's column are the nearest.
+        let rows = self.row_starts.len() as i32 - 1;
+        let at = row - self.first_row;
         let mut best: Option<(f64, u32)> = None;
-        for ring in 0..=reach {
-            let nearest_possible = (f64::from(ring) - 1.0).max(0.0) * side * scale;
+        for step in 0..=at.abs().max((rows - 1 - at).abs()) {
+            let nearest_possible = (f64::from(step) - 1.0).max(0.0) * side;
             if best.is_some_and(|(found, _)| nearest_possible * nearest_possible > found) {
                 break;
             }
-            let mut visit = |r: i32, c: i32| {
-                if let Some(own) = self.cells.get(&(r, c)) {
-                    let candidate = (distance((r, c)), *own);
-                    if best.is_none_or(|found| {
-                        candidate.0 < found.0 || (candidate.0 == found.0 && candidate.1 < found.1)
-                    }) {
+            for at in [at - step, at + step] {
+                if !(0..rows).contains(&at) {
+                    continue;
+                }
+                let cells =
+                    &self.cells[self.row_starts[at as usize]..self.row_starts[at as usize + 1]];
+                let right = cells.partition_point(|(other, _)| *other < column);
+                for side in [right.checked_sub(1), Some(right)] {
+                    let Some((column, own)) = side.and_then(|at| cells.get(at)) else {
+                        continue;
+                    };
+                    let candidate = (distance((at + self.first_row, *column)), *own);
+                    if best.is_none_or(|found| candidate < found) {
                         best = Some(candidate);
                     }
                 }
-            };
-            if ring == 0 {
-                visit(row, column);
-                continue;
-            }
-            for c in column - ring..=column + ring {
-                visit(row - ring, c);
-                visit(row + ring, c);
-            }
-            for r in row - ring + 1..row + ring {
-                visit(r, column - ring);
-                visit(r, column + ring);
             }
         }
         best.map(|(_, own)| own)
@@ -1585,6 +1649,54 @@ mod tests {
         assert_ne!(label[0], label[11]);
         assert_eq!(label[21], label[11]);
         assert_eq!(label[22], label[11]);
+    }
+
+    #[test]
+    fn the_nearest_cell_is_the_nearest_of_all_of_them() {
+        let mut state = 7u64;
+        let mut next = |below: i64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((state >> 33) as i64 % below) as i32
+        };
+        let side = NEAREST_CELL_E7;
+        // Sparse cells about (0, 0), one node each.
+        let nodes: Vec<((i32, i32), u32)> = (0..60)
+            .map(|node| {
+                let (row, column) = (next(40) - 20, next(90) - 45);
+                ((row * side + side / 2, column * side + side / 2), node / 3)
+            })
+            .collect();
+        let cells = NearestCells::new(nodes.len(), &|node| Some(nodes[node as usize]));
+        for _ in 0..2000 {
+            // Some of them on the cells' edges, or far outside.
+            let point = match next(3) {
+                0 => ((next(60) - 30) * side, (next(120) - 60) * side),
+                1 => (next(80_000_000) - 40_000_000, next(90_000_000) - 45_000_000),
+                _ => (next(8_000_000) - 4_000_000, next(18_000_000) - 9_000_000),
+            };
+            let scale = crate::math::cos((f64::from(point.0) * 1e-7).to_radians()).max(0.01);
+            let distance = |(lat, lng): (i32, i32)| {
+                let dy = f64::from(lat) - f64::from(point.0);
+                let dx = (f64::from(lng) - f64::from(point.1)) * scale;
+                dy * dy + dx * dx
+            };
+            let expected = nodes
+                .iter()
+                .map(|(centre, _)| {
+                    let owners = nodes.iter().filter(|(other, _)| other == centre);
+                    let own = owners.map(|(_, own)| *own).min().unwrap();
+                    (distance(*centre), own)
+                })
+                .min_by(|a, b| a.partial_cmp(b).unwrap());
+            assert_eq!(
+                cells.nearest(point),
+                expected.map(|(_, own)| own),
+                "{point:?}"
+            );
+        }
+        assert_eq!(NearestCells::new(1, &|_| None).nearest((0, 0)), None);
     }
 
     struct Points(Vec<(i32, i32, u32, u64)>);
