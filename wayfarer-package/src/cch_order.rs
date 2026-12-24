@@ -527,9 +527,13 @@ struct InertialFlow<'c> {
 
 impl<'c> InertialFlow<'c> {
     /// Splits the cell and looks for disjoint paths: from each source in
-    /// turn, from one side of the cell to the other, always to the
-    /// neighbour furthest along that no path or earlier search took.
+    /// turn, from one side of the cell to the other, always to the neighbour
+    /// ahead that lies most to the side the sources start at, which leaves
+    /// the next paths the most room, or with none ahead back to the
+    /// furthest along. A search takes no node that an earlier one took.
     fn new(cell: &'c CellGraph, direction: usize, work: &mut Workspace) -> Self {
+        /// Puts the ways back after all ways ahead.
+        const BACK: i64 = 1 << 40;
         let n = cell.len();
         let along = &cell.along[direction][..];
         let k = (n / 4).max(1);
@@ -551,7 +555,7 @@ impl<'c> InertialFlow<'c> {
             neighbours.any(|v| along[*v as usize] > low)
         });
         // Directions come in perpendicular pairs.
-        let across = &cell.along[direction ^ 1];
+        let across = &cell.along[direction ^ 1][..];
         sources.sort_unstable_by_key(|s| across[*s as usize]);
         let used = &mut work.used;
         used.clear();
@@ -562,20 +566,32 @@ impl<'c> InertialFlow<'c> {
             let start = arcs.len();
             let mut u = *s as usize;
             loop {
-                let mut furthest = low;
+                let from = along[u];
+                let mut place = low;
                 let mut next = 0;
+                let mut least = i64::MAX;
                 for a in cell.arcs(u) {
                     let v = cell.head[a] as usize;
-                    if along[v] > furthest && !used[v] {
-                        furthest = along[v];
+                    let at = along[v];
+                    if at <= low || used[v] {
+                        continue;
+                    }
+                    let turn = if at > from {
+                        2 * i64::from(across[v]) - i64::from(at)
+                    } else {
+                        BACK - i64::from(at)
+                    };
+                    if turn < least {
+                        least = turn;
+                        place = at;
                         next = a;
                     }
                 }
-                if furthest > low {
+                if place > low {
                     arcs.push((u as u32, next as u32));
                     u = cell.head[next] as usize;
                     used[u] = true;
-                    if furthest >= high {
+                    if place >= high {
                         disjoint += 1;
                         break;
                     }
