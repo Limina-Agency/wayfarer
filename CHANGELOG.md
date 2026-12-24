@@ -25,12 +25,33 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
     package and 75 instead of 217 on the bundle.
 
   Costs are the same; of routes equally good within one part in ten
-  million another may be picked. Search arcs and
+  million another may be picked. Alternatives are looked for with those
+  turns counted, so some differ: on 300 Czech routes as many are found, the
+  same ones for 257, and they cost 19.6 % more than the best route on
+  average instead of 20.1 %. Search arcs and
   portal bounds of packages compiled before this are skipped, and a bundle
   needs its bounds: compile its containers again, or add current ones with
   `examples/store_search_arcs`. `Bundle::route_forward` and
   `BundleQueryStats::forward_settled_count` are gone.
 
+- **Routes with alternatives take a third of the time on large packages.**
+  Finding them swept the whole network, for the paths from the start and
+  those to the target. Now only the parts a long enough shared stretch can
+  cross are swept, on every core of the query. Routes are the same. With
+  two alternatives on Poland, 4 cores, the median is 71 ms instead of 221
+  and 4 clients get 20 routes a second instead of 10; on Małopolskie 18 ms
+  instead of 27, and 83 a second instead of 66. The tables this needs are
+  made by the second such request on a profile, which takes about 1.2 s
+  longer on Poland, and add about 90 to 120 MiB to the peak there. The first
+  request, and every one on the mobile memory profile, sweeps the network as
+  before.
+- **`wayfarer-server` answers more requests a second, for more memory.** It
+  allocates with mimalloc (feature `mimalloc`, on by default) and makes room
+  for the whole answer before writing it. On Małopolskie with 4 clients,
+  `/v1/route` answers 403 requests a second instead of 364 and the OSRM
+  endpoint 914 instead of 786, at a peak of about 590 and 545 MiB instead of
+  470 and 400. Build with `--no-default-features` for the system's
+  allocator. New harness: the `concurrent_bundle` example.
 - **Packages store what searches read of the CCH, not the whole of it, and
   for walking too.** A package stored the CCH topology and the drive
   metric. It now stores each column's search arcs (`CchSearchArcs`,
@@ -147,21 +168,47 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   elevation, `costSummary` and each edge's `costBreakdown` costed a
   bicycle's or truck's edges as flat, so they did not add up to the route's
   `cost`. Routes, times and costs themselves were right.
+- **Large matrices prepare themselves.** A matrix whose search would take
+  longer than building turn potentials now builds them, answers itself from
+  them and keeps them for later matrices, where only
+  `RoutingPackage::prepare_turn_potentials` or a stored metric did before.
+  Several smaller matrices add up to one. On Małopolskie, 4 cores, with
+  nothing prepared, a first 1,000 x 1,000 takes 3.6 s by car instead of 347
+  and 3.4 s on foot instead of 205, and later ones about 1 s; 100 x 100
+  takes 1.5 s by car and 2.6 s on foot instead of 4.0 and 17.1. That holds
+  for requests with costs of their own too (hills, bicycles, trucks, a
+  speed cap, avoided tolls), which the turn CCH could not answer before.
+  **Memory:** building may take about 420 bytes per edge of the package at
+  the peak, half of it kept, within
+  `RoutingPackage::set_matrix_preparation_limit`: 2 GiB by default on
+  desktop (about 5 million edges), 0 on mobile, where nothing changes.
+  Beyond it a matrix is searched as before. `matrixPreparationBytes` in the C ABI's
+  open options and `matrix_preparation_bytes` in Python's set it; what is
+  kept counts towards the memory budget and is reported as
+  `matrixTurnBytes`. Cells are the same.
+- **Matrices with edge ids, and vehicles' restrictions of several turns,
+  stay on the turn CCH.** Its cells now give their edges, so
+  `includeEdgeIds` no longer means searching cell by cell (150 x 150 cars on
+  Małopolskie: 2.7 s instead of 10.5, then 0.7). A turn that completes a
+  via-way restriction is banned in the metric itself, at copies of the edges
+  before it, instead of sending every cell whose best path takes it to the
+  cell search: a later 400 x 400 truck matrix takes 0.27 s instead of 10 to
+  13. A metric's triangles are found as paths need them (6 % of the arcs
+  for a 1,000 x 1,000), not all by the first matrix. The turn costs'
+  revision is 2: packages compiled with `--stored-turn-metrics` before this
+  route as without them until they are compiled again.
 - **Vehicle matrices on the turn CCH take less than half the time, and less
   again towards the same targets.** With
   `RoutingPackage::prepare_turn_potentials`, a 1,000 x 1,000 car matrix on
   Małopolskie (4 cores) takes 3 to 5 s instead of 10 to 13 s, and about 2 s
-  once its targets were searched before; 8 x 1,000 takes 0.1 s then. The
-  arcs' triangles are found in about 0.5 s a metric instead of 2 s, only the
+  once its targets were searched before; 8 x 1,000 takes 0.1 s then. Only the
   tree paths the cells use are unpacked, and a cell without a path is no
   longer searched through pockets it may not use. Each metric keeps up to
   64 MiB of searched targets, the least recently used dropped first
   (`RoutePackageMemoryStats::matrix_target_bytes`, `matrixTargetBytes` in
   the package info's `memory`); they count towards the memory budget and
   are the first to go when it is passed. The turn CCH answers matrices from
-  100 cells (500 before). The first one on a metric also finds the
-  triangles, so a first 10 x 10 takes 0.5 s instead of 0.05 s and the next
-  ones less than before. Every cell of the measured matrices is the same,
+  100 cells (500 before). Every cell of the measured matrices is the same,
   to the bit where the turn CCH answered it before.
 - **Matrices with a cut-off are searched the way their spread, the roads
   around them and the cut-off make cheapest**, instead of by the number of
@@ -175,18 +222,18 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   `beyond_limit` or `unreachable`.** A row whose only way on was a penalised road (a track, a
   destination-only street) stopped there and took every target left for
   beyond the cut-off. It affected matrices with a cut-off and more than 300
-  targets by vehicle, or 16 on foot: 4 of 80,000 cells in a 200 x 400 matrix
-  within 10 km on Małopolskie.
+  targets by vehicle, or 16 on foot: 146 of 1,000,000 cells in a 1,000 x
+  1,000 matrix within 10 km on Małopolskie, where 7,067 are reachable.
 - **A package can store turn metrics, for large matrices without preparing
   them.** `wayfarer compile --stored-turn-metrics wheeled`
   (`CompileRequest.storedTurnMetrics`) appends the car's customized turn CCH
   to the package, and the engine reads it in place: matrices of 100 cells
   or more are answered from it, as after `prepare_turn_potentials`, which
   on Poland takes 38 s and 10.5 GiB. Poland opens in 1.0 s instead of
-  0.45; a 300 x 300 car matrix takes 12 s the first time, most of it
-  finding the metric's triangles, and 0.6 s after that. On Małopolskie the
-  first takes 1.9 s, against 32 s cell by cell. A metric about doubles the
-  package (Poland 2.4 to 4.6 GiB) and needs memory to build (7.8 GiB there).
+  0.4; a 300 x 300 car matrix takes 3.3 s the first time and 0.5 s after
+  that, against 64 s cell by cell. On Małopolskie the first takes 0.6 s,
+  against 39 s. A metric about doubles the package (Poland 2.1 to 4.3 GiB)
+  and needs memory to build (7.8 GiB there).
   `on_foot` stores the walking routes' metric instead, which shortens long
   walks. The sections (640 to 644) are outside the dataset hash, engines of
   earlier versions skip them, and `verify` checks them against the package's

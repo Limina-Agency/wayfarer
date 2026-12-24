@@ -17,6 +17,7 @@
 //!   (a mode mask the profile bits do not rebuild, a tier other than its
 //!   shared info's), so every edge's record is rebuilt exactly.
 
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use crate::{RoadEdge, RoadHierarchyTier, RoadNode, RoadType, SharedEdgeInfo, TraversalDirection};
@@ -1183,21 +1184,25 @@ impl StringsAndClasses {
 
 /// Attribute classes decoded for leg records, by class id.
 #[derive(Default)]
-pub struct LegClassCache(FxHashMap<u32, SharedEdgeInfo>);
+pub struct LegClassCache {
+    classes: FxHashMap<u32, SharedEdgeInfo>,
+    /// Scratch for a record's shape.
+    shape: Vec<GeoPoint>,
+}
 
 impl LegClassCache {
     /// The number of classes decoded so far.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.classes.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.classes.is_empty()
     }
 
     /// Forgets every decoded class (a long scan bounds its memory so).
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.classes.clear();
     }
 }
 
@@ -1950,13 +1955,9 @@ impl RequestView<'_> {
         let (source, target) = (g.edge_source(index), g.edge_target[index]);
         let reversed = g.edge_flags[index] & EDGE_FLAG_SHAPE_REVERSED != 0;
         let class = *self.shared_attr_class.get(shared)?;
-        let mut info = match classes.0.get(&class) {
-            Some(decoded) => decoded.clone(),
-            None => {
-                let decoded = self.leg_shared_info(shared)?;
-                classes.0.insert(class, decoded.clone());
-                decoded
-            }
+        let mut info = match classes.classes.entry(class) {
+            Entry::Occupied(decoded) => decoded.get().clone(),
+            Entry::Vacant(place) => place.insert(self.leg_shared_info(shared)?).clone(),
         };
         let shared_edge_info_id = self.shared_info_id(shared);
         info.shared_edge_info_id = shared_edge_info_id;
@@ -1968,9 +1969,12 @@ impl RequestView<'_> {
         } else {
             (source, target)
         };
-        let mut shape = Vec::new();
-        g.shared_shape(shared as u32, shape_from, shape_to, &mut shape);
-        info.geometry = shape.iter().map(|point| (point.lat, point.lng)).collect();
+        g.shared_shape(shared as u32, shape_from, shape_to, &mut classes.shape);
+        info.geometry = classes
+            .shape
+            .iter()
+            .map(|point| (point.lat, point.lng))
+            .collect();
         let node = |node: u32| {
             let (lat, lng) = g.node_lat_lng(node);
             RoadNode {

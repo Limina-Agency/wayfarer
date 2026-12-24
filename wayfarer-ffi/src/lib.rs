@@ -153,6 +153,10 @@ struct OpenOptions {
     /// ([`RoutingPackage::set_memory_budget`]); absent or null: the memory
     /// profile's default (unbounded on desktop, 64 MiB on mobile).
     memory_budget_bytes: Option<u64>,
+    /// The memory a matrix may take to prepare turn potentials for itself
+    /// ([`RoutingPackage::set_matrix_preparation_limit`]); absent or null:
+    /// the memory profile's default (2 GiB on desktop, none on mobile).
+    matrix_preparation_bytes: Option<u64>,
     /// `"full"` (the default) or `{"trusted": "<token>"}`, a `trustToken`
     /// from `wayfarer_verify` of the same file ([`PackageValidation`]).
     validation: OpenValidation,
@@ -484,9 +488,9 @@ pub extern "C" fn wayfarer_versions() -> *mut c_char {
 
 /// Opens the routing package at `path` (UTF-8). `options_json` is null or
 /// `{"memoryProfile": "desktop" | "mobile", "warmUp": bool, "validation":
-/// "full" | {"trusted": "<token>"}, "memoryBudgetBytes": number}`. On success
-/// `*package` is the new handle and `*out_json` (if `out_json` is not null)
-/// the package info.
+/// "full" | {"trusted": "<token>"}, "memoryBudgetBytes": number,
+/// "matrixPreparationBytes": number}`. On success `*package` is the new
+/// handle and `*out_json` (if `out_json` is not null) the package info.
 ///
 /// `"validation": {"trusted": token}` with the `trustToken` of a
 /// `wayfarer_verify` of the same file skips the checks the verify ran: the
@@ -571,6 +575,9 @@ unsafe fn open_package(
             .map_err(Failure::package)?;
     if let Some(budget) = options.memory_budget_bytes {
         opened.set_memory_budget(Some(usize::try_from(budget).unwrap_or(usize::MAX)));
+    }
+    if let Some(limit) = options.matrix_preparation_bytes {
+        opened.set_matrix_preparation_limit(usize::try_from(limit).unwrap_or(usize::MAX));
     }
     let info = package_info(&opened);
     let opened = Arc::new(opened);

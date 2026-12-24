@@ -120,7 +120,8 @@ pub fn metric_bit(slot: usize, masked: bool) -> Option<u32> {
 pub struct TurnMetrics {
     /// The turn costs' revision the metrics count.
     pub revision: u32,
-    /// Package edge → rank.
+    /// Turn-graph vertex ([`crate::turn_cch::TurnStates`]: the package's
+    /// edges first) → rank.
     pub rank: Vec<u32>,
     /// By rank, the elimination-tree parent.
     pub parent: Vec<u32>,
@@ -226,17 +227,18 @@ impl<'g> StoredTurns<'g> {
     }
 
     /// Whether the arrays are what a query relies on, for `edge_count`
-    /// edges: the ranks are a permutation, parents and heads lie above their
+    /// edges: there are at least as many vertices, the ranks are a permutation, parents and heads lie above their
     /// rank, every head is one of its rank's ancestors, heads ascend, and
     /// the weights are finite and not negative.
     pub(crate) fn is_well_formed(&self, edge_count: usize) -> bool {
         let directions = 2 * self.metrics.count_ones() as usize;
-        if self.rank.len() != edge_count
-            || self.parent.len() != edge_count
-            || edge_count >= NO_NODE as usize
+        let vertex_count = self.rank.len();
+        if (vertex_count < edge_count && !self.is_empty())
+            || self.parent.len() != vertex_count
+            || vertex_count >= NO_NODE as usize
             || self.head.len() != self.weight.len()
-            || (edge_count + 1).checked_mul(directions) != Some(self.first.len())
-            || !distinct_below(self.rank, edge_count)
+            || (vertex_count + 1).checked_mul(directions) != Some(self.first.len())
+            || !distinct_below(self.rank, vertex_count)
         {
             return false;
         }
@@ -252,16 +254,16 @@ impl<'g> StoredTurns<'g> {
             if arcs.first[0] != 0 || !ascending(arcs.first) {
                 return false;
             }
-            let ok = (0..edge_count.div_ceil(CHUNK))
+            let ok = (0..vertex_count.div_ceil(CHUNK))
                 .into_par_iter()
                 .all(|chunk| {
                     let start = chunk * CHUNK;
-                    (start..(start + CHUNK).min(edge_count)).all(|x| {
+                    (start..(start + CHUNK).min(vertex_count)).all(|x| {
                         let mut below = x as u32;
                         arcs.head[arcs.arcs(x)].iter().all(|head| {
                             let above = *head > below;
                             below = *head;
-                            above && (*head as usize) < edge_count && tree.is_above(*head, x)
+                            above && (*head as usize) < vertex_count && tree.is_above(*head, x)
                         })
                     })
                 });

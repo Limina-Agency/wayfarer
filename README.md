@@ -39,9 +39,9 @@ connectivity, on roads that change by the hour.
   corpus, drives p95 6–8 ms, walks p95 5–6 ms, and two alternatives with
   endpoint hints p95 33–37 ms driving and 26–27 ms walking
   (`benchmarks/README.md`, "Numbers for 1.0"). Over random
-  points of the whole region on 4 cores, a 1,000×1,000 vehicle matrix takes
-  about 6 minutes and a 2,000×300 walking catchment cut off at 30 minutes
-  about 1 s, and larger matrices stream their cells (`benchmarks/matrix`).
+  points of the whole region on 4 cores, a first 1,000×1,000 vehicle matrix takes
+  about 4 s and a 2,000×300 walking catchment cut off at 30 minutes
+  about 0.2 s, and larger matrices stream their cells (`benchmarks/matrix`).
   Searches are bounded by CCH potentials, and the package stores their
   topology and the drive metric, so the first drive reads them in place
   instead of building them. A first request reads only the pages it needs: on Małopolskie with a
@@ -319,7 +319,8 @@ point to the road, projecting geometry onto package edges, and hazard
 scenarios and criticality scans (`wayfarer_scenario`, `wayfarer_criticality`), and
 travel-time rasters written to a GeoTIFF (`wayfarer_travel_time_raster`). The open
 options take a trust token from `wayfarer_verify` (`"validation"`) and a
-memory budget (`"memoryBudgetBytes"`), and `wayfarer_info` reports which
+memory budget (`"memoryBudgetBytes"`), the memory a large matrix may prepare
+itself in (`"matrixPreparationBytes"`), and `wayfarer_info` reports which
 checks the open ran and the memory the package holds. Errors are `{"code", "message"}` with a
 status code. Every JSON key is camelCase and every enum value snake_case;
 `schema/` has a JSON Schema for each request and result, to generate host types

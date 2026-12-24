@@ -24,15 +24,17 @@
 //! 3. **Exact totals.** The metric is f32 rounded down; the reported cost,
 //!    duration and distance are f64 sums over the path's edges, as the cell
 //!    search sums them (up to the order of the additions): each arc keeps
-//!    the triangle it was customized from ([`Unpacking`]). Once the cells'
+//!    the triangle it was customized from, found when a path first needs it
+//!    ([`Triangles`]). Once the cells'
 //!    meetings are known, the arcs on the tree paths from them to their
 //!    seeds are unpacked into per-arc sums, once per matrix, and each of
 //!    those slots accumulates them from its seed, so a cell is one addition.
 //! 4. **Fallback.** A path is the query's only where the metric is: a path
 //!    over the metric through an edge whose query cost differs from the
-//!    metric's (an override), a path that takes a complex restriction's
-//!    whole sequence (checked on the unpacked path when it takes a last
-//!    turn of one), a cell whose endpoints share an edge or whose
+//!    metric's (an override the metric wasn't built for), a path that takes
+//!    a complex restriction's whole sequence (a vehicle's metric has none,
+//!    but its first edges come from the endpoint's own search; checked on
+//!    the unpacked path when it takes a last turn of one), a cell whose endpoints share an edge or whose
 //!    destination is straight out of an untraversed origin (where the cell
 //!    search waives a turn), and a cell with no path whose endpoints lie in
 //!    two pockets (each side folds in the returns to its own only) are left
@@ -46,143 +48,278 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use wayfarer_costing::turns::state_turn_weight;
 use wayfarer_package::cch::NO_NODE;
 
 use super::cch::{CompactMetric, DirectedArcs};
 use super::columns::CostColumn;
-use super::search::SEED_TRAVERSED_FRACTION_EPSILON;
 use super::search::analysis::AnalysisPoint;
+use super::search::{SEED_TRAVERSED_FRACTION_EPSILON, tie_window};
 use super::turn_cch::turn_cost;
 use super::{EDGE_FLAG_COMPLEX_RESTRICTION_TO, SearchGraph};
 
 /// Per directed arc of a [`CompactMetric`] (up arcs first, then down), the
 /// lower vertex of the triangle its weight came from, or [`NO_NODE`] for a
-/// turn.
-pub(crate) struct Unpacking {
-    mid: Vec<u32>,
+/// turn. A matrix's paths use few of the arcs, so they are found a vertex at
+/// a time, when a path first takes an arc of it (see [`Unpacking`]).
+pub(crate) struct Triangles {
+    mid: Vec<AtomicU32>,
+    /// A bit per vertex: whether its arcs' `mid` are known.
+    known: Vec<AtomicU64>,
+    /// By vertex, those below it with an arc from or to it.
+    below: Below,
 }
 
-impl Unpacking {
-    /// The triangles of `m`'s arcs; `turn(e, f)` is the weight the metric
-    /// was customized from (infinite for no turn or a banned one).
-    pub(crate) fn build(
-        g: &SearchGraph<'_>,
-        m: &CompactMetric,
-        turn: impl Fn(u32, u32) -> f32 + Sync,
-    ) -> Self {
-        let n = m.node_count();
-        let (up_in, down_in) = rayon::join(|| transpose(&m.up, n), || transpose(&m.down, n));
-        let turn = &turn;
-        let has_turn = &|e: u32, f: u32| g.edge_source(f as usize) == g.edge_target[e as usize];
-        // The arcs between a vertex and those above it, all at once: every
-        // triangle below one of them runs through a `z` under `x`, so each
-        // `z`'s other arcs are looked up among `x`'s by head.
-        //
-        // Up: x → z (down arc at z, head x) then z → y (up arc at z, head
-        // y). Down: y → z (down arc at z, head y) then z → x (up arc at z,
-        // head x).
-        let mids = |arcs: &DirectedArcs, upward: bool| -> Vec<u32> {
-            let (into, into_weight, onward) = if upward {
-                (&down_in, &m.down.weight, &m.up)
-            } else {
-                (&up_in, &m.up.weight, &m.down)
-            };
-            let mut mid = vec![NO_NODE; arcs.head.len()];
-            let mut chunks = Vec::new();
-            let mut rest = mid.as_mut_slice();
-            let mut start = 0;
-            while start < n {
-                let end = (start + UNPACKING_CHUNK).min(n);
-                let len = (arcs.first[end] - arcs.first[start]) as usize;
-                let (chunk, tail) = rest.split_at_mut(len);
-                chunks.push((start..end, chunk));
-                rest = tail;
-                start = end;
-            }
-            // One worker per thread, each with a slot per vertex: the
-            // chunks are taken in turn, the last ones holding most of the
-            // work.
-            let chunks = Mutex::new(chunks.into_iter());
-            let next = || chunks.lock().ok()?.next();
-            (0..rayon::current_num_threads())
-                .into_par_iter()
-                .with_max_len(1)
-                .for_each(|_| {
-                    let (mut at, mut best) = (Vec::new(), Vec::new());
-                    while let Some((range, mid)) = next() {
-                        at.resize(n, NO_SLOT);
-                        let base = arcs.first[range.start] as usize;
-                        for x in range {
-                            let own = arcs.arcs(x);
-                            if own.is_empty() {
-                                continue;
-                            }
-                            best.clear();
-                            for a in own.clone() {
-                                let (y, w) = (arcs.head[a], arcs.weight[a]);
-                                let (e, f) = if upward {
-                                    (m.node[x], m.node[y as usize])
-                                } else {
-                                    (m.node[y as usize], m.node[x])
-                                };
-                                // A turn no triangle beats stays one.
-                                if has_turn(e, f) && turn(e, f) <= w {
-                                    continue;
-                                }
-                                at[y as usize] = best.len() as u32;
-                                best.push((f64::INFINITY, NO_NODE, (a - base) as u32));
-                            }
-                            if !best.is_empty() {
-                                // No half of a triangle outweighs its arc.
-                                let most =
-                                    arcs.weight[own.clone()].iter().copied().fold(0.0, f32::max);
-                                for (z, first) in into.of(x) {
-                                    let first = into_weight[first as usize];
-                                    if first > most {
-                                        continue;
-                                    }
-                                    let first = f64::from(first);
-                                    for second in onward.arcs(z as usize) {
-                                        let slot = at[onward.head[second] as usize];
-                                        if slot == NO_SLOT {
-                                            continue;
-                                        }
-                                        let value = first + f64::from(onward.weight[second]);
-                                        let best = &mut best[slot as usize];
-                                        if value < best.0 {
-                                            (best.0, best.1) = (value, z);
-                                        }
-                                    }
-                                }
-                                for (_, z, a) in best.iter() {
-                                    mid[*a as usize] = *z;
-                                }
-                            }
-                            for y in &arcs.head[own] {
-                                at[*y as usize] = NO_SLOT;
-                            }
-                        }
-                    }
-                });
-            mid
-        };
-        let mut mid = mids(&m.up, true);
-        mid.extend(mids(&m.down, false));
-        Self { mid }
+impl Triangles {
+    pub(crate) fn new(m: &CompactMetric) -> Self {
+        let zeros = |len: usize| (0..len).into_par_iter().with_min_len(1 << 16);
+        Self {
+            mid: zeros(m.up.head.len() + m.down.head.len())
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+            known: zeros(m.node_count().div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            below: Below::of(m),
+        }
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.mid.len() * 4
+        self.mid.len() * 4 + self.known.len() * 8 + self.below.heap_bytes()
     }
 }
 
-/// Vertices per task of [`Unpacking::build`].
-const UNPACKING_CHUNK: usize = 1 << 9;
+/// A metric's [`Triangles`], and what finding more of them takes.
+pub(crate) struct Unpacking<'a> {
+    pub g: &'a SearchGraph<'a>,
+    pub triangles: &'a Triangles,
+    /// The edge costs, profile and transition costs the metric was
+    /// customized from.
+    pub base: &'a [f32],
+    pub profile_bit: u16,
+    pub transitions: Option<crate::transitions::Transitions>,
+}
+
+impl Unpacking<'_> {
+    /// The lower vertex of the triangle of `arc`, of lower vertex `x`, or
+    /// [`NO_NODE`] for a turn.
+    #[inline]
+    fn mid(&self, m: &CompactMetric, arc: u32, x: u32) -> u32 {
+        let word = &self.triangles.known[x as usize / 64];
+        let bit = 1u64 << (x % 64);
+        if word.load(Ordering::Acquire) & bit == 0 {
+            self.find(m, x);
+            // Two threads that find them at once store the same.
+            word.fetch_or(bit, Ordering::Release);
+        }
+        self.triangles.mid[arc as usize].load(Ordering::Relaxed)
+    }
+
+    /// Finds the triangles of the arcs between `x` and the vertices above
+    /// it. Every triangle under one of them runs through a `z` below `x`.
+    ///
+    /// Up: x → z (down arc at z, head x) then z → y (up arc at z, head y).
+    /// Down: y → z (down arc at z, head y) then z → x (up arc at z, head x).
+    #[cold]
+    fn find(&self, m: &CompactMetric, x: u32) {
+        let g = self.g;
+        let barriers = self.transitions.map(|transitions| transitions.gate_s());
+        let weigh = |from: u32, f: u32| {
+            state_turn_weight(g, &m.states, self.base, self.profile_bit, barriers, from, f)
+        };
+        // The least triangle of each arc, or, of a turn that none beats, a
+        // cost that none does.
+        let least = |arcs: &DirectedArcs, upward: bool| {
+            let (mut least, mut most) = (Vec::new(), f32::NEG_INFINITY);
+            for a in arcs.arcs(x as usize) {
+                let (y, weight) = (arcs.head[a], arcs.weight[a]);
+                let (from, to) = if upward { (x, y) } else { (y, x) };
+                let (from, to) = (m.node[from as usize], m.node[to as usize]);
+                let (e, f) = (m.states.edge(from), m.states.edge(to));
+                let turns = g.edge_source(f as usize) == g.edge_target[e as usize]
+                    && m.states.next(from, f) == to
+                    && weigh(from, f) <= weight;
+                least.push(if turns {
+                    (f64::NEG_INFINITY, NO_NODE)
+                } else {
+                    most = most.max(weight);
+                    (f64::INFINITY, NO_NODE)
+                });
+            }
+            (least, most)
+        };
+        let ((mut up, up_most), (mut down, down_most)) =
+            (least(&m.up, true), least(&m.down, false));
+        let own = |arcs: &DirectedArcs| arcs.arcs(x as usize);
+        let (up_heads, down_heads) = (&m.up.head[own(&m.up)], &m.down.head[own(&m.down)]);
+        if up_most.max(down_most) >= 0.0 {
+            for z in self.triangles.below.of_vertex(x as usize) {
+                let (onward, back) = (Above::of(&m.up, *z, x), Above::of(&m.down, *z, x));
+                // No half of a triangle outweighs its arc.
+                if let Some(first) = back.own.filter(|first| *first <= up_most) {
+                    onward.offer(first, *z, up_heads, &mut up);
+                }
+                if let Some(second) = onward.own.filter(|second| *second <= down_most) {
+                    back.offer(second, *z, down_heads, &mut down);
+                }
+            }
+        }
+        let up_len = m.up.head.len();
+        for (first, least) in [(own(&m.up).start, up), (up_len + own(&m.down).start, down)] {
+            for (arc, (_, z)) in (first..).zip(least) {
+                self.triangles.mid[arc].store(z, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The arcs of one direction at a vertex to those above another, and to
+/// that one.
+struct Above<'a> {
+    heads: &'a [u32],
+    weights: &'a [f32],
+    /// The weight of the arc to the other vertex itself.
+    own: Option<f32>,
+}
+
+impl<'a> Above<'a> {
+    /// `z`'s arcs above `x`.
+    #[inline]
+    fn of(arcs: &'a DirectedArcs, z: u32, x: u32) -> Self {
+        let range = arcs.arcs(z as usize);
+        let (heads, weights) = (&arcs.head[range.clone()], &arcs.weight[range]);
+        // Most of the arcs of a `z` lead to few vertices above `x`.
+        let from = heads.iter().rposition(|y| *y <= x).map_or(0, |at| at + 1);
+        Self {
+            heads: &heads[from..],
+            weights: &weights[from..],
+            own: (from > 0 && heads[from - 1] == x).then(|| weights[from - 1]),
+        }
+    }
+
+    /// Lowers, in `least` (of the arcs with the heads `to`), those whose
+    /// triangle through `z` with the half `half` weighs less.
+    #[inline]
+    fn offer(&self, half: f32, z: u32, to: &[u32], least: &mut [(f64, u32)]) {
+        let half = f64::from(half);
+        let mut end = to.len();
+        for (y, weight) in self.heads.iter().zip(self.weights).rev() {
+            // Mostly the next one down.
+            let at = match to[..end].last() {
+                Some(last) if last == y => end - 1,
+                _ => match to[..end].binary_search(y) {
+                    Ok(at) => at,
+                    Err(_) => continue,
+                },
+            };
+            end = at;
+            let value = half + f64::from(*weight);
+            if value < least[at].0 {
+                least[at] = (value, z);
+            }
+        }
+    }
+}
+
+/// Vertices per task of [`Below::of`]'s counts.
+const BELOW_CHUNK: usize = 1 << 12;
+
+/// See [`Triangles`]: the vertices below each, ascending.
+struct Below {
+    first: Vec<u32>,
+    vertex: Vec<u32>,
+}
+
+impl Below {
+    fn of(m: &CompactMetric) -> Self {
+        let n = m.node_count();
+        // Calls `f` with every head of `x`'s arcs, up or down, once.
+        fn heads(m: &CompactMetric, x: usize, mut f: impl FnMut(u32)) {
+            let (up, down) = (&m.up.head[m.up.arcs(x)], &m.down.head[m.down.arcs(x)]);
+            let (mut i, mut j) = (0, 0);
+            while i < up.len() || j < down.len() {
+                let a = up.get(i).copied().unwrap_or(NO_NODE);
+                let b = down.get(j).copied().unwrap_or(NO_NODE);
+                f(a.min(b));
+                i += usize::from(a <= b);
+                j += usize::from(b <= a);
+            }
+        }
+        let counts = (0..n + 1)
+            .into_par_iter()
+            .with_min_len(BELOW_CHUNK)
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>();
+        (0..n)
+            .into_par_iter()
+            .with_min_len(BELOW_CHUNK)
+            .for_each(|x| {
+                heads(m, x, |y| {
+                    counts[y as usize + 1].fetch_add(1, Ordering::Relaxed);
+                });
+            });
+        let mut first = counts
+            .into_iter()
+            .map(AtomicU32::into_inner)
+            .collect::<Vec<_>>();
+        for y in 0..n {
+            first[y + 1] += first[y];
+        }
+        // Each part fills the lists of its own range of vertices, reading
+        // the arcs of all below its end: the lists come out ascending.
+        let total = first[n] as usize;
+        let mut vertex = vec![0u32; total];
+        let parts = rayon::current_num_threads();
+        let (mut tasks, mut rest, mut from) = (Vec::new(), vertex.as_mut_slice(), 0);
+        for part in 1..=parts {
+            let filled = (total * part / parts) as u32;
+            let to = if part == parts {
+                n
+            } else {
+                first.partition_point(|at| *at < filled).min(n)
+            };
+            let to = to.max(from);
+            let (lists, tail) = rest.split_at_mut((first[to] - first[from]) as usize);
+            tasks.push((from..to, lists));
+            (rest, from) = (tail, to);
+        }
+        tasks
+            .into_par_iter()
+            .with_max_len(1)
+            .for_each(|(range, lists)| {
+                let start = first[range.start];
+                let mut fill = first[range.clone()]
+                    .iter()
+                    .map(|at| at - start)
+                    .collect::<Vec<_>>();
+                for x in 0..range.end {
+                    heads(m, x, |y| {
+                        if let Some(at) = (y as usize)
+                            .checked_sub(range.start)
+                            .and_then(|y| fill.get_mut(y))
+                        {
+                            lists[*at as usize] = x as u32;
+                            *at += 1;
+                        }
+                    });
+                }
+            });
+        Self { first, vertex }
+    }
+
+    fn of_vertex(&self, x: usize) -> &[u32] {
+        &self.vertex[self.first[x] as usize..self.first[x + 1] as usize]
+    }
+
+    fn heap_bytes(&self) -> usize {
+        (self.first.len() + self.vertex.len()) * 4
+    }
+}
 
 /// The arc of `arcs` at `x` with head `y`.
 #[inline]
@@ -194,48 +331,8 @@ fn find(arcs: &DirectedArcs, x: usize, y: u32) -> Option<usize> {
         .map(|at| range.start + at)
 }
 
-/// By head, the arcs of one direction into it: (lower vertex, arc).
-struct Transposed {
-    first: Vec<u32>,
-    tail: Vec<u32>,
-    arc: Vec<u32>,
-}
-
-impl Transposed {
-    fn of(&self, y: usize) -> impl Iterator<Item = (u32, u32)> + '_ {
-        let range = self.first[y] as usize..self.first[y + 1] as usize;
-        self.tail[range.clone()]
-            .iter()
-            .copied()
-            .zip(self.arc[range].iter().copied())
-    }
-}
-
-fn transpose(arcs: &DirectedArcs, n: usize) -> Transposed {
-    let mut first = vec![0u32; n + 1];
-    for y in &arcs.head {
-        first[*y as usize + 1] += 1;
-    }
-    for y in 0..n {
-        first[y + 1] += first[y];
-    }
-    let mut fill = first.clone();
-    let mut tail = vec![0u32; arcs.head.len()];
-    let mut arc = vec![0u32; arcs.head.len()];
-    for x in 0..n {
-        for a in arcs.arcs(x) {
-            let y = arcs.head[a] as usize;
-            let at = fill[y] as usize;
-            tail[at] = x as u32;
-            arc[at] = a as u32;
-            fill[y] += 1;
-        }
-    }
-    Transposed { first, tail, arc }
-}
-
 /// A cell's outcome.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum TurnCell {
     Path {
         /// Without approach costs and access stretches.
@@ -244,6 +341,8 @@ pub(crate) enum TurnCell {
         distance_m: f64,
         origin_index: usize,
         destination_index: usize,
+        /// The path's edges, the origin's first, if asked for.
+        edges: Option<Box<[u32]>>,
     },
     /// No path but through the pockets of other endpoints, which are closed to
     /// this cell.
@@ -267,6 +366,8 @@ pub(crate) struct TurnMatrixQuery<'a> {
     /// which the metric cannot use: a path enters one only next to its own
     /// endpoints, searched locally (see [`source_seeds`]).
     pub pockets: &'a FxHashMap<u32, u32>,
+    /// Whether the cells' edges are wanted.
+    pub edges: bool,
     /// The profile whose restrictions apply.
     pub profile_bit: u16,
     /// The targets searched for earlier matrices of the same costs, where
@@ -480,6 +581,19 @@ struct Seed {
     local: Vec<u32>,
 }
 
+impl Seed {
+    /// The end of the vertex ranked `rank`.
+    fn at(rank: u32) -> Self {
+        Self {
+            rank,
+            dist: 0.0,
+            candidate: 0,
+            start: Sums::default(),
+            local: Vec::new(),
+        }
+    }
+}
+
 impl Reach {
     /// From `seeds`, upward (`upward`: over up arcs, a source's search;
     /// else down arcs, a target's).
@@ -563,7 +677,7 @@ impl Reach {
     fn edges_to(
         &self,
         m: &CompactMetric,
-        unpacking: &Unpacking,
+        unpacking: &Unpacking<'_>,
         mut slot: usize,
         count: usize,
         out: &mut Vec<u32>,
@@ -596,11 +710,11 @@ impl Reach {
     fn edges_from(
         &self,
         m: &CompactMetric,
-        unpacking: &Unpacking,
+        unpacking: &Unpacking<'_>,
         mut slot: usize,
         out: &mut Vec<u32>,
     ) {
-        out.push(m.node[self.rank[slot] as usize]);
+        out.push(m.edge(self.rank[slot]));
         while self.pred[slot] != NO_SLOT {
             let arc = self.arc[slot];
             slot = self.pred[slot] as usize;
@@ -738,15 +852,19 @@ impl LocalSearch {
         None
     }
 
-    fn seeds(&self, m: &CompactMetric) -> Vec<Seed> {
-        self.labels
-            .iter()
-            .map(|(edge, label)| Seed {
-                rank: m.rank[*edge as usize],
-                dist: label.dist,
-                candidate: label.candidate,
-                start: label.sums,
-                local: label.local.clone(),
+    /// The labels as a source's seeds, or a target's (`to_target`): a path
+    /// sets out on an edge itself, and comes to it or one of its copies.
+    fn seeds(&self, m: &CompactMetric, to_target: bool) -> Vec<Seed> {
+        (self.labels.iter())
+            .flat_map(|(edge, label)| {
+                let copies = if to_target { usize::MAX } else { 1 };
+                m.ranks(*edge).take(copies).map(|rank| Seed {
+                    rank,
+                    dist: label.dist,
+                    candidate: label.candidate,
+                    start: label.sums,
+                    local: label.local.clone(),
+                })
             })
             .collect()
     }
@@ -786,7 +904,7 @@ fn in_own(q: &TurnMatrixQuery<'_>, own: &[u32], edge: u32) -> bool {
 fn source_seeds(
     g: &SearchGraph<'_>,
     m: &CompactMetric,
-    unpacking: &Unpacking,
+    unpacking: &Unpacking<'_>,
     q: &TurnMatrixQuery<'_>,
     points: &[AnalysisPoint],
 ) -> Option<Vec<Seed>> {
@@ -794,12 +912,15 @@ fn source_seeds(
     // A foreign pocket's edges are closed to this endpoint.
     let open = |edge: u32| !q.pockets.contains_key(&edge) || in_own(q, &own, edge);
     let mut search = LocalSearch::default();
-    for (index, point) in points.iter().enumerate() {
+    let remaining = |point: &AnalysisPoint| (1.0 - point.fraction).clamp(0.0, 1.0);
+    let (traversed, untraversed): (Vec<_>, Vec<_>) = (points.iter().enumerate())
+        .partition(|(_, point)| remaining(point) > SEED_TRAVERSED_FRACTION_EPSILON);
+    for (index, point) in traversed.into_iter().chain(untraversed) {
         let c = f64::from((q.edge_cost)(point.edge));
         if !c.is_finite() {
             continue;
         }
-        let remaining = (1.0 - point.fraction).clamp(0.0, 1.0);
+        let remaining = remaining(point);
         let along = Sums {
             cost: c * remaining,
             duration_s: f64::from(q.column.duration(point.edge)) * remaining,
@@ -823,11 +944,17 @@ fn source_seeds(
         for f in g.first_out[node]..g.first_out[node + 1] {
             // Exactly as the cell search charges it, with no restriction.
             let first = turn_sums(g, q, point.edge, f).keeping(0);
-            if first.cost.is_finite() && open(f) {
+            let dist = at + first.cost;
+            // A point right on a junction lies on the edges out of it too. At
+            // the same cost the path starts there, without a wait at the
+            // junction in its duration.
+            let ties =
+                (search.labels.get(&f)).is_some_and(|known| known.dist <= dist + tie_window(dist));
+            if dist.is_finite() && open(f) && !ties {
                 search.offer(
                     f,
                     Label {
-                        dist: at + first.cost,
+                        dist,
                         candidate: index as u32,
                         sums: along.plus(first),
                         local: vec![f],
@@ -837,7 +964,7 @@ fn source_seeds(
         }
     }
     if own.is_empty() {
-        return Some(search.seeds(m));
+        return Some(search.seeds(m, false));
     }
     // Turns into the pockets from outside them: (from, into).
     let entries = pocket_edges(q, &own)
@@ -851,7 +978,7 @@ fn source_seeds(
                 && !g.simple_restricted(*u, *p, q.profile_bit)
         })
         .collect::<Vec<_>>();
-    let entered = Ancestors::of(m, entries.iter().map(|(u, _)| m.rank[*u as usize]));
+    let entered = Ancestors::of(m, entries.iter().flat_map(|(u, _)| m.ranks(*u)));
     for _ in 0..POCKET_ROUNDS {
         while let Some(e) = search.pop() {
             let node = g.edge_target[e as usize] as usize;
@@ -876,7 +1003,7 @@ fn source_seeds(
             }
         }
         // Returns into the pockets over the metric.
-        let reach = Reach::new(m, search.seeds(m), true);
+        let reach = Reach::new(m, search.seeds(m, false), true);
         let bounds = entered.costs(m, &reach, false);
         let mut returned = false;
         for (u, p) in &entries {
@@ -885,21 +1012,13 @@ fn source_seeds(
                 .labels
                 .get(p)
                 .map_or(f64::INFINITY, |label| label.dist);
-            let bound = entered.at(&bounds, m.rank[*u as usize]);
+            let bound = (m.ranks(*u))
+                .map(|rank| entered.at(&bounds, rank))
+                .fold(f64::INFINITY, f64::min);
             if !into.cost.is_finite() || bound + into.cost >= known {
                 continue;
             }
-            let to_u = Reach::new(
-                m,
-                vec![Seed {
-                    rank: m.rank[*u as usize],
-                    dist: 0.0,
-                    candidate: 0,
-                    start: Sums::default(),
-                    local: Vec::new(),
-                }],
-                false,
-            );
+            let to_u = Reach::new(m, m.ranks(*u).map(Seed::at).collect(), false);
             // The metric is a lower bound: only a cheaper bound may return.
             let Some((bound, sslot, tslot)) = meet(&reach, &to_u) else {
                 continue;
@@ -928,7 +1047,7 @@ fn source_seeds(
             }
         }
         if !returned {
-            return Some(search.seeds(m));
+            return Some(search.seeds(m, false));
         }
     }
     None
@@ -945,7 +1064,7 @@ fn source_seeds(
 fn target_seeds(
     g: &SearchGraph<'_>,
     m: &CompactMetric,
-    unpacking: &Unpacking,
+    unpacking: &Unpacking<'_>,
     q: &TurnMatrixQuery<'_>,
     points: &[AnalysisPoint],
 ) -> Option<Vec<Seed>> {
@@ -980,7 +1099,7 @@ fn target_seeds(
         );
     }
     if own.is_empty() {
-        return Some(search.seeds(m));
+        return Some(search.seeds(m, true));
     }
     // Turns out of the pockets: (from, onto).
     let exits = pocket_edges(q, &own)
@@ -1027,7 +1146,7 @@ fn target_seeds(
             }
         }
         // Leaving the pockets over the metric, to come back or not.
-        let reach = Reach::new(m, search.seeds(m), false);
+        let reach = Reach::new(m, search.seeds(m, true), false);
         let bounds = left.costs(m, &reach, true);
         let mut returned = false;
         for (p, v) in &exits {
@@ -1041,17 +1160,7 @@ fn target_seeds(
                 continue;
             }
             // From `v`'s end: the turn onto it charged `q(v)` already.
-            let from_v = Reach::new(
-                m,
-                vec![Seed {
-                    rank: m.rank[*v as usize],
-                    dist: 0.0,
-                    candidate: 0,
-                    start: Sums::default(),
-                    local: Vec::new(),
-                }],
-                true,
-            );
+            let from_v = Reach::new(m, vec![Seed::at(m.rank[*v as usize])], true);
             let Some((bound, sslot, tslot)) = meet(&from_v, &reach) else {
                 continue;
             };
@@ -1078,7 +1187,7 @@ fn target_seeds(
             }
         }
         if !returned {
-            return Some(search.seeds(m));
+            return Some(search.seeds(m, true));
         }
     }
     None
@@ -1135,7 +1244,7 @@ const MERGED_SOURCES: usize = 16;
 pub(crate) fn turn_matrix(
     g: &SearchGraph<'_>,
     m: &CompactMetric,
-    unpacking: &Unpacking,
+    unpacking: &Unpacking<'_>,
     q: &TurnMatrixQuery<'_>,
     sources: &[Vec<AnalysisPoint>],
     targets: &[Vec<AnalysisPoint>],
@@ -1352,6 +1461,14 @@ pub(crate) fn turn_matrix(
             distance_m: path.distance_m,
             origin_index: reach.seed(sslot).candidate as usize,
             destination_index: target.seed(tslot).candidate as usize,
+            edges: q.edges.then(|| {
+                let mut edges = Vec::new();
+                reach.edges_to(m, unpacking, sslot, usize::MAX, &mut edges);
+                // The target's side starts at the edge the source's ends on.
+                edges.pop();
+                target.edges_from(m, unpacking, tslot, &mut edges);
+                edges.into_boxed_slice()
+            }),
         }
     };
     rows.par_iter()
@@ -1520,7 +1637,7 @@ impl ArcSums {
     fn build(
         g: &SearchGraph<'_>,
         m: &CompactMetric,
-        unpacking: &Unpacking,
+        unpacking: &Unpacking<'_>,
         q: &TurnMatrixQuery<'_>,
         trees: &[(&mut Reach, Vec<bool>)],
     ) -> Self {
@@ -1571,10 +1688,15 @@ impl ArcSums {
 }
 
 /// The two halves of the shortcut `arc` of lower vertex `x`, in path order,
-/// and their lower vertex (see [`Unpacking::build`]); `None` for a turn.
+/// and their lower vertex (see [`Triangles`]); `None` for a turn.
 #[inline]
-fn halves(m: &CompactMetric, unpacking: &Unpacking, arc: u32, x: u32) -> Option<(u32, u32, u32)> {
-    let z = unpacking.mid[arc as usize];
+fn halves(
+    m: &CompactMetric,
+    unpacking: &Unpacking<'_>,
+    arc: u32,
+    x: u32,
+) -> Option<(u32, u32, u32)> {
+    let z = unpacking.mid(m, arc, x);
     if z == NO_NODE {
         return None;
     }
@@ -1596,10 +1718,10 @@ fn turn_of(m: &CompactMetric, arc: u32, x: u32) -> (u32, u32) {
     let up_len = m.up.head.len() as u32;
     if arc < up_len {
         let y = m.up.head[arc as usize];
-        (m.node[x as usize], m.node[y as usize])
+        (m.edge(x), m.edge(y))
     } else {
         let y = m.down.head[(arc - up_len) as usize];
-        (m.node[y as usize], m.node[x as usize])
+        (m.edge(y), m.edge(x))
     }
 }
 
@@ -1680,7 +1802,7 @@ fn violates_complex(g: &SearchGraph<'_>, profile_bit: u16, edges: &[u32]) -> boo
 /// at the seed's own).
 fn path_edges(
     m: &CompactMetric,
-    unpacking: &Unpacking,
+    unpacking: &Unpacking<'_>,
     source: &Reach,
     sslot: usize,
     target: &Reach,
@@ -1694,7 +1816,7 @@ fn path_edges(
         slot = source.pred[slot] as usize;
         up.push((arc, source.rank[slot]));
     }
-    let seed = m.node[source.rank[slot] as usize];
+    let seed = m.edge(source.rank[slot]);
     if out.last() != Some(&seed) {
         out.push(seed);
     }
@@ -1711,7 +1833,7 @@ fn path_edges(
 
 /// Appends the heads of the turns of `arc`, of lower vertex `x`, in path
 /// order.
-fn unpack(m: &CompactMetric, unpacking: &Unpacking, arc: u32, x: u32, out: &mut Vec<u32>) {
+fn unpack(m: &CompactMetric, unpacking: &Unpacking<'_>, arc: u32, x: u32, out: &mut Vec<u32>) {
     let mut pending = vec![(arc, x)];
     while let Some((arc, x)) = pending.pop() {
         match halves(m, unpacking, arc, x) {
