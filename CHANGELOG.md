@@ -9,6 +9,12 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **The released `wayfarer` binaries are built with profile-guided
+  optimization** (`scripts/pgo-build.sh`), trained on compiles and requests
+  over the fixtures. Packages and results are the same. Compiling a container
+  takes about 5 % less CPU time, matrices, isochrones and rasters 4 to 8 %
+  less; `terrain compile`, which the training leaves out, takes 7 % more.
+
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from

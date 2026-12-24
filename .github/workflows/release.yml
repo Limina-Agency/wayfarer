@@ -48,12 +48,16 @@ jobs:
       - run: |
           rustup toolchain install
           rustup target add ${{ matrix.target }}
+          # llvm-profdata, for scripts/pgo-build.sh.
+          rustup component add llvm-tools
       # Third-party notices (about.toml, about.hbs) for each archive, from the
       # crates its binary links.
       - run: cargo install cargo-about --version 0.9.3 --locked --features cli
       - name: Build the wayfarer binary
+        # Profile-guided: laid out and inlined by what a training run on the
+        # fixtures executes. The C libraries below are plain builds.
         run: |
-          cargo build --release --target ${{ matrix.target }} -p wayfarer-cli
+          scripts/pgo-build.sh ${{ matrix.target }}
           out="wayfarer-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
           mkdir "$out"
           cp target/${{ matrix.target }}/release/wayfarer target/${{ matrix.target }}/release/wayfarer.exe \
