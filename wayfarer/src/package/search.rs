@@ -2828,6 +2828,17 @@ pub(crate) struct JunctionFrom {
     speed_mps: f64,
 }
 
+/// Whether `turn` at an edge's end with the junction byte `junction` loses no
+/// time: straight on, uncontrolled and not yielding.
+#[inline]
+fn nothing_lost(junction: u8, turn: Turn) -> bool {
+    match turn {
+        Turn::Along => true,
+        Turn::Back => false,
+        Turn::Onto(deg) => junction == 0 && deg.is_none_or(|deg| deg < 35),
+    }
+}
+
 impl JunctionFrom {
     #[inline]
     pub(crate) fn edge(g: &SearchGraph<'_>, column: &CostColumn<'_>, previous: u32) -> Self {
@@ -2861,8 +2872,7 @@ impl JunctionFrom {
             Turn::Back => Some(180),
             Turn::Onto(deg) => deg,
         };
-        // Straight on, uncontrolled and not yielding: nothing lost.
-        if self.junction == 0 && turn_deg.is_none_or(|deg| deg < 35) {
+        if nothing_lost(self.junction, turn) {
             return 0.0;
         }
         model.delay_s(&JunctionTransition {
@@ -2911,6 +2921,10 @@ impl SearchGraph<'_> {
             return 0.0;
         }
         let turn = TurnFrom::edge(self, previous).turn(self, next);
+        // Before the lengths and speeds are read.
+        if nothing_lost(self.junction(previous as usize), turn) {
+            return 0.0;
+        }
         JunctionFrom::edge(self, column, previous).delay_s(
             turn,
             f64::from(self.edge_length[next as usize]),

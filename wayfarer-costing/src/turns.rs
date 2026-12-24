@@ -75,21 +75,21 @@ pub enum Turn {
 /// of an edge's successors reads it once.
 #[derive(Debug, Clone, Copy)]
 pub struct TurnFrom {
+    edge: u32,
     shared_info: u32,
     flags: u8,
     heading_end: u16,
-    road_rank: u8,
 }
 
 impl TurnFrom {
     #[inline]
     pub fn edge(g: &Sections<'_>, previous: u32) -> Self {
-        let previous = previous as usize;
+        let index = previous as usize;
         Self {
-            shared_info: g.edge_shared_info[previous],
-            flags: g.edge_flags[previous],
-            heading_end: g.heading_end(previous),
-            road_rank: g.road_rank[previous],
+            edge: previous,
+            shared_info: g.edge_shared_info[index],
+            flags: g.edge_flags[index],
+            heading_end: g.heading_end(index),
         }
     }
 
@@ -136,7 +136,8 @@ impl TurnFrom {
                     g.edge_shared_info[next] as usize,
                 )
             },
-            self.road_rank,
+            // Read here: most turns are none.
+            g.road_rank[self.edge as usize],
             g.road_rank[next],
         )
     }
