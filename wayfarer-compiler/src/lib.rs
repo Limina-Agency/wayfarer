@@ -61,6 +61,7 @@ use wayfarer_line_network::{
 };
 #[cfg(test)]
 use wayfarer_line_network::{RunSegment, SegmentRun};
+use wayfarer_package::sort::par_sort_unstable;
 use wayfarer_package::{codec, math};
 use wayfarer_road_graph::{
     DirectionalAccess, EnhanceOptions, Hazmat, NodeBarrierTags, ROAD_GRAPH_SNAPSHOT_VERSION,
@@ -1310,7 +1311,7 @@ impl NodeRefs {
         let node_ids = if id_bits + index_bits <= u64::BITS {
             let mut words = Vec::with_capacity(total);
             words.extend(refs.map(|(id, at)| id.abs_diff(lowest) << index_bits | u64::from(at)));
-            words.par_sort_unstable();
+            par_sort_unstable(&mut words);
             let index = (1u64 << index_bits) - 1;
             found.number(words.into_iter().map(|word| {
                 let id = lowest.wrapping_add_unsigned(word >> index_bits);
@@ -1318,7 +1319,7 @@ impl NodeRefs {
             }))
         } else {
             let mut refs = refs.collect::<Vec<_>>();
-            refs.par_sort_unstable();
+            par_sort_unstable(&mut refs);
             found.number(refs.into_iter())
         };
         (node_ids, found)

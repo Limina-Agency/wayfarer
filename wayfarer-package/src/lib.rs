@@ -91,6 +91,8 @@ pub mod request;
 pub mod sar;
 mod setters;
 #[doc(hidden)]
+pub mod sort;
+#[doc(hidden)]
 pub mod temp_file;
 pub mod time_zone;
 pub mod turn_cch;

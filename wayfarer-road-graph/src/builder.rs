@@ -978,7 +978,7 @@ fn point_flags(
             .filter(|(_, (_, flag))| **flag & MAYBE_SHARED_POINT != 0)
             .map(move |(at, (&point, _))| (point_key(point), start + at as u32))
     });
-    keyed.par_sort_unstable();
+    wayfarer_package::sort::par_sort_unstable(&mut keyed);
 
     // Every point is in one run at most, so each flag and link is one
     // thread's: the atomics only let the runs write to scattered places.

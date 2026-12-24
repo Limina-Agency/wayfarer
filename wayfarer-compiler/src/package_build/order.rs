@@ -20,6 +20,7 @@ use wayfarer_package::TraversalDirection;
 use wayfarer_package::format::{
     RoutingPackageError, edge_id_span_limit, fixed_xyz, to_e7, unit_xyz,
 };
+use wayfarer_package::sort::par_sort_unstable;
 use wayfarer_road_graph::{
     EdgeColumn, NodeColumn, ResolvedEdgeRestriction, RoadGraph, SharedInfoIndex,
 };
@@ -213,7 +214,7 @@ fn package_node_order(graph: &RoadGraph) -> Result<(Vec<u32>, usize), RoutingPac
                 (world_node_key(lat, lng), raw as u32)
             })
             .collect::<Vec<_>>();
-        nodes.par_sort_unstable();
+        par_sort_unstable(&mut nodes);
         // Nodes of one position go by the rest of their key.
         for ties in nodes
             .chunk_by_mut(|left, right| left.0 == right.0)
