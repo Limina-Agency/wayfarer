@@ -20,7 +20,7 @@ from wayfarer import errors
 from .conftest import CASINO, FONTVIEILLE, MONACO_PBF, OFFSHORE, PORT
 
 
-def big_matrix_request(n: int = 120, profile: str = "on_foot") -> dict:
+def big_matrix_request(n: int = 500, profile: str = "on_foot") -> dict:
     """A matrix long enough to cancel while it runs (about a second in a
     release build)."""
     rng = random.Random(7)
