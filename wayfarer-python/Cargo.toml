@@ -73,7 +73,3 @@ opt-level = 3
 [profile.release]
 lto = "fat"
 codegen-units = 1
-
-# Until osm-pbf-ingest 0.8.1 is published (see the patch in ../Cargo.toml).
-[patch.crates-io]
-osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "feat/stream-node-locations" }

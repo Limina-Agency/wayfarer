@@ -290,7 +290,8 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   after the passes) and takes 3:43 instead of 5:20; the split reading the
   extract locates in 24 s instead of 143 s and takes 1:43 instead of 3:44.
   Poland in 4 passes: 11 s instead of 37 s. Europe's partition spent 23.5 of
-  its 42.5 minutes locating in 8 passes.
+  its 42.5 minutes locating in 8 passes; with the other changes here it now
+  spends 4.4 of 9.3 (the extract of 2026-12-23, 8 GiB, 4 cores).
 - **Walks in packages with elevation are searched with the hills in mind.**
   Their searches were bounded by the walking costs without slopes, and tried
   every way round a range before crossing it. In a package with elevation the
@@ -358,7 +359,7 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   split into 21 containers takes 7.7 s instead of 16.2 s, and into 422
   containers 17.7 s instead of 51.4 s.
 
-- **The compiler reads PBF with `osm-pbf-ingest` 0.8.0** (from 0.5.0), which
+- **The compiler reads PBF with `osm-pbf-ingest` 0.8.1** (from 0.5.0), which
   adds `changes::split_pbf`, `extract::extract_pbf`, batched node lookups
   (`NodeLocationStore::get_many`), `PrepareOptions::keep_relations` and
   libdeflate inflation of PBF blobs. A relation member's role is now an

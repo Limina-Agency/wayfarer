@@ -29,7 +29,7 @@ libm = "0.2.16"
 libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
 mimalloc = { version = "0.1", default-features = false }
 # OSM PBF passes, published from its own repository (Limina-Agency/osm-pbf-ingest).
-osm-pbf-ingest = "0.8.0"
+osm-pbf-ingest = "0.8.1"
 petgraph = "0.8"
 rayon = "1.10"
 roaring = "0.12"
@@ -88,10 +88,3 @@ opt-level = 3
 [profile.release]
 lto = "fat"
 codegen-units = 1
-
-# Until osm-pbf-ingest 0.8.1 is published: its stream_node_locations
-# (Limina-Agency/osm-pbf-ingest, feat/stream-node-locations). Replace with
-# `osm-pbf-ingest = "0.8.1"` above and drop this, and the allow-git entry in
-# deny.toml, once it is.
-[patch.crates-io]
-osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "feat/stream-node-locations" }
