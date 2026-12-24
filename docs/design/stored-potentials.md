@@ -1,5 +1,11 @@
 # Stored potentials: the CCH topology and metrics in the package
 
+**Packages now store search arcs instead** (section 11): the arcs of the
+customized hierarchy that some shortest path takes, without the topology.
+Sections 1 to 10 are the design it replaced, whose sections (322 to 324)
+the engine still reads in older packages, and which a compile falls back to
+for a column whose arcs outgrow the new layout.
+
 Status: built (POT 5 and POT 6 in one branch, `perf/stored-cch-potentials`).
 Where the build differs from this design:
 
@@ -252,3 +258,122 @@ checks then cover the new sections like any other package bytes.
   `CompileRequest.storedPotentials`; customization arrays on demand.
 - Format-3 release (0.7): stored potentials on by default; Poland and Mobile
   measurement (first route, heap, package size).
+
+## 11. Search arcs
+
+`CchSearchArcs` (326, `wayfarer_package::search_arcs`) replaces the topology
+and `CchMetric` for searches.
+
+**Why.** The topology and one metric are a quarter of a package (631 MiB of
+Poland's 2.36 GiB), and a potential reads all the arcs of every ancestor of
+a node. Most of those arcs are there for the topology's sake: a CCH keeps
+every arc some costs could need. On one column's costs, about 60 % of
+Poland's arcs for a car and 30 % on foot have a detour through higher nodes
+that costs no more, in each direction they can be used.
+
+**Pruning** (`search_arcs::prune`). From the top rank down, each arc's least
+cost over paths through nodes above its lower end is the least of its weight
+and, over the lower end's other upward arcs, that arc's weight plus the
+least cost between the two higher ends, known by then. A weight goes when
+such a path starts with a strictly cheaper arc and costs no more. The
+strictness orders the arcs, so a chain of detours always ends in arcs that
+stay; least costs are rounded up to f32, so rounding keeps an arc too many
+at worst. Every distance the hierarchy gives stays the same (this is
+"perfect customization" in Dibbelt, Strasser and Wagner's *Customizable
+Contraction Hierarchies*). Weights that stay keep their bits.
+
+**Searching.** With arcs missing, the lowest upward neighbour of a node is
+no longer its elimination-tree parent, so a search can't walk the tree. It
+follows the arcs that stay instead, which reach fewer nodes: on Poland an
+average node's search visits 423 nodes over 19,500 arcs for a car instead of
+734 over 112,200, and on foot 648 over 43,300.
+
+**Layout.** Per column, blocks of 32 nodes: which nodes have equal weights
+both ways (stored once: 80 % of the car's arcs, all of the walking ones) and
+which have their heads as 16-bit distances, where each node's arcs end, then
+the arcs, each node's heads and weights together. An index of one u32 per
+block finds them. That is 2.4 bytes a node and, for most arcs, 6 bytes an arc
+instead of 4 bytes for the head and 8 for the two weights. A node's arcs are
+in one or two cache lines. The module's docs give the exact layout.
+
+**What is stored.** `--stored-potentials` keeps its set. Profile names and
+`all` name the columns with search arcs, `topology` adds sections 322 and
+323. Default: `wheeled,on_foot`, of those the package has a column for. Two
+columns of search arcs take less space than the topology and one metric
+did.
+
+**Walking with slopes.** In a package with elevation a walker's costs are the
+stored ones with slopes on them, and bounds of the stored, flat ones say
+nothing of the hills. There the walking columns' arcs weigh the costs with
+slopes instead (`wayfarer_costing::slopes`), with the turn floors of section
+12 on top as for every column, and the top 8 bits of the section's `param`
+name the slopes' revision (`WALKING_SLOPE_REVISION`, 0 for flat arcs). An
+engine of another slope revision skips the walking columns' arcs and still
+reads the car's. It customizes that metric on the first walk, as any engine
+does on a package with elevation that stores no walking arcs. One with flat
+walking arcs (a container, whose portal bounds are flat too) keeps to those.
+On Małopolska the walking arcs grow from 27.8 to 31.6 MB (the package by 1.6
+%): a climb and its descent cost different times, so few arcs have equal
+weights both ways. Twelve walks of about 100 km take 63 ms instead of 365 with
+flat bounds, as without elevation. Matrices on the turn CCH don't read them.
+
+**What still needs the topology.** Customizing: a column without search arcs,
+the own costs of `Tracked`, `Emergency` and SAR routes, and a request metric
+of a large matrix. The engine then builds it, once per package, unless the
+package stores it (`--stored-potentials wheeled,on_foot,topology`).
+
+**Checks.** `open` checks each block: it starts where the last one ended, its
+nodes' ends ascend and make whole arcs, heads strictly ascend above their
+node and below the node count, so that every search ends, and weights are
+not negative or NaN. `verify` builds the hierarchy, customizes and prunes
+each column, and compares the bytes (`RoutingPackage::verify` for the arcs
+with slopes: the package crate doesn't know the costing). The arcs are
+derived data as before, neither REQUIRED nor IDENTITY: an older engine skips
+the section and builds its potentials on first use. Their section hash covers
+them, not the cell directory's cell hashes.
+
+## 12. Turn floors
+
+**Why.** A potential from edge costs alone knows nothing of turns, and a car
+route pays for one at most junctions. An A* settles every edge whose bound
+falls short of the route's cost by less than the turns on the route add up
+to, which was thousands of edges for a long drive.
+
+**The floors** (`wayfarer_package::turn_cost`). Every edge gets two parts of
+the turns around it, from the graph alone:
+
+- `beta(e)`: the least cost of any turn onto `e`, at its source;
+- `alpha(e)`: the least that the turns off `e` cost beyond the `beta` of the
+  edge they lead to, at its target.
+
+So a turn from `e` onto `f` costs at least `alpha(e) + beta(f)`. The search
+arcs are customized with `cost + alpha + beta` instead of `cost`, so every
+path's length is still at most its cost, and one number per arc is all that
+is stored, as before. A search adds nothing at query time.
+
+**What it changes.** The bounds are lower bounds but no longer consistent: a
+path's last edge has paid its `alpha` before the turn is known. A search that
+stops when its two sides' keys add up to the best path needs consistent
+bounds. The route search doesn't use that rule under potentials: each side is
+an A* of its own, labels are queued again when they improve, and either
+side's best key ends the search. With bounds this tight a second side mostly
+repeats the first, so it starts only after 2,000 edges. From then on 15 of
+16 steps go to the side with the higher best key, which is closer to
+ending the search.
+
+**Costs that don't count turns so.** Where the engine scales a stored column
+by a factor above 1, the turns don't scale with it, so the factor is capped at 1.
+Access from off the road network (the patch search) keeps the plain rule and
+takes the floors at a node back out of its bounds.
+
+**Revision.** The floors depend on the turn cost model, which the package
+doesn't otherwise record. Sections whose values count them (`CchSearchArcs`,
+`PortalBound`) carry `TURN_FLOOR_REVISION` in bits 16 to 23 of their
+`param`, below the slopes' revision (section 11). A reader skips a section of
+another floor revision whole, whatever its slopes, and builds its potentials
+on first use. A change to the turn costs must raise the revision.
+`examples/store_search_arcs` adds current sections to a package that has none
+or older ones, without the extract. The walking arcs it writes are flat: a
+package with elevation is better compiled again, or given the car's alone.
+
+`CchMetric` (324) holds plain weights as before.

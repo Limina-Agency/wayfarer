@@ -18,10 +18,9 @@ pub(crate) fn unidirectional() -> bool {
     switch("WAYFARER_UNIDIRECTIONAL")
 }
 
-/// `WAYFARER_EXACT_STOP`: end bidirectional route searches on the
-/// symmetric stop, exact under merely admissible bounds (about 5x the
-/// visited edges of the default stop on regional routes). CCH potentials
-/// are consistent, so the default stop is exact too.
+/// `WAYFARER_EXACT_STOP`: end bidirectional route searches with
+/// straight-line bounds on the stop those under CCH potentials use, exact
+/// under merely admissible bounds.
 pub(crate) fn exact_stop() -> bool {
     #[cfg(test)]
     if EXACT_STOP.with(std::cell::Cell::get) {
@@ -39,6 +38,22 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn force_exact_stop(value: bool) {
     EXACT_STOP.with(|flag| flag.set(value));
+}
+
+thread_local! {
+    static FORWARD_ALONE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The edges a route search's forward side settles before the backward side
+/// starts, where a test set them ([`set_forward_alone`]).
+pub(crate) fn forward_alone() -> Option<usize> {
+    FORWARD_ALONE.with(std::cell::Cell::get)
+}
+
+/// Sets [`forward_alone`] on this thread (0: the sides start together), or
+/// with `None` leaves it to the search again.
+pub(crate) fn set_forward_alone(edges: Option<usize>) {
+    FORWARD_ALONE.with(|cell| cell.set(edges));
 }
 
 const POTENTIALS_UNSET: u8 = u8::MAX;

@@ -7,7 +7,7 @@
 //! edge-based A* whose potential uses only what a bundle of two separately
 //! compiled regions would hold: each region's own CCH distances, and the
 //! lower bounds between its portal nodes (module `bounds`). That is search
-//! (b) of the analysis: potentials stay admissible and consistent, so routes
+//! (b) of the analysis: potentials stay admissible, so routes
 //! are exact for anything the package search handles exactly, and the
 //! parity checks compare them route for route with the package's own search
 //! (and, in the tests, the reference oracle). The overlay is exact for the
@@ -31,7 +31,7 @@
 
 mod bounds;
 mod bundle;
-mod bundle_bidir;
+mod bundle_ahead;
 mod bundle_search;
 mod seam;
 mod search;
@@ -52,7 +52,7 @@ pub use bundle::{
 pub use seam::SeamSummary;
 
 use crate::package::SearchGraph;
-use crate::package::cch::{CchTopology, PotentialScratch, PotentialStats};
+use crate::package::cch::{PotentialScratch, PotentialStats};
 use crate::package::search::analysis::{override_bounds, resolve_location};
 use crate::package::search::{
     SearchCounters, SearchOutcome, SearchPath, SearchQuery, approach_costs, potential_plan,
@@ -139,7 +139,10 @@ impl SeamRouter {
         let seam = {
             let view = package.view();
             let potentials = view.cch.ok_or(SeamError::NoPotentials)?;
-            VirtualSeam::cut(&potentials.topology, &view)?
+            VirtualSeam::cut(
+                potentials.topology(&view).ok_or(SeamError::NoPotentials)?,
+                &view,
+            )?
         };
         Ok(Self {
             package,
@@ -216,13 +219,10 @@ impl SeamRouter {
             let scratch: [RefCell<PotentialScratch>; 2] = Default::default();
             let (path, counters, overlay) = match bound {
                 SeamBound::Regions => {
-                    let (potential, stats) = prepared.bounds.potential(
-                        prepared.topology,
-                        &self.seam,
-                        &targets,
-                        prepared.factor,
-                        &scratch,
-                    );
+                    let (potential, stats) =
+                        prepared
+                            .bounds
+                            .potential(&self.seam, &targets, prepared.factor, &scratch);
                     let (path, counters) = search::run(g, query, |node| potential.get(node));
                     (path, counters, Some(stats))
                 }
@@ -334,10 +334,14 @@ impl SeamRouter {
                         )
                         .ok_or(SeamError::UnsupportedProfile)?;
                         let built = Arc::new(RegionBounds::build(
-                            plain.topology,
+                            plain
+                                .view
+                                .cch
+                                .and_then(|potentials| potentials.topology(&plain.view))
+                                .ok_or(SeamError::NoPotentials)?,
                             &plain.view,
                             &self.seam,
-                            plan.metric.costs(),
+                            plan.metric.costs(&plain.view),
                         ));
                         if let Ok(mut cache) = self.bounds.lock() {
                             cache.entry(plain.stored).or_insert_with(|| built.clone());
@@ -348,7 +352,6 @@ impl SeamRouter {
             };
             work(&Prepared {
                 view: plain.view,
-                topology: plain.topology,
                 query: plain.query,
                 bounds: &bounds,
                 factor: plain.factor,
@@ -361,7 +364,6 @@ impl SeamRouter {
 /// costing, no overrides, gates or budget (what the prototypes handle).
 pub(crate) struct PlainQuery<'a> {
     pub(crate) view: SearchGraph<'a>,
-    pub(crate) topology: &'a CchTopology,
     pub(crate) query: SearchQuery<'a>,
     /// The stored column the query costs with.
     pub(crate) stored: usize,
@@ -387,8 +389,7 @@ pub(crate) fn with_plain_query<T, E: From<SeamError>>(
             profile,
             package.profile_bit(profile),
         ));
-    let potentials = view.cch.ok_or(SeamError::NoPotentials)?;
-    let topology = &potentials.topology;
+    view.cch.ok_or(SeamError::NoPotentials)?;
     let column = handle.column(&view);
     let stored = handle
         .bounding_stored_column()
@@ -426,7 +427,6 @@ pub(crate) fn with_plain_query<T, E: From<SeamError>>(
     };
     work(PlainQuery {
         view,
-        topology,
         query,
         stored,
         factor,
@@ -436,7 +436,6 @@ pub(crate) fn with_plain_query<T, E: From<SeamError>>(
 /// A plain query and what its seam search needs.
 struct Prepared<'a> {
     view: SearchGraph<'a>,
-    topology: &'a CchTopology,
     query: SearchQuery<'a>,
     bounds: &'a RegionBounds,
     /// Scales the column's metric to the query's costs.

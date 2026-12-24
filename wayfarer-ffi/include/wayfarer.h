@@ -140,8 +140,8 @@ char *wayfarer_versions(void);
 /* Opens the package at `path` (UTF-8, also on Windows: see "Paths and
  * text"). `options_json` is NULL or {"memoryProfile": "desktop" |
  * "mobile", "warmUp": bool, "validation": "full" | {"trusted": token},
- * "memoryBudgetBytes": number}. On success `*package` is the handle and
- * `*out_json` the package info. With "warmUp": true it returns at once and a
+ * "memoryBudgetBytes": number, "matrixPreparationBytes": number}. On success
+ * `*package` is the handle and `*out_json` the package info. With "warmUp": true it returns at once and a
  * library thread builds what a first drive needs (about 0.3 s on a regional
  * package); a request that comes earlier waits only for what is left. With
  * {"trusted": token}, the "trustToken" of a wayfarer_verify of the same file,
@@ -153,7 +153,10 @@ char *wayfarer_versions(void);
  * requests (pooled search pages, derived cost columns, own metrics, walked
  * pockets; least recently used dropped first); absent, the memory profile's
  * default: unbounded on desktop, 64 MiB on mobile. A request that needs more
- * still runs. */
+ * still runs. "matrixPreparationBytes" is the memory a large matrix may take
+ * to prepare turn potentials for itself, which it and later matrices are then
+ * answered from (0: never); absent, 2 GiB on desktop, enough for about 5
+ * million edges, and 0 on mobile. */
 int32_t wayfarer_open(const char *path,
                               const char *options_json,
                               WayfarerPackage **package,
@@ -177,7 +180,8 @@ void wayfarer_close(WayfarerPackage *package);
  * "validation" (the checks the open ran: "full" or "trusted"), "memory"
  * (the dirty memory it holds now, by part: "totalBytes", "budgetedBytes",
  * "budgetBytes", "searchStateBytes", "derivedColumnBytes", "ownMetricBytes",
- * "potentialBytes", "pocketBytes", "matrixTargetBytes"), quality, and
+ * "potentialBytes", "pocketBytes", "matrixTargetBytes", "matrixTurnBytes"),
+ * quality, and
  * "sarCapability" (the SAR relaxations "available" and
  * "unavailable" on it, and on a package with SAR data the least
  * "legalAccessMinFactor", "wrongWayMinFactor" and

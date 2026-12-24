@@ -36,12 +36,15 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 
 use wayfarer_package::format::Sections;
+use wayfarer_package::turn_cost::{add_floor, turn_floor};
 
 use super::seam::VirtualSeam;
 use crate::package::cch::{
-    CchMetric, CchPotential, CchTopology, GateDistances, POTENTIAL_MARGIN, PotentialScratch,
+    CchMetric, CchPotential, CchTopology, GateDistances, MetricCosts, POTENTIAL_MARGIN,
+    PotentialScratch,
 };
 
 /// Offsets are lowered by this share against rounding (see the module docs).
@@ -93,17 +96,17 @@ impl RegionBounds {
     /// The bounds of the metric customized from `costs` (one per package
     /// edge, infinite = unusable).
     pub(crate) fn build(
-        topology: &CchTopology,
+        topology: &Arc<CchTopology>,
         g: &Sections<'_>,
         seam: &VirtualSeam,
-        costs: &[f32],
+        costs: MetricCosts<'_>,
     ) -> Self {
         let started = crate::clock::Stopwatch::start();
         let metric = |region: u8| {
             let restricted = (0..g.edge_count)
                 .map(|edge| {
                     if seam.inside(edge as u32, g.edge_target[edge], region) {
-                        costs[edge]
+                        costs.cost(edge as u32)
                     } else {
                         f32::INFINITY
                     }
@@ -117,8 +120,10 @@ impl RegionBounds {
         let mut portal_arcs = Vec::new();
         for edge in 0..g.edge_count as u32 {
             let target = g.edge_target[edge as usize];
-            if seam.is_portal(edge, target) && costs[edge as usize].is_finite() {
-                portal_arcs.push((seam.source(edge), target, f64::from(costs[edge as usize])));
+            if seam.is_portal(edge, target) && costs.cost(edge).is_finite() {
+                // As in the regions' metrics.
+                let cost = add_floor(costs.cost(edge), turn_floor(g, edge));
+                portal_arcs.push((seam.source(edge), target, f64::from(cost)));
             }
         }
         let mut nodes = portal_arcs
@@ -148,7 +153,7 @@ impl RegionBounds {
                 .filter(|node| usize::from(seam.owner(*node)) == region)
                 .collect::<Vec<_>>();
             if !exits.is_empty() {
-                let distances = GateDistances::new(topology, &metric, false, &exits);
+                let distances = GateDistances::new(&metric, false, &exits);
                 for member in &member_nodes {
                     for (exit, distance) in exits.iter().zip(distances.from(*member)) {
                         if distance.is_finite() && exit != member {
@@ -186,7 +191,6 @@ impl RegionBounds {
     /// `factor` (see `search::potential_plan`).
     pub(crate) fn potential<'a>(
         &'a self,
-        topology: &'a CchTopology,
         seam: &'a VirtualSeam,
         targets: &[u32],
         factor: f64,
@@ -203,7 +207,7 @@ impl RegionBounds {
             if targets.is_empty() || region.member_nodes.is_empty() {
                 continue;
             }
-            let distances = GateDistances::new(topology, &region.metric, false, targets);
+            let distances = GateDistances::new(&region.metric, false, targets);
             for (vertex, node) in region.members.iter().zip(&region.member_nodes) {
                 offset[*vertex as usize] = distances
                     .from(*node)
@@ -244,7 +248,6 @@ impl RegionBounds {
                 .collect::<Vec<_>>();
             seeded_exit_count += seeds.len();
             CchPotential::with_offsets(
-                topology,
                 &r.metric,
                 &by_region[region],
                 &seeds,

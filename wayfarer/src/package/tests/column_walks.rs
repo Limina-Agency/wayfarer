@@ -9,6 +9,7 @@ use super::walks::{
     piece_graph_with, piece_points,
 };
 use super::*;
+use wayfarer_package::turn_cost;
 
 /// Sets the mobility mode mask of every edge of OSM way `way` in `graph`.
 fn set_way_modes(graph: &mut RoadGraph, way: i64, mask: u32) {
@@ -140,7 +141,8 @@ pub(super) fn turn_potential_engine(fixture: &Fixture, path: &Path) -> RoutingEn
     let stats = package
         .prepare_turn_potentials(&ALL_TEST_PROFILES)
         .expect("turn potentials");
-    assert_eq!(stats.vertex_count, package.counts().edge_count);
+    // Its edges, and copies for restrictions of several turns.
+    assert!(stats.vertex_count >= package.counts().edge_count);
     assert!(stats.metric_count > 0);
     RoutingEngine::from_package(Arc::new(package))
 }
@@ -194,6 +196,97 @@ fn cch_potentials_are_exact_node_distances() {
         let (pairs, mismatches) = cch::exactness_mismatches(&view, &potentials);
         assert!(pairs > 0, "{name}");
         assert_eq!(mismatches, 0, "{name}: {mismatches} of {pairs} pairs");
+    }
+}
+
+/// The package of `graph` in format 3, with every column's search arcs.
+fn persist_with_search_arcs(graph: &RoadGraph, path: &Path) -> Fixture {
+    let options = PackageBuildOptions {
+        package_format: wayfarer_package::format::PackageFormat::V3,
+        stored_potentials: Some(wayfarer_compiler::StoredPotentials::all()),
+        ..crate::test_support::test_options()
+    };
+    let fixture = persist_with(graph, path, &options);
+    let view = fixture.package.file.view();
+    let potentials = fixture.package.cch.prepare(&view).expect("potentials");
+    for column in 0..potentials.stored_column_count() {
+        assert!(
+            potentials
+                .stored_metric(&view, column)
+                .unwrap()
+                .on_search_arcs()
+        );
+    }
+    fixture
+}
+
+#[test]
+fn stored_search_arcs_give_exact_node_distances() {
+    let dir = tempdir().unwrap();
+    let graphs = [
+        ("grid", grid_graph()),
+        ("costing", costing_grid_graph()),
+        ("junction", junction_graph()),
+        ("one-way", one_way_grid(5, 9)),
+        ("restricted", randomly_restricted_grid(7)),
+    ];
+    for (name, graph) in graphs {
+        let fixture = persist_with_search_arcs(&graph, &dir.path().join(format!("{name}.mrt")));
+        let package = &fixture.package;
+        let view = package.file.view();
+        let potentials = package.cch.prepare(&view).expect("potentials").clone();
+        let (pairs, mismatches) = cch::exactness_mismatches(&view, &potentials);
+        assert!(pairs > 0, "{name}");
+        assert_eq!(mismatches, 0, "{name}: {mismatches} of {pairs} pairs");
+        // Distances between any two nodes, as gates and overlays ask for
+        // them, are those of the metric customized on the whole topology.
+        let nodes = (0..view.node_count as u32).collect::<Vec<_>>();
+        for column in 0..potentials.stored_column_count() {
+            let metric = potentials.stored_metric(&view, column).unwrap();
+            let cost = &view.edge_cost[column * view.edge_count..(column + 1) * view.edge_count];
+            let whole = potentials.topology(&view).unwrap().customize(&view, cost);
+            for reversed in [false, true] {
+                let [pruned, whole] = [metric, &whole]
+                    .map(|metric| cch::GateDistances::new(metric, reversed, &nodes));
+                for node in &nodes {
+                    for (a, b) in pruned.from(*node).into_iter().zip(whole.from(*node)) {
+                        assert!(a == b || (a - b).abs() <= 1e-9 * b, "{name}: {a} != {b}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "experimental-regions")]
+#[test]
+fn reads_ahead_of_potentials_name_what_they_read() {
+    let dir = tempdir().unwrap();
+    for (name, graph) in [
+        ("grid", grid_graph()),
+        ("one-way", one_way_grid(5, 9)),
+        ("restricted", randomly_restricted_grid(7)),
+    ] {
+        let fixture = persist_with_search_arcs(&graph, &dir.path().join(format!("{name}.mrt")));
+        let file = &fixture.package.file;
+        let view = file.view();
+        let potentials = fixture.package.cch.prepare(&view).expect("potentials");
+        for column in 0..potentials.stored_column_count() {
+            let metric = potentials.stored_metric(&view, column).unwrap();
+            cch::check_reads_ahead(metric, file, |nodes| {
+                let stored = potentials.stored_ancestors(&view, nodes, 16);
+                let of = |lists: &[wayfarer_package::bundle_portals::Ancestors]| {
+                    let mut lists = lists.iter().filter(|list| list.columns >> column & 1 != 0);
+                    let runs = lists.next().expect("the column's").runs.clone();
+                    assert!(lists.next().is_none());
+                    runs
+                };
+                Some(of(&stored))
+            });
+            let cost = &view.edge_cost[column * view.edge_count..(column + 1) * view.edge_count];
+            let whole = potentials.topology(&view).unwrap().customize(&view, cost);
+            cch::check_reads_ahead(&whole, file, |_| None);
+        }
     }
 }
 
@@ -330,6 +423,7 @@ fn cch_customization_matches_the_sequential_one() {
         let fixture = persist(&graph, &dir.path().join(format!("{name}.mrt")));
         let view = fixture.package.file.view();
         let (topology, _) = cch::CchTopology::build(&view).expect("topology");
+        let topology = Arc::new(topology);
         let columns = view.edge_cost.len() / view.edge_count;
         assert!(columns > 0, "{name}");
         for column in 0..columns {
@@ -341,9 +435,11 @@ fn cch_customization_matches_the_sequential_one() {
                 .enumerate()
                 .map(|(edge, cost)| cost * (1.0 + (edge % 3) as f32 * 0.37))
                 .collect::<Vec<_>>();
+            let floors = turn_cost::turn_floors(&view);
             for cost in [cost, skewed.as_slice()] {
-                let (up, down) = topology.customize_sequential(&view, cost);
-                assert_pushing_matches(&view, &topology, cost, (&up, &down), name);
+                let floored = turn_cost::with_floors(cost, &floors);
+                let (up, down) = topology.customize_sequential(&view, &floored);
+                assert_pushing_matches(&view, &topology, &floored, (&up, &down), name);
                 for threads in [1, 4] {
                     let pool = rayon::ThreadPoolBuilder::new()
                         .num_threads(threads)
@@ -409,12 +505,25 @@ fn mobile_potentials_drop_customization_arrays() {
     let desktop_cch = desktop_view.cch.expect("potentials");
     let mobile_cch = mobile_view.cch.expect("potentials");
     // Built with the topology, they stay until the first customization ends.
-    assert!(mobile_cch.topology.held_arrays().is_some());
+    assert!(
+        mobile_cch
+            .topology(&mobile_view)
+            .unwrap()
+            .held_arrays()
+            .is_some()
+    );
     let bits = |weights: &[f32]| weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>();
     for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
         let column = desktop.file().column_for(profile).unwrap();
         let ours = mobile_cch.stored_metric(&mobile_view, column).unwrap();
-        assert!(mobile_cch.topology.held_arrays().is_none(), "{profile:?}");
+        assert!(
+            mobile_cch
+                .topology(&mobile_view)
+                .unwrap()
+                .held_arrays()
+                .is_none(),
+            "{profile:?}"
+        );
         let theirs = desktop_cch.stored_metric(&desktop_view, column).unwrap();
         assert_eq!(
             bits(ours.weights().0),
@@ -427,7 +536,13 @@ fn mobile_potentials_drop_customization_arrays() {
             "{profile:?}"
         );
     }
-    assert!(desktop_cch.topology.held_arrays().is_some());
+    assert!(
+        desktop_cch
+            .topology(&desktop_view)
+            .unwrap()
+            .held_arrays()
+            .is_some()
+    );
     let (mobile_stats, desktop_stats) = (
         mobile.prepare_potentials().unwrap(),
         desktop.prepare_potentials().unwrap(),
@@ -489,7 +604,6 @@ fn cch_potentials_reuse_a_memo_only_for_the_same_query() {
     let package = &fixture.package;
     let view = package.file.view();
     let potentials = package.cch.prepare(&view).expect("potentials").clone();
-    let topology = &potentials.topology;
     assert!(potentials.stored_column_count() >= 2);
     let (a, b) = (0u32, view.node_count as u32 - 1);
     let queries = [
@@ -506,8 +620,8 @@ fn cch_potentials_reuse_a_memo_only_for_the_same_query() {
     for (metric, reversed, targets) in &queries {
         let metric = potentials.stored_metric(&view, *metric).unwrap();
         let fresh = RefCell::new(cch::PotentialScratch::default());
-        let expected = cch::CchPotential::new(topology, metric, targets, *reversed, 0.5, &fresh);
-        let actual = cch::CchPotential::new(topology, metric, targets, *reversed, 0.5, &shared);
+        let expected = cch::CchPotential::new(metric, targets, *reversed, 0.5, &fresh);
+        let actual = cch::CchPotential::new(metric, targets, *reversed, 0.5, &shared);
         for node in 0..view.node_count as u32 {
             assert_eq!(
                 actual.get(node).to_bits(),
@@ -518,29 +632,27 @@ fn cch_potentials_reuse_a_memo_only_for_the_same_query() {
     }
 }
 
-/// Paged potential slots read the same values as dense ones, and freeing
-/// the pages drops the memo: the next potential for the same query is
-/// computed again rather than read from entries no slot names any more.
+/// Freeing a scratch's pages drops its memo: the next potential for the
+/// same query is computed again rather than read from pages that are gone.
 #[test]
-fn cch_paged_potential_slots_match_dense_and_forget_on_release() {
+fn cch_potential_scratch_forgets_on_release() {
     use std::cell::RefCell;
     let dir = tempdir().unwrap();
     let fixture = persist(&costing_grid_graph(), &dir.path().join("costing.mrt"));
     let package = &fixture.package;
     let view = package.file.view();
     let potentials = package.cch.prepare(&view).expect("potentials").clone();
-    let topology = &potentials.topology;
     let metric = potentials.stored_metric(&view, 0).unwrap();
     let targets = vec![(0u32, 0.0)];
-    let paged = RefCell::new(cch::PotentialScratch::paged());
+    let kept = RefCell::new(cch::PotentialScratch::default());
     for release in [false, true, false] {
         if release {
-            paged.borrow_mut().release();
-            assert_eq!(paged.borrow().page_bytes(), 0);
+            kept.borrow_mut().release();
+            assert_eq!(kept.borrow().page_bytes(), 0);
         }
-        let dense = RefCell::new(cch::PotentialScratch::default());
-        let expected = cch::CchPotential::new(topology, metric, &targets, false, 0.5, &dense);
-        let actual = cch::CchPotential::new(topology, metric, &targets, false, 0.5, &paged);
+        let fresh = RefCell::new(cch::PotentialScratch::default());
+        let expected = cch::CchPotential::new(metric, &targets, false, 0.5, &fresh);
+        let actual = cch::CchPotential::new(metric, &targets, false, 0.5, &kept);
         for node in 0..view.node_count as u32 {
             assert_eq!(
                 actual.get(node).to_bits(),
@@ -548,7 +660,7 @@ fn cch_paged_potential_slots_match_dense_and_forget_on_release() {
                 "release {release}: node {node}"
             );
         }
-        assert!(paged.borrow().page_bytes() > 0);
+        assert!(kept.borrow().page_bytes() > 0);
     }
 }
 
@@ -559,24 +671,37 @@ fn via_candidates_match_the_reference_listing() {
         ("grid", grid_graph()),
         ("costing", costing_grid_graph()),
         ("junction", junction_graph()),
+        ("one-way", one_way_grid(5, 9)),
         ("restricted", randomly_restricted_grid(7)),
     ];
     let mut listed = 0usize;
-    for (name, graph) in graphs {
-        let fixture = persist(&graph, &dir.path().join(format!("{name}.mrt")));
+    let fixtures = graphs.iter().flat_map(|(name, graph)| {
+        let path = |kind| dir.path().join(format!("{name}-{kind}.mrt"));
+        [
+            (name, persist(graph, &path("built"))),
+            (name, persist_with_search_arcs(graph, &path("stored"))),
+        ]
+    });
+    for (name, fixture) in fixtures {
         let package = &fixture.package;
         let view = package.file.view();
-        let potentials = package.cch.prepare(&view).expect("potentials").clone();
-        let topology = &potentials.topology;
-        for column in 0..potentials.stored_column_count() {
+        // With the tables the second query makes, and without (Mobile).
+        let caches = [true, false].map(cch::CchCache::new);
+        let columns = |cache: &cch::CchCache| {
+            let potentials = cache.prepare(&view).expect("potentials").clone();
+            (0..potentials.stored_column_count()).map(move |column| (potentials.clone(), column))
+        };
+        for (potentials, column) in caches.iter().flat_map(columns) {
             let metric = potentials.stored_metric(&view, column).unwrap();
             let costs = &view.edge_cost[column * view.edge_count..(column + 1) * view.edge_count];
-            for source in 0..view.node_count as u32 {
+            // Every source, but only some on the largest network.
+            let step = if view.node_count > 50 { 11 } else { 1 };
+            for source in (0..view.node_count as u32).step_by(step) {
                 for target in 0..view.node_count as u32 {
                     // Both trees in one sweep: the two sweeps' values, bit for bit.
-                    let both = topology.both_to_all(metric, source, target);
-                    let from = topology.one_to_all(metric, source, false);
-                    let to = topology.one_to_all(metric, target, true);
+                    let both = metric.both_to_all(source, target);
+                    let from = metric.one_to_all(source, false);
+                    let to = metric.one_to_all(target, true);
                     assert!(
                         both.iter()
                             .zip(from.iter().zip(&to))
@@ -592,7 +717,6 @@ fn via_candidates_match_the_reference_listing() {
                         for (max_ratio, min_plateau) in [(1.6, 0.15), (3.0, 0.0)] {
                             let expected = cch::via_candidates_reference(
                                 &view,
-                                topology,
                                 metric,
                                 costs,
                                 source,
@@ -601,22 +725,25 @@ fn via_candidates_match_the_reference_listing() {
                                 min_plateau,
                                 excluded,
                             );
-                            let (mut candidates, trees) = cch::via_plateaus(
+                            let mut candidates = cch::via_plateaus(
                                 &view,
-                                topology,
                                 metric,
-                                costs,
+                                cch::MetricCosts::Stored(costs),
                                 source,
                                 target,
                                 max_ratio,
                                 min_plateau,
                                 excluded,
                             );
-                            if let Some(trees) = trees {
-                                candidates.extend(cch::via_singles(
-                                    &view, topology, costs, &trees, excluded,
-                                ));
-                            }
+                            candidates.extend(cch::via_singles(
+                                &view,
+                                metric,
+                                cch::MetricCosts::Stored(costs),
+                                source,
+                                target,
+                                max_ratio,
+                                excluded,
+                            ));
                             assert_eq!(candidates, expected, "{name}: {source} -> {target}");
                             listed += candidates.len();
                         }
@@ -1265,4 +1392,51 @@ fn matrix_isochrone_and_nearest_overlays_apply_as_on_a_route() {
         compact.nearest(invalid_nearest),
         Err(crate::RouteError::InvalidRequest { .. })
     ));
+}
+
+/// Turn floors: each edge's alone is the one of the whole pass, no turn
+/// costs less than the shares its two edges charge at their node, and some
+/// turn is charged in full.
+#[test]
+fn turn_floors_are_shares_of_every_turn() {
+    use wayfarer_package::turn_cost::{node_floors, turn_cost, turn_floor, turn_floors};
+    let dir = tempdir().unwrap();
+    let mut charged = 0usize;
+    for (name, graph) in [
+        ("grid", grid_graph()),
+        ("costing", costing_grid_graph()),
+        ("junction", junction_graph()),
+        ("restricted", randomly_restricted_grid(7)),
+    ] {
+        let fixture = persist(&graph, &dir.path().join(format!("{name}.mrt")));
+        let view = fixture.package.file.view();
+        let floors = turn_floors(&view);
+        assert_eq!(floors.len(), view.edge_count);
+        for (edge, floor) in floors.iter().enumerate() {
+            assert_eq!(
+                *floor,
+                turn_floor(&view, edge as u32),
+                "{name}: edge {edge}"
+            );
+        }
+        let out = |node: u32| view.first_out[node as usize]..view.first_out[node as usize + 1];
+        // Along a path of three edges, the middle one's floor is at most
+        // the turns onto and off it.
+        for middle in 0..view.edge_count as u32 {
+            let source = view.edge_source(middle as usize);
+            let target = view.edge_target[middle as usize];
+            for (before, _) in view.in_edges(source as usize) {
+                for after in out(target) {
+                    let turns = turn_cost(&view, before, middle) + turn_cost(&view, middle, after);
+                    let floor = f64::from(floors[middle as usize]);
+                    assert!(floor <= turns, "{name}: {before} {middle} {after}");
+                    charged += usize::from(floor > 0.0 && floor > turns - 1e-3);
+                }
+            }
+            let (into, _) = node_floors(&view, target);
+            let (_, onto) = node_floors(&view, source);
+            assert!(floors[middle as usize] <= into + onto);
+        }
+    }
+    assert!(charged > 0);
 }

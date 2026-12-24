@@ -24,25 +24,44 @@ mod dispatch;
 /// locally optimal enough to offer as via alternatives.
 const VIA_MIN_PLATEAU: f64 = 0.15;
 
-/// A plain package route's via candidates (see
-/// `RoutingEngine::via_alternatives`): the plateaus, then the trees the
-/// single-edge candidates are listed from once the plateaus run out.
-struct ViaCandidates {
-    listed: Vec<crate::package::cch::ViaCandidate>,
-    trees: Option<crate::package::cch::ViaTrees>,
-}
-
 /// What a plain package route's via candidates are listed on: the package
-/// graph, its CCH topology, the request column's metric and costs, the
-/// primary's first and last nodes, and its edges (which no candidate uses).
+/// graph, the request column's metric and costs, the primary's first and last nodes, and its edges (which no candidate uses).
 struct ViaPlan<'g> {
     graph: crate::package::SearchGraph<'g>,
-    topology: &'g crate::package::cch::CchTopology,
     metric: &'g crate::package::cch::CchMetric,
-    costs: &'g [f32],
+    costs: crate::package::cch::MetricCosts<'g>,
     source: u32,
     target: u32,
     excluded: rustc_hash::FxHashSet<u32>,
+}
+
+impl ViaPlan<'_> {
+    /// The middles of the plateaus, longest first.
+    fn plateaus(&self, policy: &RouteAlternativePolicy) -> Vec<crate::package::cch::ViaCandidate> {
+        crate::package::cch::via_plateaus(
+            &self.graph,
+            self.metric,
+            self.costs,
+            self.source,
+            self.target,
+            policy.max_cost_ratio,
+            VIA_MIN_PLATEAU,
+            &self.excluded,
+        )
+    }
+
+    /// The single edges to try once the plateaus have run out.
+    fn singles(&self, policy: &RouteAlternativePolicy) -> Vec<crate::package::cch::ViaCandidate> {
+        crate::package::cch::via_singles(
+            &self.graph,
+            self.metric,
+            self.costs,
+            self.source,
+            self.target,
+            policy.max_cost_ratio,
+            &self.excluded,
+        )
+    }
 }
 
 /// A via alternative accepted before its legs are built: the found route,
@@ -537,7 +556,7 @@ impl RoutingEngine {
         correlated: &Correlated,
         primary: &mut LegResult,
         primary_compact: Option<&[u32]>,
-        listed: Option<ViaCandidates>,
+        listed: Option<Vec<crate::package::cch::ViaCandidate>>,
     ) -> Result<Vec<RouteAlternative>, RouteError> {
         let policy = request.options.alternatives.normalized();
         if policy.requested_alternative_count == 0 {
@@ -703,7 +722,7 @@ impl RoutingEngine {
         primary: &mut LegResult,
         primary_compact: &[u32],
         policy: &RouteAlternativePolicy,
-        listed: Option<ViaCandidates>,
+        listed: Option<Vec<crate::package::cch::ViaCandidate>>,
     ) -> Result<Option<Vec<RouteAlternative>>, RouteError> {
         self.with_via_plan(request, primary_compact, |plan| {
             self.via_alternatives_on(plan, request, correlated, primary, policy, listed)
@@ -718,25 +737,9 @@ impl RoutingEngine {
         correlated: &Correlated,
         primary: &mut LegResult,
         policy: &RouteAlternativePolicy,
-        listed: Option<ViaCandidates>,
+        listed: Option<Vec<crate::package::cch::ViaCandidate>>,
     ) -> Result<Vec<RouteAlternative>, RouteError> {
-        let ViaCandidates {
-            listed: mut candidates,
-            mut trees,
-        } = listed.unwrap_or_else(|| {
-            let (listed, trees) = crate::package::cch::via_plateaus(
-                &plan.graph,
-                plan.topology,
-                plan.metric,
-                plan.costs,
-                plan.source,
-                plan.target,
-                policy.max_cost_ratio,
-                VIA_MIN_PLATEAU,
-                &plan.excluded,
-            );
-            ViaCandidates { listed, trees }
-        });
+        let mut candidates = listed.unwrap_or_else(|| plan.plateaus(policy));
 
         // Accepted routes, their legs built once the search is done.
         let mut accepted = Vec::<AcceptedVia>::new();
@@ -761,6 +764,7 @@ impl RoutingEngine {
         let attempts = policy.requested_alternative_count.saturating_mul(3).max(1) + 2;
         let mut covered = rustc_hash::FxHashSet::<u32>::default();
         let mut next = 0;
+        let mut singles_listed = false;
         loop {
             if primary.diagnostics.alternative_attempt_count >= attempts {
                 break;
@@ -768,16 +772,10 @@ impl RoutingEngine {
             if next == candidates.len() {
                 // The single edges come after the plateaus, so they are
                 // listed only once the plateaus have run out.
-                let Some(trees) = trees.take() else {
+                if std::mem::replace(&mut singles_listed, true) {
                     break;
-                };
-                candidates = crate::package::cch::via_singles(
-                    &plan.graph,
-                    plan.topology,
-                    plan.costs,
-                    &trees,
-                    &plan.excluded,
-                );
+                }
+                candidates = plan.singles(policy);
                 next = 0;
                 if candidates.is_empty() {
                     break;
@@ -968,28 +966,15 @@ impl RoutingEngine {
     }
 
     /// Lists the via candidates of a plain package route (see
-    /// [`RoutingEngine::via_alternatives`]): its plateaus, and the trees for
-    /// its single-edge candidates. `None` when the via method does not apply.
+    /// [`RoutingEngine::via_alternatives`]): its plateaus. `None` when the
+    /// via method does not apply.
     fn via_candidates(
         &self,
         request: &LegRequest,
         primary_compact: &[u32],
         policy: &RouteAlternativePolicy,
-    ) -> Option<ViaCandidates> {
-        self.with_via_plan(request, primary_compact, |plan| {
-            let (listed, trees) = crate::package::cch::via_plateaus(
-                &plan.graph,
-                plan.topology,
-                plan.metric,
-                plan.costs,
-                plan.source,
-                plan.target,
-                policy.max_cost_ratio,
-                VIA_MIN_PLATEAU,
-                &plan.excluded,
-            );
-            ViaCandidates { listed, trees }
-        })
+    ) -> Option<Vec<crate::package::cch::ViaCandidate>> {
+        self.with_via_plan(request, primary_compact, |plan| plan.plateaus(policy))
     }
 
     /// Runs `work` on what a plain package route's via candidates are
@@ -1009,7 +994,7 @@ impl RoutingEngine {
         }
         let package = self.route_view().routing_package();
         let graph = package.view();
-        let potentials = graph.cch?;
+        graph.cch?;
         let handle =
             package.request_column_sar(request.profile, &request.options.costing, true, None);
         let column = handle.column(&graph);
@@ -1026,9 +1011,8 @@ impl RoutingEngine {
         }
         Some(work(&ViaPlan {
             graph,
-            topology: &potentials.topology,
             metric: plan.metric.metric(),
-            costs: plan.metric.costs(),
+            costs: plan.metric.costs(&graph),
             source,
             target,
             excluded: primary_compact.iter().copied().collect(),

@@ -426,6 +426,9 @@ fn own_metric_potentials_are_consistent_and_admissible() {
                 .iter()
                 .map(|cost| f64::from(*cost))
                 .collect::<Vec<_>>();
+            // The exact distances of the metric, which counts turn floors.
+            let floors = wayfarer_package::turn_cost::turn_floors(&*g);
+            let floored = wayfarer_package::turn_cost::with_floors(column.cost, &floors);
             let scratch = <[std::cell::RefCell<cch::PotentialScratch>; 2]>::default();
             let mut checked = 0;
             for (targets, reversed) in nodes
@@ -436,7 +439,7 @@ fn own_metric_potentials_are_consistent_and_admissible() {
                 let bound = |node: u32| potential.get(node);
                 let at = format!("{context} {targets:?}");
                 checked += assert_consistent(&g, &costs, reversed, bound, &at);
-                let exact = exact_node_distances(&g, column.cost, targets, reversed);
+                let exact = exact_node_distances(&g, &floored, targets, reversed);
                 for node in &nodes {
                     let (bound, exact) = (bound(*node), exact[*node as usize]);
                     assert!(

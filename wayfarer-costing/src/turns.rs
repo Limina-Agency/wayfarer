@@ -8,7 +8,8 @@
 //! A turn `e → f` of a metric weighs its cost ([`turn_cost`]), the profile's
 //! barrier at the node between ([`barrier_cost`]) and the stored cost of
 //! `f`, rounded down to f32; it is unusable when the profile's simple
-//! restrictions ban it.
+//! restrictions ban it, or, to a vehicle, one of several turns the path has
+//! come through ([`turn_states`]).
 
 use rayon::prelude::*;
 use wayfarer_package::MobilityProfile;
@@ -16,24 +17,24 @@ use wayfarer_package::barrier::{BarrierAccess, BarrierEffect};
 use wayfarer_package::cch::{CchGraph, round_down};
 use wayfarer_package::cch_push::customize_pushing;
 use wayfarer_package::format::{
-    EDGE_FLAG_BARRIER_AT_TARGET, EDGE_FLAG_LINK, EDGE_FLAG_SHAPE_REVERSED,
-    EDGE_FLAG_SIMPLE_RESTRICTION_FROM, NO_HEADING, NO_TOKEN, PackageFile, RoutingPackageError,
-    Sections,
+    EDGE_FLAG_BARRIER_AT_TARGET, EDGE_FLAG_SIMPLE_RESTRICTION_FROM, PackageFile,
+    RoutingPackageError, Sections,
 };
-use wayfarer_package::turn_cch::{DerivedOrder, TurnGraph, TurnTopology, derived_ranks};
+use wayfarer_package::turn_cch::{
+    DerivedOrder, TurnGraph, TurnStates, TurnTopology, derived_ranks,
+};
 use wayfarer_package::turn_metric::{DirectedArcs, TurnMetrics, is_customized, metric_bit};
 
-use crate::{
-    EdgeCostFlags, TURN_COST_SECONDS_PER_METRE_EQUIVALENT, U_TURN_COST_METRE_EQUIVALENTS,
-    heading_delta, sorted_token_sets_intersect,
-};
+pub use wayfarer_package::turn_cost::{Turn, TurnFrom, turn_cost};
+
+use crate::EdgeCostFlags;
 
 /// The revision of what a stored turn metric counts beyond the stored costs:
 /// [`turn_cost`], [`barrier_cost`] with [`gate_s`], and which turns the
 /// restrictions ban. Bump it with any change to them (a test pins their
 /// values): an engine reads only metrics of its own revision, and builds
 /// the others when asked to.
-pub const TURN_COST_REVISION: u32 = 1;
+pub const TURN_COST_REVISION: u32 = 2;
 
 /// Seconds a vehicle loses passing a gate.
 pub const GATE_VEHICLE_S: f64 = 30.0;
@@ -46,81 +47,6 @@ pub fn gate_s(profile: MobilityProfile) -> f64 {
         MobilityProfile::OnFoot | MobilityProfile::Legged => GATE_ON_FOOT_S,
         _ => GATE_VEHICLE_S,
     }
-}
-
-/// The cost of turning from edge `previous` onto `next`, seconds: by angle,
-/// less along one road and more onto a lower class.
-#[inline]
-pub fn turn_cost(g: &Sections<'_>, previous: u32, next: u32) -> f64 {
-    let (previous, next) = (previous as usize, next as usize);
-    let (si_previous, si_next) = (g.edge_shared_info[previous], g.edge_shared_info[next]);
-    // One segment: straight on along it (a closed loop), or a U-turn onto
-    // its opposing edge.
-    if si_previous == si_next {
-        let reversed = (g.edge_flags[previous] ^ g.edge_flags[next]) & EDGE_FLAG_SHAPE_REVERSED;
-        if reversed == 0 {
-            return 0.0;
-        }
-        return U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
-    }
-    let (heading_out, heading_in) = (g.heading_end(previous), g.heading_start[next]);
-    if heading_out == NO_HEADING || heading_in == NO_HEADING {
-        return 0.0;
-    }
-    let delta = heading_delta(heading_out, heading_in);
-    if delta < 35 {
-        return 0.0;
-    }
-    turn_cost_of(
-        delta,
-        (g.edge_flags[previous] | g.edge_flags[next]) & EDGE_FLAG_LINK != 0,
-        || same_corridor(g, si_previous as usize, si_next as usize),
-        g.road_rank[previous],
-        g.road_rank[next],
-    )
-}
-
-/// The cost of a turn by `delta` degrees between two segments: `link` when
-/// one is a link road, `same_corridor` when they are one road, and their
-/// road ranks.
-#[inline]
-fn turn_cost_of(
-    delta: u16,
-    link: bool,
-    same_corridor: impl FnOnce() -> bool,
-    rank_previous: u8,
-    rank_next: u8,
-) -> f64 {
-    let base = if delta < 35 {
-        return 0.0;
-    } else if delta < 100 {
-        35.0
-    } else if delta < 155 {
-        90.0
-    } else {
-        180.0
-    };
-    let mut cost: f64 = if link && delta < 155 {
-        (base * 0.5f64).max(15.0)
-    } else {
-        base
-    };
-    if delta < 100 && same_corridor() {
-        cost *= 0.7;
-    } else if !link && rank_previous > rank_next {
-        cost *= 1.0 + f64::from(rank_previous - rank_next) * 0.2;
-    }
-    cost * TURN_COST_SECONDS_PER_METRE_EQUIVALENT
-}
-
-/// Whether two shared infos are one road: of one way, or sharing a ref, a
-/// name or a route.
-fn same_corridor(g: &Sections<'_>, left: usize, right: usize) -> bool {
-    let token_eq = |a: u32, b: u32| a != NO_TOKEN && a == b;
-    g.si_way.same_way(left, right)
-        || token_eq(g.si_ref[left], g.si_ref[right])
-        || token_eq(g.si_name[left], g.si_name[right])
-        || sorted_token_sets_intersect(g.si_route_refs.get(left), g.si_route_refs.get(right))
 }
 
 /// Whether a simple (from, to) restriction bans the turn to the profile with
@@ -233,19 +159,50 @@ pub fn turn_weight(
     round_down(turn + f64::from(c))
 }
 
-/// Calls `add(f, weight)` for every turn out of `e` ([`turn_weight`]).
+/// The vertices of `g`'s turn graph. Its restrictions of several turns are
+/// those of vehicles: walkers' and cyclists' metrics leave theirs out (few
+/// apply to them), as the metric bounds their routes' searches edge by edge,
+/// whatever came before.
+pub fn turn_states(g: &Sections<'_>) -> TurnStates {
+    let vehicles = (PROFILES.into_iter().filter(|profile| is_vehicle(*profile)))
+        .fold(0, |bits, profile| bits | g.profiles.bit(profile));
+    TurnStates::of(g, vehicles)
+}
+
+/// The weight of the turn from vertex `v` of `states` onto edge `f`
+/// ([`turn_weight`], or infinite where the way to `v` bans it).
 #[inline]
-pub fn turns_of(
+pub fn state_turn_weight(
     g: &Sections<'_>,
+    states: &TurnStates,
     cost: &[f32],
     profile_bit: u16,
     barriers: Option<f64>,
-    e: u32,
+    v: u32,
+    f: u32,
+) -> f32 {
+    if states.bans(v, f, profile_bit) {
+        return f32::INFINITY;
+    }
+    turn_weight(g, cost, profile_bit, barriers, states.edge(v), f)
+}
+
+/// Calls `add(to, weight)` for every turn out of vertex `v` of `states`
+/// ([`state_turn_weight`]).
+#[inline]
+pub fn turns_of(
+    g: &Sections<'_>,
+    states: &TurnStates,
+    cost: &[f32],
+    profile_bit: u16,
+    barriers: Option<f64>,
+    v: u32,
     add: &mut dyn FnMut(u32, f32),
 ) {
-    let head = g.edge_target[e as usize] as usize;
+    let head = g.edge_target[states.edge(v) as usize] as usize;
     for f in g.first_out[head]..g.first_out[head + 1] {
-        add(f, turn_weight(g, cost, profile_bit, barriers, e, f));
+        let weight = state_turn_weight(g, states, cost, profile_bit, barriers, v, f);
+        add(states.next(v, f), weight);
     }
 }
 
@@ -360,13 +317,14 @@ pub fn build_turn_metrics(
     }
     wanted.sort_by_key(|(bit, _)| *bit);
     let too_large = || unsupported("the turn CCH exceeds 2^31 arcs");
+    let states = turn_states(g);
     let topology = {
         let graph = node_graph(g);
         let node_rank = g
             .cch_ranks()
             .ok_or_else(|| unsupported("stored turn metrics need a node order"))?;
-        let turns = TurnGraph::build(&graph).ok_or_else(too_large)?;
-        let ranks = derived_ranks(&graph, &node_rank, DerivedOrder::Head);
+        let turns = TurnGraph::build(&graph, &states).ok_or_else(too_large)?;
+        let ranks = derived_ranks(&graph, &node_rank, DerivedOrder::Head, &states);
         drop(node_rank);
         check()?;
         TurnTopology::build(turns, ranks).ok_or_else(too_large)?
@@ -375,7 +333,7 @@ pub fn build_turn_metrics(
         .into_iter()
         .map(|(bit, metric)| {
             check()?;
-            let (up, down) = customize(g, &topology, metric);
+            let (up, down) = customize(g, &states, &topology, metric);
             Ok((bit, up, down))
         })
         .collect::<Result<_, RoutingPackageError>>()?;
@@ -391,12 +349,13 @@ pub fn build_turn_metrics(
 /// and down.
 fn customize(
     g: &Sections<'_>,
+    states: &TurnStates,
     topology: &TurnTopology,
     metric: StoredTurnMetric,
 ) -> (DirectedArcs, DirectedArcs) {
     let inputs = MetricInputs::of(g, metric);
     let (up, down) = customize_pushing(&topology.arcs, &topology.levels, |e, add| {
-        inputs.turns_of(g, e, add);
+        inputs.turns_of(g, states, e, add);
     })
     .expect("the topology of the package's turns");
     drop(inputs);
@@ -420,8 +379,15 @@ impl MetricInputs {
         }
     }
 
-    fn turns_of(&self, g: &Sections<'_>, e: u32, add: &mut dyn FnMut(u32, f32)) {
-        turns_of(g, &self.costs, self.profile_bit, Some(self.gate_s), e, add);
+    fn turns_of(
+        &self,
+        g: &Sections<'_>,
+        states: &TurnStates,
+        v: u32,
+        add: &mut dyn FnMut(u32, f32),
+    ) {
+        let barriers = Some(self.gate_s);
+        turns_of(g, states, &self.costs, self.profile_bit, barriers, v, add);
     }
 }
 
@@ -441,9 +407,10 @@ pub fn check_stored(file: &PackageFile) -> Result<(), RoutingPackageError> {
             "the stored turn {what} the one the package's graph gives"
         )))
     };
+    let states = turn_states(&g);
     let order = g
         .cch_ranks()
-        .map(|ranks| derived_ranks(&node_graph(&g), &ranks, DerivedOrder::Head));
+        .map(|ranks| derived_ranks(&node_graph(&g), &ranks, DerivedOrder::Head, &states));
     if order.as_deref() != Some(stored.rank) {
         return invalid("order is not");
     }
@@ -455,7 +422,9 @@ pub fn check_stored(file: &PackageFile) -> Result<(), RoutingPackageError> {
             continue;
         };
         let inputs = MetricInputs::of(&g, metric);
-        if !is_customized(stored.rank, up, down, |e, add| inputs.turns_of(&g, e, add)) {
+        if !is_customized(stored.rank, up, down, |v, add| {
+            inputs.turns_of(&g, &states, v, add)
+        }) {
             return invalid("metric is not");
         }
         checked |= bit;
@@ -486,6 +455,8 @@ pub fn stored_metrics(g: &Sections<'_>) -> Vec<StoredTurnMetric> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{TURN_COST_SECONDS_PER_METRE_EQUIVALENT, U_TURN_COST_METRE_EQUIVALENTS};
+    use wayfarer_package::turn_cost::turn_cost_of;
 
     /// Every turn cost and gate, hashed: a change needs a new
     /// [`TURN_COST_REVISION`], or engines would read metrics that count the
@@ -509,6 +480,6 @@ mod tests {
         for profile in PROFILES {
             add(gate_s(profile));
         }
-        assert_eq!((TURN_COST_REVISION, hash), (1, 2_950_986_054_050_757_497));
+        assert_eq!((TURN_COST_REVISION, hash), (2, 2_950_986_054_050_757_497));
     }
 }

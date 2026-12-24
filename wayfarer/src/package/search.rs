@@ -19,7 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use wayfarer_package::format::{ColumnPieceKinds, PieceKind};
 
 use super::cch::{
-    CchMetric, CchPotentials, CompactPotential, GatedPotential, OwnMetric, POTENTIAL_MARGIN,
+    CchMetric, CompactPotential, GatedPotential, MetricCosts, OwnMetric, POTENTIAL_MARGIN,
     PotentialGate, PotentialScratch,
 };
 use super::columns::{CostColumn, PotentialBase, metric_costs};
@@ -27,17 +27,21 @@ use super::paged::PagedSlots;
 use super::restrictions::{ComplexAutomata, ROOT};
 use super::turn_cch::{TurnMetric, TurnMetricKey};
 use super::{
-    EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_SHAPE_REVERSED, EDGE_FLAG_SIMPLE_RESTRICTION_FROM,
-    NO_HEADING, SearchGraph, chord_m, junction, unit_xyz,
+    EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_SIMPLE_RESTRICTION_FROM, SearchGraph, chord_m,
+    junction, unit_xyz,
 };
+use crate::costing::turns::{Turn, TurnFrom};
 use crate::costing::{
-    JunctionTransition, TURN_COST_SECONDS_PER_METRE_EQUIVALENT, U_TURN_COST_METRE_EQUIVALENTS,
-    edge_speed_mps, heading_delta,
+    JunctionDelay, JunctionTransition, TURN_COST_SECONDS_PER_METRE_EQUIVALENT,
+    U_TURN_COST_METRE_EQUIVALENTS, edge_speed_mps,
 };
-use crate::types::CorrelatedLocation;
+use crate::types::{CorrelatedLocation, MobilityProfile};
+use wayfarer_costing::slopes::WalkingCosts;
 
 pub(crate) mod analysis;
 pub(crate) mod gates;
+pub(crate) mod isochrone;
+mod label_queue;
 pub(crate) mod patch;
 
 /// Per-node (forward, backward) potential bounds, NaN until computed, and the
@@ -52,6 +56,8 @@ type PotentialScratches = [std::cell::RefCell<PotentialScratch>; 4];
 /// customized from.
 pub(crate) enum PlanMetric<'g> {
     Stored(&'g CchMetric, &'g [f32]),
+    /// A walking profile's costs with slopes.
+    Slopes(&'g CchMetric, MobilityProfile),
     Own(std::sync::Arc<OwnMetric>),
 }
 
@@ -100,7 +106,6 @@ impl<'g> PotentialPlan<'g> {
             Vec::new()
         };
         GatedPotential::new(
-            &self.potentials.topology,
             self.metric.metric(),
             targets,
             reversed,
@@ -116,15 +121,17 @@ impl<'g> PotentialPlan<'g> {
 impl PlanMetric<'_> {
     pub(crate) fn metric(&self) -> &CchMetric {
         match self {
-            Self::Stored(metric, _) => metric,
+            Self::Stored(metric, _) | Self::Slopes(metric, _) => metric,
             Self::Own(own) => &own.metric,
         }
     }
 
-    pub(crate) fn costs(&self) -> &[f32] {
+    /// The costs it was customized from, over `g`'s edges.
+    pub(crate) fn costs<'a>(&'a self, g: &'a SearchGraph<'a>) -> MetricCosts<'a> {
         match self {
-            Self::Stored(_, costs) => costs,
-            Self::Own(own) => &own.costs,
+            Self::Stored(_, costs) => MetricCosts::Stored(costs),
+            Self::Slopes(_, profile) => MetricCosts::Walking(WalkingCosts::new(g, *profile)),
+            Self::Own(own) => MetricCosts::Stored(&own.costs),
         }
     }
 }
@@ -158,17 +165,27 @@ pub(crate) fn potential_plan<'g>(
             g.edge_cost
                 .get(column * g.edge_count..(column + 1) * g.edge_count)?,
         ),
+        PotentialBase::Slopes(profile) => {
+            PlanMetric::Slopes(potentials.slope_metric(&g, profile)?, profile)
+        }
         PotentialBase::Metric(key) => {
-            PlanMetric::Own(potentials.own_metric(&g, key, || metric_costs(&g, key)))
+            PlanMetric::Own(potentials.own_metric(&g, key, || metric_costs(&g, key))?)
         }
     };
-    let stored = metric.costs();
+    // Turn costs are not scaled with the column: a factor above 1 (a column
+    // dearer than the stored one) would overstate those the metric counts.
+    let factor = if metric.metric().has_floors() {
+        factor.min(1.0)
+    } else {
+        factor
+    };
+    let base_costs = metric.costs(&g);
     let (mut below, mut opened, mut ratio) = (false, false, 1.0f64);
     for (edge, cost) in cost_overrides {
         if !cost.is_finite() {
             continue;
         }
-        let base = factor * f64::from(stored[*edge as usize]);
+        let base = factor * f64::from(base_costs.cost(*edge));
         if !base.is_finite() {
             below = true;
             opened = true;
@@ -190,7 +207,6 @@ pub(crate) fn potential_plan<'g>(
         return None;
     };
     Some(PotentialPlan {
-        potentials,
         metric,
         factor,
         gated,
@@ -205,8 +221,8 @@ pub(crate) fn request_plan<'g>(
     g: SearchGraph<'g>,
     metric: &std::sync::Arc<OwnMetric>,
 ) -> Option<PotentialPlan<'g>> {
+    g.cch?;
     Some(PotentialPlan {
-        potentials: g.cch?,
         metric: PlanMetric::Own(metric.clone()),
         factor: 1.0,
         gated: false,
@@ -240,10 +256,7 @@ pub(crate) fn request_metric(
             }
         })
         .collect::<Vec<_>>();
-    Some(std::sync::Arc::new(OwnMetric {
-        metric: potentials.topology.customize(&g, &costs),
-        costs,
-    }))
+    potentials.customize(&g, costs).map(std::sync::Arc::new)
 }
 
 /// How the turn potentials bound a query (see [`turn_plan`]).
@@ -260,7 +273,10 @@ pub(crate) struct TurnPlan<'g> {
 /// stored column scaled without gates (gates bound discounts the turn
 /// metric cannot see), no request metric (its own costs) and no SAR
 /// restriction penalty (which turns banned turns into dear ones, below the
-/// turn metric's infinity). Otherwise the node potentials bound it.
+/// turn metric's infinity). Nor for a profile whose restrictions of several
+/// turns the metric counts (vehicles'): its bounds depend on the way to an
+/// edge, and these are taken edge by edge. Otherwise the node potentials
+/// bound it.
 pub(crate) fn turn_plan<'g>(
     g: SearchGraph<'g>,
     plan: &PotentialPlan<'g>,
@@ -295,6 +311,9 @@ pub(crate) fn turn_plan<'g>(
             masked: false,
         },
     )?;
+    if metric.metric().states.bans_any(q.profile_bit) {
+        return None;
+    }
     Some(TurnPlan {
         metric,
         // Turn costs are not scaled with the column: a factor above 1
@@ -322,7 +341,6 @@ pub(crate) fn metric_transitions(g: &SearchGraph<'_>) -> Option<crate::transitio
 
 /// How the CCH potentials bound a query (see [`potential_plan`]).
 pub(crate) struct PotentialPlan<'g> {
-    pub potentials: &'g CchPotentials,
     pub metric: PlanMetric<'g>,
     /// Scales the stored column's metric to the query's costs.
     pub factor: f64,
@@ -336,7 +354,7 @@ pub(crate) struct PotentialPlan<'g> {
 /// The edge continuing a piece's chain after `edge`, which ends at a chain
 /// node: its `usable` out-edge to the node's other core neighbour (not back,
 /// not into a tree node). A marked chain node has at most one.
-fn chain_continuation(
+pub(crate) fn chain_continuation(
     g: &SearchGraph<'_>,
     edge: u32,
     is_tree: impl Fn(u32) -> bool,
@@ -360,7 +378,7 @@ fn chain_continuation(
 
 /// The edge before `edge` along a piece's chain, which starts at a chain
 /// node: the inverse of [`chain_continuation`].
-fn chain_predecessor(
+pub(crate) fn chain_predecessor(
     g: &SearchGraph<'_>,
     edge: u32,
     is_tree: impl Fn(u32) -> bool,
@@ -383,7 +401,11 @@ fn chain_predecessor(
 
 /// The `usable` edge back from `edge`'s target to its source: at a marked
 /// node at most one, of the same segment, so turning onto it costs a U-turn.
-fn opposing_edge(g: &SearchGraph<'_>, edge: u32, usable: impl Fn(u32) -> bool) -> Option<u32> {
+pub(crate) fn opposing_edge(
+    g: &SearchGraph<'_>,
+    edge: u32,
+    usable: impl Fn(u32) -> bool,
+) -> Option<u32> {
     let (source, node) = (g.edge_source(edge as usize), g.edge_target[edge as usize]);
     (g.first_out[node as usize]..g.first_out[node as usize + 1])
         .find(|next| g.edge_target[*next as usize] == source && usable(*next))
@@ -400,12 +422,12 @@ pub(crate) fn tie_window(reference: f64) -> f64 {
 
 /// Base of the polynomial path hashes labels carry, so that joins can tell a
 /// path they already hold from another of the same cost without walking it.
-const PATH_HASH_BASE: u64 = 0x9e37_79b9_7f4a_7c15;
+pub(crate) const PATH_HASH_BASE: u64 = 0x9e37_79b9_7f4a_7c15;
 
 #[inline]
-fn path_hash_edge(edge: u32) -> u64 {
+pub(crate) fn path_hash_edge(edge: impl Into<u64>) -> u64 {
     // splitmix64 finaliser: spreads consecutive edge indexes.
-    let mut z = u64::from(edge).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = edge.into().wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
@@ -631,14 +653,14 @@ pub(crate) struct SearchState {
     /// a node is reached through several edges but bounded once.
     node_bounds: PagedSlots<(f64, f64)>,
     node_bounds_touched: Vec<u32>,
-    /// Matrix/isochrone labels; those queries index `edge_label` into these.
+    /// Matrix labels; those queries index `edge_label` into these.
     analysis_labels: Vec<analysis::AnalysisLabel>,
     /// Restriction states of the matrix/isochrone labels not in the root
     /// state, by label (those labels stay as small as before).
     analysis_label_states: FxHashMap<u32, u32>,
-    /// Per-edge isochrone reach slot, reset through `touched` (every reached
-    /// edge is labelled).
-    edge_aux: PagedSlots<u32>,
+    /// An isochrone's labels and reached edges; those queries index
+    /// `edge_label` into its edge records.
+    isochrone: isochrone::IsochroneBuffers,
     /// CCH potential scratch (forward, backward, and each side's gated
     /// potential).
     pub(crate) cch_scratch: [PotentialScratch; 4],
@@ -668,9 +690,8 @@ struct BackwardLabel {
 }
 
 impl SearchState {
-    /// A state for a graph of these counts; `paged_ranks` pages the CCH
-    /// potential scratch's slots too (see [`PotentialScratch::paged`]).
-    pub(crate) fn new(edge_count: usize, node_count: usize, paged_ranks: bool) -> Self {
+    /// A state for a graph of these counts.
+    pub(crate) fn new(edge_count: usize, node_count: usize) -> Self {
         Self {
             edge_label: PagedSlots::new(edge_count, NO_LABEL),
             touched: Vec::new(),
@@ -686,24 +707,20 @@ impl SearchState {
             node_bounds_touched: Vec::new(),
             analysis_labels: Vec::new(),
             analysis_label_states: FxHashMap::default(),
-            edge_aux: PagedSlots::new(edge_count, NO_LABEL),
-            cch_scratch: if paged_ranks {
-                std::array::from_fn(|_| PotentialScratch::paged())
-            } else {
-                Default::default()
-            },
+            isochrone: isochrone::IsochroneBuffers::default(),
+            cch_scratch: Default::default(),
         }
     }
 
     pub(crate) fn reset(&mut self) {
         for edge in self.touched.drain(..) {
             self.edge_label.clear(edge);
-            self.edge_aux.clear(edge);
         }
         self.edge_extra.clear();
         self.labels.clear();
         self.analysis_labels.clear();
         self.analysis_label_states.clear();
+        self.isochrone.clear();
         self.heap.clear();
         for edge in self.b_touched.drain(..) {
             self.b_edge_label.clear(edge);
@@ -776,7 +793,6 @@ impl SearchState {
         self.edge_label.page_bytes()
             + self.b_edge_label.page_bytes()
             + self.node_bounds.page_bytes()
-            + self.edge_aux.page_bytes()
             + self
                 .cch_scratch
                 .iter()
@@ -798,6 +814,7 @@ impl SearchState {
         self.node_bounds_touched.shrink_to(KEEP);
         self.analysis_labels.shrink_to(KEEP);
         self.analysis_label_states.shrink_to(KEEP);
+        self.isochrone.trim();
         self.edge_extra = StateSlots::default();
         self.b_edge_extra = StateSlots::default();
     }
@@ -809,7 +826,6 @@ impl SearchState {
             self.edge_label.release();
             self.b_edge_label.release();
             self.node_bounds.release();
-            self.edge_aux.release();
             self.cch_scratch
                 .iter_mut()
                 .for_each(PotentialScratch::release);
@@ -959,9 +975,62 @@ struct Walk<'g> {
     endpoint_nodes: FxHashSet<u32>,
 }
 
+/// Edges the forward side settles alone before the backward side starts, on
+/// tight potentials. Most searches end before: with the potentials at hand
+/// one side settles little more than the route's own crossroads, and a
+/// second one repeats them. A long search has a gap in its bounds (a banned
+/// turn, a detour the potentials can't see). Near the destination that
+/// costs the forward side alone most of the graph, and the backward side
+/// little.
+const FORWARD_ALONE: usize = 2_000;
+/// From then on, one step in this many goes to the side with the lower best
+/// key, and the rest to the other one, which is closer to proving the best
+/// path. Past the gap a side's bounds are tight and its keys near that
+/// path's cost at once, while the side that has the gap ahead settles every
+/// edge its bounds leave below it.
+const TRAILING_STEP: usize = 16;
+/// The least scale of the potentials under which the forward side starts
+/// alone.
+const FORWARD_ALONE_MIN_FACTOR: f64 = 0.99;
+
+/// Edges the forward side settles alone under potentials scaled by `factor`:
+/// [`FORWARD_ALONE`], or 0 when both sides start at once.
+pub(crate) fn forward_alone(factor: f64) -> usize {
+    if factor >= FORWARD_ALONE_MIN_FACTOR {
+        crate::debug::forward_alone().unwrap_or(FORWARD_ALONE)
+    } else {
+        0
+    }
+}
+
+/// Which side of a search settles next where each is an A* of its own, and
+/// the forward one settles `alone` edges first.
+pub(crate) struct SideChoice {
+    alone: usize,
+    steps: usize,
+}
+
+impl SideChoice {
+    pub(crate) fn new(alone: usize) -> Self {
+        Self { alone, steps: 0 }
+    }
+
+    /// Whether the forward side is next, with the edges it settled and both
+    /// sides' best keys.
+    #[inline]
+    pub(crate) fn forward(&mut self, settled: usize, key: f64, backward_key: f64) -> bool {
+        if settled < self.alone {
+            return true;
+        }
+        self.steps += 1;
+        (key >= backward_key) != self.steps.is_multiple_of(TRAILING_STEP)
+    }
+}
+
 /// What a turn back onto the same segment costs: no walk passes a turn
 /// dearer than this (see [`Run::walk_forward`]).
-const U_TURN_COST: f64 = U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
+pub(crate) const U_TURN_COST: f64 =
+    U_TURN_COST_METRE_EQUIVALENTS * TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
 
 /// Tests: turn the walks off (the per-edge search, to compare with), and
 /// count the edges walked.
@@ -1578,16 +1647,16 @@ impl<'q> Run<'_, '_, 'q> {
     // Bidirectional search
     // ---------------------------------------------------------------------
 
-    /// Bidirectional A* with average potentials: forward labels on edges (cost
-    /// to reach the end of the edge), backward labels on edges (cost from
-    /// entering the edge to the destination point). Paths are joined at
-    /// transitions e -> f where e carries a forward and f a backward label.
-    /// The search stops once the two best keys sum to the best joined cost
-    /// (exact with consistent bounds, as the potentials are), or with
-    /// `exact_stop` once either side's best key under its own bound does (see
-    /// `bidirectional_body`); exhausting either side also proves optimality,
-    /// because every path's first (or last) transition is checked against the
-    /// seeds.
+    /// Bidirectional A*: forward labels on edges (cost to reach the end of the
+    /// edge), backward labels on edges (cost from entering the edge to the
+    /// destination point). Paths are joined at transitions e -> f where e
+    /// carries a forward and f a backward label. Under CCH potentials (or with
+    /// `exact_stop`) the search stops once either side's best key under its
+    /// own bound reaches the best joined cost, and the backward side starts
+    /// late; with straight-line bounds, on average potentials, once the two
+    /// best keys sum to it (see `bidirectional_search`). Exhausting either
+    /// side also proves optimality, because every path's first (or last)
+    /// transition is checked against the seeds.
     fn execute_bidirectional(&mut self) -> SearchOutcome {
         self.state
             .ensure_route_len(self.g.edge_count, self.g.node_count);
@@ -1680,6 +1749,9 @@ impl<'q> Run<'_, '_, 'q> {
         // Turn-aware potentials where the query allows them (see
         // `package::turn_cch`): per-edge bounds instead of per-node ones.
         let turn = plan.as_ref().and_then(|plan| turn_plan(g, plan, self.q));
+        let turn_costs = turn
+            .as_ref()
+            .map(|turn| (turn.factor * POTENTIAL_MARGIN, turn.costs));
         let turn = turn.as_ref().and_then(|turn| {
             let scale = turn.factor * POTENTIAL_MARGIN;
             let mut covered = true;
@@ -1715,20 +1787,27 @@ impl<'q> Run<'_, '_, 'q> {
                 .collect::<Vec<_>>();
             covered.then(|| {
                 let metric = turn.metric.metric();
-                (
-                    CompactPotential::new(
-                        metric,
-                        &to_destinations,
-                        false,
-                        turn.factor,
-                        &scratch[0],
-                    ),
-                    CompactPotential::new(metric, &from_origins, true, turn.factor, &scratch[1]),
-                    scale,
-                    turn.costs,
-                )
+                let forward = CompactPotential::new(
+                    metric,
+                    &to_destinations,
+                    false,
+                    turn.factor,
+                    &scratch[0],
+                );
+                (forward, metric, from_origins, turn.factor)
             })
         });
+        // A side's potentials are set up when it first needs them: most
+        // searches end before the backward side starts.
+        let turn_backward = std::cell::OnceCell::new();
+        let turn_behind = |edge: u32| {
+            let (_, metric, from_origins, factor) = turn.as_ref().expect("turn mode");
+            turn_backward
+                .get_or_init(|| {
+                    CompactPotential::new(metric, from_origins, true, *factor, &scratch[1])
+                })
+                .get(edge)
+        };
         let cch = plan.as_ref().filter(|_| turn.is_none()).map(|plan| {
             let to_destinations = destinations
                 .iter()
@@ -1753,23 +1832,30 @@ impl<'q> Run<'_, '_, 'q> {
                         .then_some((g.edge_target[*edge as usize], offset))
                 })
                 .collect::<Vec<_>>();
-            (
-                plan.potential_with_offsets(
-                    &to_destinations,
-                    false,
-                    self.q.gates,
-                    &scratch[0],
-                    &scratch[2],
-                ),
-                plan.potential_with_offsets(
-                    &from_origins,
-                    true,
-                    self.q.gates,
-                    &scratch[1],
-                    &scratch[3],
-                ),
-            )
+            let forward = plan.potential_with_offsets(
+                &to_destinations,
+                false,
+                q.gates,
+                &scratch[0],
+                &scratch[2],
+            );
+            (forward, plan, from_origins)
         });
+        let cch_backward = std::cell::OnceCell::new();
+        let cch_behind = |node: u32| {
+            let (_, plan, from_origins) = cch.as_ref().expect("node potentials");
+            cch_backward
+                .get_or_init(|| {
+                    plan.potential_with_offsets(
+                        from_origins,
+                        true,
+                        q.gates,
+                        &scratch[1],
+                        &scratch[3],
+                    )
+                })
+                .get(node)
+        };
         let turn_mode = turn.is_some();
         let geometric_to = |node: u32| k * (chord_m(g.xyz(node), d_center) - d_radius).max(0.0);
         let geometric_from = |node: u32| k * (chord_m(g.xyz(node), o_center) - o_radius).max(0.0);
@@ -1783,14 +1869,15 @@ impl<'q> Run<'_, '_, 'q> {
             None => {
                 let geometric = geometric_to(key);
                 match &cch {
-                    Some((forward, _)) => forward.get(key).max(geometric),
+                    Some((forward, ..)) => forward.get(key).max(geometric),
                     None => geometric,
                 }
             }
         };
         let backward_h = |key: u32| match &turn {
-            Some((_, backward, scale, costs)) => {
-                let reached = backward.get(key);
+            Some(_) => {
+                let (scale, costs) = turn_costs.expect("turn mode");
+                let reached = turn_behind(key);
                 if !reached.is_finite() {
                     return f64::INFINITY;
                 }
@@ -1802,28 +1889,34 @@ impl<'q> Run<'_, '_, 'q> {
             None => {
                 let geometric = geometric_from(key);
                 match &cch {
-                    Some((_, backward)) => backward.get(key).max(geometric),
+                    Some(_) => cch_behind(key).max(geometric),
                     None => geometric,
                 }
             }
         };
-        // Average potentials (Ikeda et al.): p_f = (h_f - h_b) / 2 and
-        // p_b = -p_f, and the search stops once the two best keys sum to at
-        // least the best joined cost. That stop assumes consistent bounds,
-        // which the potentials are (see `package::cch`). With
-        // `exact`, each side is keyed by its own bound instead (the symmetric approach):
-        // labels are queued again whenever they improve, so each side alone
-        // is an A* that keeps an open label of optimal cost on the optimal
+        // Under potentials, each side is an A* of its own (`exact`), keyed
+        // by its own bound: labels are queued again whenever they improve,
+        // so each side keeps an open label of optimal cost on the optimal
         // path until that path is joined, and the search stops once either
         // side's best key reaches the best joined cost. An infinite own-side
-        // bound proves the node useless; the other side's bound is then
-        // irrelevant and clamped.
+        // bound proves the node useless. That needs lower bounds only, not
+        // consistent ones, which the nodes' are not when their metric counts
+        // turn floors (see `wayfarer_package::turn_cost`), and it lets the
+        // forward side go ahead alone (see [`FORWARD_ALONE`]).
+        //
+        // Without them, average potentials (Ikeda et al.): p_f = (h_f - h_b)
+        // / 2 and p_b = -p_f, and the search stops once the two best keys sum
+        // to at least the best joined cost. That stop assumes consistent
+        // bounds, which the straight lines are.
         //
         // In turn mode both sides are keyed on the end of a forward label's
         // edge: a forward label on `e` is bounded by `F(e)` ahead and
         // `B(e) + q(e)` behind; a backward label on `f` (whose cost includes
         // `f`) by `B(f)` behind and `q(f) + F(f)` ahead.
-        let exact = crate::debug::exact_stop();
+        let exact = plan.is_some() || crate::debug::exact_stop();
+        // Scaled potentials fall short by a share of the whole route: both
+        // sides start at once.
+        let alone = plan.as_ref().map_or(0, |plan| forward_alone(plan.factor));
         let bounds = |key: u32| {
             let mut cache = cache.borrow_mut();
             let cached = cache.0.get(key);
@@ -1836,6 +1929,13 @@ impl<'q> Run<'_, '_, 'q> {
             value
         };
         let forward_potential = |edge: u32| {
+            if exact {
+                return forward_h(if turn_mode {
+                    edge
+                } else {
+                    g.edge_target[edge as usize]
+                });
+            }
             let (to_target, from_source) = if turn_mode {
                 let (ahead, behind) = bounds(edge);
                 (ahead, behind + query_cost(edge))
@@ -1845,9 +1945,6 @@ impl<'q> Run<'_, '_, 'q> {
             if to_target.is_infinite() {
                 return f64::INFINITY;
             }
-            if exact {
-                return to_target;
-            }
             let from_source = if from_source.is_finite() {
                 from_source
             } else {
@@ -1856,6 +1953,13 @@ impl<'q> Run<'_, '_, 'q> {
             (to_target - from_source) * 0.5
         };
         let backward_potential = |edge: u32| {
+            if exact {
+                return backward_h(if turn_mode {
+                    edge
+                } else {
+                    g.edge_source(edge as usize)
+                });
+            }
             let (to_target, from_source) = if turn_mode {
                 let (ahead, behind) = bounds(edge);
                 (query_cost(edge) + ahead, behind)
@@ -1864,9 +1968,6 @@ impl<'q> Run<'_, '_, 'q> {
             };
             if from_source.is_infinite() {
                 return f64::INFINITY;
-            }
-            if exact {
-                return from_source;
             }
             let to_target = if to_target.is_finite() {
                 to_target
@@ -1917,13 +2018,20 @@ impl<'q> Run<'_, '_, 'q> {
                 destination.edge,
                 NO_LABEL,
                 start,
-                start + backward_potential(destination.edge),
+                // Its bound would set the side's potentials up: any lower
+                // bound will do.
+                if exact {
+                    start
+                } else {
+                    start + backward_potential(destination.edge)
+                },
                 index as u16,
                 state,
             );
         }
 
         let mut best: Option<Meeting> = None;
+        let mut choice = SideChoice::new(alone);
         let debug = crate::debug::trace();
         let (mut forward_settled, mut backward_settled, mut first_meet) = (0usize, 0usize, None);
         loop {
@@ -1949,10 +2057,16 @@ impl<'q> Run<'_, '_, 'q> {
             if stop > bound + tie_window(bound) {
                 break;
             }
-            // Balance by frontier size: key order is a poor guide when one
-            // side starts with a large seed offset (e.g. a long, slow origin
-            // edge), and correctness does not depend on the choice.
-            if self.state.heap.len() <= self.state.b_heap.len() {
+            // Without tight bounds, balance by frontier size: key order is a
+            // poor guide there when one side starts with a large seed offset
+            // (e.g. a long, slow origin edge). Correctness does not depend on
+            // the choice.
+            let forward = if alone > 0 {
+                choice.forward(forward_settled, forward_top, backward_top)
+            } else {
+                self.state.heap.len() <= self.state.b_heap.len()
+            };
+            if forward {
                 let entry = self.state.heap.pop().expect("peeked");
                 let label = self.state.labels[entry.label as usize];
                 if self.state.slot(label.edge, label.state) != entry.label {
@@ -2815,13 +2929,89 @@ struct Meeting {
     path_hash: u64,
 }
 
+/// What the junction delays out of one edge read of it (see
+/// [`SearchGraph::junction_delay`]): a search that looks at each of an
+/// edge's successors reads it once.
+#[derive(Clone, Copy)]
+pub(crate) struct JunctionFrom {
+    model: Option<JunctionDelay>,
+    junction: u8,
+    length_m: f64,
+    speed_mps: f64,
+}
+
+/// Whether `turn` at an edge's end with the junction byte `junction` loses no
+/// time: straight on, uncontrolled and not yielding.
+#[inline]
+fn nothing_lost(junction: u8, turn: Turn) -> bool {
+    match turn {
+        Turn::Along => true,
+        Turn::Back => false,
+        Turn::Onto(deg) => junction == 0 && deg.is_none_or(|deg| deg < 35),
+    }
+}
+
+impl JunctionFrom {
+    #[inline]
+    pub(crate) fn edge(g: &SearchGraph<'_>, column: &CostColumn<'_>, previous: u32) -> Self {
+        let edge = previous as usize;
+        let length_m = f64::from(g.edge_length[edge]);
+        Self {
+            model: column.junction,
+            junction: g.junction(edge),
+            length_m,
+            speed_mps: match column.junction {
+                Some(_) => edge_speed_mps(length_m, f64::from(column.duration(previous))),
+                None => 0.0,
+            },
+        }
+    }
+
+    /// The seconds lost turning by `turn` onto an edge of `next_length_m`
+    /// metres and `next_duration_s` seconds.
+    #[inline]
+    pub(crate) fn delay_s(
+        &self,
+        turn: Turn,
+        next_length_m: f64,
+        next_duration_s: impl FnOnce() -> f64,
+    ) -> f64 {
+        let Some(model) = self.model else {
+            return 0.0;
+        };
+        let turn_deg = match turn {
+            Turn::Along => return 0.0,
+            Turn::Back => Some(180),
+            Turn::Onto(deg) => deg,
+        };
+        if nothing_lost(self.junction, turn) {
+            return 0.0;
+        }
+        model.delay_s(&JunctionTransition {
+            turn_deg,
+            previous_speed_mps: self.speed_mps,
+            previous_length_m: self.length_m,
+            next_speed_mps: edge_speed_mps(next_length_m, next_duration_s()),
+            next_length_m,
+            control: junction::control(self.junction),
+            minor_approach: junction::minor_approach(self.junction),
+        })
+    }
+}
+
 impl SearchGraph<'_> {
     /// Legacy `transition_cost_with_shared_info` over compact attributes,
     /// plus the request's transition costs (barriers, SAR R2; infinite: a
     /// barrier closes the transition).
     #[inline]
     pub(crate) fn turn_cost(&self, previous: u32, next: u32) -> f64 {
-        let turn = self.legacy_turn_cost(previous, next);
+        self.transition_cost(previous, next, self.legacy_turn_cost(previous, next))
+    }
+
+    /// `turn` (the turn's own cost) with the request's transition costs from
+    /// `previous` onto `next` ([`Self::turn_cost`]).
+    #[inline]
+    pub(crate) fn transition_cost(&self, previous: u32, next: u32, turn: f64) -> f64 {
         match &self.transitions {
             None => turn,
             Some(transitions) => turn + transitions.cost(self, previous, next),
@@ -2839,41 +3029,19 @@ impl SearchGraph<'_> {
     /// is added to costs. Mirrors `CostModel::junction_delay_for_records`.
     #[inline]
     pub(crate) fn junction_delay(&self, column: &CostColumn<'_>, previous: u32, next: u32) -> f64 {
-        let Some(model) = column.junction else {
-            return 0.0;
-        };
-        let (p, n) = (previous as usize, next as usize);
-        let turn_deg = if self.edge_shared_info[p] == self.edge_shared_info[n] {
-            if (self.edge_flags[p] ^ self.edge_flags[n]) & EDGE_FLAG_SHAPE_REVERSED == 0 {
-                return 0.0;
-            }
-            Some(180)
-        } else {
-            let (heading_out, heading_in) = (self.heading_end(p), self.heading_start[n]);
-            (heading_out != NO_HEADING && heading_in != NO_HEADING)
-                .then(|| heading_delta(heading_out, heading_in))
-        };
-        let junction = self.junction(p);
-        // Straight on, uncontrolled and not yielding: nothing lost.
-        if junction == 0 && turn_deg.is_none_or(|deg| deg < 35) {
+        if column.junction.is_none() {
             return 0.0;
         }
-        let (previous_length, next_length) = (
-            f64::from(self.edge_length[p]),
-            f64::from(self.edge_length[n]),
-        );
-        model.delay_s(&JunctionTransition {
-            turn_deg,
-            previous_speed_mps: edge_speed_mps(
-                previous_length,
-                f64::from(column.duration(previous)),
-            ),
-            previous_length_m: previous_length,
-            next_speed_mps: edge_speed_mps(next_length, f64::from(column.duration(next))),
-            next_length_m: next_length,
-            control: junction::control(junction),
-            minor_approach: junction::minor_approach(junction),
-        })
+        let turn = TurnFrom::edge(&**self, previous).turn(&**self, next);
+        // Before the lengths and speeds are read.
+        if nothing_lost(self.junction(previous as usize), turn) {
+            return 0.0;
+        }
+        JunctionFrom::edge(self, column, previous).delay_s(
+            turn,
+            f64::from(self.edge_length[next as usize]),
+            || f64::from(column.duration(next)),
+        )
     }
 
     /// Every restriction the traversed edge sequence `edges` breaks for the

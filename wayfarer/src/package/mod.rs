@@ -101,16 +101,6 @@ impl RoutePackageMemoryProfile {
         }
     }
 
-    /// Whether search states of a package of `node_count` nodes page their
-    /// CCH potential slots as well. Dense they cost 4 bytes per node in each
-    /// of a state's (two to four) potential scratches for as long as the
-    /// state is pooled; paged they cost a few percent of a drive's time.
-    /// Desktop keeps them dense up to 4 Mi nodes (16 MiB per scratch).
-    pub(crate) fn paged_potential_slots(self, node_count: usize) -> bool {
-        const DENSE_MAX_NODES: usize = 4 << 20;
-        self == Self::Mobile || node_count > DENSE_MAX_NODES
-    }
-
     /// Derived cost columns kept in the LRU (up to 8 bytes per edge each:
     /// a paged column holds only the pages read). Mobile bounds them by its
     /// memory budget ([`Self::default_memory_budget`]) rather than by count.
@@ -135,6 +125,18 @@ impl RoutePackageMemoryProfile {
         match self {
             Self::Desktop => None,
             Self::Mobile => Some(64 << 20),
+        }
+    }
+
+    /// The memory a matrix may take at most to prepare turn potentials for
+    /// itself by default (see
+    /// [`RoutingPackage::set_matrix_preparation_limit`]): 2 GiB on desktop,
+    /// enough for about 5 million edges (a region or a small country), and
+    /// none on mobile.
+    pub fn default_matrix_preparation_limit(self) -> usize {
+        match self {
+            Self::Desktop => 2 << 30,
+            Self::Mobile => 0,
         }
     }
 
@@ -180,6 +182,9 @@ pub struct RoutePackageMemoryStats {
     /// Matrix targets searched on the turn CCH, kept for later matrices
     /// towards them (see [`RoutingPackage::prepare_turn_potentials`]).
     pub matrix_target_bytes: usize,
+    /// The turn potentials matrices prepared for themselves (see
+    /// [`RoutingPackage::set_matrix_preparation_limit`]).
+    pub matrix_turn_bytes: usize,
 }
 
 /// A warm-up started by [`RoutingPackage::warm_up_in_background`]. Dropping
@@ -230,6 +235,8 @@ pub struct RoutingPackage {
     /// Edge-based (turn) CCH potentials, built by
     /// [`RoutingPackage::prepare_turn_potentials`].
     turn_cch: turn_cch::TurnCache,
+    /// The turn potentials matrices built for themselves.
+    pub(crate) matrix_turns: turn_cch::MatrixTurns,
     /// See [`RoutingPackage::set_memory_budget`]; `usize::MAX`: unbounded.
     memory_budget: AtomicUsize,
 }
@@ -407,16 +414,19 @@ impl RoutingPackage {
     }
 
     /// Checks a package file end to end (see [`PackageFile::verify`]), and
-    /// that stored turn metrics are the ones its turns give.
+    /// that stored turn metrics are the ones its turns give, and stored
+    /// arcs of walking costs with slopes the ones its costs give.
     pub fn verify(path: &Path) -> Result<RoutingPackageVerification, RoutingPackageError> {
         let verified = PackageFile::verify(path)?;
-        // The turn metrics count turn costs, which the package crate doesn't
-        // know. What an open checks was just checked.
+        // The turn metrics count turn costs, and those arcs the walking
+        // profiles' costs, which the package crate doesn't know. What an open checks was just checked.
         let validation = verified
             .trust_token
             .clone()
             .map_or(PackageValidation::Full, PackageValidation::Trusted);
-        wayfarer_costing::turns::check_stored(&PackageFile::open_with(path, &validation)?)?;
+        let file = PackageFile::open_with(path, &validation)?;
+        wayfarer_costing::turns::check_stored(&file)?;
+        wayfarer_costing::slopes::check_stored(&file)?;
         Ok(verified)
     }
 
@@ -450,6 +460,7 @@ impl RoutingPackage {
             profile_attrs: OnceLock::new(),
             cch: cch::CchCache::new(memory.keeps_customization_arrays()),
             turn_cch: turn_cch::TurnCache::default(),
+            matrix_turns: turn_cch::MatrixTurns::new(memory.default_matrix_preparation_limit()),
             memory_budget: AtomicUsize::new(memory.default_memory_budget().unwrap_or(usize::MAX)),
         })
     }
@@ -480,8 +491,10 @@ impl RoutingPackage {
     ///
     /// When a search ends over the budget, the package drops, until it is
     /// under or nothing is left to drop: the matrix targets kept for later
-    /// matrices, the pooled search states' slot pages, then derived columns and then profiles' own metrics, least
-    /// recently used first, then the walked destination-only pockets.
+    /// matrices, the turn potentials matrices prepared for themselves, the
+    /// pooled search states' slot pages, then derived columns and then
+    /// profiles' own metrics, least recently used first, then the walked
+    /// destination-only pockets.
     /// Requests that need them again build them again. A request that
     /// needs more than the budget still runs (the budget bounds what is
     /// kept, not what a request may use), and a search still using what is
@@ -491,6 +504,25 @@ impl RoutingPackage {
         self.memory_budget
             .store(budget.unwrap_or(usize::MAX), Ordering::Relaxed);
         self.enforce_memory_budget();
+    }
+
+    /// The memory a matrix may take at most to prepare turn potentials for
+    /// itself, in bytes; see [`Self::set_matrix_preparation_limit`].
+    pub fn matrix_preparation_limit(&self) -> usize {
+        self.matrix_turns.limit.load(Ordering::Relaxed)
+    }
+
+    /// Bounds the memory a matrix may take to prepare turn potentials for
+    /// itself. A matrix whose search takes longer than preparing them (some
+    /// 10,000 drives or 2,000 walks across a region) does so if building
+    /// them stays within the limit, about 420 bytes per edge of the package
+    /// at the peak, and is answered from them many times faster. About half
+    /// of that is kept for later matrices; it counts towards the memory
+    /// budget ([`RoutePackageMemoryStats::matrix_turn_bytes`]). 0 leaves
+    /// preparing to [`Self::prepare_turn_potentials`]. The cells are the
+    /// same either way.
+    pub fn set_matrix_preparation_limit(&self, bytes: usize) {
+        self.matrix_turns.limit.store(bytes, Ordering::Relaxed);
     }
 
     /// The dirty memory the package holds for queries now, by part.
@@ -512,11 +544,13 @@ impl RoutingPackage {
             .turn_cch
             .built()
             .map_or(0, |turns| turns.matrix_target_bytes());
+        let matrix_turn_bytes = self.matrix_turns.heap_bytes();
         let budgeted_bytes = search_state_bytes
             + derived_column_bytes
             + own_metric_bytes
             + pocket_bytes
-            + matrix_target_bytes;
+            + matrix_target_bytes
+            + matrix_turn_bytes;
         RoutePackageMemoryStats {
             budget_bytes: self.memory_budget(),
             total_bytes: budgeted_bytes + potential_bytes,
@@ -527,6 +561,7 @@ impl RoutingPackage {
             potential_bytes,
             pocket_bytes,
             matrix_target_bytes,
+            matrix_turn_bytes,
         }
     }
 
@@ -545,6 +580,10 @@ impl RoutingPackage {
             if !over() {
                 return;
             }
+        }
+        self.matrix_turns.forget();
+        if !over() {
+            return;
         }
         if let Ok(mut pool) = self.state_pool.lock() {
             pool.iter_mut()
@@ -626,14 +665,16 @@ impl RoutingPackage {
     pub fn prepare_potentials(&self) -> Option<cch::PotentialStats> {
         let sections = self.file.view();
         self.cch
-            .prepare_all(&sections)
+            .prepare_all(&sections, !self.recost)
             .map(|potentials| potentials.stats())
     }
 
     /// Builds the edge-based (turn-expanded) CCH: a CCH over the package's
     /// directed edges whose arcs are turns, in an order derived from the
     /// stored node order. Large vehicle matrices are then answered from it
-    /// (see `package::turn_matrix`), and walking and cycling routes bounded
+    /// (see `package::turn_matrix`) from the first on, where otherwise one
+    /// has to be worth preparing them for itself
+    /// ([`Self::set_matrix_preparation_limit`]), and walking and cycling routes bounded
     /// with turn-aware potentials where a query allows them (see
     /// `package::turn_cch`). Matrices keep their targets for later ones
     /// towards the same places. Each metric is customized on first use;
@@ -707,11 +748,7 @@ impl RoutingPackage {
             .and_then(|mut pool| pool.pop())
             .unwrap_or_else(|| {
                 let counts = self.counts();
-                SearchState::new(
-                    counts.edge_count,
-                    counts.node_count,
-                    self.memory.paged_potential_slots(counts.node_count),
-                )
+                SearchState::new(counts.edge_count, counts.node_count)
             })
     }
 

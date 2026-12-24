@@ -11,13 +11,25 @@
 //! The polygons are a pure function of the buckets (`edge_ids` and boundary
 //! fragments), the package's road shapes and the options: the reference
 //! oracle's buckets draw the same polygons. The builder uses only
-//! `+ - * / sqrt` and `wayfarer_package::math`, integer grid indexes and a
-//! fixed iteration order, so the output is the same on every platform.
+//! `+ - * / sqrt` and `wayfarer_package::math` and integer grid indexes, and
+//! a node's value is a minimum, which does not depend on the order roads are
+//! drawn in, so the output is the same on every platform and with any number
+//! of threads.
+//!
+//! [`roads`] reads the roads and tells which of them each bucket adds to a
+//! smaller one, and [`field`] draws them.
+
+mod field;
+mod roads;
+
+use std::sync::OnceLock;
+
+use field::{Bits, Field};
+use rayon::prelude::*;
 
 use crate::GeoJsonMultiPolygon;
 use crate::limits::MAX_ISOCHRONE_POLYGON_GRID_NODES;
 use crate::package::SearchGraph;
-use crate::package::search::analysis::resolve_edge_id;
 use crate::types::{
     GeoPoint, MobilityProfile, RouteError, RouteIsochroneBucket, RouteIsochroneMetric,
     RouteIsochronePolygonOptions, RouteIsochroneRequest, RouteIsochroneResult,
@@ -45,6 +57,9 @@ const MIN_SPREAD_CELLS: f64 = 0.75;
 /// two positions together (at most about 0.16 m), so rings that do not
 /// touch on the grid do not touch in the output either.
 const CROSSING_MARGIN: f64 = 0.1;
+/// Rows of cells, and segments, one parallel task of [`rings`] takes at least.
+const RING_ROWS: usize = 64;
+const RING_SEGMENTS: usize = 4_096;
 /// Mean earth radius of `wayfarer_package::haversine_m`, for the local frame.
 const EARTH_RADIUS_M: f64 = 6_371_000.0;
 
@@ -77,29 +92,8 @@ pub(crate) fn draw(
     let Some(options) = &request.polygons else {
         return;
     };
-    let shapes = Shapes { view };
-    let applied = draw_buckets(&shapes, request.profile, options, &mut result.buckets);
+    let applied = draw_buckets(view, request.profile, options, &mut result.buckets);
     result.polygons = Some(applied);
-}
-
-/// Road shapes by edge id.
-pub(crate) trait EdgeShapes {
-    /// The directed shape of the edge with `edge_id` into `out` (empty when
-    /// the package has no such edge).
-    fn shape(&self, edge_id: u64, out: &mut Vec<GeoPoint>);
-}
-
-struct Shapes<'g> {
-    view: SearchGraph<'g>,
-}
-
-impl EdgeShapes for Shapes<'_> {
-    fn shape(&self, edge_id: u64, out: &mut Vec<GeoPoint>) {
-        out.clear();
-        if let Some(edge) = resolve_edge_id(self.view, edge_id) {
-            self.view.edge_shape(edge, out);
-        }
-    }
 }
 
 /// How far off a road a contour's walk-in reaches per unit of the metric
@@ -116,15 +110,14 @@ fn walk_rate(metric: RouteIsochroneMetric, profile: MobilityProfile) -> f64 {
 
 /// Draws each bucket on one grid over everything the buckets reach and
 /// returns the options as applied.
-pub(crate) fn draw_buckets(
-    shapes: &impl EdgeShapes,
+fn draw_buckets(
+    view: SearchGraph<'_>,
     profile: MobilityProfile,
     options: &RouteIsochronePolygonOptions,
     buckets: &mut [RouteIsochroneBucket],
 ) -> RouteIsochronePolygonOptions {
     let denoise = options.denoise.unwrap_or(0.0);
-    let mut shape = Vec::new();
-    let bounds = reached_bounds(shapes, buckets.iter());
+    let (steps, bounds) = roads::plan(&view, &buckets.iter().collect::<Vec<_>>(), false);
     let Some(grid) = Grid::over(&bounds, options) else {
         for bucket in buckets.iter_mut() {
             bucket.polygon = Some(GeoJsonMultiPolygon::from_rings(&[]));
@@ -137,16 +130,27 @@ pub(crate) fn draw_buckets(
             denoise: Some(denoise),
         };
     };
-    let mut field = Vec::new();
-    for bucket in buckets.iter_mut() {
-        grid.fill(
-            &mut field,
-            shapes,
-            bucket,
-            walk_rate(bucket.metric, profile),
-            &mut shape,
-        );
-        let polygons = grid.polygons(&field, denoise);
+    // The edges drawn so far, and where a bucket's fragments must not stay
+    // for the next, a copy to draw them on.
+    let mut edges = Field::new(&grid, false);
+    let mut copy = None;
+    let mut steps = steps.into_iter().peekable();
+    while let Some(mut step) = steps.next() {
+        if !step.continues {
+            edges.clear();
+        }
+        step.draw_edges(&view, &mut edges);
+        let bucket = &mut buckets[step.bucket];
+        let field = if steps.peek().is_some_and(|next| next.continues) {
+            let copy = copy.get_or_insert_with(|| Field::new(&grid, false));
+            copy.measure_from(&edges);
+            copy
+        } else {
+            edges.measure();
+            &mut edges
+        };
+        step.draw_fragments(field, bucket, walk_rate(bucket.metric, profile));
+        let polygons = grid.polygons(field.values(), denoise);
         bucket.polygon = Some(GeoJsonMultiPolygon::from_rings(&polygons));
     }
     RouteIsochronePolygonOptions {
@@ -154,33 +158,6 @@ pub(crate) fn draw_buckets(
         spread_m: Some(grid.spread),
         denoise: Some(denoise),
     }
-}
-
-/// The reached area of `buckets`: every reached edge's shape and every
-/// fragment's.
-fn reached_bounds<'b>(
-    shapes: &impl EdgeShapes,
-    buckets: impl Iterator<Item = &'b RouteIsochroneBucket>,
-) -> Bounds {
-    let mut shape = Vec::new();
-    let mut bounds = Bounds::default();
-    let mut edges = buckets
-        .flat_map(|bucket| {
-            bucket.edge_ids.iter().copied().chain(
-                bucket
-                    .boundary_fragments
-                    .iter()
-                    .map(|fragment| fragment.edge_id),
-            )
-        })
-        .collect::<Vec<_>>();
-    edges.sort_unstable();
-    edges.dedup();
-    for edge_id in edges {
-        shapes.shape(edge_id, &mut shape);
-        shape.iter().for_each(|point| bounds.add(*point));
-    }
-    bounds
 }
 
 /// One bucket's change between two runs of an isochrone, drawn on one grid
@@ -212,9 +189,14 @@ pub(crate) fn draw_differences(
     before: &[RouteIsochroneBucket],
     after: &[RouteIsochroneBucket],
 ) -> (RouteIsochronePolygonOptions, Vec<BucketDifference>) {
-    let shapes = Shapes { view };
     let denoise = options.denoise.unwrap_or(0.0);
-    let bounds = reached_bounds(&shapes, before.iter().chain(after));
+    debug_assert_eq!(before.len(), after.len(), "one request's contours");
+    let pairs: Vec<&RouteIsochroneBucket> = before
+        .iter()
+        .zip(after)
+        .flat_map(|(before, after)| [before, after])
+        .collect();
+    let (mut steps, bounds) = roads::plan(&view, &pairs, true);
     let empty = || BucketDifference {
         area_before_m2: 0.0,
         area_after_m2: 0.0,
@@ -234,33 +216,28 @@ pub(crate) fn draw_differences(
             before.iter().map(|_| empty()).collect(),
         );
     };
-    let mut shape = Vec::new();
-    let (mut first, mut second, mut only) = (Vec::new(), Vec::new(), Vec::new());
-    let differences = before
-        .iter()
-        .zip(after)
-        .map(|(before, after)| {
-            grid.fill(
-                &mut first,
-                &shapes,
-                before,
-                walk_rate(before.metric, profile),
-                &mut shape,
-            );
-            grid.fill(
-                &mut second,
-                &shapes,
-                after,
-                walk_rate(after.metric, profile),
-                &mut shape,
-            );
-            let (_, area_before_m2) = grid.polygons_with_area(&first, denoise);
-            let (_, area_after_m2) = grid.polygons_with_area(&second, denoise);
+    // Both fields exact: a difference's edge runs through the inside of one.
+    let (mut first, mut second) = (Field::new(&grid, true), Field::new(&grid, true));
+    let mut only = Vec::new();
+    let differences = steps
+        .chunks_mut(2)
+        .map(|steps| {
+            for (step, field) in steps.iter_mut().zip([&mut first, &mut second]) {
+                field.clear();
+                step.draw_edges(&view, field);
+                field.measure();
+                let bucket = pairs[step.bucket];
+                let rate = walk_rate(bucket.metric, profile);
+                step.draw_fragments(field, bucket, rate);
+            }
+            let (first, second) = (first.values(), second.values());
+            let (_, area_before_m2) = grid.polygons_with_area(first, denoise);
+            let (_, area_after_m2) = grid.polygons_with_area(second, denoise);
             only.clear();
-            only.extend(first.iter().zip(&second).map(|(a, b)| a.max(-b)));
+            only.extend(first.iter().zip(second).map(|(a, b)| a.max(-b)));
             let (lost, area_lost_m2) = grid.polygons_with_area(&only, denoise);
             only.clear();
-            only.extend(first.iter().zip(&second).map(|(a, b)| b.max(-a)));
+            only.extend(first.iter().zip(second).map(|(a, b)| b.max(-a)));
             let (gained, area_gained_m2) = grid.polygons_with_area(&only, denoise);
             BucketDifference {
                 area_before_m2,
@@ -302,6 +279,11 @@ impl Bounds {
     fn add(&mut self, point: GeoPoint) {
         self.lat = (self.lat.0.min(point.lat), self.lat.1.max(point.lat));
         self.lng = (self.lng.0.min(point.lng), self.lng.1.max(point.lng));
+    }
+
+    fn join(&mut self, other: &Self) {
+        self.lat = (self.lat.0.min(other.lat.0), self.lat.1.max(other.lat.1));
+        self.lng = (self.lng.0.min(other.lng.0), self.lng.1.max(other.lng.1));
     }
 
     fn is_empty(&self) -> bool {
@@ -399,126 +381,6 @@ impl Grid {
         )
     }
 
-    /// The bucket's field: each node's distance beyond the walk-in reach
-    /// of the nearest reached road, capped at one cell (negative within it).
-    fn fill(
-        &self,
-        field: &mut Vec<f64>,
-        shapes: &impl EdgeShapes,
-        bucket: &RouteIsochroneBucket,
-        walk_rate: f64,
-        shape: &mut Vec<GeoPoint>,
-    ) {
-        field.clear();
-        field.resize(self.nx * self.ny, self.cell);
-        let mut line = Vec::<((f64, f64), f64)>::new();
-        for edge_id in &bucket.edge_ids {
-            shapes.shape(*edge_id, shape);
-            line.clear();
-            line.extend(shape.iter().map(|point| (self.to_xy(*point), self.spread)));
-            self.splat_line(field, &line);
-        }
-        let contour = bucket.contour;
-        for fragment in &bucket.boundary_fragments {
-            shapes.shape(fragment.edge_id, shape);
-            let points = shape
-                .iter()
-                .map(|point| self.to_xy(*point))
-                .collect::<Vec<_>>();
-            let (from, to) = (fragment.start_fraction, fragment.end_fraction);
-            // Each vertex's fraction along the edge, by planar length.
-            let mut along = Vec::with_capacity(points.len());
-            let mut total = 0.0;
-            for (index, point) in points.iter().enumerate() {
-                if index > 0 {
-                    total += distance(points[index - 1], *point);
-                }
-                along.push(total);
-            }
-            // The walk-in reach left at fraction `at` of the edge. A reverse
-            // isochrone's fragment runs against the edge (`to < from`).
-            let reach = |at: f64| {
-                let metric = if (to - from).abs() > f64::EPSILON {
-                    fragment.start_metric
-                        + (fragment.end_metric - fragment.start_metric) * (at - from) / (to - from)
-                } else {
-                    fragment.end_metric
-                };
-                ((contour - metric) * walk_rate).clamp(0.0, self.spread)
-            };
-            line.clear();
-            line.push((self.to_xy(fragment.start), reach(from)));
-            if total > 0.0 {
-                let (low, high) = (from.min(to), from.max(to));
-                let inner = points
-                    .iter()
-                    .zip(&along)
-                    .map(|(point, length)| (*point, length / total))
-                    .filter(|(_, at)| low < *at && *at < high);
-                if from <= to {
-                    line.extend(inner.map(|(point, at)| (point, reach(at))));
-                } else {
-                    let inner = inner.collect::<Vec<_>>();
-                    line.extend(
-                        inner
-                            .into_iter()
-                            .rev()
-                            .map(|(point, at)| (point, reach(at))),
-                    );
-                }
-            }
-            line.push((self.to_xy(fragment.end), reach(to)));
-            self.splat_line(field, &line);
-        }
-    }
-
-    /// Splats points along `line` (positions with their reach) at most half
-    /// a cell apart, the reach interpolated between vertices.
-    fn splat_line(&self, field: &mut [f64], line: &[((f64, f64), f64)]) {
-        let Some(first) = line.first() else {
-            return;
-        };
-        self.splat(field, first.0, first.1);
-        for pair in line.windows(2) {
-            let (((ax, ay), ar), ((bx, by), br)) = (pair[0], pair[1]);
-            let steps = (distance((ax, ay), (bx, by)) / (self.cell / 2.0))
-                .ceil()
-                .max(1.0) as usize;
-            for step in 1..=steps {
-                let t = step as f64 / steps as f64;
-                self.splat(
-                    field,
-                    (ax + (bx - ax) * t, ay + (by - ay) * t),
-                    ar + (br - ar) * t,
-                );
-            }
-        }
-    }
-
-    /// Lowers each node near `(x, y)` to its distance from the point less
-    /// `reach`. Nodes more than a cell beyond the reach keep the cap.
-    fn splat(&self, field: &mut [f64], (x, y): (f64, f64), reach: f64) {
-        let window = reach + self.cell;
-        let index = |value: f64, origin: f64, count: usize| {
-            ((value - origin) / self.cell).clamp(0.0, (count - 1) as f64)
-        };
-        let i0 = index(x - window, self.x0, self.nx).ceil() as usize;
-        let i1 = index(x + window, self.x0, self.nx).floor() as usize;
-        let j0 = index(y - window, self.y0, self.ny).ceil() as usize;
-        let j1 = index(y + window, self.y0, self.ny).floor() as usize;
-        for j in j0..=j1 {
-            let dy = self.y0 + j as f64 * self.cell - y;
-            let row = &mut field[j * self.nx..(j + 1) * self.nx];
-            for (i, node) in row.iter_mut().enumerate().take(i1 + 1).skip(i0) {
-                let dx = self.x0 + i as f64 * self.cell - x;
-                let value = (dx * dx + dy * dy).sqrt() - reach;
-                if value < *node {
-                    *node = value;
-                }
-            }
-        }
-    }
-
     /// The polygons where `field` is at most zero, each its outer ring then
     /// its holes, in geographic coordinates (see [`rings`] and
     /// [`assemble`]).
@@ -573,27 +435,121 @@ type Ring = Vec<(f64, f64)>;
 /// Every border node must be outside. Rings start at their least crossing
 /// and come in the order of their least crossings.
 fn rings(field: &[f64], nx: usize, ny: usize) -> Vec<Ring> {
-    let inside = |i: usize, j: usize| field[j * nx + i] <= 0.0;
     // A crossing is named by its grid edge: 2 × the lower node's index, plus
     // 1 for an edge going north.
-    let mut segments = Vec::<(u64, u64)>::new();
-    for j in 0..ny.saturating_sub(1) {
-        for i in 0..nx.saturating_sub(1) {
+    debug_assert!(field.len() < u32::MAX as usize / 2);
+    let inside = Bits::at_most(field, 0.0, nx);
+    let mut segments: Vec<(u32, u32)> = (0..ny.saturating_sub(1))
+        .into_par_iter()
+        .with_min_len(RING_ROWS)
+        .fold(Vec::new, |mut segments, j| {
+            row_segments(field, &inside, nx, j, &mut segments);
+            segments
+        })
+        .reduce(Vec::new, |mut segments, more| {
+            segments.extend_from_slice(&more);
+            segments
+        });
+    segments.par_sort_unstable();
+    // The first segment that starts at or after each row's first node.
+    let mut rows = vec![0; ny + 1];
+    for (start, _) in &segments {
+        rows[*start as usize / 2 / nx + 1] += 1;
+    }
+    for j in 0..ny {
+        rows[j + 1] += rows[j];
+    }
+    // The segment that goes on where each one ends.
+    let next: Vec<Option<u32>> = segments
+        .par_iter()
+        .with_min_len(RING_SEGMENTS)
+        .map(|(_, end)| {
+            let j = *end as usize / 2 / nx;
+            segments[rows[j]..rows[j + 1]]
+                .binary_search_by_key(end, |(start, _)| *start)
+                .ok()
+                .map(|index| (rows[j] + index) as u32)
+        })
+        .collect();
+    let position = |id: u32| {
+        let node = id as usize / 2;
+        let (i, j) = (node % nx, node / nx);
+        let (a, b, north) = if id.is_multiple_of(2) {
+            (field[node], field[node + 1], false)
+        } else {
+            (field[node], field[node + nx], true)
+        };
+        // One end is at most zero and the other above it.
+        let t = (a / (a - b)).clamp(CROSSING_MARGIN, 1.0 - CROSSING_MARGIN);
+        if north {
+            (i as f64, j as f64 + t)
+        } else {
+            (i as f64 + t, j as f64)
+        }
+    };
+    let mut used = vec![false; segments.len()];
+    let mut rings = Vec::new();
+    for start in 0..segments.len() {
+        if used[start] {
+            continue;
+        }
+        let mut ring = Ring::new();
+        let mut index = start;
+        loop {
+            used[index] = true;
+            let point = position(segments[index].0);
+            if ring.last() != Some(&point) {
+                ring.push(point);
+            }
+            match next[index] {
+                Some(following) if !used[following as usize] => index = following as usize,
+                _ => break,
+            }
+        }
+        while ring.len() > 1 && ring.first() == ring.last() {
+            ring.pop();
+        }
+        if ring.len() >= 3 && signed_area(&ring) != 0.0 {
+            rings.push(ring);
+        }
+    }
+    rings
+}
+
+/// The segments across the cells between node rows `j` and `j + 1`, appended
+/// to `segments`: each from the crossing where it leaves the region to the
+/// one where it enters it.
+fn row_segments(field: &[f64], inside: &Bits, nx: usize, j: usize, segments: &mut Vec<(u32, u32)>) {
+    let (south, north) = (inside.row(j), inside.row(j + 1));
+    // The nodes east of a word's.
+    let east = |row: &[u64], at: usize| {
+        row[at] >> 1 | row.get(at + 1).map_or(0, |next| next << (u64::BITS - 1))
+    };
+    for at in 0..south.len() {
+        let corners = [south[at], east(south, at), east(north, at), north[at]];
+        // The cells with corners on both sides.
+        let any = corners.iter().fold(0, |any, corner| any | corner);
+        let all = corners.iter().fold(!0, |all, corner| all & corner);
+        let mut mixed = any & !all;
+        while mixed != 0 {
+            let bit = mixed.trailing_zeros();
+            mixed &= mixed - 1;
+            let i = at * 64 + bit as usize;
+            if i + 1 >= nx {
+                break;
+            }
             // Corners counterclockwise from the south-west, and edge k
             // from corner k to corner k + 1.
-            let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
-            let ins = corners.map(|(i, j)| inside(i, j));
-            if ins.iter().all(|inside| *inside) || ins.iter().all(|inside| !*inside) {
-                continue;
-            }
-            let edge_id = |k: usize| -> u64 {
-                let node = |(i, j): (usize, usize)| (j * nx + i) as u64;
-                match k {
-                    0 => 2 * node((i, j)),
-                    1 => 2 * node((i + 1, j)) + 1,
-                    2 => 2 * node((i, j + 1)),
-                    _ => 2 * node((i, j)) + 1,
-                }
+            let ins = corners.map(|corner| corner >> bit & 1 != 0);
+            let node = j * nx + i;
+            let nodes = [node, node + 1, node + nx + 1, node + nx];
+            let edge_id = |k: usize| {
+                (match k {
+                    0 => 2 * node,
+                    1 => 2 * (node + 1) + 1,
+                    2 => 2 * (node + nx),
+                    _ => 2 * node + 1,
+                }) as u32
             };
             let saddle = ins[0] == ins[2] && ins[1] == ins[3];
             for k in 0..4 {
@@ -602,7 +558,7 @@ fn rings(field: &[f64], nx: usize, ny: usize) -> Vec<Ring> {
                     continue;
                 }
                 let entering = if saddle {
-                    let mean = corners.iter().map(|(i, j)| field[j * nx + i]).sum::<f64>() / 4.0;
+                    let mean = nodes.iter().map(|node| field[*node]).sum::<f64>() / 4.0;
                     if mean <= 0.0 {
                         // Joined: around the outside corner k + 1.
                         (k + 1) % 4
@@ -620,56 +576,6 @@ fn rings(field: &[f64], nx: usize, ny: usize) -> Vec<Ring> {
             }
         }
     }
-    segments.sort_unstable();
-    let position = |id: u64| {
-        let node = (id / 2) as usize;
-        let (i, j) = (node % nx, node / nx);
-        let (a, b, north) = if id.is_multiple_of(2) {
-            (field[node], field[node + 1], false)
-        } else {
-            (field[node], field[node + nx], true)
-        };
-        // One end is at most zero and the other above it.
-        let t = (a / (a - b)).clamp(CROSSING_MARGIN, 1.0 - CROSSING_MARGIN);
-        if north {
-            (i as f64, j as f64 + t)
-        } else {
-            (i as f64 + t, j as f64)
-        }
-    };
-    let next = |id: u64| {
-        segments
-            .binary_search_by_key(&id, |(start, _)| *start)
-            .ok()
-            .map(|index| (index, segments[index].1))
-    };
-    let mut used = vec![false; segments.len()];
-    let mut rings = Vec::new();
-    for start in 0..segments.len() {
-        if used[start] {
-            continue;
-        }
-        let mut ring = Ring::new();
-        let mut index = start;
-        loop {
-            used[index] = true;
-            let point = position(segments[index].0);
-            if ring.last() != Some(&point) {
-                ring.push(point);
-            }
-            match next(segments[index].1) {
-                Some((following, _)) if !used[following] => index = following,
-                _ => break,
-            }
-        }
-        while ring.len() > 1 && ring.first() == ring.last() {
-            ring.pop();
-        }
-        if ring.len() >= 3 && signed_area(&ring) != 0.0 {
-            rings.push(ring);
-        }
-    }
-    rings
 }
 
 /// Twice the ring's signed area: positive when counterclockwise.
@@ -682,18 +588,81 @@ fn signed_area(ring: &[(f64, f64)]) -> f64 {
     area
 }
 
-/// Whether `point` is inside `ring` (even-odd rule).
-fn contains(ring: &[(f64, f64)], (x, y): (f64, f64)) -> bool {
-    let mut inside = false;
-    let mut previous = ring[ring.len() - 1];
-    for &(xi, yi) in ring {
-        let (xj, yj) = previous;
-        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-            inside = !inside;
+/// Whether the side of a ring from `(xj, yj)` to `(xi, yi)` crosses the ray
+/// east from `(x, y)`: a point is inside a ring an odd number of whose sides
+/// do.
+fn crosses((xj, yj): (f64, f64), (xi, yi): (f64, f64), (x, y): (f64, f64)) -> bool {
+    (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi
+}
+
+/// A ring's sides by the rows of cells they touch, to tell which points are
+/// inside it without looking at every side.
+struct RingRows {
+    /// The row of the first list.
+    first: usize,
+    /// Where each row's sides start, and the end.
+    starts: Vec<u32>,
+    /// The sides, each by the vertex it ends at.
+    sides: Vec<u32>,
+}
+
+impl RingRows {
+    fn new(ring: &[(f64, f64)]) -> Self {
+        let rows = |side: usize| {
+            let (a, b) = (
+                ring[side.checked_sub(1).unwrap_or(ring.len() - 1)].1,
+                ring[side].1,
+            );
+            // Grid units, never negative.
+            a.min(b) as usize..=a.max(b) as usize
+        };
+        let (first, last) = (0..ring.len())
+            .map(rows)
+            .fold((usize::MAX, 0), |(first, last), rows| {
+                (first.min(*rows.start()), last.max(*rows.end()))
+            });
+        let mut starts = vec![0u32; last - first + 2];
+        for row in (0..ring.len()).flat_map(rows) {
+            starts[row - first + 1] += 1;
         }
-        previous = (xi, yi);
+        for row in 1..starts.len() {
+            starts[row] += starts[row - 1];
+        }
+        let mut next = starts.clone();
+        let mut sides = vec![0; starts[starts.len() - 1] as usize];
+        for side in 0..ring.len() {
+            for row in rows(side) {
+                let at = &mut next[row - first];
+                sides[*at as usize] = side as u32;
+                *at += 1;
+            }
+        }
+        Self {
+            first,
+            starts,
+            sides,
+        }
     }
-    inside
+
+    /// Whether `point` is inside `ring`, this index's (even-odd rule).
+    fn contains(&self, ring: &[(f64, f64)], point: (f64, f64)) -> bool {
+        let Some(row) = (point.1 as usize).checked_sub(self.first) else {
+            return false;
+        };
+        let Some(ends) = self.starts.get(row..row + 2) else {
+            return false;
+        };
+        self.sides[ends[0] as usize..ends[1] as usize]
+            .iter()
+            .filter(|side| {
+                let side = **side as usize;
+                let before = side.checked_sub(1).unwrap_or(ring.len() - 1);
+                crosses(ring[before], ring[side], point)
+            })
+            .count()
+            % 2
+            == 1
+    }
 }
 
 /// A point strictly inside the ring's region near its boundary: the middle
@@ -755,15 +724,27 @@ fn assemble(rings: Vec<Ring>, denoise: f64) -> Vec<Vec<Ring>> {
         .iter()
         .map(|_| Vec::<Shape>::new())
         .collect::<Vec<_>>();
-    for hole in holes {
-        let point = probe(&hole.ring);
-        let ((hx0, hy0), (hx1, hy1)) = hole.bounds;
-        // Outers come largest first, so the last that holds it is the
-        // smallest.
-        let owner = outers.iter().rposition(|outer| {
-            let ((x0, y0), (x1, y1)) = outer.bounds;
-            x0 <= hx0 && y0 <= hy0 && hx1 <= x1 && hy1 <= y1 && contains(&outer.ring, point)
-        });
+    let rows: Vec<OnceLock<RingRows>> = outers.iter().map(|_| OnceLock::new()).collect();
+    let owners: Vec<Option<usize>> = holes
+        .par_iter()
+        .map(|hole| {
+            let point = probe(&hole.ring);
+            let ((hx0, hy0), (hx1, hy1)) = hole.bounds;
+            // Outers come largest first, so the last that holds it is the
+            // smallest.
+            outers.iter().zip(&rows).rposition(|(outer, rows)| {
+                let ((x0, y0), (x1, y1)) = outer.bounds;
+                x0 <= hx0
+                    && y0 <= hy0
+                    && hx1 <= x1
+                    && hy1 <= y1
+                    && rows
+                        .get_or_init(|| RingRows::new(&outer.ring))
+                        .contains(&outer.ring, point)
+            })
+        })
+        .collect();
+    for (hole, owner) in holes.into_iter().zip(owners) {
         if let Some(owner) = owner {
             polygons[owner].push(hole);
         }
@@ -840,7 +821,8 @@ mod tests {
         // The outer ring with its hole, then the island inside the hole.
         assert_eq!(polygons[0].len(), 2);
         assert_eq!(polygons[1].len(), 1);
-        assert!(contains(&polygons[0][1], polygons[1][0][0]));
+        let hole = &polygons[0][1];
+        assert!(RingRows::new(hole).contains(hole, polygons[1][0][0]));
         // Denoise drops the island, not the hole.
         let denoised = assemble(rings(&field, 13, 13), 0.5);
         assert_eq!(denoised.len(), 1);
@@ -883,6 +865,204 @@ mod tests {
         let mut ring = super::rings(&values, 5, 5)[0].clone();
         ring.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
         assert_eq!(ring, vec![(1.9, 2.0), (2.0, 1.9), (2.0, 2.1), (2.1, 2.0)]);
+    }
+
+    /// Marching squares cell by cell, each ring followed by searching every
+    /// segment: what [`rings`] computes a word and a row at a time.
+    fn plain_rings(field: &[f64], nx: usize, ny: usize) -> Vec<Ring> {
+        let mut segments = Vec::new();
+        for j in 0..ny - 1 {
+            for i in 0..nx - 1 {
+                let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
+                let values = corners.map(|(i, j)| field[j * nx + i]);
+                let ins = values.map(|value| value <= 0.0);
+                let node = |(i, j): (usize, usize)| j * nx + i;
+                let crossings = [
+                    2 * node(corners[0]),
+                    2 * node(corners[1]) + 1,
+                    2 * node(corners[3]),
+                    2 * node(corners[0]) + 1,
+                ];
+                let turn = |from: usize, by: usize| crossings[(from + by) % 4];
+                for k in (0..4).filter(|k| ins[*k] && !ins[(k + 1) % 4]) {
+                    let to = if ins[(k + 2) % 4] && !ins[(k + 3) % 4] {
+                        let mean = values.iter().sum::<f64>() / 4.0;
+                        turn(k, if mean <= 0.0 { 1 } else { 3 })
+                    } else {
+                        (1..4)
+                            .find(|by| !ins[(k + by) % 4] && ins[(k + by + 1) % 4])
+                            .map(|by| turn(k, by))
+                            .unwrap()
+                    };
+                    segments.push((crossings[k], to));
+                }
+            }
+        }
+        segments.sort_unstable();
+        let position = |id: usize| {
+            let (node, north) = (id / 2, id % 2);
+            let (a, b) = (field[node], field[node + if north == 1 { nx } else { 1 }]);
+            let t = (a / (a - b)).clamp(CROSSING_MARGIN, 1.0 - CROSSING_MARGIN);
+            let (i, j) = ((node % nx) as f64, (node / nx) as f64);
+            if north == 1 { (i, j + t) } else { (i + t, j) }
+        };
+        let mut rings = Vec::new();
+        while let Some((start, mut to)) = (!segments.is_empty()).then(|| segments.remove(0)) {
+            let mut ring = vec![position(start)];
+            while let Some(at) = segments.iter().position(|(from, _)| *from == to) {
+                let (from, next) = segments.remove(at);
+                ring.push(position(from));
+                to = next;
+            }
+            ring.dedup();
+            rings.push(ring);
+        }
+        rings
+    }
+
+    #[test]
+    fn rings_are_those_a_plain_walk_draws() {
+        let mut state = 17u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        };
+        for (nx, ny, share) in [(7, 9, 0.5), (64, 20, 0.3), (65, 66, 0.5), (130, 40, 0.8)] {
+            let mut values: Vec<f64> = (0..nx * ny).map(|_| share - next()).collect();
+            for (node, value) in values.iter_mut().enumerate() {
+                let (i, j) = (node % nx, node / nx);
+                if i == 0 || j == 0 || i == nx - 1 || j == ny - 1 {
+                    *value = 0.25;
+                }
+            }
+            let drawn = rings(&values, nx, ny);
+            assert!(drawn.len() > 2);
+            assert_eq!(drawn, plain_rings(&values, nx, ny));
+            // And which points each ring holds, looked up by row or not.
+            for ring in &drawn {
+                let rows = RingRows::new(ring);
+                for _ in 0..50 {
+                    let point = (next() * nx as f64, next() * ny as f64);
+                    let sides = (0..ring.len())
+                        .filter(|side| {
+                            let before = side.checked_sub(1).unwrap_or(ring.len() - 1);
+                            crosses(ring[before], ring[*side], point)
+                        })
+                        .count();
+                    assert_eq!(rows.contains(ring, point), sides % 2 == 1);
+                }
+            }
+        }
+    }
+
+    /// Residential streets on a lattice of 21 by 21 crossings about 200 m
+    /// apart, a third of them one-way.
+    fn streets() -> wayfarer_road_graph::RoadGraph {
+        use wayfarer_package::{DirectionalAccess, RoadType};
+        let at = |i: i64, j: i64| (50.0 + j as f64 * 0.0018, 20.0 + i as f64 * 0.0028);
+        let id = |i: i64, j: i64| Some(j * 100 + i + 1);
+        let mut builder = wayfarer_road_graph::RoadGraphBuilder::new("polygons");
+        let mut way = 0;
+        for (i, j) in (0..=20).flat_map(|j| (0..=20).map(move |i| (i, j))) {
+            for (di, dj) in [(1, 0), (0, 1)] {
+                let (to_i, to_j) = (i + di, j + dj);
+                if to_i > 20 || to_j > 20 {
+                    continue;
+                }
+                way += 1;
+                let (from, to) = (at(i, j), at(to_i, to_j));
+                let bend = (
+                    (from.0 + to.0) / 2.0 + 0.0003 * dj as f64,
+                    (from.1 + to.1) / 2.0 + 0.0004 * di as f64,
+                );
+                builder.push_way(wayfarer_road_graph::RoutableWay {
+                    osm_way_id: way,
+                    points: vec![from, bend, to],
+                    source_node_ids: vec![id(i, j), Some(100_000 + way), id(to_i, to_j)],
+                    road_type: RoadType::Residential,
+                    directional_access: if way % 3 == 0 {
+                        DirectionalAccess::Forward
+                    } else {
+                        DirectionalAccess::Both
+                    },
+                    highway: Some("residential".into()),
+                    ..Default::default()
+                });
+            }
+        }
+        let mut graph = builder.finish();
+        wayfarer_road_graph::enhance_road_graph(&mut graph);
+        graph
+    }
+
+    #[test]
+    fn contours_drawn_over_each_other_are_those_drawn_alone() {
+        use crate::types::RouteIsochroneContour;
+        let engine = crate::test_support::engine(&streets());
+        let contours = |contours: &[(RouteIsochroneMetric, f64)]| {
+            contours
+                .iter()
+                .map(|(metric, contour)| RouteIsochroneContour {
+                    contour: *contour,
+                    metric: *metric,
+                })
+                .collect::<Vec<_>>()
+        };
+        use RouteIsochroneMetric::{DistanceM, TimeSeconds};
+        for asked in [
+            // Each holds the one before it.
+            contours(&[
+                (TimeSeconds, 60.0),
+                (TimeSeconds, 150.0),
+                (TimeSeconds, 300.0),
+            ]),
+            // In another order, and of two metrics, not all nested.
+            contours(&[
+                (TimeSeconds, 200.0),
+                (DistanceM, 900.0),
+                (TimeSeconds, 90.0),
+                (DistanceM, 2_500.0),
+            ]),
+        ] {
+            let mut request = RouteIsochroneRequest::new(
+                GeoPoint::new(50.0181, 20.0281),
+                MobilityProfile::Wheeled,
+                asked,
+            );
+            request.include_edge_ids = true;
+            for resolution_m in [None, Some(30.0), Some(9.0)] {
+                let options = RouteIsochronePolygonOptions {
+                    resolution_m,
+                    ..Default::default()
+                };
+                let mut buckets = engine.isochrone(request.clone()).unwrap().buckets;
+                assert!(buckets.iter().all(|bucket| bucket.edge_ids.len() > 10));
+                let view = engine.route_graph_view().routing_package().view();
+                let refs = buckets.iter().collect::<Vec<_>>();
+                let (steps, bounds) = roads::plan(&view, &refs, true);
+                let grid = Grid::over(&bounds, &options).unwrap();
+                let alone = steps
+                    .into_iter()
+                    .map(|mut step| {
+                        let mut field = Field::new(&grid, true);
+                        let bucket = refs[step.bucket];
+                        step.draw_edges(&view, &mut field);
+                        field.measure();
+                        let rate = walk_rate(bucket.metric, request.profile);
+                        step.draw_fragments(&mut field, bucket, rate);
+                        let polygons = grid.polygons(field.values(), 0.0);
+                        assert!(!polygons.is_empty());
+                        GeoJsonMultiPolygon::from_rings(&polygons)
+                    })
+                    .collect::<Vec<_>>();
+                draw_buckets(view, request.profile, &options, &mut buckets);
+                for (bucket, alone) in buckets.iter().zip(alone) {
+                    assert_eq!(bucket.polygon.as_ref(), Some(&alone));
+                }
+            }
+        }
     }
 
     #[test]
