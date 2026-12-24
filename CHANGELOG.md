@@ -9,21 +9,357 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **A bundle's first routes wait less for the disk**
+  (`experimental-regions`). A cold route found its containers one after
+  another and waited for the disk at every step. Once its overlay is done,
+  the containers it will cross are known: their potentials are now prepared
+  side by side, and the way each potential points is read ahead of the
+  search. The overlay's bounds and each container's restriction data are
+  read side by side too. `Bundle::store_portals()` writes what every route
+  reads around the containers' portals, and where to read on from there, to
+  a file beside the manifest (`manifest.portals.bin`, 3 MB for Europe's 297
+  containers), so that a route asks for just those parts, in one go. Call it
+  once, after `Bundle::verify`; it is checked and passed over as the
+  landmarks' file is, and without it a route finds these parts itself. On
+  Europe, with both files, a cold page cache and 4 cores, the first long
+  route takes 0.43 to 0.53 s instead of 1.3 to 1.5 s, the 17 after it 0.18
+  to 0.19 s on average instead of 0.35 to 0.39 s, and short routes 30 ms
+  instead of 60. In memory long routes take 49 to 50 ms instead of 53 to 55,
+  on four threads rather than one, and short ones as long as before. Routes
+  are the same.
+- **Fixed: first routes on a bundle could wait for each other for ever**
+  (`experimental-regions`) when they ran inside one rayon pool: a thread
+  waiting for a container's checks could pick up another route that needed
+  the same ones. Found by reading the code, not seen in a run.
+- **Car routes take a third of the time, on packages and bundles.** The
+  stored search arcs now count the least cost of the turns along a path
+  (`docs/design/stored-potentials.md` section 12), so searches know most of
+  what a route pays at junctions. A route search starts from the origins alone
+  and searches from the destinations too only if it runs long. Bundles
+  (`experimental-regions`) search the same way, walk through chains and dead
+  ends as packages do, and look at a narrower part of the overlay. On Poland,
+  warm:
+  - 200 car routes average 2.8 ms instead of 7.5 on the package and 6.0
+    instead of 17.1 on the bundle of 246 containers;
+  - 1,000 car routes of at most 60 km average 2.1 ms instead of 6.0 on the
+    bundle;
+  - 200 walks across the country average 59 ms instead of 152 on the
+    package and 75 instead of 217 on the bundle.
+
+  Costs are the same; of routes equally good within one part in ten
+  million another may be picked. Alternatives are looked for with those
+  turns counted, so some differ: on 300 Czech routes as many are found, the
+  same ones for 257, and they cost 19.6 % more than the best route on
+  average instead of 20.1 %. Search arcs and
+  portal bounds of packages compiled before this are skipped, and a bundle
+  needs its bounds: compile its containers again, or add current ones with
+  `examples/store_search_arcs`. `Bundle::route_forward` and
+  `BundleQueryStats::forward_settled_count` are gone.
+
+- **Routes with alternatives take a third of the time on large packages.**
+  Finding them swept the whole network, for the paths from the start and
+  those to the target. Now only the parts a long enough shared stretch can
+  cross are swept, on every core of the query. Routes are the same. With two
+  alternatives on Poland, 4 cores, the median is 71 ms instead of 221 and 4
+  clients get 20 routes a second instead of 10; on Małopolskie 18 ms instead
+  of 27, and 83 a second instead of 66. With 16 clients there and no
+  `QueryPool`, the slowest of 1,000 takes 2 to 3 s instead of 5 to 7. The
+  tables this needs are made by the second such request on a profile, which
+  takes about 1.2 s longer on Poland, and add 90 to 250 MiB to the peak
+  there, the most with 4 clients. The first request, and every one on the
+  mobile memory profile, sweeps the network as before.
+- **`wayfarer-server` answers more requests a second, for more memory.** It
+  allocates with mimalloc (feature `mimalloc`, on by default) and makes room
+  for the whole answer before writing it. On Małopolskie with 4 clients,
+  `/v1/route` answers 403 requests a second instead of 364 and the OSRM
+  endpoint 914 instead of 786, at a peak of about 590 and 545 MiB instead of
+  470 and 400. Build with `--no-default-features` for the system's
+  allocator. New harness: the `concurrent_bundle` example.
+- **Packages store what searches read of the CCH, not the whole of it, and
+  for walking too.** A package stored the CCH topology and the drive
+  metric. It now stores each column's search arcs (`CchSearchArcs`,
+  `docs/design/stored-potentials.md` section 11): the arcs some shortest
+  path takes, 40 % of a car's and 71 % of a walker's on Poland, packed by
+  node. The default is now `--stored-potentials wheeled,on_foot`. Poland is
+  2.30 GB instead of 2.54 (Małopolskie 214 MB instead of 231), and the two
+  columns take 401 MiB there instead of the 997 that the topology and both
+  metrics did, which is what a bundle's containers store. On Poland, 4
+  cores:
+  - the first walk takes 25 ms and 15 MiB of heap instead of 3.1 s and
+    977 MiB;
+  - `open` takes 0.44 s instead of 0.71 s with the file in the page cache;
+  - a drive of 320 km on average on a cold cache needs 14.2 MiB of the
+    file instead of 19.8 (92 MiB read instead of 113 with the system's
+    read-ahead);
+  - warm drives take 4 to 11 % less time, warm walks 2 to 13 %.
+
+  Routes are the same. A profile whose costs aren't stored (`Tracked`,
+  `Emergency`, SAR) builds the topology on its first route, unless the
+  package stores it (add `topology` to `--stored-potentials`, 264 MiB on
+  Poland). Compiling Poland takes about 10 s longer. Packages of earlier
+  versions open and route as before, and earlier engines read new packages,
+  building the potentials on first use. New in `wayfarer-package`:
+  `search_arcs`, with `prune` for any customized metric.
+
+- **A bundle's landmarks can be stored** (`experimental-regions`).
+  `Bundle::store_landmarks(profile)` writes the overlay's landmarks for the
+  profile's column to a file beside the manifest
+  (`manifest.landmarks-<column>.bin`), and later opens read it on the
+  column's first route instead of measuring the overlay from and to 16
+  states. On Europe's 297 containers that takes 16 to 20 ms instead of 1.8
+  s for a car and 3.0 s on foot, for 18 MB a column. The open and the first
+  long route, cold, take 1.8 to 2.0 s, against 2.8 to 2.9 s without the
+  file. Call it once, after `Bundle::verify`. The file names the packages
+  it was measured on and ends in a checksum: after a container is rebuilt,
+  or without the file, the landmarks are measured as before. Routes are the
+  same either way.
+- **A trusted bundle open reads headers and portals only**
+  (`experimental-regions`). `Bundle::open_with` with trust tokens found every
+  portal edge's source, counted each container's stubs and ran each
+  package's trusted checks (cell tree, cell directory, top cells) before it
+  returned, which on Europe's 297 containers read 6.2 GB. The first route
+  that reaches a container now does that for it, with the reads asked for
+  ahead (`madvise`), and a check that fails fails the route. On a cold page
+  cache, 4 cores, Europe opens in 0.10 to 0.13 s instead of 3.1 to 4.4 s
+  and reads 0.19 GB; warm, in 0.04 to 0.06 s instead of 0.29 to 0.38 s.
+  The open and 18 long routes after it take 12.5 to 13.2 s instead of 13.6
+  to 14.1 s, but a route into containers not read yet takes longer than it
+  did (0.57 to 0.61 s on average over those routes instead of 0.47 to 0.50
+  s). Routes are the same. New: `PackageFile::open_deferred` and
+  `check_deferred` (also on `RoutingPackage`), and `Sections::stub_count`.
+  `open_with` on one package checks what it did before. A host that routes
+  on one of a trusted bundle's packages alone (`Bundle::package`) calls
+  `check_deferred` first.
+- **Added: `QueryPool`, for hosts that answer many queries at once.** It
+  runs a fixed number of queries together, each on threads of its own, lets
+  a bounded number wait in the order they came and refuses the rest
+  (`QueryPoolBusy`). A query's parallel work no longer shares rayon's
+  global pool with every other query's, and a package keeps one search
+  state per worker. One pool serves any number of engines; answers don't
+  change. On Małopolskie with 4 cores, 16 clients asking for routes with
+  two alternatives see a p99 of 0.58 s instead of 3.4 s at a peak of
+  575 MiB instead of 1,002, and 16 asking for plain routes 96 ms instead of
+  184 at 428 MiB instead of 811; the median route with alternatives waits
+  longer, 414 ms instead of 256, as routes are now answered in turn.
+  `wayfarer-server` answers everything
+  but matrices and trips on one, with a worker per `--threads`.
+- **Queries that need the same new cost column or metric at once build it
+  once.** Each used to build a copy, and all but one were thrown away.
+  Eight first routes of a tracked vehicle asked for together take 0.7 s
+  instead of 3 s and 490 MiB instead of 620.
+
+- **Fixed: a route no longer waits for a matrix running beside it.** On the
+  desktop memory profile matrices searched their cells on rayon's global
+  pool, to which routes hand small jobs too (alternatives, the recosts of a
+  long route): a route asked for while a matrix ran could wait until the
+  matrix had no cells left to start. Matrices now have a pool of their own,
+  one per process and as large as the global one. On Małopolskie, 4 clients
+  asking for routes next to one asking for 100x100 matrices see a p99 of
+  77 ms instead of 11.7 s. A matrix called from a rayon thread still runs
+  in that thread's pool, so hosts bound its threads as before. New harness:
+  the `concurrent_queries` example.
+- **The nested dissection takes less than half the time.** The minimum cuts
+  behind the CCH node order and a bundle's partition are found in rounds of
+  guided depth-first searches over a network laid out in search order,
+  instead of by ISAP over the cell's own numbers, and `wayfarer partition`
+  no longer dissects cells that already fit a container. Orders, packages
+  and maps are byte-identical. On Poland, 4 cores, dissecting its road
+  skeleton whole takes 26 s instead of 60 s, and `wayfarer partition
+  --keep-roads` as a whole 46 s instead of 93 s.
+  `cch_order::cell_major_order_down_to` is the partition's order.
+
+- **Walking times follow climbs and descents** (roadmap FEAT-T2). In a
+  package with the `elevation` group, `OnFoot` and `Legged` take their flat
+  time on an edge times a slope factor: the walking pace model's curve,
+  fitted on 2,945 km of GPS tracks (`wayfarer_costing::walking`), 1.15 up a
+  10 % grade, 1.44 up 20 %, 1.23 down 20 %, never below 1. Steps take the
+  longer of their stair time and a footpath's on the slope; ferries take
+  none. Routes, matrices, isochrones, trips, bundles, the network export
+  and the SAR tools all read it.
+  **Results change** for these two profiles on packages with elevation:
+  longer times in hills, and routes that climb less (Kasprowy Wierch to
+  Morskie Oko: 12,407 s and 825 m of climb instead of 9,516 s and 956 m).
+  Packages without elevation, and the other profiles, give the same
+  results. Packages with elevation need no recompile: package bytes and the
+  costing model version (1) are unchanged, since the stored on-foot costs
+  stay flat and bound the slope-aware ones.
+  SAR reach reports `slopeApplied: true` there, and measures the pace
+  model's ratio with slopes on both sides. New in `wayfarer-costing`:
+  `walking_time_factor`, `slope_stretches`, `SlopeStretches` and
+  `PaceModel::slope_time_factor`.
+- **Fixed: a route's cost breakdown left out hills.** On a package with
+  elevation, `costSummary` and each edge's `costBreakdown` costed a
+  bicycle's or truck's edges as flat, so they did not add up to the route's
+  `cost`. Routes, times and costs themselves were right.
+- **Large matrices prepare themselves.** A matrix whose search would take
+  longer than building turn potentials now builds them, answers itself from
+  them and keeps them for later matrices, where only
+  `RoutingPackage::prepare_turn_potentials` or a stored metric did before.
+  Several smaller matrices add up to one. On Małopolskie, 4 cores, with
+  nothing prepared, a first 1,000 x 1,000 takes 3.6 s by car instead of 347
+  and 3.4 s on foot instead of 205, and later ones about 1 s; 100 x 100
+  takes 1.5 s by car and 2.6 s on foot instead of 4.0 and 17.1. That holds
+  for requests with costs of their own too (hills, bicycles, trucks, a
+  speed cap, avoided tolls), which the turn CCH could not answer before.
+  **Memory:** building may take about 420 bytes per edge of the package at
+  the peak, half of it kept, within
+  `RoutingPackage::set_matrix_preparation_limit`: 2 GiB by default on
+  desktop (about 5 million edges), 0 on mobile, where nothing changes.
+  Beyond it a matrix is searched as before. `matrixPreparationBytes` in the C ABI's
+  open options and `matrix_preparation_bytes` in Python's set it; what is
+  kept counts towards the memory budget and is reported as
+  `matrixTurnBytes`. Cells are the same.
+- **Matrices with edge ids, and vehicles' restrictions of several turns,
+  stay on the turn CCH.** Its cells now give their edges, so
+  `includeEdgeIds` no longer means searching cell by cell (150 x 150 cars on
+  Małopolskie: 2.7 s instead of 10.5, then 0.7). A turn that completes a
+  via-way restriction is banned in the metric itself, at copies of the edges
+  before it, instead of sending every cell whose best path takes it to the
+  cell search: a later 400 x 400 truck matrix takes 0.27 s instead of 10 to
+  13. A metric's triangles are found as paths need them (6 % of the arcs
+  for a 1,000 x 1,000), not all by the first matrix. The turn costs'
+  revision is 2: packages compiled with `--stored-turn-metrics` before this
+  route as without them until they are compiled again.
+- **Vehicle matrices on the turn CCH take less than half the time, and less
+  again towards the same targets.** With
+  `RoutingPackage::prepare_turn_potentials`, a 1,000 x 1,000 car matrix on
+  Małopolskie (4 cores) takes 3 to 5 s instead of 10 to 13 s, and about 2 s
+  once its targets were searched before; 8 x 1,000 takes 0.1 s then. Only the
+  tree paths the cells use are unpacked, and a cell without a path is no
+  longer searched through pockets it may not use. Each metric keeps up to
+  64 MiB of searched targets, the least recently used dropped first
+  (`RoutePackageMemoryStats::matrix_target_bytes`, `matrixTargetBytes` in
+  the package info's `memory`); they count towards the memory budget and
+  are the first to go when it is passed. The turn CCH answers matrices from
+  100 cells (500 before). Every cell of the measured matrices is the same,
+  to the bit where the turn CCH answered it before.
+- **Matrices with a cut-off are searched the way their spread, the roads
+  around them and the cut-off make cheapest**, instead of by the number of
+  targets alone: cell by cell, by rows, or, new with a cut-off (on foot
+  too), on the turn CCH. On Małopolskie with the turn CCH, 100 x 500 drives
+  within 30 minutes take 1.5 s instead of 15 to 18 s (0.3 to 0.5 s after the
+  first), and 200 x 200 drives across Kraków within 10 minutes 1.8 s instead
+  of 7.9 s. Without it, 20 x 400 drives within 30 minutes take 1.8 s instead
+  of 4.7 s.
+- **Fixed: a matrix with a cut-off could report a reachable cell as
+  `beyond_limit` or `unreachable`.** A row whose only way on was a penalised road (a track, a
+  destination-only street) stopped there and took every target left for
+  beyond the cut-off. It affected matrices with a cut-off and more than 300
+  targets by vehicle, or 16 on foot: 146 of 1,000,000 cells in a 1,000 x
+  1,000 matrix within 10 km on Małopolskie, where 7,067 are reachable.
+- **A package can store turn metrics, for large matrices without preparing
+  them.** `wayfarer compile --stored-turn-metrics wheeled`
+  (`CompileRequest.storedTurnMetrics`) appends the car's customized turn CCH
+  to the package, and the engine reads it in place: matrices of 100 cells
+  or more are answered from it, as after `prepare_turn_potentials`, which
+  on Poland takes 38 s and 10.5 GiB. Poland opens in 1.0 s instead of
+  0.4; a 300 x 300 car matrix takes 3.3 s the first time and 0.5 s after
+  that, against 64 s cell by cell. On Małopolskie the first takes 0.6 s,
+  against 39 s. A metric about doubles the package (Poland 2.1 to 4.3 GiB)
+  and needs memory to build (7.8 GiB there).
+  `on_foot` stores the walking routes' metric instead, which shortens long
+  walks. The sections (640 to 644) are outside the dataset hash, engines of
+  earlier versions skip them, and `verify` checks them against the package's
+  turns. Off by default
+  (`docs/design/stored-turn-metrics.md`).
+- **Car routes stay on the node potentials after `prepare_turn_potentials`.**
+  The turn potentials settle fewer edges but cost more than they save: on
+  Poland the median car search takes 8 ms on the node potentials and 12 ms
+  on the turn ones. The routes are the same. Walking and cycling routes
+  still use them.
+- **Preparing turn potentials takes a third less memory.**
+  `prepare_turn_potentials` customizes the turn CCH by pushing each node's
+  triangles up instead of pulling them from below, so it no longer lists
+  every arc downward too, nor computes every turn's weight ahead, and it
+  compacts a metric one direction at a time. The metrics are the same bits.
+  Preparing car routes peaks at 794 MiB instead of 1,199 on Małopolskie and
+  at 2.9 GiB instead of 4.3 on Czechia (11.3 s instead of 14.3 s, 4 cores);
+  Poland, which ran past 12.5 GiB, peaks at 10.2 GiB and takes 38 s.
+- **A continent's road nodes are located in one read of its nodes.** When
+  they don't fit in one locate pass (Europe under 8 GiB: 8 passes of 100 M),
+  `wayfarer partition` and `wayfarer split` no longer decode every node blob
+  of the extract once per pass, and once more for the tagged road nodes.
+  `osm-pbf-ingest` 0.8.1's `stream_node_locations` reads the nodes once;
+  each road node's location goes to a temporary file at its position (8
+  bytes a node, next to the refs' locations), and each pass over the ways
+  fills the refs of a range of road nodes from it, about 10 bytes a node
+  instead of 20, so there are fewer passes too. An extract whose road nodes
+  fit in one pass is read as before. Maps and inputs are byte-identical. On
+  4 cores, Germany forced into 8 passes: the partition (`--keep-roads`)
+  locates in 34 s instead of 134 s (160 s with the tagged road nodes read
+  after the passes) and takes 3:43 instead of 5:20; the split reading the
+  extract locates in 24 s instead of 143 s and takes 1:43 instead of 3:44.
+  Poland in 4 passes: 11 s instead of 37 s. Europe's partition spent 23.5 of
+  its 42.5 minutes locating in 8 passes; with the other changes here it now
+  spends 4.4 of 9.3 (the extract of 2026-12-23, 8 GiB, 4 cores).
+- **Walks in packages with elevation are searched with the hills in mind.**
+  Their searches were bounded by the walking costs without slopes, and tried
+  every way round a range before crossing it. In a package with elevation the
+  walking column's stored search arcs now weigh its costs with slopes
+  (`docs/design/stored-potentials.md` section 11). Routes, matrices and
+  isochrones are the same. Alternatives to a walk are now looked for among
+  the costs with slopes, so some differ on hills; there are as many.
+  On Małopolskie, 4 cores, twelve walks of about 100 km take 63 ms instead of
+  365, and twelve of 40 km 53 ms instead of 110, as without elevation; a
+  walking matrix of 10 by 10 takes 0.22 s instead of 0.49 and one from 1
+  point to 60 0.10 s instead of 0.57, and later ones are 2 to 3 times as
+  fast. Those packages grow by 1.6 %, as climbing and descending an edge cost
+  different times. A package with elevation and no stored walking arcs
+  customizes these bounds on its first walk, as it did the flat ones. Bundles
+  still bound walks with the flat costs. `RoutingPackage::verify` checks the
+  arcs. New in `wayfarer-costing`: `slopes`; new in `wayfarer-package`:
+  `Sections::stored_slope_arcs`.
+- **Isochrones take about half the time.** The results are the same to the
+  bit. The expansion keeps one record per edge it reaches, where it kept
+  several tables, queues its labels in buckets of cost instead of a heap, in
+  the same order, and asks for the memory it is about to read. On
+  Małopolskie, 4 cores, an hour's drive around Kraków takes 0.50 s instead
+  of 0.97 and a three-hour walk 0.21 s instead of 0.37; 36 cases on foot,
+  off-road and by car are 1.3 to 2.2 times as fast, most of them 1.6 to 2.0.
+  Reverse isochrones take 0.31 s by car (0.49) and 0.08 s on foot (0.14).
+- **Travel-time rasters are 2.3 to 3.1 times as fast, and isochrone polygons
+  1.6 to 2.2 times.** The results are the same to the bit. A raster's road
+  pieces go into a packed tree in Hilbert order, sixteen boxes to a node,
+  instead of an R-tree, and a cell's search starts from the piece that won
+  the cell before it. A road travelled both ways is decoded and cut once
+  (`wayfarer_package::format::ShapeReader` reads the shapes of consecutive
+  roads without starting over at each). Polygons draw in small copies of
+  the grid that are merged, so threads no longer wait for each other's
+  rows, and measure a grid node's distance once, not once per road near it.
+  Contours that hold one another draw only what each adds to the one before.
+  On Małopolskie, 4 cores, a raster from 20 facilities takes 250 ms on foot
+  (781) and 592 ms by car (1,374), most of it now the search; an isochrone
+  with a polygon 138 ms on foot (260) and 453 ms by car (742), and with four
+  contours 195 ms (419) and 594 ms (1,115). A wide `spreadM` gains the most:
+  1,000 m on a 30 m grid takes 0.29 s on foot instead of 5.2 s. Rasters
+  need a little less memory. Polygons need more, 40 to 175 MB in these
+  runs, for the shapes they keep, the copies and, with several contours,
+  a second grid. All three are bounded.
+
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from
   the kept roads reads nothing but `DIR`, and the extract can go once the
-  partition is done. The partition takes them from its last locate pass
-  when their tags fit beside that pass's nodes, as on any extract located in
-  one pass, and otherwise reads them once after the passes; the split
-  reading the extract does the same instead of reading the nodes once more.
+  partition is done. The partition takes them from the same read of the
+  extract's nodes as the road nodes' locations; the split reading the
+  extract does the same instead of reading the nodes once more.
   Kept road directories of earlier versions are refused (layout 2). The
   inputs are byte-identical: on Poland, 4 cores, the split from the kept
   roads takes 12.6 s instead of 17.7 s and the split reading the extract
   27.2 s instead of 31.4 s, for 1.4 s more in the partition's locate pass
   and 8 MB more in `DIR`.
 
-- **The compiler reads PBF with `osm-pbf-ingest` 0.8.0** (from 0.5.0), which
+- **`wayfarer split` writes a bundle's inputs two to three times as fast.**
+  Each container's input is written from its own part of the temporary file,
+  which now holds its ways' node ids too, instead of decoding the extract's
+  packed ways again for every container: ways in id order are spread over a
+  continent, so each container used to decode nearly all of them. Finding
+  each way's containers no longer looks its nodes up among the road node ids
+  either. The inputs are byte-identical. On Poland's kept roads, 4 cores, the
+  split into 21 containers takes 7.7 s instead of 16.2 s, and into 422
+  containers 17.7 s instead of 51.4 s.
+
+- **The compiler reads PBF with `osm-pbf-ingest` 0.8.1** (from 0.5.0), which
   adds `changes::split_pbf`, `extract::extract_pbf`, batched node lookups
   (`NodeLocationStore::get_many`), `PrepareOptions::keep_relations` and
   libdeflate inflation of PBF blobs. A relation member's role is now an
@@ -32,6 +368,35 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   Packages are byte-identical: Monaco, Małopolskie and Poland compile to the
   same bytes as with 0.5.0, in the same time and peak memory (Poland about
   3:40 and 4.9 GiB on 4 cores, both versions).
+- **A compile takes less than half the CPU time and about 40 % less
+  memory.** The line network finds crossings and shared nodes in buckets
+  instead of sorting every point, the graph builder takes road segments in
+  flat runs, enhancement and costing work out what follows from an
+  attribute class once per class, the graph is renumbered once instead of
+  twice, a container is cut before its package is written instead of after,
+  and the node order drops the directions of a cell that can't be its cut.
+  Packages are byte-identical. A typical container of Europe (1.5 million
+  edges) compiled on one thread takes 8.7 s of CPU instead of 20.1 and
+  420 MB instead of 690. `compile-bundle` also parses the container map once
+  instead of once per container, and no longer reads every package again to
+  write the manifest.
+- **`wayfarer partition` does the work around its dissections on every
+  thread.** Building the road skeleton, the coarse cut into parts and the map
+  were mostly serial, and two parts are now dissected at once where memory
+  allows. On Europe under 8 GiB, 4 cores, everything after the node locations
+  takes 313 s instead of 586 s, with the same map. The split from kept roads
+  takes about a fifth less time, with the same inputs.
+- **`compile-bundle` admits about twice as many compiles at once.** A
+  container's predicted peak memory is 128 MiB plus 16 bytes per byte of its
+  input instead of 256 MiB plus 28: Europe's 297 containers peak at 0.58 to
+  1.04 times it. 8 GiB now admit 15 containers of the median size instead
+  of 8, given as many threads.
+- **A compile takes about a tenth less CPU time.** Reading a road segment's
+  shared attributes searched three sparse lists (exact points, lineage and
+  coverage ids) that hold nothing for nearly every segment; a bit per segment
+  now says which have an entry. Packages are byte-identical: a container of
+  Germany compiled on one thread takes 19.6 s instead of 22.1 s.
+
 - **A bundle chooses the containers a snap reads** (`experimental-regions`).
   `Bundle::snap` used to snap in every container and keep the candidates
   on edges each owns; it now reads only the containers
@@ -46,6 +411,15 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   map's neighbours, 6.3 with every container). Callers no longer need the
   container map to snap. `RequestView::grid_entries_in` lists the grid
   entries under a box.
+
+- **Long bundle routes no longer rebuild their path at every meeting**
+  (`experimental-regions`). Where the two sides of a bundle search overlap,
+  they meet again at each edge of the best path, and each meeting used to
+  walk the whole path to find that out. A meeting that is the best path
+  again, or a tie with more edges, is now dropped before any walk. Routes
+  are the same. On a 245-container Poland bundle, 1,000 random routes walk
+  1,171 paths instead of 53,280, and the search on car routes takes 12 ms
+  on average instead of 16 (p95 22 ms instead of 45).
 
 ## 0.8.0 (2026-12-13)
 

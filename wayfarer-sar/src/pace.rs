@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use wayfarer::pace::{PaceModel, PacePercentile, PaceTrailClass};
 use wayfarer::{MobilityProfile, RoutingEngine};
 use wayfarer_costing::CostModel;
+use wayfarer_package::GraphViewEdge;
 
 use crate::SarError;
 
@@ -25,19 +26,21 @@ pub struct PersonFactors {
 }
 
 impl PersonFactors {
-    /// On today's flat OnFoot pace (4.8 km/h on paths, no slope): E4's
+    /// On the flat OnFoot pace (4.8 km/h on paths, no slope), which routes
+    /// have on a package without elevation: E4's
     /// measured ratios of actual moving time to the flat-pace prediction on
     /// 522 summer on-trail tracks in Małopolskie's mountains
-    /// (`off-road-sar/exp/E4`, "Wayfarer today"). The default until OnFoot
-    /// costs slope.
+    /// (`off-road-sar/exp/E4`, "Wayfarer today").
     pub const FLAT_PACE: Self = Self {
         p10: 1.03,
         p50: 1.42,
         p90: 2.10,
     };
 
-    /// On E4's fitted expected-pace curve (slope-aware): the factors to use
-    /// once OnFoot costing applies it (T2).
+    /// On E4's fitted expected-pace curve (slope-aware), flat speed
+    /// included. On a package with elevation, routes read the curve's slopes
+    /// at the engine's own flat speed, so these apply times the pace model's
+    /// ratio to it, as a request without person factors gets them.
     pub const E4_CURVE: Self = Self {
         p10: 0.73,
         p50: 0.98,
@@ -166,11 +169,20 @@ fn inverse_normal(p: f64) -> f64 {
     }
 }
 
+/// Whether the engine's times for `profile` read slopes: a walking profile
+/// on a package with elevation.
+pub(crate) fn slope_applied(engine: &RoutingEngine, profile: MobilityProfile) -> bool {
+    matches!(profile, MobilityProfile::OnFoot | MobilityProfile::Legged)
+        && engine.package().has_elevation()
+}
+
 /// The walking pace model's time against the engine's on a set of edges:
 /// `sum(pace expected time) / sum(engine time)` over the edges the model
-/// covers. Heights are not in packages yet, so every stretch is flat (grade
-/// 0) and only the flat speed and trail factors apply; the slope curve
-/// applies once packages carry heights (format 4).
+/// covers, each walked both ways (the keys name a road, not a direction).
+/// On a package with elevation both times read its slopes, the pace
+/// model's on its own curve, so the ratio is that of the flat speeds, trail
+/// factors and curves and never cancels a slope; without elevation every
+/// stretch is flat.
 pub(crate) fn pace_ratio(
     engine: &RoutingEngine,
     pace: &PaceModel,
@@ -191,13 +203,26 @@ pub(crate) fn pace_ratio(
         else {
             continue;
         };
-        let duration = model.edge_duration_s(&record);
-        if !duration.is_finite() || duration <= 0.0 {
-            continue;
+        let distance_m = f64::from(record.edge.distance_m).max(0.0);
+        let length_mm = (distance_m * 1_000.0).round() as u64;
+        let flat_s =
+            pace.duration_ms(length_mm, 0, class, PacePercentile::Expected) as f64 / 1_000.0;
+        let mut walk = |record: &GraphViewEdge| {
+            let duration = model.edge_duration_s(record);
+            if !duration.is_finite() || duration <= 0.0 {
+                return;
+            }
+            pace_s += record.elevation.map_or(flat_s, |elevation| {
+                flat_s * pace.slope_time_factor(distance_m, &elevation)
+            });
+            engine_s += duration;
+        };
+        walk(&record);
+        if let Some(elevation) = record.elevation {
+            let mut back = record;
+            back.elevation = Some(elevation.reversed());
+            walk(&back);
         }
-        let length_mm = (f64::from(record.edge.distance_m).max(0.0) * 1_000.0).round() as u64;
-        pace_s += pace.duration_ms(length_mm, 0, class, PacePercentile::Expected) as f64 / 1_000.0;
-        engine_s += duration;
     }
     (engine_s > 0.0 && pace_s > 0.0).then(|| pace_s / engine_s)
 }

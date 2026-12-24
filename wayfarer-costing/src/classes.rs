@@ -505,8 +505,8 @@ pub struct EdgeCostInputs<'a> {
     /// edge's direction of travel.
     pub profile_attrs: crate::ProfileEdgeAttrs,
     /// The edge's elevation in its direction of travel, when the package
-    /// stores it and the edge is on the terrain; only the bicycle and truck
-    /// read it.
+    /// stores it and the edge is on the terrain; the bicycle, the truck and
+    /// the walking profiles read it.
     pub elevation: Option<wayfarer_package::elevation::SegmentElevation>,
 }
 

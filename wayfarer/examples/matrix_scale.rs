@@ -25,6 +25,14 @@
 //! - `MATRIX_TURNS=1`: prepare the edge-based (turn) CCH for the profile
 //!   in the warm-up (`RoutingPackage::prepare_turn_potentials`), so that
 //!   large vehicle matrices are answered from it;
+//! - `MATRIX_REPEAT=<n>`: `n` more matrices after it, each from new sources
+//!   to the same targets, as a service with fixed destinations asks them;
+//!   `repeatS` lists their engine times;
+//! - `MATRIX_PREPARATION_MIB=<n>`: the memory a matrix may take to prepare
+//!   turn potentials for itself
+//!   (`RoutingPackage::set_matrix_preparation_limit`; 0 for none);
+//! - `MATRIX_FIELDS=<json>`: more fields of the request, such as
+//!   `{"options": {"costing": {"avoidTolls": 1}}}`;
 //! - `MATRIX_REQUEST=<file>`: write the request as JSON and stop, to time
 //!   the same matrix with `wayfarer matrix --request <file>`.
 
@@ -172,6 +180,10 @@ fn main() {
     let engine = RoutingEngine::open(std::path::Path::new(&args[0])).expect("open package");
     let open_s = opened.elapsed().as_secs_f64();
 
+    if let Some(mib) = env_f64("MATRIX_PREPARATION_MIB") {
+        (engine.package()).set_matrix_preparation_limit((mib * f64::from(1 << 20)) as usize);
+    }
+
     let sources = sampled_points(&engine, area, sources_n, profile, seed);
     let targets = sampled_points(&engine, area, targets_n, profile, seed ^ 0x5bd1_e995);
 
@@ -191,12 +203,26 @@ fn main() {
     let max_distance_m = env_f64("MATRIX_MAX_DISTANCE_M");
     request.max_duration_s = max_duration_s;
     request.max_distance_m = max_distance_m;
+    if let Ok(fields) = std::env::var("MATRIX_FIELDS") {
+        let fields = serde_json::from_str::<serde_json::Map<_, _>>(&fields).expect("fields");
+        let mut json = serde_json::to_value(&request).expect("request");
+        json.as_object_mut().expect("an object").extend(fields);
+        request = serde_json::from_value(json).expect("request with MATRIX_FIELDS");
+    }
     let stream = std::env::var("MATRIX_STREAM").is_ok_and(|value| value == "1");
     if let Ok(path) = std::env::var("MATRIX_REQUEST") {
         let file = std::fs::File::create(path).expect("request file");
         serde_json::to_writer(std::io::BufWriter::new(file), &request).expect("request");
         return;
     }
+
+    let repeats = env_f64("MATRIX_REPEAT").unwrap_or(0.0) as u64;
+    let repeated = (1..=repeats)
+        .map(|repeat| RouteMatrixRequest {
+            sources: sampled_points(&engine, area, sources_n, profile, seed ^ (repeat << 32)),
+            ..request.clone()
+        })
+        .collect::<Vec<_>>();
 
     let rss_before_mib = status_mib("VmRSS");
     reset_peak_rss();
@@ -212,6 +238,7 @@ fn main() {
             RouteMatrixCellStatus::Failed => 3,
         }] += 1;
     };
+    let mut engine_s = 0.0;
     let output_bytes = if stream {
         let mut sink = std::io::BufWriter::new(Counter::default());
         let summary = engine.matrix_for_each(request, |cell| {
@@ -229,6 +256,7 @@ fn main() {
         sink.into_inner().map_or(0, |counter| counter.0)
     } else {
         let result = engine.matrix(request);
+        engine_s = started.elapsed().as_secs_f64();
         for cell in &result.cells {
             count(cell.status, cell.beyond_limit());
         }
@@ -243,6 +271,15 @@ fn main() {
     let wall_s = started.elapsed().as_secs_f64();
     let cpu_s = process_cpu_s() - cpu;
     let peak_rss_mib = status_mib("VmHWM");
+
+    let repeat_s = repeated
+        .into_iter()
+        .map(|request| {
+            let started = Instant::now();
+            engine.matrix(request);
+            round(started.elapsed().as_secs_f64())
+        })
+        .collect::<Vec<_>>();
 
     println!(
         "{}",
@@ -260,6 +297,8 @@ fn main() {
             "openS": round(open_s),
             "warmupS": round(warmup_s),
             "wallS": round(wall_s),
+            "engineS": round(engine_s),
+            "repeatS": repeat_s,
             "cpuS": round(cpu_s),
             "rssBeforeMib": round(rss_before_mib),
             "peakRssMib": round(peak_rss_mib),

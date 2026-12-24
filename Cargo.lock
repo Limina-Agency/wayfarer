@@ -803,9 +803,9 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "osm-pbf-ingest"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07eb4e08d710ca8d19b8843ad9193e5258845c74422705a7318f28767eea3850"
+checksum = "ddf48dd247b95acfaf00713d82909b4678c07ee47aeace0deaf8fafe7e231b68"
 dependencies = [
  "buffa",
  "compact_str",
@@ -1447,6 +1447,7 @@ version = "0.8.0"
 dependencies = [
  "chrono",
  "libm",
+ "rayon",
  "schemars",
  "serde",
  "serde_json",
@@ -1533,6 +1534,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "wayfarer",
  "wayfarer-compiler",
@@ -1540,6 +1542,7 @@ dependencies = [
  "wayfarer-package",
  "wayfarer-road-graph",
  "wayfarer-service",
+ "wayfarer-terrain",
 ]
 
 [[package]]
@@ -1547,6 +1550,7 @@ name = "wayfarer-server"
 version = "0.8.0"
 dependencies = [
  "clap",
+ "mimalloc",
  "serde",
  "serde_json",
  "wayfarer",

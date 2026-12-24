@@ -3,12 +3,13 @@
 use wayfarer_package::{MobilityProfile, RoadType};
 
 use crate::{
-    EMERGENCY_MAX_SPEED_KPH, EdgeCostClasses, EdgeCostInputs, GradeSpeeds, RouteCostingOptions,
-    SidewalkClass, TRACKED_MAX_SPEED_KPH, WHEELED_MAX_SPEED_KPH, avoid_motorway_factor,
-    avoid_track_path_factor, bicycle_cost_factor, bicycle_duration_s, bicycle_hill_factor, bounded,
-    legged_speed_kph, profile_duration_s, tracked_surface_speed_factor,
-    tracked_tracktype_speed_factor, truck_cost_factor, truck_duration_s, vehicle_base_speed_kph,
-    walking_speed_kph, wheeled_surface_speed_factor, wheeled_tracktype_speed_factor,
+    EMERGENCY_MAX_SPEED_KPH, EdgeCostClasses, EdgeCostFlags, EdgeCostInputs, GradeSpeeds,
+    RouteCostingOptions, SidewalkClass, TRACKED_MAX_SPEED_KPH, WHEELED_MAX_SPEED_KPH,
+    WalkwayCostClass, avoid_motorway_factor, avoid_track_path_factor, bicycle_cost_factor,
+    bicycle_duration_s, bicycle_hill_factor, bounded, legged_speed_kph, profile_duration_s,
+    tracked_surface_speed_factor, tracked_tracktype_speed_factor, truck_cost_factor,
+    truck_duration_s, vehicle_base_speed_kph, walking_speed_kph, walking_time_factor,
+    wheeled_surface_speed_factor, wheeled_tracktype_speed_factor,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -228,6 +229,35 @@ impl EmergencyPolicy {
     }
 }
 
+/// A walking profile's time on an edge: its flat time at `speed_kph`, times
+/// [`walking_time_factor`] where the edge has elevation (not on a ferry). On
+/// steps, whose flat speed is that of climbing a stair, the longer of that
+/// time and a footpath's on the slope. Never less than the flat time.
+fn walked_duration_s(
+    edge: &EdgeCostInputs<'_>,
+    speed_kph: fn(EdgeCostClasses, bool) -> f64,
+) -> f64 {
+    let flat_s = profile_duration_s(edge, speed_kph(edge.classes, edge.has_ford()));
+    let Some(elevation) = edge
+        .elevation
+        .as_ref()
+        .filter(|_| !edge.flags.has(EdgeCostFlags::FERRY))
+    else {
+        return flat_s;
+    };
+    let factor = walking_time_factor(f64::from(edge.distance_m), elevation);
+    if edge.classes.walkway == WalkwayCostClass::Steps {
+        let footpath = EdgeCostClasses {
+            walkway: WalkwayCostClass::Footpath,
+            ..edge.classes
+        };
+        let path_s = profile_duration_s(edge, speed_kph(footpath, edge.has_ford()));
+        flat_s.max(path_s * factor)
+    } else {
+        flat_s * factor
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct OnFootPolicy;
 
@@ -260,7 +290,7 @@ impl OnFootPolicy {
     }
 
     fn edge_duration_s(self, edge: &EdgeCostInputs<'_>) -> f64 {
-        profile_duration_s(edge, walking_speed_kph(edge.classes, edge.has_ford()))
+        walked_duration_s(edge, walking_speed_kph)
     }
 }
 
@@ -281,7 +311,7 @@ impl LeggedPolicy {
     }
 
     fn edge_duration_s(self, edge: &EdgeCostInputs<'_>) -> f64 {
-        profile_duration_s(edge, legged_speed_kph(edge.classes, edge.has_ford()))
+        walked_duration_s(edge, legged_speed_kph)
     }
 }
 

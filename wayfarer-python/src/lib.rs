@@ -606,16 +606,19 @@ impl NativeEngine {
     ///
     /// `memory_profile` is `"desktop"` (the default) or `"mobile"`;
     /// `memory_budget_bytes` bounds the memory kept between requests;
+    /// `matrix_preparation_bytes` the memory a large matrix may take to
+    /// prepare turn potentials for itself and later ones;
     /// `trust_token` (from `wayfarer.verify` of the same file) skips the
     /// checks that verify ran; `warm_up` builds what a first drive needs on a
     /// background thread.
     #[new]
-    #[pyo3(signature = (path, *, memory_profile = "desktop", memory_budget_bytes = None, trust_token = None, warm_up = false))]
+    #[pyo3(signature = (path, *, memory_profile = "desktop", memory_budget_bytes = None, matrix_preparation_bytes = None, trust_token = None, warm_up = false))]
     fn new(
         py: Python<'_>,
         path: PathBuf,
         memory_profile: &str,
         memory_budget_bytes: Option<u64>,
+        matrix_preparation_bytes: Option<u64>,
         trust_token: Option<String>,
         warm_up: bool,
     ) -> PyResult<Self> {
@@ -637,6 +640,10 @@ impl NativeEngine {
                     .map_err(Failure::package)?;
                 if let Some(budget) = memory_budget_bytes {
                     opened.set_memory_budget(Some(usize::try_from(budget).unwrap_or(usize::MAX)));
+                }
+                if let Some(limit) = matrix_preparation_bytes {
+                    opened
+                        .set_matrix_preparation_limit(usize::try_from(limit).unwrap_or(usize::MAX));
                 }
                 Ok(opened)
             })

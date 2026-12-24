@@ -20,7 +20,7 @@ from wayfarer import errors
 from .conftest import CASINO, FONTVIEILLE, MONACO_PBF, OFFSHORE, PORT
 
 
-def big_matrix_request(n: int = 120, profile: str = "on_foot") -> dict:
+def big_matrix_request(n: int = 500, profile: str = "on_foot") -> dict:
     """A matrix long enough to cancel while it runs (about a second in a
     release build)."""
     rng = random.Random(7)
@@ -102,7 +102,11 @@ def test_verify_and_trusted_open(package: Path, monaco_info: dict) -> None:
 
 def test_open_options_and_info(package: Path, monaco_info: dict) -> None:
     engine = wayfarer.Engine.open(
-        package, memory_profile="mobile", memory_budget_bytes=32 << 20, warm_up=True
+        package,
+        memory_profile="mobile",
+        memory_budget_bytes=32 << 20,
+        matrix_preparation_bytes=0,
+        warm_up=True,
     )
     info = engine.info()
     assert info["memoryProfile"] == "mobile"

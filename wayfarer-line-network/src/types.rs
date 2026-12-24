@@ -52,6 +52,7 @@ pub struct SharedLineInput {
     #[serde(default)]
     pub node_chain: Vec<i64>,
     #[serde(default)]
+    /// The features the line comes from; none stands for its own.
     pub source_lineage_ids: Vec<i64>,
     /// Shared with every other edge carrying the same tags.
     ///
@@ -121,6 +122,42 @@ pub struct SharedTopologyEdge {
     /// million road edges carry a few thousand distinct ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<Arc<RoadRoutingAttrs>>,
+}
+
+/// A topology in the compact form
+/// [`finish_segment_runs`](crate::SharedLineNetworkBuilder::finish_segment_runs)
+/// gives: what [`SharedTopologyEdge`]s hold, with what the edges of a line
+/// share kept once, and their points as E7 pairs one after the other.
+#[derive(Debug, Default)]
+pub struct SegmentRuns {
+    /// The lines, in the order their edges come, without their geometry and
+    /// node chains.
+    pub lines: Vec<SharedLineInput>,
+    /// The edges, in edge id order, for a run of lines each.
+    pub runs: Vec<SegmentRun>,
+    /// The source node of each topology node, by its id.
+    pub node_source_ids: Vec<Option<i64>>,
+}
+
+/// The edges of a run of [`SegmentRuns::lines`].
+#[derive(Debug, Default)]
+pub struct SegmentRun {
+    pub first_line: usize,
+    /// The end of each line's edges in `segments` (the start is the previous
+    /// line's).
+    pub line_ends: Vec<u32>,
+    pub segments: Vec<RunSegment>,
+    /// Every edge's points as E7 (latitude, longitude), in edge order.
+    pub points: Vec<(i32, i32)>,
+}
+
+/// An edge of a [`SegmentRun`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunSegment {
+    pub start_node: u32,
+    pub end_node: u32,
+    /// The end of its points in the run's (the start is the previous edge's).
+    pub points_end: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

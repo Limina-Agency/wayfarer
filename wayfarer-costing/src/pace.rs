@@ -21,8 +21,9 @@
 //! per-mille trail factor and a per-mille time multiplier for the percentile.
 //! Every step is integer arithmetic, so results are the same on every target.
 //!
-//! No route uses the model yet: it waits for terrain heights (format 4). The
-//! SAR reach work and the terrain-aware access legs (X3) read it.
+//! The SAR reach work and the terrain-aware access legs (X3) read the model.
+//! Routes on foot read its slope curve alone, on packages with elevation
+//! ([`crate::walking_time_factor`]), at the engine's own flat speeds.
 //!
 //! ```
 //! use wayfarer_costing::pace::{PaceModel, PacePercentile, PaceTrailClass};

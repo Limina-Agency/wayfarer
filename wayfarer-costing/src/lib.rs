@@ -36,9 +36,10 @@
 //! like a recompiled one until it is recompiled. A newer model fails to open
 //! as too new. Turn costs and junction delays
 //! ([`junction`]) are not stored: the engine evaluates them at query time from
-//! stored inputs, and the search bounds ignore them, so a change that only
+//! stored inputs ([`turns`]), and the search bounds ignore them, so a change that only
 //! raises them changes routes and durations on existing packages without a
-//! bump.
+//! bump. A package that stores turn metrics counts turn costs in them:
+//! [`turns::TURN_COST_REVISION`] says which.
 
 use wayfarer_package::format::road_type_rank;
 use wayfarer_package::{GraphViewEdge, MobilityProfile, RoadEdge, RoadType, SharedEdgeInfo};
@@ -50,8 +51,11 @@ pub mod junction;
 mod options;
 pub mod pace;
 mod policy;
+pub mod slopes;
 mod speed;
+pub mod turns;
 mod vehicles;
+mod walking;
 
 pub use classes::*;
 pub use conditional::*;
@@ -61,6 +65,7 @@ pub use options::*;
 pub use policy::*;
 pub use speed::*;
 pub use vehicles::*;
+pub use walking::*;
 
 /// Phase 0 time metric: legacy turn/transition penalties were expressed in the
 /// distance cost domain (meter-equivalents, since the old base edge cost equaled
@@ -70,7 +75,8 @@ pub use vehicles::*;
 /// speed — the same reference the old `profile_time_factor` used as its floor.
 /// This keeps turn costs in the same (time) units as edge costs so they compose
 /// correctly, while preserving the relative weighting of turns versus travel.
-pub const TURN_COST_SECONDS_PER_METRE_EQUIVALENT: f64 = 3_600.0 / 30_000.0;
+pub const TURN_COST_SECONDS_PER_METRE_EQUIVALENT: f64 =
+    wayfarer_package::turn_cost::TURN_COST_SECONDS_PER_METRE_EQUIVALENT;
 
 /// The old name of [`TURN_COST_SECONDS_PER_METRE_EQUIVALENT`].
 #[deprecated(since = "0.8.0", note = "use `TURN_COST_SECONDS_PER_METRE_EQUIVALENT`")]
@@ -79,7 +85,8 @@ pub const TURN_COST_SECONDS_PER_LEGACY_UNIT: f64 = TURN_COST_SECONDS_PER_METRE_E
 /// The cost, in meter-equivalents, of reversing onto the opposing edge of the
 /// same segment: the cost of any turn of 155 degrees or more, so a U-turn in
 /// the middle of a road costs what one at a junction does.
-pub const U_TURN_COST_METRE_EQUIVALENTS: f64 = 180.0;
+pub const U_TURN_COST_METRE_EQUIVALENTS: f64 =
+    wayfarer_package::turn_cost::U_TURN_COST_METRE_EQUIVALENTS;
 
 /// The old name of [`U_TURN_COST_METRE_EQUIVALENTS`].
 #[deprecated(since = "0.8.0", note = "use `U_TURN_COST_METRE_EQUIVALENTS`")]
@@ -725,21 +732,7 @@ pub fn same_signed_corridor(previous_info: &SharedEdgeInfo, next_info: &SharedEd
         })
 }
 
-pub fn sorted_token_sets_intersect(left: &[u32], right: &[u32]) -> bool {
-    let (mut left_iter, mut right_iter) = (left.iter().peekable(), right.iter().peekable());
-    while let (Some(left_token), Some(right_token)) = (left_iter.peek(), right_iter.peek()) {
-        match left_token.cmp(right_token) {
-            std::cmp::Ordering::Equal => return true,
-            std::cmp::Ordering::Less => {
-                left_iter.next();
-            }
-            std::cmp::Ordering::Greater => {
-                right_iter.next();
-            }
-        }
-    }
-    false
-}
+pub use wayfarer_package::turn_cost::sorted_token_sets_intersect;
 
 pub fn non_empty_eq(left: Option<&str>, right: Option<&str>) -> bool {
     match (left.map(str::trim), right.map(str::trim)) {

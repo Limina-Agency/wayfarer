@@ -273,6 +273,52 @@ fn the_open_sets_the_memory_budget() {
     }
 }
 
+/// The open sets the memory matrices may prepare themselves in, and the info
+/// reports what they keep.
+#[test]
+fn the_open_limits_what_matrices_prepare() {
+    let path = fixture();
+    for (options, prepares) in [
+        ("{}", true),
+        (r#"{"matrixPreparationBytes": 0}"#, false),
+        (r#"{"memoryProfile": "mobile"}"#, false),
+        (
+            r#"{"memoryProfile": "mobile", "matrixPreparationBytes": 1073741824,
+                "memoryBudgetBytes": 1073741824}"#,
+            true,
+        ),
+    ] {
+        let options_c = CString::new(options).unwrap();
+        let mut package = ptr::null_mut();
+        let mut out = ptr::null_mut();
+        let status =
+            unsafe { wayfarer_open(path.as_ptr(), options_c.as_ptr(), &mut package, &mut out) };
+        let info = take(out);
+        assert_eq!(status, WAYFARER_OK, "{info}");
+        assert_eq!(info["memory"]["matrixTurnBytes"], 0, "{info}");
+        // Large enough to pay for a metric of the small fixture.
+        let points = (0..40)
+            .map(|at| {
+                let lng = 21.0002 + 0.0016 * f64::from(at) / 40.0;
+                format!(r#"{{"lat": 52.0, "lng": {lng}}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let request = format!(
+            r#"{{"sources": [{points}], "targets": [{points}], "profile": "wheeled",
+                "includeEdgeIds": false}}"#
+        );
+        let (status, matrix) = call(wayfarer_matrix, package, &request);
+        assert_eq!(status, WAYFARER_OK, "{matrix}");
+        let mut out = ptr::null_mut();
+        assert_eq!(unsafe { wayfarer_info(package, &mut out) }, WAYFARER_OK);
+        let info = take(out);
+        let kept = info["memory"]["matrixTurnBytes"].as_u64().unwrap();
+        assert_eq!(kept > 0, prepares, "{options}: {info}");
+        unsafe { wayfarer_close(package) };
+    }
+}
+
 #[test]
 fn verify_hashes_every_section() {
     let path = fixture();

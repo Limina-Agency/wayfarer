@@ -39,11 +39,6 @@ impl<T: Copy> PagedSlots<T> {
         }
     }
 
-    /// Ids this array holds room for (a multiple of the page length).
-    pub(crate) fn capacity(&self) -> usize {
-        self.dir.len() * PAGE_LEN
-    }
-
     /// Makes room for `len` ids (keeps the pages already written).
     pub(crate) fn ensure_len(&mut self, len: usize) {
         let pages = len.div_ceil(PAGE_LEN);
@@ -152,7 +147,6 @@ mod tests {
     #[test]
     fn pages_allocate_on_write_and_release() {
         let mut slots = PagedSlots::new(3 * PAGE_LEN + 5, u32::MAX);
-        assert_eq!(slots.capacity(), 4 * PAGE_LEN);
         assert_eq!(slots.get(0), u32::MAX);
         assert_eq!(slots.get((3 * PAGE_LEN + 4) as u32), u32::MAX);
         assert_eq!(slots.page_bytes(), 0);

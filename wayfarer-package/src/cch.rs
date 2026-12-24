@@ -109,6 +109,15 @@ impl<T> CchArray<T> {
     }
 }
 
+impl<'a, T> IntoIterator for &'a CchArray<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 impl<T> std::ops::Deref for CchArray<T> {
     type Target = [T];
 
@@ -420,7 +429,7 @@ pub fn customize(
     arrays: &CustomizationArrays,
     cost: &[f32],
 ) -> (Vec<f32>, Vec<f32>) {
-    Customizer { t: arcs, c: arrays }.customize(cost)
+    Customizer::new(arcs, arrays).customize(cost)
 }
 
 /// [`customize`] the way it was first written: input weights and nodes in
@@ -431,7 +440,7 @@ pub fn customize_sequential(
     arrays: &CustomizationArrays,
     cost: &[f32],
 ) -> (Vec<f32>, Vec<f32>) {
-    Customizer { t: arcs, c: arrays }.customize_sequential(cost)
+    Customizer::new(arcs, arrays).customize_sequential(cost)
 }
 
 /// Whether the builds use the tests' tiny batch sizes (see
@@ -448,7 +457,7 @@ pub fn use_small_batches() {
 }
 
 #[inline]
-fn small_batches() -> bool {
+pub(crate) fn small_batches() -> bool {
     SMALL_BATCHES.load(Relaxed)
 }
 
@@ -456,9 +465,32 @@ fn small_batches() -> bool {
 struct Customizer<'a> {
     t: &'a CchArcs,
     c: &'a CustomizationArrays,
+    /// By rank: its elimination-tree ancestors. A node's upward neighbours
+    /// are ancestors of it, so no two of them have as many.
+    depth: Vec<u32>,
 }
 
-impl Customizer<'_> {
+/// By a node's depth, its place among the upward neighbours of the node
+/// being relaxed: one slot per level of the elimination tree, and only the
+/// slots of those neighbours hold anything of use.
+type Slots = Vec<u32>;
+
+impl<'a> Customizer<'a> {
+    fn new(t: &'a CchArcs, c: &'a CustomizationArrays) -> Self {
+        let mut depth = vec![0u32; t.node_count()];
+        for x in (0..depth.len()).rev() {
+            let parent = t.parent(x);
+            if parent != NO_NODE {
+                depth[x] = depth[parent as usize] + 1;
+            }
+        }
+        Self { t, c, depth }
+    }
+
+    fn slots(&self) -> Slots {
+        vec![0; self.c.level_count()]
+    }
+
     /// Input weights: per arc the least cost of its edges each way.
     ///
     /// In parallel by blocks of source nodes ([`CustomizationArrays::edge_blocks`]): the
@@ -508,6 +540,16 @@ impl Customizer<'_> {
         let (mut up, mut down) = self.input_weights(cost);
         let up_ptr = SyncPtr(up.as_mut_ptr());
         let down_ptr = SyncPtr(down.as_mut_ptr());
+        if rayon::current_num_threads() < PARALLEL_THREADS && !small_batches() {
+            // In rank order, a node's descendants (what it reads) are the
+            // nodes just relaxed: less memory traffic than level by level.
+            let mut slots = self.slots();
+            for y in 0..self.t.node_count() {
+                // SAFETY: one node at a time, after all lower ones.
+                unsafe { self.relax_node(y, up_ptr, down_ptr, &mut slots) };
+            }
+            return (up, down);
+        }
         let levels = self.c.level_start.len() - 1;
         // The levels from `top` up are all narrow.
         let top = (0..levels)
@@ -523,9 +565,10 @@ impl Customizer<'_> {
             // SAFETY: a node writes only its own arcs, and reads arcs of
             // lower levels (finished) or its own; nodes of one level are
             // distinct.
-            ranks
-                .par_iter()
-                .for_each(|y| unsafe { self.relax_node(*y as usize, up_ptr, down_ptr) });
+            ranks.par_iter().for_each_init(
+                || self.slots(),
+                |slots, y| unsafe { self.relax_node(*y as usize, up_ptr, down_ptr, slots) },
+            );
         }
         let narrow = &self.c.level_order[self.c.level_start[top] as usize..];
         if !narrow.is_empty() {
@@ -593,8 +636,9 @@ impl Customizer<'_> {
     /// # Safety
     /// Only `y` may write `y`'s arcs while this runs, and the arcs of `y`'s
     /// downward neighbours must be final.
-    unsafe fn relax_node(&self, y: usize, up_ptr: SyncPtr, down_ptr: SyncPtr) {
+    unsafe fn relax_node(&self, y: usize, up_ptr: SyncPtr, down_ptr: SyncPtr, slots: &mut Slots) {
         let ys = self.t.first_up[y] as usize;
+        let degree = self.t.first_up[y + 1] as usize - ys;
         let downs = self.c.first_down[y] as usize..self.c.first_down[y + 1] as usize;
         // SAFETY: y's own arcs, which only this call writes.
         unsafe {
@@ -603,8 +647,9 @@ impl Customizer<'_> {
                 downs,
                 up_ptr,
                 down_ptr,
-                up_ptr.0.add(ys),
-                down_ptr.0.add(ys),
+                std::slice::from_raw_parts_mut(up_ptr.0.add(ys), degree),
+                std::slice::from_raw_parts_mut(down_ptr.0.add(ys), degree),
+                slots,
             );
         }
     }
@@ -650,8 +695,9 @@ impl Customizer<'_> {
                         downs,
                         up_ptr,
                         down_ptr,
-                        up.as_mut_ptr(),
-                        down.as_mut_ptr(),
+                        &mut up,
+                        &mut down,
+                        &mut self.slots(),
                     );
                 }
                 (up, down)
@@ -680,54 +726,49 @@ impl Customizer<'_> {
     /// downward arcs `downs` (indices into `down_tail`).
     ///
     /// # Safety
-    /// The arcs of every `x` must be final, and `out_up` and `out_down` must
-    /// hold one weight per upward arc of `y` that nothing else writes.
+    /// The arcs of every `x` must be final, and nothing may write them
+    /// meanwhile.
     unsafe fn relax_triangles(
         &self,
         y: usize,
         downs: std::ops::Range<usize>,
         up_ptr: SyncPtr,
         down_ptr: SyncPtr,
-        out_up: *mut f32,
-        out_down: *mut f32,
+        out_up: &mut [f32],
+        out_down: &mut [f32],
+        slots: &mut Slots,
     ) {
-        let (ys, ye) = (self.t.first_up[y] as usize, self.t.first_up[y + 1] as usize);
-        if ys == ye {
+        if out_up.is_empty() || downs.is_empty() {
             return;
         }
-        let heads = &self.t.up_head[ys..ye];
-        let up = up_ptr.0;
-        let down = down_ptr.0;
+        let depth = self.depth.as_slice();
+        for (j, z) in self.t.up_head[self.t.up(y)].iter().enumerate() {
+            slots[depth[*z as usize] as usize] = j as u32;
+        }
         for k in downs {
             let x = self.c.down_tail[k] as usize;
             let a_xy = self.c.down_arc[k] as usize;
+            let rest = a_xy + 1..self.t.first_up[x + 1] as usize;
             // SAFETY: arcs of x are final (lower level).
-            let (w_xy, w_yx) = unsafe { (*up.add(a_xy), *down.add(a_xy)) };
+            let (w_xy, w_yx, ups, downs) = unsafe {
+                (
+                    *up_ptr.0.add(a_xy),
+                    *down_ptr.0.add(a_xy),
+                    std::slice::from_raw_parts(up_ptr.0.add(rest.start), rest.len()),
+                    std::slice::from_raw_parts(down_ptr.0.add(rest.start), rest.len()),
+                )
+            };
             if !w_xy.is_finite() && !w_yx.is_finite() {
                 continue;
             }
-            let x_end = self.t.first_up[x + 1] as usize;
-            let mut j = 0usize;
-            for a_xz in a_xy + 1..x_end {
-                let z = self.t.up_head[a_xz];
-                while heads[j] < z {
-                    j += 1;
-                }
-                debug_assert_eq!(heads[j], z);
-                // SAFETY: as above; `j` is one of y's arcs.
-                unsafe {
-                    let (w_xz, w_zx) = (*up.add(a_xz), *down.add(a_xz));
-                    // y -> x -> z
-                    let via_up = f64::from(w_yx) + f64::from(w_xz);
-                    if via_up < f64::from(*out_up.add(j)) {
-                        *out_up.add(j) = round_down(via_up);
-                    }
-                    // z -> x -> y
-                    let via_down = f64::from(w_zx) + f64::from(w_xy);
-                    if via_down < f64::from(*out_down.add(j)) {
-                        *out_down.add(j) = round_down(via_down);
-                    }
-                }
+            let (w_xy, w_yx) = (f64::from(w_xy), f64::from(w_yx));
+            // Every z is an upward neighbour of y too.
+            for ((z, w_xz), w_zx) in self.t.up_head[rest].iter().zip(ups).zip(downs) {
+                let j = slots[depth[*z as usize] as usize] as usize;
+                // y -> x -> z
+                lower(&mut out_up[j], w_yx + f64::from(*w_xz));
+                // z -> x -> y
+                lower(&mut out_down[j], f64::from(*w_zx) + w_xy);
             }
         }
     }
@@ -750,11 +791,28 @@ impl Customizer<'_> {
                 down[a] = down[a].min(c);
             }
         }
-        let up_ptr = SyncPtr(up.as_mut_ptr());
-        let down_ptr = SyncPtr(down.as_mut_ptr());
-        for y in &self.c.level_order {
-            // SAFETY: one node at a time, in level order.
-            unsafe { self.relax_node(*y as usize, up_ptr, down_ptr) };
+        let up_head = &self.t.up_head;
+        for y in self.c.level_order.iter().map(|y| *y as usize) {
+            let arcs = self.t.up(y);
+            for k in self.c.first_down[y] as usize..self.c.first_down[y + 1] as usize {
+                let (x, a_xy) = (self.c.down_tail[k] as usize, self.c.down_arc[k] as usize);
+                // Both lists of upward neighbours ascend: one merge.
+                let mut a_yz = arcs.start;
+                for a_xz in a_xy + 1..self.t.up(x).end {
+                    while up_head[a_yz] < up_head[a_xz] {
+                        a_yz += 1;
+                    }
+                    debug_assert_eq!(up_head[a_yz], up_head[a_xz]);
+                    let via_up = f64::from(down[a_xy]) + f64::from(up[a_xz]);
+                    if via_up < f64::from(up[a_yz]) {
+                        up[a_yz] = round_down(via_up);
+                    }
+                    let via_down = f64::from(down[a_xz]) + f64::from(up[a_xy]);
+                    if via_down < f64::from(down[a_yz]) {
+                        down[a_yz] = round_down(via_down);
+                    }
+                }
+            }
         }
         (up, down)
     }
@@ -1425,7 +1483,7 @@ impl CustomizationArrays {
 
     /// Ranks in elimination-tree level order, leaves first, and where each
     /// level starts (`level_order`, `level_start`).
-    fn levels(topology: &CchArcs) -> (Vec<u32>, Vec<u32>) {
+    pub(crate) fn levels(topology: &CchArcs) -> (Vec<u32>, Vec<u32>) {
         let n = topology.node_count();
         // Elimination-tree levels, then the ranks by level (in rank order
         // within a level), by chunks of ranks in parallel.
@@ -1593,7 +1651,7 @@ impl<'t> Top<'t> {
             if customizer.triangle_work(y) > split_work() {
                 customizer.relax_node_split(y, self.up_ptr, self.down_ptr);
             } else {
-                customizer.relax_node(y, self.up_ptr, self.down_ptr);
+                customizer.relax_node(y, self.up_ptr, self.down_ptr, &mut customizer.slots());
             }
         }
         if let Some(parent) = self.parent_index[at]
@@ -1610,9 +1668,18 @@ struct SyncPtr(*mut f32);
 unsafe impl Send for SyncPtr {}
 unsafe impl Sync for SyncPtr {}
 
+/// Lowers `weight` to [`round_down`]`(sum)` if that is less, without a
+/// branch (which sums do is hard to predict); `sum` is not negative.
+#[inline(always)]
+fn lower(weight: &mut f32, sum: f64) {
+    let rounded = sum as f32;
+    let down = f32::from_bits(rounded.to_bits() - u32::from(f64::from(rounded) > sum));
+    *weight = if down < *weight { down } else { *weight };
+}
+
 /// The largest f32 at or below `value`.
 #[inline]
-fn round_down(value: f64) -> f32 {
+pub fn round_down(value: f64) -> f32 {
     let rounded = value as f32;
     if f64::from(rounded) > value {
         rounded.next_down()

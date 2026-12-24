@@ -17,22 +17,24 @@ use wayfarer_compiler::{CancelToken, CompileRequest, compile};
 
 /// The Monaco package, compiled once.
 fn engine() -> &'static RoutingEngine {
+    &monaco().1
+}
+
+fn monaco() -> &'static (tempfile::TempDir, RoutingEngine) {
     static ENGINE: OnceLock<(tempfile::TempDir, RoutingEngine)> = OnceLock::new();
-    &ENGINE
-        .get_or_init(|| {
-            let dir = tempfile::tempdir().unwrap();
-            let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
-            let output = dir.path().join("monaco.mrt");
-            compile(
-                &CompileRequest::new(&pbf, &output).country("MC"),
-                &CancelToken::new(),
-                |_| {},
-            )
-            .unwrap();
-            let engine = RoutingEngine::open(&output).unwrap();
-            (dir, engine)
-        })
-        .1
+    ENGINE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+        let output = dir.path().join("monaco.mrt");
+        compile(
+            &CompileRequest::new(&pbf, &output).country("MC"),
+            &CancelToken::new(),
+            |_| {},
+        )
+        .unwrap();
+        let engine = RoutingEngine::open(&output).unwrap();
+        (dir, engine)
+    })
 }
 
 const CASINO: GeoPoint = GeoPoint {
@@ -329,4 +331,42 @@ fn the_geotiff_is_georeferenced_on_the_lattice() {
         )
         .unwrap();
     assert_eq!(again.into_inner().into_inner(), bytes);
+}
+
+#[test]
+fn a_shape_reader_reads_what_the_package_does_in_any_order() {
+    let path = monaco().0.path().join("monaco.mrt");
+    let file = wayfarer_package::format::PackageFile::open(&path).unwrap();
+    let sections = file.view();
+    let mut roads: Vec<(u32, u32, u32)> = (0..file.counts().edge_count)
+        .map(|edge| {
+            let (source, target) = (sections.edge_source(edge), sections.edge_target[edge]);
+            let flags = sections.edge_flags[edge];
+            let shared = sections.edge_shared_info[edge];
+            if flags & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED != 0 {
+                (shared, target, source)
+            } else {
+                (shared, source, target)
+            }
+        })
+        .collect();
+    let check = |roads: &[(u32, u32, u32)]| {
+        let mut reader = wayfarer_package::format::ShapeReader::new(&sections);
+        let (mut read, mut expected) = (Vec::new(), Vec::new());
+        for (shared, from, to) in roads {
+            reader.shared_shape(*shared, *from, *to, &mut read);
+            sections.shared_shape(*shared, *from, *to, &mut expected);
+            assert!(expected.len() >= 2);
+            assert_eq!(read, expected, "shared info {shared}");
+        }
+    };
+    // By edge, by shared info up and down, and with gaps.
+    check(&roads);
+    roads.sort_unstable();
+    check(&roads);
+    for step in [2, 3, 5, 15, 16, 17, 40] {
+        check(&roads.iter().step_by(step).copied().collect::<Vec<_>>());
+    }
+    roads.reverse();
+    check(&roads);
 }

@@ -69,9 +69,14 @@
 pub mod barrier;
 pub mod boundary;
 pub mod bundle;
+#[doc(hidden)]
+pub mod bundle_landmarks;
+#[doc(hidden)]
+pub mod bundle_portals;
 mod cancel;
 pub mod cch;
 pub mod cch_order;
+pub mod cch_push;
 pub mod cell_directory;
 #[doc(hidden)]
 pub mod codec;
@@ -79,18 +84,26 @@ pub mod components;
 pub mod container_map;
 pub mod elevation;
 pub mod format;
+mod keyed_file;
 pub mod math;
 #[doc(hidden)]
 pub mod raw;
+#[doc(hidden)]
+pub mod read_ahead;
 pub mod region;
 #[doc(hidden)]
 pub mod request;
 pub mod sar;
+pub mod search_arcs;
 mod setters;
+#[doc(hidden)]
+pub mod sort;
 #[doc(hidden)]
 pub mod temp_file;
 pub mod time_zone;
 pub mod turn_cch;
+pub mod turn_cost;
+pub mod turn_metric;
 pub mod wire;
 
 pub use cancel::CancelToken;

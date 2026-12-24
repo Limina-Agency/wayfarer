@@ -23,6 +23,7 @@ wayfarer route routing.mrt --from 43.7397,7.4275 --to 43.7290,7.4160 --geojson >
 wayfarer compile <input.osm.pbf> -o <routing.mrt> [--country CC] [--time-zone ZONE]
                  [--graph-id ID] [--scratch-dir DIR] [--low-memory] [--threads N]
                  [--profiles P,...] [--stored-potentials WHICH,...]
+                 [--stored-turn-metrics P,...]
                  [--attributes GROUP,...] [--terrain FILE] [--container FILE]
 wayfarer compile --request <request.json | ->
 ```
@@ -55,16 +56,27 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
   saves computing and holding it on first use. The order doesn't matter.
 - `--stored-potentials WHICH,...`: the CCH potentials the package stores,
   which the engine reads in place instead of building them on a profile's
-  first route: `none`, or any of `topology`, `all` (every stored profile's
-  metric) and profile names (the metric of the column that profile routes
-  on), comma-separated; each comes with the topology (default `wheeled`).
-  On Poland the topology adds about 263 MiB and each metric about 365 MiB.
+  first route: `none`, or any of `all` (every stored profile's search arcs),
+  profile names (the search arcs of the column that profile routes on) and
+  `topology` (what a profile with costs of its own customizes on),
+  comma-separated (default `wheeled,on_foot`). On Poland the car's search
+  arcs add 165 MiB, the walking ones 236 MiB and the topology 264 MiB.
+- `--stored-turn-metrics P,...`: the turn metrics the package stores, read
+  in place: `none` (the default), or profiles with a stored column. A
+  vehicle profile's answers its large matrices (from 100 cells) many times
+  faster than cell by cell, without the engine building anything (which it
+  does by itself only within a memory limit, by default up to about 5
+  million edges; on Poland it needs 10.5 GiB); a walking profile's
+  makes its long routes faster. Single car routes don't use them. The car's
+  metric takes a package from 220 to 390 MiB on Małopolskie and from 2.4 to
+  4.6 GiB on Poland, where the compile needs 7.8 GiB to build it.
 - `--attributes GROUP,...`: optional attribute groups for future bicycle,
   truck and lane-level features: `all`, `none`, or any of `bicycle`,
   `truck`, `road-flags` and `lane-connectivity` (all four add about 0.3 %
   to a package). `elevation`, not part of `all`, stores climb, descent and
   grades per road segment sampled from `--terrain FILE`, a terrain file
-  from `wayfarer terrain compile` (about 3.3 %). Default `none`; `info`
+  from `wayfarer terrain compile` (about 3.3 %); walking, bicycle and truck
+  times then follow climbs and descents. Default `none`; `info`
   lists the groups a package stores.
 - `--container FILE`: compile one container of a bundle, as the
   `ContainerSpec` JSON in `FILE` says (the request's `container`). A
@@ -152,9 +164,11 @@ size, as JSON. Given an extract instead (`wayfarer partition
 <input.osm.pbf> -o map.json`), it cuts the extract's road skeleton without
 compiling it, for a country or a continent: `--threads N`, `--temp-dir DIR`
 for the road nodes' locations (8 bytes a node, default the map's
-directory), `--nodes-per-pass N` road nodes located per read of the
-extract (default: as many as six tenths of the available memory holds, about
-20 bytes a node), and `--part-edges N` (default 40,000,000): a bigger skeleton is
+directory), `--nodes-per-pass N` road nodes located per pass over the
+ways (default: as many as six tenths of the available memory holds; about
+20 bytes a node when all fit in one pass, which reads the extract's nodes
+into memory, otherwise about 10, the extract's nodes read once into a file
+of the road nodes' locations), and `--part-edges N` (default 40,000,000): a bigger skeleton is
 first cut into parts of about that size, each dissected on its own.
 `--keep-roads DIR` keeps the extract's road ways (with their tags and
 relations), road node ids, refs' locations and tagged road nodes in `DIR`,

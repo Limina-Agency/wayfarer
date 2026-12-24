@@ -7,10 +7,10 @@
 //! construction. Nodes are the
 //! endpoints of edges, ordered along a Hilbert curve over a fixed world
 //! lattice; edges are grouped by source node and ordered by edge id within a
-//! node, and shared infos by id. A compile first gives the road graph its
-//! package ids ([`renumber_in_package_order`]), so those ids, and with them
-//! every order and id in the package, follow from the graph itself rather
-//! than from the order the compiler built it in.
+//! node, and shared infos by id. The build, or the compile before it, first
+//! gives the road graph its package ids (`order`), so those ids, and with
+//! them every order and id in the package, follow from the graph itself
+//! rather than from the order the compiler built it in.
 
 mod elevation;
 mod order;
@@ -31,7 +31,7 @@ fn trace() -> bool {
     cfg!(feature = "debug-env") && std::env::var_os("WAYFARER_DEBUG").is_some()
 }
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::Instant;
 
@@ -41,13 +41,17 @@ use serde::{Deserialize, Serialize};
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use wayfarer_package::{AttributeGroups, RoadEdge, SharedEdgeInfo, TraversalDirection};
+use wayfarer_package::{
+    AttributeGroups, MobilityMode, RoadEdge, SharedEdgeInfo, TraversalDirection,
+};
 use wayfarer_road_graph::{
     EdgeColumn, NodeColumn, ResolvedEdgeRestriction, RoadGraph, RoadGraphAccessMaskCount,
-    RoadGraphPackageManifest, RoadGraphQualityManifest, RoadNetwork, SharedInfoIndex,
-    opposing_edge_indices_of,
+    RoadGraphPackageManifest, RoadGraphQualityManifest, RoadNetwork, SharedEdgeInfos,
+    SharedInfoIndex,
 };
 
+use wayfarer_costing::slopes::{WALKING_PROFILES, WALKING_SLOPE_REVISION};
+use wayfarer_costing::turns::StoredTurnMetric;
 use wayfarer_costing::{
     COSTING_MODEL_VERSION, CostModel, EdgeCostClasses, EdgeCostDecision, EdgeCostFlags,
     EdgeCostInputs, NoOverrides, RouteCostingOptions,
@@ -56,6 +60,7 @@ use wayfarer_package::MobilityProfile;
 use wayfarer_package::cch::{CchArcs, CchGraph, CustomizationArrays};
 use wayfarer_package::cch_order::CellTreeEntry;
 use wayfarer_package::cell_directory::CELL_LEVEL_NODES;
+use wayfarer_package::elevation::SegmentElevation;
 use wayfarer_package::format::{
     EDGE_FLAG_BARRIER_AT_TARGET, EDGE_FLAG_COMPLEX_RESTRICTION_FIRST,
     EDGE_FLAG_COMPLEX_RESTRICTION_TO, EDGE_FLAG_LINK, EDGE_FLAG_SHAPE_REVERSED,
@@ -71,6 +76,8 @@ use wayfarer_package::format::{
 use wayfarer_package::format::{junction, road_type_rank};
 use wayfarer_package::request::derived_opposing;
 use wayfarer_package::sar::{SarPackageInfo, edge_sar_bits};
+use wayfarer_package::search_arcs;
+use wayfarer_package::turn_cost::{TurnGraph, sorted_token_sets_intersect, turn_floors};
 
 #[derive(Debug, Clone)]
 pub struct PackageBuildOptions {
@@ -85,9 +92,12 @@ pub struct PackageBuildOptions {
     /// `docs/design/format-3.md`), or format 2 for engines older than 0.6.
     pub package_format: PackageFormat,
     /// The CCH potentials the package stores (format 3 with `cch_order`).
-    /// `None`: the default, the topology and `wheeled`'s metric, or the
-    /// topology alone when `wheeled` has no column.
+    /// `None`: the default, the search arcs of `wheeled` and `on_foot`, of
+    /// those that have a column.
     pub stored_potentials: Option<StoredPotentials>,
+    /// The turn metrics the package stores (format 3 with `cch_order`),
+    /// appended to the written package. Default: none.
+    pub stored_turn_metrics: StoredTurnMetrics,
     /// The package's time zone, a POSIX TZ rule (format 3 only): the local
     /// time of its conditional restrictions. `None`: UTC.
     pub time_zone: Option<String>,
@@ -116,6 +126,7 @@ impl Default for PackageBuildOptions {
             cch_order: true,
             package_format: PackageFormat::V3,
             stored_potentials: None,
+            stored_turn_metrics: StoredTurnMetrics::default(),
             time_zone: None,
             cell_directory: true,
             attribute_groups: AttributeGroups::NONE,
@@ -190,20 +201,22 @@ pub struct ContainerReport {
     pub frozen_unresolved_count: usize,
     pub unmatched_portal_count: usize,
     /// The columns whose portal bounds the package stores (every column
-    /// with a stored CCH metric), as a bitmask.
+    /// with search arcs), as a bitmask.
     pub portal_bound_columns: u32,
     pub cut_ms: u128,
-    /// Computing the portal bounds.
+    /// Building the search arcs and the portal bounds.
     pub portal_bounds_ms: u128,
 }
 
 /// The CCH potentials a package stores (`docs/design/stored-potentials.md`),
-/// a set: the topology, with the metrics of the cost columns its items name.
-/// The engine reads them in place instead of building them on a profile's
-/// first route; a profile whose metric is not stored customizes it then,
-/// from the stored topology. They are derived data, outside the dataset
-/// hash: a package routes the same with or without them. Empty: none, and
-/// the engine builds the topology too. Default: `[wheeled]`.
+/// a set: the search arcs of the cost columns its items name, and the
+/// topology. The engine reads a column's search arcs in place instead of
+/// building them on a profile's first route. A profile without them, or a
+/// request with costs of its own, customizes a metric on the topology, which
+/// the engine builds then unless it is stored. They are derived data,
+/// outside the dataset hash: a package routes the same with or without
+/// them. Empty: none. Default: `[wheeled, on_foot]`, of those the package
+/// has a column for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
@@ -211,7 +224,7 @@ pub struct StoredPotentials(pub Vec<StoredPotential>);
 
 impl Default for StoredPotentials {
     fn default() -> Self {
-        Self(vec![StoredPotential::Profile(MobilityProfile::Wheeled)])
+        Self::profiles([MobilityProfile::Wheeled, MobilityProfile::OnFoot])
     }
 }
 
@@ -221,30 +234,53 @@ impl StoredPotentials {
         Self(Vec::new())
     }
 
-    /// The topology and every column's metric.
+    /// Every column's search arcs.
     pub fn all() -> Self {
         Self(vec![StoredPotential::Set(StoredPotentialSet::All)])
     }
 
-    /// The topology and the metrics of the columns `profiles` route on.
+    /// The search arcs of the columns `profiles` route on.
     pub fn profiles(profiles: impl IntoIterator<Item = MobilityProfile>) -> Self {
         Self(profiles.into_iter().map(StoredPotential::Profile).collect())
     }
 
-    /// The columns whose metrics are stored, as a bitmask; `None` for no
-    /// stored potentials. A named profile must have a column.
+    /// The default for a package with these columns: a profile without one
+    /// is left out.
+    fn default_for(profile_columns: &[u8; PROFILE_SLOTS]) -> Self {
+        let mut stored = Self::default();
+        stored.0.retain(|item| match item {
+            StoredPotential::Profile(profile) => {
+                profile_columns[profile_slot(*profile)] != NO_COLUMN
+            }
+            StoredPotential::Set(_) => true,
+        });
+        stored
+    }
+
+    /// What `options` stores for a package with these columns (see
+    /// [`Self::columns`]).
+    fn of(
+        options: &PackageBuildOptions,
+        profile_columns: &[u8; PROFILE_SLOTS],
+        column_count: usize,
+    ) -> Result<(u32, bool), RoutingPackageError> {
+        match &options.stored_potentials {
+            Some(stored) => stored.columns(profile_columns, column_count),
+            None => Self::default_for(profile_columns).columns(profile_columns, column_count),
+        }
+    }
+
+    /// The columns whose search arcs are stored, as a bitmask, and whether
+    /// the topology is. A named profile must have a column.
     fn columns(
         &self,
         profile_columns: &[u8; PROFILE_SLOTS],
         column_count: usize,
-    ) -> Result<Option<u32>, RoutingPackageError> {
-        if self.0.is_empty() {
-            return Ok(None);
-        }
-        let mut columns = 0u32;
+    ) -> Result<(u32, bool), RoutingPackageError> {
+        let (mut columns, mut topology) = (0u32, false);
         for item in &self.0 {
             match item {
-                StoredPotential::Set(StoredPotentialSet::Topology) => {}
+                StoredPotential::Set(StoredPotentialSet::Topology) => topology = true,
                 StoredPotential::Set(StoredPotentialSet::All) => {
                     columns |= (1u32 << column_count) - 1;
                 }
@@ -262,7 +298,7 @@ impl StoredPotentials {
                 }
             }
         }
-        Ok(Some(columns))
+        Ok((columns, topology))
     }
 }
 
@@ -271,10 +307,10 @@ impl StoredPotentials {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum StoredPotential {
-    /// `"topology"`: the topology alone; `"all"`: every column's metric.
+    /// `"topology"`: the topology; `"all"`: every column's search arcs.
     Set(StoredPotentialSet),
-    /// A profile (`"wheeled"`, `"on_foot"`, …): the metric of the column it
-    /// routes on (`default` is `wheeled`'s).
+    /// A profile (`"wheeled"`, `"on_foot"`, …): the search arcs of the column
+    /// it routes on (`default` is `wheeled`'s).
     Profile(MobilityProfile),
 }
 
@@ -285,6 +321,29 @@ pub enum StoredPotential {
 pub enum StoredPotentialSet {
     Topology,
     All,
+}
+
+/// The turn metrics a package stores (`docs/design/stored-turn-metrics.md`):
+/// per profile named, the usable arcs of the customized turn CCH its
+/// requests gain from ([`StoredTurnMetric::of`]): a vehicle's large matrices
+/// are answered from it, and a walker's routes bounded by it. An engine
+/// reads them in place; without them a host can have it build them
+/// (`prepare_turn_potentials`), which takes several times their memory.
+/// Derived data, outside the dataset hash: a package routes the same with or
+/// without them. Default: none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct StoredTurnMetrics(pub Vec<MobilityProfile>);
+
+impl StoredTurnMetrics {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn metrics(&self) -> Vec<StoredTurnMetric> {
+        self.0.iter().copied().map(StoredTurnMetric::of).collect()
+    }
 }
 
 /// What the package build made: counts of what it stored and its timings.
@@ -337,6 +396,11 @@ pub struct PackageBuildReport {
     pub stored_potentials_ms: u128,
     /// Bytes of the stored CCH sections.
     pub stored_potentials_byte_len: usize,
+    /// Building and appending the stored turn metrics, and their bytes.
+    #[serde(default)]
+    pub stored_turn_metrics_ms: u128,
+    #[serde(default)]
+    pub stored_turn_metrics_byte_len: usize,
     pub request_ms: u128,
     pub total_ms: u128,
     /// The container cut, for a container compile.
@@ -408,43 +472,30 @@ where
 /// The road graph's normalized identity tokens (corridor turn discounts
 /// compare names, refs and route refs by them). Token equality is exactly
 /// the trimmed, ASCII-case-insensitive string equality the turn costing
-/// applies, and tokens are numbered in a fixed order over the shared infos.
+/// applies, and tokens are numbered in the order they are first asked for.
+#[derive(Default)]
 struct TokenInterner {
-    normalized: HashMap<String, u32>,
+    normalized: FxHashMap<String, u32>,
+    /// The value looked up, normalized: a new string only for a new token.
+    scratch: String,
 }
 
 impl TokenInterner {
-    fn from_shared_infos<'a>(shared_edge_infos: impl Iterator<Item = &'a SharedEdgeInfo>) -> Self {
-        let mut interner = Self {
-            normalized: HashMap::new(),
-        };
-        for info in shared_edge_infos {
-            interner.intern(info.ref_name.as_deref());
-            interner.intern(info.name.as_deref());
-            for route_ref in &info.route_refs {
-                interner.intern(Some(route_ref));
-            }
-        }
-        interner
-    }
-
-    fn normalize(value: Option<&str>) -> Option<String> {
+    /// `value`'s token, or `None` for an absent or blank one.
+    fn token(&mut self, value: Option<&str>) -> Option<u32> {
         let trimmed = value?.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
-    }
-
-    fn intern(&mut self, value: Option<&str>) {
-        let Some(normalized) = Self::normalize(value) else {
-            return;
-        };
-        if !self.normalized.contains_key(&normalized) {
-            let token = u32::try_from(self.normalized.len()).expect("token table overflow");
-            self.normalized.insert(normalized, token);
+        if trimmed.is_empty() {
+            return None;
         }
-    }
-
-    fn token(&self, value: Option<&str>) -> Option<u32> {
-        Self::normalize(value).and_then(|normalized| self.normalized.get(&normalized).copied())
+        self.scratch.clear();
+        self.scratch.push_str(trimmed);
+        self.scratch.make_ascii_lowercase();
+        if let Some(token) = self.normalized.get(&self.scratch) {
+            return Some(*token);
+        }
+        let token = u32::try_from(self.normalized.len()).expect("token table overflow");
+        self.normalized.insert(self.scratch.clone(), token);
+        Some(token)
     }
 }
 
@@ -474,6 +525,9 @@ const BUILD_STEPS: [&str; 8] = [
     "request sections",
     "adjacency, positions, heuristic",
 ];
+
+/// No class of the package ([`per_class`]).
+const NO_CLASS: u32 = request::NO_PACKAGE_CLASS;
 
 /// The error a build returns when its job was cancelled; the caller reads the
 /// job, not this error, to tell a cancel from a failure.
@@ -685,55 +739,22 @@ fn order_ranks(
     Ok(wayfarer_package::cch_order::ranks(&order))
 }
 
-/// The cell-major CCH order of `graph`, which must be in package order
-/// ([`order::renumber_in_package_order`]): rank → node over the nodes edges
-/// use, and its dissection tree. It is the order format 2 stores, with the
-/// nodes of degree ≤ 2 moved into their cells, computed on the same node
-/// graph and positions.
+/// The cell-major CCH order of a graph in the package's order `package`:
+/// rank → node over the nodes edges use, and its dissection tree. It is the
+/// order format 2 stores, with the nodes of degree ≤ 2 moved into their
+/// cells, computed on the same node graph and positions.
 fn cell_major_order(
-    graph: &RoadGraph,
+    package: &order::PackageOrder,
     job: &Job<'_>,
 ) -> Result<(Vec<u32>, Vec<CellTreeEntry>), RoutingPackageError> {
-    let network = &graph.graph;
-    let sources = network.sources();
-    let targets = network.targets();
-    // The nodes edges use come first, and edges are grouped by source.
-    let used = sources
-        .iter()
-        .chain(targets)
-        .map(|node| *node as usize + 1)
-        .max()
-        .unwrap_or(0);
-    let mut node_used = vec![false; used];
-    for node in sources.iter().chain(targets) {
-        node_used[*node as usize] = true;
-    }
-    if !sources.is_sorted() || node_used.contains(&false) {
-        return Err(RoutingPackageError::Unsupported(
-            "format 3 numbers nodes by rank from the package order; renumber the graph first (`renumber_in_package_order`), as a compile does".into(),
-        ));
-    }
-    drop(node_used);
-    let mut first_out = vec![0u32; used + 1];
-    for source in sources {
-        first_out[*source as usize + 1] += 1;
-    }
-    for node in 0..used {
-        first_out[node + 1] += first_out[node];
-    }
-    let node_xyz = (0..used)
-        .flat_map(|node| {
-            let (lat, lng) = network.node_lat_lng(node);
-            fixed_xyz(unit_xyz(lat, lng))
-        })
-        .collect::<Vec<_>>();
-    let node_graph = wayfarer_package::cch_order::NodeGraph::new(&first_out, targets);
-    drop(first_out);
-    let (order, tree, _) =
-        wayfarer_package::cch_order::cell_major_order_until(&node_graph, &node_xyz, &|| {
-            job.cancelled()
-        })
-        .ok_or_else(cancelled_error)?;
+    let node_graph =
+        wayfarer_package::cch_order::NodeGraph::new(&package.first_out, &package.edge_target);
+    let (order, tree, _) = wayfarer_package::cch_order::cell_major_order_until(
+        &node_graph,
+        &package.node_xyz,
+        &|| job.cancelled(),
+    )
+    .ok_or_else(cancelled_error)?;
     job.check().map_err(|_| cancelled_error())?;
     Ok((order, tree))
 }
@@ -747,6 +768,108 @@ pub fn build_package(
     without_job(|job| {
         build_package_from(GraphSource::Borrowed(graph), metadata, options, job, None)
     })
+}
+
+/// Whether a package with `options` numbers its nodes by CCH rank: the build
+/// then gives the graph its ids itself, and [`renumber_in_package_order`]
+/// before it would only move the graph once more.
+pub(crate) fn numbers_nodes_by_rank(options: &PackageBuildOptions) -> bool {
+    options.package_format == PackageFormat::V3 && options.cch_order
+}
+
+/// Whether an E7 value is one [`is_exact_e7`] takes: `from_e7` of it then is
+/// exact.
+fn is_e7(value: i32) -> bool {
+    (-2_000_000_000..=2_000_000_000).contains(&value)
+}
+
+/// What the package derives from an attribute class of the graph alone.
+struct ClassFacts {
+    legal_reason: u8,
+    road_rank: u8,
+    is_link: bool,
+    is_conditional: bool,
+    cost_flags: EdgeCostFlags,
+    cost_classes: EdgeCostClasses,
+    /// [`edge_sar_bits`] by direction ([`direction_index`]), without and
+    /// with legal access for vehicles.
+    sar_bits: [[u8; 2]; 2],
+}
+
+impl ClassFacts {
+    fn new(attrs: &SharedEdgeInfo) -> Self {
+        let sar_bits = |direction| {
+            [0, MobilityMode::WHEELED].map(|modes| edge_sar_bits(attrs, direction, modes))
+        };
+        Self {
+            legal_reason: attrs.legal_reason,
+            road_rank: road_type_rank(attrs.road_type),
+            is_link: attrs.is_link,
+            is_conditional: !attrs.conditional_restrictions.is_empty(),
+            cost_flags: EdgeCostFlags::from_shared_info(attrs),
+            cost_classes: EdgeCostClasses::from_shared_info(attrs),
+            sar_bits: [
+                sar_bits(TraversalDirection::Forward),
+                sar_bits(TraversalDirection::Backward),
+            ],
+        }
+    }
+
+    /// [`edge_sar_bits`] of an edge of the class.
+    fn sar_bits(&self, direction: TraversalDirection, mobility_mode_mask: u32) -> u8 {
+        let legal = mobility_mode_mask & MobilityMode::WHEELED != 0;
+        self.sar_bits[direction_index(direction)][usize::from(legal)]
+    }
+}
+
+fn direction_index(direction: TraversalDirection) -> usize {
+    usize::from(direction == TraversalDirection::Backward)
+}
+
+/// Each edge's opposing edge as `wayfarer_road_graph::opposing_edge_indices`
+/// pairs them (over the same shared info and segment, the other way; the last
+/// edge of a repeated one; `u32::MAX` for none), with `edge_shared` giving
+/// each edge's shared info as an index below `shared_count`: grouped by it
+/// instead of sorted.
+fn opposing_edges(network: &RoadNetwork, edge_shared: &[u32], shared_count: usize) -> Vec<u32> {
+    let mut first = vec![0u32; shared_count + 1];
+    for shared in edge_shared {
+        first[*shared as usize + 1] += 1;
+    }
+    for shared in 0..shared_count {
+        first[shared + 1] += first[shared];
+    }
+    let mut fill = first.clone();
+    let mut by_shared = vec![0u32; edge_shared.len()];
+    for (edge, shared) in edge_shared.iter().enumerate() {
+        let slot = &mut fill[*shared as usize];
+        by_shared[*slot as usize] = edge as u32;
+        *slot += 1;
+    }
+    drop(fill);
+    let key = |edge: usize| {
+        (
+            network.edge_segment_index(edge),
+            network.edge_traversal_direction(edge),
+        )
+    };
+    edge_shared
+        .par_iter()
+        .enumerate()
+        .map(|(edge, shared)| {
+            let group = first[*shared as usize] as usize..first[*shared as usize + 1] as usize;
+            let (segment, direction) = key(edge);
+            by_shared[group]
+                .iter()
+                .rev()
+                .copied()
+                .find(|other| {
+                    let (other_segment, other_direction) = key(*other as usize);
+                    other_segment == segment && other_direction != direction
+                })
+                .unwrap_or(u32::MAX)
+        })
+        .collect()
 }
 
 /// The road graph a package is built from: borrowed (and copied), or owned,
@@ -806,7 +929,8 @@ fn build_package_from(
     }
     // The engine derives bicycle and truck costs with grades on a package
     // with elevation; a stored column, costed before the heights are
-    // sampled, would not match them.
+    // sampled, would not match them. The on-foot column would not either,
+    // but the engine reads it as a lower bound: slopes only slow a walker.
     if options
         .attribute_groups
         .contains(AttributeGroups::ELEVATION)
@@ -836,19 +960,29 @@ fn build_package_from(
     let mut clock = PhaseClock::new(job);
     let mut report = PackageBuildReport::default();
 
-    // Format 3 implies the ids from the package order, so a graph that a
-    // compile hasn't renumbered (`renumber_in_package_order`) is renumbered
-    // here: its node, edge and shared-info ids change.
-    if implied_ids && !order::has_package_order_ids(&graph) {
+    // Format 3 implies the ids from the graph's order, so the graph is
+    // renumbered here (its node, edge and shared-info ids change): by rank,
+    // below, or into the package's order when it stores no CCH order.
+    let nodes_by_rank = numbers_nodes_by_rank(options);
+    if implied_ids && !nodes_by_rank && !order::has_package_order_ids(&graph) {
         order::renumber_in_package_order(&mut graph)?;
     }
+    // What the package doesn't read goes before the graph is reordered, so
+    // that it isn't reordered with it.
+    graph.graph.release_node_columns(&[
+        NodeColumn::EdgeCounts,
+        NodeColumn::Junction,
+        NodeColumn::RoundaboutEntryCount,
+    ]);
+    graph
+        .graph
+        .release_edge_columns(&[EdgeColumn::BaseCost, EdgeColumn::OsmModeMasks]);
     // Format 3 numbers nodes by CCH rank (`docs/design/format-3.md`, section
     // 8): the cell-major order of the graph in package order, then the graph
     // renumbered by it, so that every dissection cell is one range of node
     // ids, edges, shared infos and shapes. It runs first, so it reports as
     // the start of the build; the CCH order stage then has nothing left.
-    let nodes_by_rank = implied_ids && options.cch_order;
-    let cell_tree = if nodes_by_rank {
+    let (cell_tree, ranked_node_xyz) = if nodes_by_rank {
         job.report(
             CompileStage::BuildPackage,
             Some(0.0),
@@ -856,8 +990,10 @@ fn build_package_from(
             "Ordering nodes for CCH potentials",
         );
         let order_started = Instant::now();
-        let (order, tree) = cell_major_order(&graph, job)?;
-        order::renumber_by_rank(&mut graph, &order)?;
+        let package = order::PackageOrder::of(&graph)?;
+        let (order, tree) = cell_major_order(&package, job)?;
+        let node_xyz = order::renumber_by_rank(&mut graph, package, &order)?;
+        drop(order);
         report.cch_order_ms = order_started.elapsed().as_millis();
         job.report(
             CompileStage::BuildPackage,
@@ -866,9 +1002,9 @@ fn build_package_from(
             "Ordered nodes for CCH potentials",
         );
         clock.lap("cch order")?;
-        tree
+        (tree, node_xyz)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     // Columns: one per distinct costing policy requested.
@@ -926,7 +1062,7 @@ fn build_package_from(
     // Correlation pairs opposing edges by (shared info, segment, direction),
     // the last edge of a key winning: found in the graph's own edge order,
     // before the edges are reordered.
-    let correlation_raw = opposing_edge_indices_of(&network);
+    let correlation_raw = opposing_edges(&network, &edge_shared_raw, shared_infos.len());
     // Each component's node count over the whole graph, edgeless nodes too.
     let mut component_sizes = FxHashMap::<u32, usize>::default();
     for node in 0..raw_node_count {
@@ -939,16 +1075,7 @@ fn build_package_from(
     if !implied_ids {
         network.release_node_columns(&[NodeColumn::SourceNodeId]);
     }
-    network.release_node_columns(&[
-        NodeColumn::EdgeCounts,
-        NodeColumn::Junction,
-        NodeColumn::RoundaboutEntryCount,
-    ]);
-    network.release_edge_columns(&[
-        EdgeColumn::BaseCost,
-        EdgeColumn::OsmModeMasks,
-        EdgeColumn::SegmentIndex,
-    ]);
+    network.release_edge_columns(&[EdgeColumn::SegmentIndex]);
 
     // Nodes: the endpoints of edges, ordered along a Hilbert curve over the world
     // lattice (see `package_node_key`), then by node id: after
@@ -963,8 +1090,11 @@ fn build_package_from(
         .collect::<Vec<_>>();
     drop(node_used);
     if nodes_by_rank {
-        // Node ids are ranks.
-        nodes.par_sort_by_cached_key(|raw| (network.node_id(*raw as usize), *raw));
+        // Node ids are ranks, and the graph was just renumbered by them.
+        let id = |raw: &u32| (network.node_id(*raw as usize), *raw);
+        if !nodes.is_sorted_by_key(id) {
+            nodes.par_sort_by_cached_key(id);
+        }
     } else {
         nodes.par_sort_by_cached_key(|raw| {
             let (lat, lng) = network.node_lat_lng(*raw as usize);
@@ -981,45 +1111,53 @@ fn build_package_from(
     // (the adjacency order of the road graph's index, which keeps
     // tie-breaking comparable). Edge ids are unique (checked below), so the
     // order is total.
-    let mut edge_raw = (0..raw_edge_count as u32).collect::<Vec<_>>();
-    {
-        let mut raw_node_to_compact = vec![u32::MAX; raw_node_count];
+    let raw_node_to_compact = {
+        let mut compact = vec![u32::MAX; raw_node_count];
         for (index, raw) in nodes.iter().enumerate() {
-            raw_node_to_compact[*raw as usize] = index as u32;
+            compact[*raw as usize] = index as u32;
         }
-        let sources = network.sources();
-        let network = &network;
-        edge_raw.par_sort_unstable_by_key(|&raw| {
-            (
-                raw_node_to_compact[sources[raw as usize] as usize],
-                network.edge_id(raw as usize),
-                raw,
-            )
-        });
-    }
+        compact
+    };
     // The graph in package order: node `i` and edge `i` are compact node and
-    // edge `i` from here on.
-    let edge_shared_raw = edge_raw
-        .par_iter()
-        .map(|raw| edge_shared_raw[*raw as usize])
-        .collect::<Vec<_>>();
-    let correlation_opposing = {
+    // edge `i` from here on. A graph renumbered in that order (every format-3
+    // build) already is.
+    let edge_key = |raw: usize| {
+        (
+            raw_node_to_compact[network.sources()[raw] as usize],
+            network.edge_id(raw),
+        )
+    };
+    let edges_in_order = (1..raw_edge_count)
+        .into_par_iter()
+        .all(|raw| edge_key(raw - 1) <= edge_key(raw));
+    let (edge_shared_raw, correlation_opposing) = if edges_in_order {
+        (edge_shared_raw, correlation_raw)
+    } else {
+        let mut edge_raw = (0..raw_edge_count as u32).collect::<Vec<_>>();
+        edge_raw.par_sort_unstable_by_key(|&raw| (edge_key(raw as usize), raw));
+        let shared = edge_raw
+            .par_iter()
+            .map(|raw| edge_shared_raw[*raw as usize])
+            .collect::<Vec<_>>();
         let mut compact_of_raw = vec![0u32; raw_edge_count];
         for (compact, raw) in edge_raw.iter().enumerate() {
             compact_of_raw[*raw as usize] = compact as u32;
         }
-        edge_raw
+        let opposing = edge_raw
             .par_iter()
             .map(|raw| match correlation_raw[*raw as usize] {
                 u32::MAX => u32::MAX,
                 opposing => compact_of_raw[opposing as usize],
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        drop(compact_of_raw);
+        network.permute_edges(&edge_raw);
+        (shared, opposing)
     };
-    drop(correlation_raw);
-    network.permute_edges(&edge_raw);
-    drop(edge_raw);
-    network.permute_nodes(&nodes);
+    drop(raw_node_to_compact);
+    if nodes.len() != raw_node_count || !nodes.is_sorted() {
+        network.permute_nodes(&nodes);
+    }
     drop(nodes);
     if implied_ids {
         // Format 3: every node's OSM node id, low 32 and high 16 bits.
@@ -1127,7 +1265,9 @@ fn build_package_from(
             *first = shape_nodes;
         }
         let (from, to) = *first;
-        if node_e7_of(&network, from) != node_e7_of(&network, shape_nodes.0)
+        if *first == shape_nodes {
+            // As for nearly every edge: no position to compare.
+        } else if node_e7_of(&network, from) != node_e7_of(&network, shape_nodes.0)
             || node_e7_of(&network, to) != node_e7_of(&network, shape_nodes.1)
         {
             si_consistent[shared as usize] = false;
@@ -1138,6 +1278,19 @@ fn build_package_from(
     drop(edge_shared_raw);
     let shared_count = shared_raw.len();
     let info_of = |shared: u32| shared_infos.at(shared_raw[shared as usize] as usize);
+    // A shared info's attributes are those of its class, and a region has a
+    // class for every twenty shared infos or so: what follows from the
+    // attributes alone is worked out once a class.
+    let graph_classes = shared_infos.classes();
+    let shared_graph_class = shared_raw
+        .iter()
+        .map(|raw| shared_infos.edges()[*raw as usize].class)
+        .collect::<Vec<_>>();
+    let class_facts = (0..graph_classes.len() as u32)
+        .into_par_iter()
+        .map(|class| ClassFacts::new(graph_classes.get(class)))
+        .collect::<Vec<_>>();
+    let facts_of = |shared: u32| &class_facts[shared_graph_class[shared as usize] as usize];
 
     // Per-edge fields.
     let edge_length = network.take_distances();
@@ -1159,18 +1312,15 @@ fn build_package_from(
             let mobility_mode_mask = network.edge_mobility_mode_mask(edge);
             edge_access_word(
                 profile_bits(mobility_mode_mask) & profile_bits_written,
-                edge_sar_bits(
-                    info_of(*shared).attrs,
-                    network.edge_traversal_direction(edge),
-                    mobility_mode_mask,
-                ),
+                facts_of(*shared)
+                    .sar_bits(network.edge_traversal_direction(edge), mobility_mode_mask),
             )
         })
         .collect::<Vec<_>>();
     writer.put(
         Section::SharedInfoLegalReason,
         (0..shared_count as u32)
-            .map(|shared| info_of(shared).attrs.legal_reason)
+            .map(|shared| facts_of(shared).legal_reason)
             .collect::<Vec<u8>>(),
     );
     writer.put(
@@ -1189,7 +1339,7 @@ fn build_package_from(
         Section::EdgeRoadRank,
         edge_shared_info
             .par_iter()
-            .map(|shared| road_type_rank(info_of(*shared).attrs.road_type))
+            .map(|shared| facts_of(*shared).road_rank)
             .collect::<Vec<_>>(),
     );
     // Inferred speed + 1, 0 for none.
@@ -1207,7 +1357,7 @@ fn build_package_from(
         .par_iter()
         .enumerate()
         .map(|(edge, shared)| {
-            let mut flags = if info_of(*shared).attrs.is_link {
+            let mut flags = if facts_of(*shared).is_link {
                 EDGE_FLAG_LINK
             } else {
                 0
@@ -1218,36 +1368,21 @@ fn build_package_from(
             flags
         })
         .collect::<Vec<_>>();
+    let mut has_barrier = vec![false; node_count];
+    for node in &barrier_node {
+        has_barrier[*node as usize] = true;
+    }
     for (flags, target) in edge_flags.iter_mut().zip(&edge_target) {
-        if barrier_node.binary_search(target).is_ok() {
+        if has_barrier[*target as usize] {
             *flags |= EDGE_FLAG_BARRIER_AT_TARGET;
         }
     }
+    drop(has_barrier);
     writer.put(Section::BarrierNode, barrier_node);
 
     // Costing attributes (derived columns read these): a table of the
     // distinct (flags, classes, speeds) tuples in order of first use, and each
     // shared info's row of it.
-    let classes = (0..shared_count as u32)
-        .into_par_iter()
-        .map(|shared| EdgeCostClasses::from_shared_info(info_of(shared).attrs))
-        .collect::<Vec<_>>();
-    let shared_cost_inputs = (0..shared_count as u32)
-        .into_par_iter()
-        .map(|shared| {
-            let info = info_of(shared).attrs;
-            let speed = |value: Option<f32>| value.unwrap_or(f32::NAN);
-            (
-                EdgeCostFlags::from_shared_info(info).0,
-                classes[shared as usize].pack(),
-                [
-                    speed(info.maxspeed_kph),
-                    speed(info.free_flow_speed_kph),
-                    speed(info.constrained_speed_kph),
-                ],
-            )
-        })
-        .collect::<Vec<_>>();
     // Format 2 indexes the tuples with a u16, format 3 with a u32.
     let max_tuples = match options.package_format {
         PackageFormat::V2 => MAX_COST_TUPLES,
@@ -1257,27 +1392,41 @@ fn build_package_from(
     let (mut si_cost_flags, mut si_cost_classes, mut si_speeds) =
         (Vec::new(), Vec::new(), Vec::new());
     let mut si_cost_tuple = Vec::with_capacity(shared_count);
-    for (flags, classes, speeds) in &shared_cost_inputs {
-        let key = (*flags, *classes, speeds.map(f32::to_bits));
-        let next = si_cost_flags.len();
-        let row = match tuple_rows.get(&key) {
-            Some(row) => *row,
-            None => {
-                if next >= max_tuples {
-                    return Err(RoutingPackageError::Unsupported(format!(
-                        "more than {max_tuples} distinct costing tuples"
-                    )));
+    const NO_ROW: u32 = u32::MAX;
+    let mut class_tuple = vec![NO_ROW; class_facts.len()];
+    for class in &shared_graph_class {
+        let row = &mut class_tuple[*class as usize];
+        if *row == NO_ROW {
+            let info = graph_classes.get(*class);
+            let facts = &class_facts[*class as usize];
+            let (flags, classes) = (facts.cost_flags.0, facts.cost_classes.pack());
+            let speeds = [
+                info.maxspeed_kph,
+                info.free_flow_speed_kph,
+                info.constrained_speed_kph,
+            ]
+            .map(|speed| speed.unwrap_or(f32::NAN));
+            let key = (flags, classes, speeds.map(f32::to_bits));
+            let next = si_cost_flags.len();
+            *row = match tuple_rows.get(&key) {
+                Some(row) => *row,
+                None => {
+                    if next >= max_tuples {
+                        return Err(RoutingPackageError::Unsupported(format!(
+                            "more than {max_tuples} distinct costing tuples"
+                        )));
+                    }
+                    si_cost_flags.push(flags);
+                    si_cost_classes.push(classes);
+                    si_speeds.extend_from_slice(&speeds);
+                    tuple_rows.insert(key, next as u32);
+                    next as u32
                 }
-                si_cost_flags.push(*flags);
-                si_cost_classes.push(*classes);
-                si_speeds.extend_from_slice(speeds);
-                tuple_rows.insert(key, next as u32);
-                next as u32
-            }
-        };
-        si_cost_tuple.push(row);
+            };
+        }
+        si_cost_tuple.push(*row);
     }
-    drop(shared_cost_inputs);
+    drop(class_tuple);
     drop(tuple_rows);
     report.cost_tuple_count = si_cost_flags.len();
     writer.put(Section::SharedInfoCostFlags, si_cost_flags);
@@ -1287,22 +1436,45 @@ fn build_package_from(
     writer.put(
         Section::ConditionalEdges,
         (0..edge_count as u32)
-            .filter(|edge| {
-                !info_of(edge_shared_info[*edge as usize])
-                    .attrs
-                    .conditional_restrictions
-                    .is_empty()
-            })
+            .filter(|edge| facts_of(edge_shared_info[*edge as usize]).is_conditional)
             .collect::<Vec<_>>(),
     );
 
-    // Identity tokens per shared info.
+    // Identity tokens per attribute class of the graph.
     // Numbered over the package's shared infos in order, so the numbers
     // follow from the package (not from every shared info the graph holds,
     // in the graph's build order).
-    let interner = TokenInterner::from_shared_infos(
-        (0..shared_count as u32).map(|shared| info_of(shared).attrs),
-    );
+    let mut class_used = vec![false; class_facts.len()];
+    let class_count = class_facts.len();
+    let mut interner = TokenInterner::default();
+    let (mut class_ref, mut class_name) =
+        (vec![NO_TOKEN; class_count], vec![NO_TOKEN; class_count]);
+    let mut route_ref_tokens = vec![Vec::new(); class_count];
+    for class in &shared_graph_class {
+        let at = *class as usize;
+        if std::mem::replace(&mut class_used[at], true) {
+            continue;
+        }
+        let attrs = graph_classes.get(*class);
+        class_ref[at] = interner
+            .token(attrs.ref_name.as_deref())
+            .unwrap_or(NO_TOKEN);
+        class_name[at] = interner.token(attrs.name.as_deref()).unwrap_or(NO_TOKEN);
+        let mut tokens = (attrs.route_refs.iter())
+            .filter_map(|route_ref| interner.token(Some(route_ref)))
+            .collect::<Vec<_>>();
+        tokens.sort_unstable();
+        tokens.dedup();
+        route_ref_tokens[at] = tokens;
+    }
+    drop(interner);
+    drop(class_used);
+    let mut class_route_ref_start = vec![0u32];
+    let mut class_route_ref_pool = Vec::new();
+    for tokens in route_ref_tokens {
+        class_route_ref_pool.extend(tokens);
+        class_route_ref_start.push(class_route_ref_pool.len() as u32);
+    }
     // Way ids: `u32`, and the others (synthetic negative ids) apart.
     let (mut si_way_wide_shared, mut si_way_wide) = (Vec::new(), Vec::new());
     let si_way = (0..shared_count as u32)
@@ -1322,40 +1494,51 @@ fn build_package_from(
     writer.put(Section::SharedInfoWay, si_way);
     writer.put(Section::SharedInfoWayWideShared, si_way_wide_shared);
     writer.put(Section::SharedInfoWayWide, si_way_wide);
-    let si_name = (0..shared_count as u32)
-        .map(|shared| {
-            interner
-                .token(info_of(shared).attrs.name.as_deref())
-                .unwrap_or(NO_TOKEN)
-        })
-        .collect::<Vec<_>>();
-    let si_ref = (0..shared_count as u32)
-        .map(|shared| {
-            interner
-                .token(info_of(shared).attrs.ref_name.as_deref())
-                .unwrap_or(NO_TOKEN)
-        })
-        .collect::<Vec<_>>();
-    let mut si_route_ref_start = vec![0u32];
-    let mut si_route_ref_pool = Vec::new();
-    for shared in 0..shared_count as u32 {
-        let mut tokens = info_of(shared)
-            .attrs
-            .route_refs
-            .iter()
-            .filter_map(|route_ref| interner.token(Some(route_ref)))
-            .collect::<Vec<_>>();
-        tokens.sort_unstable();
-        tokens.dedup();
-        si_route_ref_pool.extend(tokens);
-        si_route_ref_start.push(si_route_ref_pool.len() as u32);
-    }
-    drop(interner);
     clock.lap("edge fields")?;
 
     // Costs and durations per column, from the road graph's records.
     let column_count = column_profiles.len();
     let costing = RouteCostingOptions::default();
+    // What costing reads of an edge but its own length, access and speed
+    // follows from its class and direction.
+    let class_inputs = (0..class_facts.len() * 2)
+        .into_par_iter()
+        .map(|at| {
+            let class = at / 2;
+            let road_edge = RoadEdge {
+                traversal_direction: [TraversalDirection::Forward, TraversalDirection::Backward]
+                    [at % 2],
+                ..RoadEdge::default()
+            };
+            EdgeCostInputs::from_parts(
+                &road_edge,
+                graph_classes.get(class as u32),
+                class_facts[class].cost_classes,
+            )
+        })
+        .collect::<Vec<_>>();
+    // Edge `edge`'s cost and duration, with its elevation when given; `None`
+    // where the profile may not use it.
+    let cost_edge = |policy: &CostModel<'_>, edge: usize, elevation: Option<SegmentElevation>| {
+        let class = shared_graph_class[edge_shared_info[edge] as usize] as usize;
+        let direction = network.edge_traversal_direction(edge);
+        let mobility_mode_mask = network.edge_mobility_mode_mask(edge);
+        let inputs = EdgeCostInputs {
+            edge_id: network.edge_id(edge),
+            distance_m: edge_length[edge],
+            mobility_mode_mask,
+            inferred_speed_kph: network.edge_inferred_speed_kph(edge),
+            sar_access: class_facts[class].sar_bits(direction, mobility_mode_mask),
+            ..class_inputs[class * 2 + direction_index(direction)]
+        }
+        .with_elevation(elevation);
+        match policy.edge_cost_inputs(&inputs, &NoOverrides) {
+            EdgeCostDecision::Allowed(costed) => {
+                Some((costed.cost as f32, costed.duration_s as f32))
+            }
+            _ => None,
+        }
+    };
     let mut edge_cost = vec![f32::INFINITY; edge_count * column_count];
     let mut edge_duration = vec![f32::INFINITY; edge_count * column_count];
     for (column, profile) in column_profiles.iter().enumerate() {
@@ -1366,33 +1549,15 @@ fn build_package_from(
             .zip(&mut edge_duration[range])
             .enumerate()
             .for_each(|(edge, (cost, duration))| {
-                let shared = edge_shared_info[edge];
-                // The fields costing reads.
-                let road_edge = RoadEdge {
-                    edge_id: network.edge_id(edge),
-                    distance_m: edge_length[edge],
-                    mobility_mode_mask: network.edge_mobility_mode_mask(edge),
-                    inferred_speed_kph: network.edge_inferred_speed_kph(edge),
-                    traversal_direction: network.edge_traversal_direction(edge),
-                    ..RoadEdge::default()
-                };
-                let inputs = EdgeCostInputs::from_parts(
-                    &road_edge,
-                    info_of(shared).attrs,
-                    classes[shared as usize],
-                );
-                if let EdgeCostDecision::Allowed(costed) =
-                    policy.edge_cost_inputs(&inputs, &NoOverrides)
-                {
-                    *cost = costed.cost as f32;
-                    *duration = costed.duration_s as f32;
+                if let Some(costed) = cost_edge(&policy, edge, None) {
+                    (*cost, *duration) = costed;
                 }
             });
     }
     let wheeled = 1u8 << profile_slot(MobilityProfile::Wheeled);
     for edge in 0..edge_count {
         let access = edge_profile_access[edge];
-        let class = classes[edge_shared_info[edge] as usize];
+        let class = facts_of(edge_shared_info[edge]).cost_classes;
         if access as u8 & wheeled == 0
             && wayfarer_package::format::format_2_edge_access(access)
                 & wayfarer_package::sar::ACCESS_VEHICLE_PHYSICAL
@@ -1402,8 +1567,6 @@ fn build_package_from(
             report.sar_path_edge_count_by_width[class.width as usize] += 1;
         }
     }
-    drop(classes);
-    network.release_edge_columns(&[EdgeColumn::InferredSpeed]);
     writer.put(Section::EdgeDuration, edge_duration);
     clock.lap("costs")?;
 
@@ -1575,15 +1738,23 @@ fn build_package_from(
         let (from, to) = si_nodes[shared];
         let endpoints =
             si_consistent[shared].then(|| (node_e7_of(&network, from), node_e7_of(&network, to)));
-        let exact = info
+        // Points kept as E7 pairs within the E7 range are exact as they are.
+        let as_kept = info
             .geometry
-            .iter()
-            .all(|(lat, lng)| is_exact_e7(lat) && is_exact_e7(lng));
-        let points = info
-            .geometry
-            .iter()
-            .map(|(lat, lng)| (to_e7(lat), to_e7(lng)))
-            .collect::<Vec<_>>();
+            .as_fixed()
+            .filter(|points| points.iter().all(|&(lat, lng)| is_e7(lat) && is_e7(lng)));
+        let converted;
+        let (points, exact) = match as_kept {
+            Some(points) => (points, true),
+            None => {
+                converted = (info.geometry.iter())
+                    .map(|(lat, lng)| (to_e7(lat), to_e7(lng)))
+                    .collect::<Vec<_>>();
+                let exact =
+                    (info.geometry.iter()).all(|(lat, lng)| is_exact_e7(lat) && is_exact_e7(lng));
+                (converted.as_slice(), exact)
+            }
+        };
         report.shape_point_count += points.len();
         if !exact {
             report.shape_inexact_count += 1;
@@ -1594,7 +1765,7 @@ fn build_package_from(
             exact_shape_start.push((exact_shape_points.len() / 2) as u32);
         }
         let before = shape_bytes.len();
-        encode_shape(&mut shape_bytes, &points, endpoints);
+        encode_shape(&mut shape_bytes, points, endpoints);
         if shape_bytes
             .get(before)
             .is_some_and(|header| header & 1 != 0)
@@ -1620,6 +1791,22 @@ fn build_package_from(
     writer.put(Section::ExactShapeStart, exact_shape_start);
     writer.put(Section::ExactShapePoints, exact_shape_points);
     clock.lap("shapes")?;
+
+    // Which columns' CCH search arcs, and whether the topology, to store. A
+    // container's search arcs wait for its cut (`cut_container`): the turns
+    // at its stubs are its neighbours'.
+    let (mut potential_columns, potential_topology) = if nodes_by_rank {
+        StoredPotentials::of(options, &profile_columns, column_count)?
+    } else {
+        (0, false)
+    };
+    if options.container.is_some() {
+        potential_columns = 0;
+    }
+    // The walking columns' costs with slopes, which their search arcs weigh
+    // in a package with elevation (`wayfarer_costing::slopes`). A
+    // container's weigh the stored, flat costs, as its portal bounds do.
+    let mut sloped_costs = Vec::<(usize, Vec<f32>)>::new();
 
     // The `elevation` group (format 3): heights per shared info from the
     // terrain file, and where they came from in the metadata.
@@ -1661,6 +1848,30 @@ fn build_package_from(
             ms: started.elapsed().as_millis(),
         });
         writer.put(Section::SegmentElevation, words);
+        for profile in WALKING_PROFILES {
+            let column = profile_columns[profile_slot(profile)];
+            if column == NO_COLUMN
+                || potential_columns & (1 << column) == 0
+                || options.container.is_some()
+            {
+                continue;
+            }
+            let policy = CostModel::new(profile, &costing);
+            let costs = (0..edge_count)
+                .into_par_iter()
+                .map(|edge| {
+                    let record = output.records[edge_shared_info[edge] as usize];
+                    let elevation = if edge_flags[edge] & EDGE_FLAG_SHAPE_REVERSED != 0 {
+                        record.reversed()
+                    } else {
+                        record
+                    };
+                    cost_edge(&policy, edge, Some(elevation))
+                        .map_or(f32::INFINITY, |(cost, _)| cost)
+                })
+                .collect();
+            sloped_costs.push((usize::from(column), costs));
+        }
         let mut metadata = metadata.clone();
         metadata.elevation = Some(wayfarer_package::format::ElevationSource {
             terrain_hash_hex: terrain_hash,
@@ -1671,6 +1882,8 @@ fn build_package_from(
         writer.put_metadata(&metadata);
         clock.lap("elevation")?;
     }
+    drop(class_inputs);
+    network.release_edge_columns(&[EdgeColumn::InferredSpeed]);
 
     // Node positions: unit vectors in fixed point, and E7 / exact positions
     // only when they cannot be recomputed from them. A node whose position
@@ -1678,10 +1891,14 @@ fn build_package_from(
     // the others need to round-trip.
     let node_lat = |node: usize| network.node_lat_lng(node).0;
     let node_lng = |node: usize| network.node_lat_lng(node).1;
-    let mut node_xyz = Vec::with_capacity(node_count * 3);
-    for node in 0..node_count {
-        node_xyz.extend_from_slice(&fixed_xyz(unit_xyz(node_lat(node), node_lng(node))));
-    }
+    let node_xyz = if nodes_by_rank {
+        // Worked out for the order; the nodes are still in it.
+        ranked_node_xyz
+    } else {
+        (0..node_count)
+            .flat_map(|node| fixed_xyz(unit_xyz(node_lat(node), node_lng(node))))
+            .collect()
+    };
     let node_lat_e7 = (0..node_count)
         .map(|node| to_e7(node_lat(node)))
         .collect::<Vec<_>>();
@@ -1830,8 +2047,6 @@ fn build_package_from(
         column_count,
     );
     drop(restricted);
-    drop(first_in);
-    drop(in_edges);
     if trace() {
         eprintln!(
             "  piece (chain, tree) nodes per column: {:?}",
@@ -1844,15 +2059,21 @@ fn build_package_from(
 
     // Twins: stored as each edge's reverse edge (`Section::EdgeTwin`) and the
     // few edges without one.
-    let edge_twin = edge_twins(
-        &first_out,
-        &edge_source,
-        &edge_target,
-        &edge_shared_info,
-        &edge_flags,
-        &heading_start,
-        &heading_end,
-    );
+    let edge_opposing = (0..edge_count as u32)
+        .into_par_iter()
+        .map(|edge| {
+            derived_opposing(
+                &first_out,
+                &edge_source,
+                &edge_target,
+                &edge_shared_info,
+                &edge_flags,
+                edge,
+            )
+            .unwrap_or(NO_TWIN)
+        })
+        .collect::<Vec<_>>();
+    let edge_twin = edge_twins(&edge_opposing, &heading_start, &heading_end);
     let mut lone_in_edge = (0..edge_count as u32)
         .filter(|edge| edge_twin[*edge as usize] == NO_TWIN)
         .collect::<Vec<_>>();
@@ -1863,6 +2084,54 @@ fn build_package_from(
         lone_in_present[target / 64] |= 1 << (target % 64);
     }
     report.lone_edge_count = lone_in_edge.len();
+
+    // Stored potentials, from the adjacency, the lone in-edges, the turns
+    // and the costs.
+    if potential_columns != 0 || potential_topology {
+        let potentials_started = Instant::now();
+        let turns = BuildTurns {
+            first_out: &first_out,
+            first_in: &first_in,
+            in_edges: &in_edges,
+            edge_source: &edge_source,
+            edge_target: &edge_target,
+            edge_shared_info: &edge_shared_info,
+            edge_flags: &edge_flags,
+            heading_start: &heading_start,
+            heading_end: &heading_end,
+            shared_infos: &shared_infos,
+            shared_raw: &shared_raw,
+            shared_graph_class: &shared_graph_class,
+            class_name: &class_name,
+            class_ref: &class_ref,
+            class_route_ref_start: &class_route_ref_start,
+            class_route_ref_pool: &class_route_ref_pool,
+        };
+        let graph = CchGraph {
+            first_out: &first_out,
+            edge_target: &edge_target,
+            lone_in_edge: &lone_in_edge,
+            lone_in_present: &lone_in_present,
+        };
+        let stored = stored_potentials(
+            &graph,
+            &turns,
+            &edge_cost,
+            &sloped_costs,
+            potential_columns,
+            potential_topology,
+        )?;
+        report.stored_potentials_byte_len = stored.byte_len();
+        writer.put_cch_search_arcs(stored.columns, stored.slopes, stored.search_arcs);
+        if let Some((first_up, up_head)) = stored.topology {
+            writer.put_cch_topology(first_up, up_head);
+        }
+        report.stored_potentials_ms = potentials_started.elapsed().as_millis();
+        clock.lap("stored potentials")?;
+    }
+    drop(sloped_costs);
+    drop(first_in);
+    drop(in_edges);
     writer.put(Section::EdgeHeadingStart, heading_start);
     // Derived from the twins' start headings, but for the edges without a
     // twin.
@@ -1875,33 +2144,6 @@ fn build_package_from(
     writer.put(Section::EdgeTwin, edge_twin);
     clock.lap("twins")?;
 
-    // Stored potentials, from the adjacency, the lone in-edges and the costs.
-    if nodes_by_rank {
-        let potentials_started = Instant::now();
-        let wheeled = profile_columns[profile_slot(MobilityProfile::Wheeled)] != NO_COLUMN;
-        let columns = match &options.stored_potentials {
-            Some(stored) => stored.columns(&profile_columns, column_count)?,
-            None if wheeled => {
-                StoredPotentials::default().columns(&profile_columns, column_count)?
-            }
-            None => Some(0),
-        };
-        if let Some(columns) = columns {
-            let graph = CchGraph {
-                first_out: &first_out,
-                edge_target: &edge_target,
-                lone_in_edge: &lone_in_edge,
-                lone_in_present: &lone_in_present,
-            };
-            let (first_up, up_head, weights) = stored_potentials(&graph, &edge_cost, columns)?;
-            report.stored_potentials_byte_len =
-                8 * first_up.len() + 4 * up_head.len() + 4 * weights.len();
-            writer.put_cch_topology(first_up, up_head);
-            writer.put_cch_metric(columns, weights);
-            report.stored_potentials_ms = potentials_started.elapsed().as_millis();
-            clock.lap("stored potentials")?;
-        }
-    }
     writer.put(Section::EdgeCost, edge_cost);
     writer.put(Section::LoneInPresent, lone_in_present);
     writer.put(Section::LoneInEdge, lone_in_edge);
@@ -1924,8 +2166,8 @@ fn build_package_from(
         edge_id_base,
         edge_id_lookup: &edge_id_lookup,
         correlation_opposing: &correlation_opposing,
+        derived_opposing: &edge_opposing,
         edge_shared_info: &edge_shared_info,
-        edge_flags: &edge_flags,
         edge_profile_access: &edge_profile_access,
         profile_bits: profile_bits_written,
         shared_raw: &shared_raw,
@@ -1940,6 +2182,7 @@ fn build_package_from(
     report.request_ms = request_started.elapsed().as_millis();
     drop(shared_raw);
     drop(correlation_opposing);
+    drop(edge_opposing);
     drop(component_sizes);
     // Not stored: engines build the lookup from the ids on first use.
     drop(edge_id_lookup);
@@ -1966,16 +2209,17 @@ fn build_package_from(
         );
     }
     drop(network);
-    // Name and ref tokens per attribute class: the class key holds the name
-    // and ref, so every shared info of a class has the same tokens.
-    let shared_class = request_sections.shared_attr_class();
+    // Name and ref tokens per attribute class of the package: its key holds
+    // the name and ref, so every graph class it stands for has the same
+    // tokens.
+    let package_class = request_sections.package_class_of();
     let class_count = request_sections.class_count();
-    let si_name = per_class(&si_name, shared_class, class_count, "name")?;
-    let si_ref = per_class(&si_ref, shared_class, class_count, "ref")?;
+    let si_name = per_class(&class_name, package_class, class_count, "name")?;
+    let si_ref = per_class(&class_ref, package_class, class_count, "ref")?;
     let (si_route_ref_start, si_route_ref_pool) = per_class_lists(
-        &si_route_ref_start,
-        &si_route_ref_pool,
-        shared_class,
+        &class_route_ref_start,
+        &class_route_ref_pool,
+        package_class,
         class_count,
     )?;
     writer.put(Section::SharedInfoName, si_name);
@@ -2084,94 +2328,226 @@ fn build_package_from(
     Ok((writer, report))
 }
 
-/// `first_up`, `up_head` and the metrics' weights of [`stored_potentials`].
-type StoredCch = (Vec<u64>, Vec<u32>, Vec<f32>);
+/// A build's graph as the turn floors read it, before its sections are put.
+struct BuildTurns<'a> {
+    first_out: &'a [u32],
+    first_in: &'a [u32],
+    in_edges: &'a [u32],
+    edge_source: &'a [u32],
+    edge_target: &'a [u32],
+    edge_shared_info: &'a [u32],
+    edge_flags: &'a [u8],
+    heading_start: &'a [u16],
+    heading_end: &'a [u16],
+    shared_infos: &'a SharedEdgeInfos,
+    /// By shared info of the package: its index in `shared_infos`.
+    shared_raw: &'a [u32],
+    /// By shared info of the package: its class in `shared_infos`, and the
+    /// name tokens by that class.
+    shared_graph_class: &'a [u32],
+    class_name: &'a [u32],
+    class_ref: &'a [u32],
+    class_route_ref_start: &'a [u32],
+    class_route_ref_pool: &'a [u32],
+}
 
-/// The CCH topology of `graph` (nodes numbered by rank) and the metrics of
-/// the cost columns in `columns` (a bitmask): `first_up`, `up_head`, and per
-/// column in column order the up then the down weights of every arc. The
-/// engine's own build and customization, so the same bits.
+impl BuildTurns<'_> {
+    fn route_refs(&self, class: usize) -> &[u32] {
+        let range = self.class_route_ref_start[class]..self.class_route_ref_start[class + 1];
+        &self.class_route_ref_pool[range.start as usize..range.end as usize]
+    }
+}
+
+impl TurnGraph for BuildTurns<'_> {
+    fn node_count(&self) -> usize {
+        self.first_out.len() - 1
+    }
+
+    fn edge_count(&self) -> usize {
+        self.edge_target.len()
+    }
+
+    fn out_edges(&self, node: usize) -> std::ops::Range<u32> {
+        self.first_out[node]..self.first_out[node + 1]
+    }
+
+    fn edges_into(&self, node: usize, into: &mut Vec<u32>) {
+        let range = self.first_in[node] as usize..self.first_in[node + 1] as usize;
+        into.extend_from_slice(&self.in_edges[range]);
+    }
+
+    fn edge_source(&self, edge: u32) -> u32 {
+        self.edge_source[edge as usize]
+    }
+
+    fn edge_target(&self, edge: u32) -> u32 {
+        self.edge_target[edge as usize]
+    }
+
+    fn shared_info(&self, edge: u32) -> u32 {
+        self.edge_shared_info[edge as usize]
+    }
+
+    fn flags(&self, edge: u32) -> u8 {
+        self.edge_flags[edge as usize]
+    }
+
+    fn heading_start(&self, edge: u32) -> u16 {
+        self.heading_start[edge as usize]
+    }
+
+    fn heading_end(&self, edge: u32) -> u16 {
+        self.heading_end[edge as usize]
+    }
+
+    fn road_rank(&self, edge: u32) -> u8 {
+        let raw = self.shared_raw[self.shared_info(edge) as usize];
+        road_type_rank(self.shared_infos.at(raw as usize).attrs.road_type)
+    }
+
+    fn same_corridor(&self, left: u32, right: u32) -> bool {
+        let way = |shared: u32| {
+            let raw = self.shared_raw[shared as usize];
+            self.shared_infos.at(raw as usize).osm_way_id
+        };
+        let class = |shared: u32| self.shared_graph_class[shared as usize] as usize;
+        let same = |tokens: &[u32]| {
+            let token = tokens[class(left)];
+            token != NO_TOKEN && token == tokens[class(right)]
+        };
+        (way(left) != 0 && way(left) == way(right))
+            || same(self.class_ref)
+            || same(self.class_name)
+            || sorted_token_sets_intersect(
+                self.route_refs(class(left)),
+                self.route_refs(class(right)),
+            )
+    }
+
+    /// A container's stubs are marked after the build.
+    fn is_complete(&self, _node: usize) -> bool {
+        true
+    }
+}
+
+/// The CCH sections of a package ([`stored_potentials`]).
+#[derive(Default)]
+struct StoredCch {
+    /// The columns with search arcs (a bitmask), and those.
+    columns: u32,
+    search_arcs: Vec<u32>,
+    /// The revision of the slopes that the walking columns' arcs weigh
+    /// ([`search_arcs::param`]); 0: none.
+    slopes: u32,
+    /// `first_up` and `up_head`.
+    topology: Option<(Vec<u64>, Vec<u32>)>,
+}
+
+impl StoredCch {
+    fn byte_len(&self) -> usize {
+        let topology = self.topology.as_ref().map_or(0, |(first_up, up_head)| {
+            8 * first_up.len() + 4 * up_head.len()
+        });
+        topology + 4 * self.search_arcs.len()
+    }
+}
+
+/// What the engine reads of the CCH of `graph` (nodes numbered by rank):
+/// the search arcs of the cost columns in `columns` (a bitmask), and the
+/// topology when `topology` says so. The arcs of a column in `sloped` weigh
+/// the costs given there instead of its stored ones. The metrics are the ones
+/// the engine's own build and customization give, bit for bit, the turn floors
+/// of `turns` included, less the arcs no shortest path takes
+/// ([`search_arcs::build`]).
+/// A column whose arcs outgrow their layout is left out: the engine
+/// customizes it.
 fn stored_potentials(
     graph: &CchGraph<'_>,
+    turns: &BuildTurns<'_>,
     edge_cost: &[f32],
+    sloped: &[(usize, Vec<f32>)],
     columns: u32,
+    topology: bool,
 ) -> Result<StoredCch, RoutingPackageError> {
     let arcs = CchArcs::build(graph, None).ok_or_else(|| {
         RoutingPackageError::Unsupported("the CCH topology exceeds 2^31 arcs".into())
     })?;
     let edges = graph.edge_count();
-    let mut weights = Vec::with_capacity(2 * arcs.arc_count() * columns.count_ones() as usize);
+    let mut stored = StoredCch::default();
     if columns != 0 {
+        let floors = turn_floors(turns);
         let arrays = CustomizationArrays::build(graph, &arcs)
             .expect("a built topology has an arc for every edge");
+        let mut parts = Vec::new();
         for column in (0..32).filter(|column| columns & (1 << column) != 0) {
-            let cost = &edge_cost[column * edges..(column + 1) * edges];
-            let (up, down) = wayfarer_package::cch::customize(&arcs, &arrays, cost);
-            weights.extend_from_slice(&up);
-            weights.extend_from_slice(&down);
+            let sloped = sloped.iter().find(|(sloped, _)| *sloped == column);
+            let cost = match sloped {
+                Some((_, cost)) => cost,
+                None => &edge_cost[column * edges..(column + 1) * edges],
+            };
+            if let Some(part) = search_arcs::build(&arcs, &arrays, cost, &floors) {
+                stored.columns |= 1 << column;
+                if sloped.is_some() {
+                    stored.slopes = WALKING_SLOPE_REVISION;
+                }
+                parts.push(part);
+            }
+        }
+        if stored.columns != 0 {
+            stored.search_arcs = search_arcs::section(&parts);
         }
     }
-    let CchArcs {
-        first_up, up_head, ..
-    } = arcs;
-    Ok((first_up.into_vec(), up_head.into_vec(), weights))
+    if topology {
+        let CchArcs {
+            first_up, up_head, ..
+        } = arcs;
+        stored.topology = Some((first_up.into_vec(), up_head.into_vec()));
+    }
+    Ok(stored)
 }
 
 /// Each edge's twin ([`Section::EdgeTwin`]): the edge the adjacency rule
-/// for opposing edges finds (`request::derived_opposing`: out of the target,
-/// back to the source over the same shared info, against its shape), when
-/// the rule pairs the two both ways and each one's end heading is the
-/// other's start heading reversed ([`reverse_heading`]); [`NO_TWIN`]
-/// otherwise. A twin then determines the edge's source, its end heading and
-/// its place among its target's in-edges.
-fn edge_twins(
-    first_out: &[u32],
-    edge_source: &[u32],
-    edge_target: &[u32],
-    edge_shared_info: &[u32],
-    edge_flags: &[u8],
-    heading_start: &[u16],
-    heading_end: &[u16],
-) -> Vec<u32> {
-    let rule = |edge: u32| {
-        derived_opposing(
-            first_out,
-            edge_source,
-            edge_target,
-            edge_shared_info,
-            edge_flags,
-            edge,
-        )
-    };
-    (0..edge_source.len() as u32)
-        .into_par_iter()
-        .map(|edge| {
-            let Some(twin) = rule(edge) else {
+/// for opposing edges finds (`opposing`, from `request::derived_opposing`:
+/// out of the target, back to the source over the same shared info, against
+/// its shape; [`NO_TWIN`] for none), when the rule pairs the two both ways
+/// and each one's end heading is the other's start heading reversed
+/// ([`reverse_heading`]); [`NO_TWIN`] otherwise. A twin then determines the
+/// edge's source, its end heading and its place among its target's in-edges.
+fn edge_twins(opposing: &[u32], heading_start: &[u16], heading_end: &[u16]) -> Vec<u32> {
+    opposing
+        .par_iter()
+        .enumerate()
+        .map(|(e, twin)| {
+            if *twin == NO_TWIN {
                 return NO_TWIN;
-            };
-            let (e, t) = (edge as usize, twin as usize);
-            let paired = rule(twin) == Some(edge)
+            }
+            let t = *twin as usize;
+            let paired = opposing[t] as usize == e
                 && heading_end[e] == reverse_heading(heading_start[t])
                 && heading_end[t] == reverse_heading(heading_start[e]);
-            if paired { twin } else { NO_TWIN }
+            if paired { *twin } else { NO_TWIN }
         })
         .collect()
 }
 
-/// Builds the package of `graph` in memory (in-memory engines and tests).
-/// `values` (one per shared info) as one value per attribute class, failing
-/// if two shared infos of a class disagree: the reader takes the class's
-/// value for every shared info of it.
+/// `values` (one per attribute class of the graph) as one value per class of
+/// the package, with `package_class` giving each graph class's (`NO_CLASS`
+/// for one the package doesn't use), failing if two graph classes of a
+/// package class disagree: the reader takes the class's value for every
+/// shared info of it.
 fn per_class(
     values: &[u32],
-    shared_class: &[u32],
+    package_class: &[u32],
     class_count: usize,
     what: &str,
 ) -> Result<Vec<u32>, RoutingPackageError> {
     const UNSET: u32 = u32::MAX - 1;
     debug_assert!(values.iter().all(|value| *value != UNSET));
     let mut by_class = vec![UNSET; class_count];
-    for (value, class) in values.iter().zip(shared_class) {
+    for (value, class) in values.iter().zip(package_class) {
+        if *class == NO_CLASS {
+            continue;
+        }
         let slot = &mut by_class[*class as usize];
         if *slot == UNSET {
             *slot = *value;
@@ -2190,21 +2566,24 @@ fn per_class(
     Ok(by_class)
 }
 
-/// Lists (`start` offsets into `pool`, one per shared info + 1) as one list
-/// per attribute class, failing if two shared infos of a class disagree.
+/// Lists (`start` offsets into `pool`, one per graph class + 1) as one list
+/// per class of the package (as [`per_class`]).
 fn per_class_lists(
     start: &[u32],
     pool: &[u32],
-    shared_class: &[u32],
+    package_class: &[u32],
     class_count: usize,
 ) -> Result<(Vec<u32>, Vec<u32>), RoutingPackageError> {
-    let list = |shared: usize| &pool[start[shared] as usize..start[shared + 1] as usize];
+    let list = |at: usize| &pool[start[at] as usize..start[at + 1] as usize];
     let mut first = vec![u32::MAX; class_count];
-    for (shared, class) in shared_class.iter().enumerate() {
+    for (at, class) in package_class.iter().enumerate() {
+        if *class == NO_CLASS {
+            continue;
+        }
         let slot = &mut first[*class as usize];
         if *slot == u32::MAX {
-            *slot = shared as u32;
-        } else if list(*slot as usize) != list(shared) {
+            *slot = at as u32;
+        } else if list(*slot as usize) != list(at) {
             return Err(RoutingPackageError::Invalid(format!(
                 "attribute class {class} has shared infos with different route refs"
             )));
@@ -2213,16 +2592,17 @@ fn per_class_lists(
     let mut class_start = Vec::with_capacity(class_count + 1);
     let mut class_pool = Vec::new();
     class_start.push(0u32);
-    for shared in first {
+    for at in first {
         // A class no shared info uses (none today) has no route refs.
-        if shared != u32::MAX {
-            class_pool.extend_from_slice(list(shared as usize));
+        if at != u32::MAX {
+            class_pool.extend_from_slice(list(at as usize));
         }
         class_start.push(class_pool.len() as u32);
     }
     Ok((class_start, class_pool))
 }
 
+/// Builds the package of `graph` in memory (in-memory engines and tests).
 pub fn package_bytes(
     graph: &RoadGraph,
     options: &PackageBuildOptions,
@@ -2241,10 +2621,15 @@ pub fn write_package(
     options: &PackageBuildOptions,
 ) -> Result<PackageBuildReport, RoutingPackageError> {
     let metadata = package_metadata(graph, manifest);
-    let (writer, report) = build_package(graph, &metadata, options)?;
+    let (mut writer, mut report) = build_package(graph, &metadata, options)?;
     without_job(|job| {
         let mut clock = PhaseClock::new(job);
-        PackageFile::write_encoded(path, &writer)?;
+        if options.stored_turn_metrics.is_empty() {
+            PackageFile::write_encoded(path, &writer)?;
+        } else {
+            let turns = write_file(path, &mut writer, options, false, job)?.turns;
+            report.add_turn_metrics(turns);
+        }
         clock.time("write");
         Ok::<_, RoutingPackageError>(())
     })?;
@@ -2330,20 +2715,19 @@ pub(crate) fn write_package_for_job(
         None => None,
     };
     let result = (|| {
-        let (writer, report) = build_package_from(
+        let (mut writer, mut report) = build_package_from(
             GraphSource::Owned(Box::new(graph)),
             &metadata,
             options,
             job,
             spill,
         )?;
-        let mut report = report;
         let mut clock = PhaseClock::new(job);
-        let (container, written) =
-            write_file(path, &writer, options.container.as_ref(), open_written, job)?;
-        report.container = container;
+        let written = write_file(path, &mut writer, options, open_written, job)?;
+        report.container = written.container;
+        report.add_turn_metrics(written.turns);
         clock.time("write");
-        Ok((report, written))
+        Ok((report, written.package))
     })();
     if let Some(spill_path) = &spill_path {
         let _ = std::fs::remove_file(spill_path);
@@ -2355,24 +2739,57 @@ pub(crate) fn write_package_for_job(
 /// or a progress report never waits on more than this.
 const WRITE_CHUNK: usize = 4 << 20;
 
-/// What [`write_file`] returns: the cut's report and what the package holds.
-type Written = (Option<ContainerReport>, Option<WrittenPackage>);
+/// What [`write_file`] returns.
+struct Written {
+    /// The cut's report.
+    container: Option<ContainerReport>,
+    /// Milliseconds and bytes of the stored turn metrics.
+    turns: (u128, u64),
+    /// What the package holds, when the write opened it.
+    package: Option<WrittenPackage>,
+}
+
+impl PackageBuildReport {
+    fn add_turn_metrics(&mut self, (ms, bytes): (u128, u64)) {
+        self.stored_turn_metrics_ms = ms;
+        self.stored_turn_metrics_byte_len = bytes as usize;
+        self.byte_len += bytes as usize;
+    }
+}
 
 /// Writes `writer` to `path` as [`PackageFile::write_encoded`] does (the same
 /// bytes, through a temp file of its own beside `path`, synced, then moved
 /// into place with [`PackageFile::move_into_place`], which replaces an open
 /// package), reporting [`CompileStage::WritePackage`] and checking the job
 /// between chunks. On any error or cancel the temp file is removed and
-/// `path` is untouched. With a `container` the synced package is cut
-/// ([`cut_container`]) before it is moved into place; with `open_written`
-/// it is then opened and read ([`WrittenPackage`]) first.
+/// `path` is untouched. With a `container` the package is cut
+/// ([`cut_container`]) before it is written, and with stored turn metrics
+/// they are appended to the file ([`append_turn_metrics`]); a container, or
+/// with `open_written` any package, is then opened (every check) and read
+/// ([`WrittenPackage`]) before it is moved into place.
 fn write_file(
     path: &std::path::Path,
-    writer: &PackageWriter,
-    container: Option<&ContainerOptions>,
+    writer: &mut PackageWriter,
+    options: &PackageBuildOptions,
     open_written: bool,
     job: &Job<'_>,
 ) -> Result<Written, RoutingPackageError> {
+    let container = match &options.container {
+        Some(container) => {
+            job.report(
+                CompileStage::WritePackage,
+                Some(0.0),
+                0,
+                "Cutting the container",
+            );
+            let report = cut_container(writer, container, options)?;
+            if job.cancelled() {
+                return Err(cancelled_error());
+            }
+            Some(report)
+        }
+        None => None,
+    };
     let total = writer.byte_len();
     job.report(
         CompileStage::WritePackage,
@@ -2408,9 +2825,6 @@ fn write_file(
             return Err(error.into());
         }
     };
-    let mut cut_temp = temp.clone().into_os_string();
-    cut_temp.push(".cut");
-    let cut_temp = std::path::PathBuf::from(cut_temp);
     let result = (|| -> Result<Written, RoutingPackageError> {
         let mut file = file;
         let mut out = ProgressFile {
@@ -2429,23 +2843,18 @@ fn write_file(
         if job.cancelled() {
             return Err(cancelled_error());
         }
-        let report = match container {
-            Some(container) => {
-                job.report(
-                    CompileStage::WritePackage,
-                    Some(1.0),
-                    0,
-                    "Cutting the container",
-                );
-                let report = cut_container(&temp, &cut_temp, container)?;
-                if job.cancelled() {
-                    return Err(cancelled_error());
-                }
-                Some(report)
-            }
-            None => None,
+        let turns = if options.stored_turn_metrics.is_empty() {
+            (0, 0)
+        } else {
+            job.report(
+                CompileStage::WritePackage,
+                Some(1.0),
+                0,
+                "Storing the turn metrics",
+            );
+            append_turn_metrics(&temp, &options.stored_turn_metrics, job)?
         };
-        let written = if open_written {
+        let written = if open_written || container.is_some() {
             let file = PackageFile::open(&temp).map_err(|error| {
                 RoutingPackageError::Invalid(format!(
                     "the written package cannot be opened: {error}"
@@ -2457,11 +2866,14 @@ fn write_file(
         };
         // Replaces a package that is open, on Windows too.
         PackageFile::move_into_place(&temp, path)?;
-        Ok((report, written))
+        Ok(Written {
+            container,
+            turns,
+            package: written,
+        })
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
-        let _ = std::fs::remove_file(&cut_temp);
         remove_created(&created);
         if job.cancelled() {
             return Err(cancelled_error());
@@ -2485,22 +2897,43 @@ fn remove_created(created: &[std::path::PathBuf]) {
     }
 }
 
-/// Cuts the package at `temp` as `container` says, through `cut_temp`
-/// (synced, then renamed over `temp`).
-fn cut_container(
+/// Builds the turn metrics `stored` names from the written package at
+/// `temp` and appends them to it: from the package, after the build's own
+/// memory is freed. A cancel ends it between its steps (some seconds each
+/// on a country). Returns the milliseconds it took and the bytes added.
+fn append_turn_metrics(
     temp: &std::path::Path,
-    cut_temp: &std::path::Path,
-    container: &ContainerOptions,
-) -> Result<ContainerReport, RoutingPackageError> {
-    use wayfarer_package::region::{ContainerCut, container_package};
+    stored: &StoredTurnMetrics,
+    job: &Job<'_>,
+) -> Result<(u128, u64), RoutingPackageError> {
     let started = Instant::now();
-    let file = PackageFile::open(temp)?;
-    let (bytes, seam, mut report) = match &container.rule {
+    let turns = {
+        let file = PackageFile::open(temp)?;
+        wayfarer_costing::turns::build_turn_metrics(&file.view(), &stored.metrics(), &|| {
+            job.check().map_err(|_| cancelled_error())
+        })?
+    };
+    let bytes = PackageFile::append_turn_metrics(temp, &turns)?;
+    Ok((started.elapsed().as_millis(), bytes))
+}
+
+/// Cuts the package `writer` holds as `container` says: puts the region
+/// sections and the portal bounds, worked out from the sections put before,
+/// so that the file is written once.
+fn cut_container(
+    writer: &mut PackageWriter,
+    container: &ContainerOptions,
+    options: &PackageBuildOptions,
+) -> Result<ContainerReport, RoutingPackageError> {
+    use wayfarer_package::region::{ContainerCut, container_seam, portal_bounds, search_arcs_of};
+    let started = Instant::now();
+    let file = writer.read_back()?;
+    let (seam, mut report) = match &container.rule {
         ContainerRule::Map {
             map,
             container: index,
         } => {
-            let (bytes, seam, cut) = wayfarer_package::container_map::map_package(
+            let (seam, cut) = wayfarer_package::container_map::map_seam(
                 &file,
                 map,
                 *index as usize,
@@ -2511,7 +2944,7 @@ fn cut_container(
                 nearest_node_count: cut.nearest_nodes,
                 ..ContainerReport::default()
             };
-            (bytes, seam, report)
+            (seam, report)
         }
         ContainerRule::Band {
             boundary,
@@ -2531,7 +2964,7 @@ fn cut_container(
                 neighbour_id: *neighbour_id,
                 frozen: frozen.as_ref(),
             };
-            let (bytes, seam, cut) = container_package(&file, &cut)?;
+            let (seam, cut) = container_seam(&file, &cut)?;
             let report = ContainerReport {
                 band_node_count: cut.band_count,
                 cut_pair_count: cut.cut_pairs,
@@ -2539,7 +2972,7 @@ fn cut_container(
                 unmatched_portal_count: seam.neighbours[0].unmatched_count as usize,
                 ..ContainerReport::default()
             };
-            (bytes, seam, report)
+            (seam, report)
         }
     };
     let stubs: usize = seam
@@ -2558,17 +2991,26 @@ fn cut_container(
     report.portal_edges_entering = entering;
     report.portal_edges_leaving = seam.portal_edges.len() - entering;
     report.cut_ms = started.elapsed().as_millis();
-    drop(file);
     let bounds_started = Instant::now();
-    let bytes = wayfarer_package::region::with_portal_bounds(&bytes)?;
-    report.portal_bound_columns = PackageFile::from_bytes(&bytes)?.view().portal_bound_columns;
+    let mut profile_columns = [NO_COLUMN; PROFILE_SLOTS];
+    for profile in KNOWN_PROFILES {
+        if let Some(column) = file.view().profiles.column(profile) {
+            profile_columns[profile_slot(profile)] = column as u8;
+        }
+    }
+    let column_count = file.counts().column_count;
+    let (columns, _) = StoredPotentials::of(options, &profile_columns, column_count)?;
+    drop(file);
+    // The turns at the stubs are the neighbours', so the search arcs come
+    // after the seam, and the bounds from the search arcs.
+    writer.put_seam(&seam);
+    let (stored, arcs) = search_arcs_of(&writer.read_back()?.view(), columns)?;
+    writer.put_cch_search_arcs(stored, 0, arcs);
+    if let Some((columns, bounds)) = portal_bounds(&writer.read_back()?.view()) {
+        report.portal_bound_columns = columns;
+        writer.put_portal_bounds(columns, bounds);
+    }
     report.portal_bounds_ms = bounds_started.elapsed().as_millis();
-    let mut out = std::fs::File::create(cut_temp)?;
-    out.write_all(&bytes)?;
-    out.sync_all()?;
-    drop(out);
-    drop(bytes);
-    std::fs::rename(cut_temp, temp)?;
     Ok(report)
 }
 
@@ -2609,6 +3051,41 @@ impl Write for ProgressFile<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tokens_are_numbered_by_first_use_and_ignore_case_and_blanks() {
+        let mut interner = TokenInterner::default();
+        let values = ["A 1", " a 1 ", "", "  ", "E 40", "É", "é", "a 1", "e 40"];
+        assert_eq!(
+            values.map(|value| interner.token(Some(value))),
+            [
+                Some(0),
+                Some(0),
+                None,
+                None,
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(0),
+                Some(1)
+            ]
+        );
+        assert_eq!(interner.token(None), None);
+    }
+
+    #[test]
+    fn opposing_edges_pair_as_the_road_graph_does() {
+        for graph in [curved_graph(), compact_layout_graph(), grid_graph(5)] {
+            let index = SharedInfoIndex::new(&graph.shared_edge_infos);
+            let shared = (0..graph.graph.edge_count())
+                .map(|edge| index.get(graph.graph.edge_shared_info_id(edge)).unwrap() as u32)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                opposing_edges(&graph.graph, &shared, graph.shared_edge_infos.len()),
+                wayfarer_road_graph::opposing_edge_indices(&graph)
+            );
+        }
+    }
+
     #[allow(deprecated)]
     #[test]
     fn stored_potentials_are_a_set_of_columns() {
@@ -2618,19 +3095,27 @@ mod tests {
             slots[profile_slot(profile)] = column;
         }
         let columns = |stored: StoredPotentials| stored.columns(&slots, 2);
-        assert_eq!(columns(StoredPotentials::default()).unwrap(), Some(0b01));
-        assert_eq!(columns(StoredPotentials::none()).unwrap(), None);
-        assert_eq!(columns(StoredPotentials::all()).unwrap(), Some(0b11));
+        assert_eq!(columns(StoredPotentials::default()).unwrap(), (0b11, false));
+        assert_eq!(columns(StoredPotentials::none()).unwrap(), (0, false));
+        assert_eq!(columns(StoredPotentials::all()).unwrap(), (0b11, false));
+        // The default leaves out a profile without a column.
+        let mut drive_only = slots;
+        drive_only[profile_slot(OnFoot)] = NO_COLUMN;
+        assert_eq!(
+            StoredPotentials::default_for(&drive_only),
+            StoredPotentials::profiles([Wheeled])
+        );
+        assert!(StoredPotentials::default().columns(&drive_only, 1).is_err());
         assert_eq!(
             columns(StoredPotentials::profiles([OnFoot])).unwrap(),
-            Some(0b10)
+            (0b10, false)
         );
         assert_eq!(
             columns(StoredPotentials::profiles([Default, OnFoot])).unwrap(),
-            Some(0b11)
+            (0b11, false)
         );
         let topology = StoredPotentials(vec![StoredPotential::Set(StoredPotentialSet::Topology)]);
-        assert_eq!(columns(topology).unwrap(), Some(0));
+        assert_eq!(columns(topology).unwrap(), (0, true));
         assert!(columns(StoredPotentials::profiles([Tracked])).is_err());
         // JSON: a list of items, `[]` for none.
         let parsed: StoredPotentials =
@@ -2646,7 +3131,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&StoredPotentials::default()).unwrap(),
-            r#"["wheeled"]"#
+            r#"["wheeled","on_foot"]"#
         );
         assert!(serde_json::from_str::<StoredPotentials>(r#"["bogus"]"#).is_err());
     }
@@ -2986,6 +3471,89 @@ mod tests {
         assert_eq!(package.region_info(), None);
         assert_eq!(view.osm_node_id(0), None);
         assert!(view.nodes_with_osm_id(11).is_empty());
+    }
+
+    /// A grid of two-way streets, big enough to cut into containers.
+    fn grid_graph(side: i64) -> RoadGraph {
+        let mut builder = RoadGraphBuilder::new("grid");
+        let at = |row: i64, column: i64| (50.0 + 0.001 * row as f64, 19.9 + 0.0015 * column as f64);
+        for line in 0..side {
+            for across in [false, true] {
+                let cells = (0..side)
+                    .map(|k| if across { (line, k) } else { (k, line) })
+                    .collect::<Vec<_>>();
+                builder.push_way(RoutableWay {
+                    osm_way_id: 2 * line + i64::from(across) + 1,
+                    points: cells.iter().map(|(r, c)| at(*r, *c)).collect(),
+                    // One node without an OSM node, as the compiler's own.
+                    source_node_ids: cells
+                        .iter()
+                        .map(|(r, c)| Some(r * side + c + 1).filter(|id| *id != side + 2))
+                        .collect(),
+                    road_type: RoadType::Residential,
+                    ..RoutableWay::default()
+                });
+            }
+        }
+        let mut graph = builder.finish();
+        wayfarer_road_graph::enhance_road_graph(&mut graph);
+        order::renumber_in_package_order(&mut graph).unwrap();
+        graph
+    }
+
+    /// The writer's cut gives the bytes of the finished package cut
+    /// afterwards, whether its sections are in memory or in a spill file.
+    #[test]
+    fn a_container_is_cut_before_the_write_as_after_it() {
+        use wayfarer_package::container_map::{map_package, partition};
+        let graph = grid_graph(12);
+        let (bytes, _) = package_bytes(&graph, &format_3_options()).unwrap();
+        let whole = PackageFile::from_bytes(&bytes).unwrap();
+        let columns = whole.view().cch_search_columns;
+        assert_ne!(columns, 0);
+        let (map, _) = partition(&whole, 200).unwrap();
+        assert!(map.containers.len() > 1);
+        let map = std::sync::Arc::new(map);
+        let dir = tempfile::tempdir().unwrap();
+        for container in 0..map.containers.len() {
+            let (cut, seam, _) = map_package(&whole, &map, container, 500).unwrap();
+            let expected = wayfarer_package::region::with_search_arcs(&cut, columns).unwrap();
+            let options = ContainerOptions {
+                halo_m: 500,
+                rule: ContainerRule::Map {
+                    map: map.clone(),
+                    container: container as u32,
+                },
+            };
+            for spill in [false, true] {
+                let spill = spill.then(|| {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(dir.path().join("spill"))
+                        .unwrap()
+                });
+                let (mut writer, _) = without_job(|job| {
+                    build_package_from(
+                        GraphSource::Borrowed(&graph),
+                        &package_metadata(&graph, None),
+                        &format_3_options(),
+                        job,
+                        spill,
+                    )
+                })
+                .unwrap();
+                let report = cut_container(&mut writer, &options, &format_3_options()).unwrap();
+                assert!(writer.finish() == expected);
+                assert_eq!(
+                    report.portal_edges_entering + report.portal_edges_leaving,
+                    seam.portal_edges.len()
+                );
+                assert_eq!(report.portal_bound_columns, columns);
+            }
+        }
     }
 
     /// An id at the top of the 48-bit range is stored; one past it, or a

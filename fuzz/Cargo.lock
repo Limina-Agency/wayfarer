@@ -528,9 +528,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "osm-pbf-ingest"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07eb4e08d710ca8d19b8843ad9193e5258845c74422705a7318f28767eea3850"
+checksum = "ddf48dd247b95acfaf00713d82909b4678c07ee47aeace0deaf8fafe7e231b68"
 dependencies = [
  "buffa",
  "compact_str",
@@ -935,6 +935,7 @@ name = "wayfarer-costing"
 version = "0.8.0"
 dependencies = [
  "chrono",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror",

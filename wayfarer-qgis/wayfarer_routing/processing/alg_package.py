@@ -48,7 +48,7 @@ class CompilePackage(WayfarerAlgorithm):
         "Stored profiles each get a cost column; other profiles still route, "
         "derived on first use. Bicycle and truck add the attribute groups they "
         "need. A terrain file (.wtr, from 'wayfarer terrain compile') adds "
-        "climb and grades, which the bicycle and truck profiles cost."
+        "climb and grades, which the walking, bicycle and truck profiles cost."
     )
 
     INPUT = "INPUT"

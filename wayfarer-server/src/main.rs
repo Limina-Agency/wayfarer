@@ -10,6 +10,10 @@ use clap::Parser;
 use wayfarer_server::http::Limits;
 use wayfarer_server::{App, Package, PackageSpec, Server, ServerConfig, Settings};
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Serve wayfarer routing packages over HTTP: wayfarer's own JSON API
 /// (`POST /v1/route`, ...) and a subset of OSRM's v1 API (`GET
 /// /route/v1/driving/...`). Experimental.

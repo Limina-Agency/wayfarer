@@ -17,6 +17,7 @@
 //!   (a mode mask the profile bits do not rebuild, a tier other than its
 //!   shared info's), so every edge's record is rebuilt exactly.
 
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use crate::{RoadEdge, RoadHierarchyTier, RoadNode, RoadType, SharedEdgeInfo, TraversalDirection};
@@ -1128,8 +1129,12 @@ impl StringsAndClasses {
     }
 
     /// Encodes a class as `[varint correlation length][correlation part]
-    /// [leg part]`.
-    pub fn class(&mut self, key: ClassKey) -> Result<u32, RoutingPackageError> {
+    /// [leg part]`; `info` is what `key.leg` encodes.
+    pub fn class(
+        &mut self,
+        key: ClassKey,
+        info: SharedEdgeInfo,
+    ) -> Result<u32, RoutingPackageError> {
         if let Some(id) = self.classes.get(&key) {
             return Ok(*id);
         }
@@ -1155,25 +1160,21 @@ impl StringsAndClasses {
         put_varint(&mut self.class_bytes, bytes.len() as u64);
         self.class_bytes.extend_from_slice(&bytes);
         // The leg part with its strings interned.
-        let leg = crate::codec::from_slice::<SharedEdgeInfo>(&key.leg)
-            .ok()
-            .and_then(|info| {
-                let attrs = LegAttrs::from_info(info, &mut |value| self.string(value));
-                let mut bytes = crate::codec::to_vec(&attrs).ok()?;
-                if let Some(revision) = self.leg_revision {
-                    // An older revision's record is a prefix of this one's.
-                    let fields = *LEG_ATTRS_FIELDS.get(revision as usize)?;
-                    let (_, rest) =
-                        crate::codec::take_struct_prefix::<LegAttrs>(&bytes, fields).ok()?;
-                    bytes.truncate(bytes.len() - rest.len());
-                }
-                Some(bytes)
-            })
-            .ok_or_else(|| {
-                RoutingPackageError::Unsupported(
-                    "a shared info could not be encoded for legs".into(),
-                )
-            })?;
+        let attrs = LegAttrs::from_info(info, &mut |value| self.string(value));
+        let encode = || {
+            let mut bytes = crate::codec::to_vec(&attrs).ok()?;
+            if let Some(revision) = self.leg_revision {
+                // An older revision's record is a prefix of this one's.
+                let fields = *LEG_ATTRS_FIELDS.get(revision as usize)?;
+                let (_, rest) =
+                    crate::codec::take_struct_prefix::<LegAttrs>(&bytes, fields).ok()?;
+                bytes.truncate(bytes.len() - rest.len());
+            }
+            Some(bytes)
+        };
+        let leg = encode().ok_or_else(|| {
+            RoutingPackageError::Unsupported("a shared info could not be encoded for legs".into())
+        })?;
         self.class_bytes.extend_from_slice(&leg);
         self.class_start.push(self.class_bytes.len() as u64);
         self.classes.insert(key, id);
@@ -1183,21 +1184,25 @@ impl StringsAndClasses {
 
 /// Attribute classes decoded for leg records, by class id.
 #[derive(Default)]
-pub struct LegClassCache(FxHashMap<u32, SharedEdgeInfo>);
+pub struct LegClassCache {
+    classes: FxHashMap<u32, SharedEdgeInfo>,
+    /// Scratch for a record's shape.
+    shape: Vec<GeoPoint>,
+}
 
 impl LegClassCache {
     /// The number of classes decoded so far.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.classes.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.classes.is_empty()
     }
 
     /// Forgets every decoded class (a long scan bounds its memory so).
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.classes.clear();
     }
 }
 
@@ -1950,13 +1955,9 @@ impl RequestView<'_> {
         let (source, target) = (g.edge_source(index), g.edge_target[index]);
         let reversed = g.edge_flags[index] & EDGE_FLAG_SHAPE_REVERSED != 0;
         let class = *self.shared_attr_class.get(shared)?;
-        let mut info = match classes.0.get(&class) {
-            Some(decoded) => decoded.clone(),
-            None => {
-                let decoded = self.leg_shared_info(shared)?;
-                classes.0.insert(class, decoded.clone());
-                decoded
-            }
+        let mut info = match classes.classes.entry(class) {
+            Entry::Occupied(decoded) => decoded.get().clone(),
+            Entry::Vacant(place) => place.insert(self.leg_shared_info(shared)?).clone(),
         };
         let shared_edge_info_id = self.shared_info_id(shared);
         info.shared_edge_info_id = shared_edge_info_id;
@@ -1968,9 +1969,12 @@ impl RequestView<'_> {
         } else {
             (source, target)
         };
-        let mut shape = Vec::new();
-        g.shared_shape(shared as u32, shape_from, shape_to, &mut shape);
-        info.geometry = shape.iter().map(|point| (point.lat, point.lng)).collect();
+        g.shared_shape(shared as u32, shape_from, shape_to, &mut classes.shape);
+        info.geometry = classes
+            .shape
+            .iter()
+            .map(|point| (point.lat, point.lng))
+            .collect();
         let node = |node: u32| {
             let (lat, lng) = g.node_lat_lng(node);
             RoadNode {

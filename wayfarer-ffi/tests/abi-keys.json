@@ -268,6 +268,8 @@
     "memory.budgetBytes",
     "memory.budgetedBytes",
     "memory.derivedColumnBytes",
+    "memory.matrixTargetBytes",
+    "memory.matrixTurnBytes",
     "memory.ownMetricBytes",
     "memory.pocketBytes",
     "memory.potentialBytes",

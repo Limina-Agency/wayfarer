@@ -41,6 +41,17 @@ impl Default for Packed {
     }
 }
 
+/// `0..len` in runs of a few thousand, for columns built from a buffer.
+fn index_runs(len: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    const RUN: usize = 1 << 12;
+    (0..len)
+        .step_by(RUN)
+        .map(move |start| start..(start + RUN).min(len))
+}
+
+/// Values a task of a column built in parallel takes at least.
+const COLUMN_MIN_LEN: usize = 1 << 14;
+
 /// The narrowest layout that holds `value`: 0 for one byte … 3 for eight.
 fn width_of(value: u64) -> u8 {
     if value <= u64::from(u8::MAX) {
@@ -220,6 +231,24 @@ impl Packed {
         }
     }
 
+    /// Appends `count` zeros, as [`Self::push`] of each would.
+    fn extend_zeros(&mut self, count: usize) {
+        match self {
+            Self::Iota { .. } => {
+                for _ in 0..count.min(2) {
+                    self.push(0);
+                }
+                if count > 2 {
+                    self.extend_zeros(count - 2);
+                }
+            }
+            Self::U8(values) => values.resize(values.len() + count, 0),
+            Self::U16(values) => values.resize(values.len() + count, 0),
+            Self::U32(values) => values.resize(values.len() + count, 0),
+            Self::U64(values) => values.resize(values.len() + count, 0),
+        }
+    }
+
     pub(crate) fn set(&mut self, index: usize, value: u64) {
         if self.get(index) == value {
             return;
@@ -250,6 +279,44 @@ impl Packed {
             Self::U16(values) => values.capacity() * 2,
             Self::U32(values) => values.capacity() * 4,
             Self::U64(values) => values.capacity() * 8,
+        }
+    }
+
+    /// `len` values, value `i` being `value(i)`, as [`Self::push`] of each in
+    /// turn would lay them out, without spare room.
+    fn collect(len: usize, value: impl Fn(usize) -> u64) -> Self {
+        let mut column = Self::default();
+        let mut values = Vec::new();
+        for run in index_runs(len) {
+            values.clear();
+            values.extend(run.map(&value));
+            column.extend(&values);
+        }
+        column.shrink_to_fit();
+        column
+    }
+
+    /// `len` values, value `i` being `value(i)`, in the narrowest layout that
+    /// stores them (a run counting up is not looked for).
+    fn from_fn(len: usize, value: impl Fn(usize) -> u64 + Sync) -> Self {
+        fn column<T: Send>(len: usize, value: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+            (0..len)
+                .into_par_iter()
+                .with_min_len(COLUMN_MIN_LEN)
+                .map(value)
+                .collect()
+        }
+        let width = (0..len)
+            .into_par_iter()
+            .with_min_len(COLUMN_MIN_LEN)
+            .map(|index| width_of(value(index)))
+            .max()
+            .unwrap_or(0);
+        match width {
+            0 => Self::U8(column(len, |index| value(index) as u8)),
+            1 => Self::U16(column(len, |index| value(index) as u16)),
+            2 => Self::U32(column(len, |index| value(index) as u32)),
+            _ => Self::U64(column(len, &value)),
         }
     }
 
@@ -331,10 +398,30 @@ impl OptionPacked {
         (!none).then_some(value)
     }
 
+    /// [`Packed::from_fn`] with `None`s.
+    fn from_fn(len: usize, value: impl Fn(usize) -> Option<u64> + Sync) -> Self {
+        let values = Packed::from_fn(len, |index| value(index).unwrap_or(0));
+        let mut none = Vec::new();
+        for index in (0..len).filter(|&index| value(index).is_none()) {
+            none.resize(index / 64 + 1, 0);
+            none[index / 64] |= 1 << (index % 64);
+        }
+        Self { values, none }
+    }
+
     pub(crate) fn push(&mut self, value: Option<u64>) {
         let index = self.values.len();
         self.values.push(value.unwrap_or(0));
         if value.is_none() {
+            self.mark_none(index, true);
+        }
+    }
+
+    /// Appends `count` `None`s, as [`Self::push`] of each would.
+    fn extend_none(&mut self, count: usize) {
+        let start = self.values.len();
+        self.values.extend_zeros(count);
+        for index in start..start + count {
             self.mark_none(index, true);
         }
     }
@@ -502,10 +589,24 @@ fn tier_from_code(code: u8) -> Option<RoadHierarchyTier> {
 /// An edge's small fields in one byte: direction (bit 0), minor approach
 /// (bit 1), end control (bits 2–4) and hierarchy tier code (bits 5–7).
 fn edge_flags_byte(edge: &RoadEdge) -> u8 {
-    u8::from(edge.traversal_direction == TraversalDirection::Backward)
-        | u8::from(edge.end_minor_approach) << 1
-        | (edge.end_control as u8) << 2
-        | tier_code(edge.hierarchy_tier) << 5
+    flags_byte(
+        edge.traversal_direction,
+        edge.end_minor_approach,
+        edge.end_control,
+        edge.hierarchy_tier,
+    )
+}
+
+fn flags_byte(
+    direction: TraversalDirection,
+    minor_approach: bool,
+    control: TrafficControl,
+    tier: Option<RoadHierarchyTier>,
+) -> u8 {
+    u8::from(direction == TraversalDirection::Backward)
+        | u8::from(minor_approach) << 1
+        | (control as u8) << 2
+        | tier_code(tier) << 5
 }
 
 const EDGE_BACKWARD: u8 = 1;
@@ -514,12 +615,33 @@ const EDGE_MINOR_APPROACH: u8 = 1 << 1;
 /// A node's junction kind (bits 0–2), complex flag (bit 3) and highest
 /// incident road type, plus one (bits 4–7, 0 for none).
 fn node_kind_byte(node: &RoadNode) -> u8 {
-    junction_code(node.junction_kind)
-        | u8::from(node.is_complex_junction) << 3
-        | node
-            .highest_incident_road_type
-            .map_or(0, |road_type| road_type_code(road_type) + 1)
-            << 4
+    kind_byte(
+        node.junction_kind,
+        node.is_complex_junction,
+        node.highest_incident_road_type,
+    )
+}
+
+fn kind_byte(junction: RoadJunctionKind, complex: bool, highest: Option<RoadType>) -> u8 {
+    junction_code(junction)
+        | u8::from(complex) << 3
+        | highest.map_or(0, |road_type| road_type_code(road_type) + 1) << 4
+}
+
+/// The most edges a node's counts tell: they are 16-bit values.
+const MAX_NODE_COUNT: u32 = u16::MAX as u32;
+
+/// What enhancement derives for each node, by node index
+/// ([`RoadNetwork::set_node_enhancements`]).
+pub(crate) struct NodeEnhancements<'a> {
+    /// The component ids plus one, 0 for none.
+    pub(crate) component_codes: &'a [u32],
+    pub(crate) incoming: &'a [u32],
+    pub(crate) outgoing: &'a [u32],
+    pub(crate) junction_kinds: &'a [RoadJunctionKind],
+    pub(crate) highest_road_types: &'a [Option<RoadType>],
+    pub(crate) roundabout_entries: &'a [u32],
+    pub(crate) roundabout_exits: &'a [u32],
 }
 
 /// The nodes, a column per field.
@@ -565,6 +687,22 @@ struct EdgeColumns {
     opposing_edge_id: OptionPacked,
 }
 
+/// An edge as the builder makes it: the fields of a [`RoadEdge`] that
+/// enhancement does not derive.
+pub(crate) struct BuiltEdge {
+    pub(crate) edge_id: u64,
+    pub(crate) shared_edge_info_id: u64,
+    pub(crate) distance_m: f32,
+    pub(crate) base_cost: f32,
+    pub(crate) mobility_mode_mask: ModeMask,
+    pub(crate) osm_forward_mode_mask: ModeMask,
+    pub(crate) osm_reverse_mode_mask: ModeMask,
+    pub(crate) hierarchy_tier: Option<RoadHierarchyTier>,
+    pub(crate) traversal_direction: TraversalDirection,
+    pub(crate) segment_index: u32,
+    pub(crate) end_control: TrafficControl,
+}
+
 /// Directed edges to append to a [`RoadNetwork`] at once
 /// ([`RoadNetwork::append_edges`]): built apart from the graph (across a
 /// thread pool, a batch each), then appended in order, a column at a time.
@@ -581,10 +719,6 @@ pub(crate) struct EdgeBatch {
     osm_reverse_mode_mask: Vec<ModeMask>,
     flags: Vec<u8>,
     segment_index: Vec<u32>,
-    start_heading: Vec<u64>,
-    end_heading: Vec<u64>,
-    inferred_speed: Vec<u64>,
-    opposing_edge_id: Vec<Option<u64>>,
 }
 
 impl EdgeBatch {
@@ -593,7 +727,7 @@ impl EdgeBatch {
     }
 
     /// Adds an edge, as [`RoadNetwork::add_edge`] would add it.
-    pub(crate) fn push(&mut self, source: NodeIndex, target: NodeIndex, edge: RoadEdge) {
+    pub(crate) fn push(&mut self, source: NodeIndex, target: NodeIndex, edge: BuiltEdge) {
         self.source.push(source.index() as u32);
         self.target.push(target.index() as u32);
         self.edge_id.push(edge.edge_id);
@@ -603,12 +737,13 @@ impl EdgeBatch {
         self.mobility_mode_mask.push(edge.mobility_mode_mask);
         self.osm_forward_mode_mask.push(edge.osm_forward_mode_mask);
         self.osm_reverse_mode_mask.push(edge.osm_reverse_mode_mask);
-        self.flags.push(edge_flags_byte(&edge));
+        self.flags.push(flags_byte(
+            edge.traversal_direction,
+            false,
+            edge.end_control,
+            edge.hierarchy_tier,
+        ));
         self.segment_index.push(edge.segment_index);
-        self.start_heading.push(some_code(edge.start_heading_deg));
-        self.end_heading.push(some_code(edge.end_heading_deg));
-        self.inferred_speed.push(some_code(edge.inferred_speed_kph));
-        self.opposing_edge_id.push(edge.opposing_edge_id);
     }
 }
 
@@ -846,14 +981,9 @@ impl RoadNetwork {
         id: impl Fn(&Self, usize) -> i64,
         component: impl Fn(&Self, usize) -> Option<u32>,
     ) {
-        let mut ids = Packed::default();
-        let mut components = Packed::default();
-        for node in 0..self.nodes.count {
-            ids.push(id(self, node) as u64);
-            components.push(some_code(component(self, node)));
-        }
-        ids.shrink_to_fit();
-        components.shrink_to_fit();
+        let count = self.nodes.count;
+        let ids = Packed::collect(count, |node| id(self, node) as u64);
+        let components = Packed::collect(count, |node| some_code(component(self, node)));
         self.nodes.id = ids;
         self.nodes.component = components;
     }
@@ -869,16 +999,16 @@ impl RoadNetwork {
         shared_edge_info_id: impl Fn(&Self, usize) -> u64,
         opposing_edge_id: impl Fn(&Self, usize) -> Option<u64>,
     ) {
-        let mut ids = Packed::default();
-        let mut shared = Packed::default();
+        let count = self.edges.count;
+        let ids = Packed::collect(count, |edge| edge_id(self, edge));
+        let shared = Packed::collect(count, |edge| shared_edge_info_id(self, edge));
         let mut opposing = OptionPacked::default();
-        for edge in 0..self.edges.count {
-            ids.push(edge_id(self, edge));
-            shared.push(shared_edge_info_id(self, edge));
-            opposing.push(opposing_edge_id(self, edge));
+        for run in index_runs(count) {
+            let values = run
+                .map(|edge| opposing_edge_id(self, edge))
+                .collect::<Vec<_>>();
+            opposing.extend(&values);
         }
-        ids.shrink_to_fit();
-        shared.shrink_to_fit();
         opposing.shrink_to_fit();
         let edges = &mut self.edges;
         edges.edge_id = ids;
@@ -1084,10 +1214,10 @@ impl RoadNetwork {
             .extend(&batch.osm_reverse_mode_mask);
         edges.flags.extend_from_slice(&batch.flags);
         edges.segment_index.extend(&batch.segment_index);
-        edges.start_heading.extend(&batch.start_heading);
-        edges.end_heading.extend(&batch.end_heading);
-        edges.inferred_speed.extend(&batch.inferred_speed);
-        edges.opposing_edge_id.extend(&batch.opposing_edge_id);
+        edges.start_heading.extend_zeros(count);
+        edges.end_heading.extend_zeros(count);
+        edges.inferred_speed.extend_zeros(count);
+        edges.opposing_edge_id.extend_none(count);
     }
 
     /// The node at `index`; panics past the end, as petgraph's indexing did.
@@ -1462,6 +1592,67 @@ impl RoadNetwork {
             | tier_code(hierarchy_tier) << 5;
     }
 
+    /// Sets the values enhancement derives for every edge.
+    pub(crate) fn set_edge_enhancements(&mut self, derived: DerivedEdges) {
+        let DerivedEdges {
+            start_heading,
+            end_heading,
+            inferred_speed,
+            tier,
+            minor_approach,
+        } = derived;
+        assert_eq!(tier.len(), self.edge_count(), "one value an edge");
+        let edges = &mut self.edges;
+        edges.start_heading = Packed::U16(start_heading);
+        edges.end_heading = Packed::U16(end_heading);
+        edges.inferred_speed = Packed::from_fn(inferred_speed.len(), |edge| {
+            u64::from(inferred_speed[edge]) + u64::from(inferred_speed[edge] != 0)
+        });
+        for (flags, (tier, minor_approach)) in
+            edges.flags.iter_mut().zip(tier.iter().zip(minor_approach))
+        {
+            *flags = (*flags & !(EDGE_MINOR_APPROACH | 0b111 << 5))
+                | u8::from(minor_approach) << 1
+                | tier_code(*tier) << 5;
+        }
+    }
+
+    /// Sets the values enhancement derives for every node.
+    pub(crate) fn set_node_enhancements(&mut self, values: &NodeEnhancements<'_>) {
+        let count = self.node_count();
+        assert_eq!(values.component_codes.len(), count, "one value a node");
+        let counts = |values: &[u32]| {
+            Packed::from_fn(count, |node| u64::from(values[node].min(MAX_NODE_COUNT)))
+        };
+        let nodes = &mut self.nodes;
+        nodes.component = Packed::from_fn(count, |node| u64::from(values.component_codes[node]));
+        nodes.incoming = counts(values.incoming);
+        nodes.outgoing = counts(values.outgoing);
+        nodes.incident = Packed::from_fn(count, |node| {
+            u64::from((values.incoming[node] + values.outgoing[node]).min(MAX_NODE_COUNT))
+        });
+        nodes.roundabout_entries = counts(values.roundabout_entries);
+        nodes.roundabout_exits = counts(values.roundabout_exits);
+        for (node, kind) in nodes.kind.iter_mut().enumerate() {
+            let junction = values.junction_kinds[node];
+            *kind = kind_byte(
+                junction,
+                junction == RoadJunctionKind::Complex,
+                values.highest_road_types[node],
+            );
+        }
+    }
+
+    /// Sets every edge's opposing edge id from its opposing edge's index
+    /// (`u32::MAX` for none), as [`opposing_edge_indices_of`] lists them.
+    pub(crate) fn set_opposing_edges(&mut self, opposing: &[u32]) {
+        assert_eq!(opposing.len(), self.edge_count(), "one entry an edge");
+        let ids = &self.edges.edge_id;
+        self.edges.opposing_edge_id = OptionPacked::from_fn(opposing.len(), |edge| {
+            (opposing[edge] != u32::MAX).then(|| ids.get(opposing[edge] as usize))
+        });
+    }
+
     pub fn set_edge_opposing_edge_id(&mut self, edge: usize, opposing_edge_id: Option<u64>) {
         self.edges.opposing_edge_id.set(edge, opposing_edge_id);
     }
@@ -1490,6 +1681,11 @@ impl RoadNetwork {
     #[inline]
     pub fn node_component_id(&self, node: usize) -> Option<u32> {
         code_u32(self.nodes.component.get(node))
+    }
+
+    #[inline]
+    pub fn node_junction_kind(&self, node: usize) -> RoadJunctionKind {
+        junction_from_code(self.nodes.kind[node] & 0b111)
     }
 
     #[inline]

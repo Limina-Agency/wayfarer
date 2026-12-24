@@ -91,9 +91,11 @@ pub(crate) struct PartitionArgs {
     /// parts of about this many, each dissected on its own.
     #[arg(long, value_name = "N", default_value_t = wayfarer_compiler::partition_pbf::DEFAULT_PART_EDGES)]
     part_edges: u64,
-    /// For an extract: road nodes located per read of its nodes (about 20
-    /// bytes each while read; default: as many as six tenths of the memory
-    /// available holds).
+    /// For an extract: road nodes located per pass over its ways (default:
+    /// as many as six tenths of the memory available holds). When they all
+    /// fit in one pass, one read of its nodes holds them in memory, about 20
+    /// bytes each; otherwise its nodes are read once into a file of the road
+    /// nodes' locations and each pass takes about 10 bytes a node.
     #[arg(long, value_name = "N")]
     nodes_per_pass: Option<usize>,
     /// For an extract: where its refs' locations are kept while it is cut,
@@ -420,7 +422,7 @@ pub(crate) fn info(args: InfoArgs) -> Result<(), Failure> {
 
 pub(crate) fn verify(args: VerifyArgs) -> Result<(), Failure> {
     let path = &args.package;
-    let verification = PackageFile::verify(path)
+    let verification = wayfarer::RoutingPackage::verify(path)
         .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
     print_json(&json!({
         "datasetHash": verification.dataset_hash,

@@ -5,6 +5,7 @@ use crate::{
 };
 use petgraph::Direction;
 use petgraph::graph::NodeIndex;
+use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone)]
@@ -38,7 +39,7 @@ pub fn resolve_turn_restrictions_with_report(
                 .into_iter()
                 .chain(via_way_ids(restriction).iter().copied())
         })
-        .collect::<HashSet<_>>();
+        .collect::<FxHashSet<_>>();
     let mut entries = Vec::new();
     let network = &graph.graph;
     for edge in 0..network.edge_count() {
@@ -54,12 +55,12 @@ pub fn resolve_turn_restrictions_with_report(
         else {
             continue;
         };
-        if !info
-            .source_lineage_ids
-            .iter()
-            .copied()
-            .chain([info.osm_way_id])
-            .any(|way_id| referenced_way_ids.contains(&way_id))
+        // The lineage is the way itself for most infos.
+        if !referenced_way_ids.contains(&info.osm_way_id)
+            && !info
+                .source_lineage_ids
+                .iter()
+                .any(|way_id| *way_id != info.osm_way_id && referenced_way_ids.contains(way_id))
         {
             continue;
         }

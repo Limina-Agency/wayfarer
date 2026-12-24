@@ -18,13 +18,13 @@ pub struct SharedLineNetworkBuilder {
 impl SharedLineNetworkBuilder {
     pub fn push_input(&mut self, mut input: SharedLineInput) {
         input.attrs = if attrs_are_normalized(&input.attrs) {
-            self.attrs.intern_slice(&input.attrs)
+            self.attrs.intern_shared(input.attrs)
         } else {
             let mut attrs = input.attrs.to_vec();
             normalize_attrs(&mut attrs);
             self.attrs.intern(attrs)
         };
-        input.compile_inputs = self.attrs.intern_slice(&input.compile_inputs);
+        input.compile_inputs = self.attrs.intern_shared(input.compile_inputs);
         input.routing = input
             .routing
             .map(|routing| match self.routing.get(&*routing) {
@@ -34,9 +34,6 @@ impl SharedLineNetworkBuilder {
                     routing
                 }
             });
-        if input.source_lineage_ids.is_empty() {
-            input.source_lineage_ids.push(input.feature_id);
-        }
         input.source_lineage_ids.sort_unstable();
         input.source_lineage_ids.dedup();
         self.inputs.push(input);
@@ -74,7 +71,7 @@ impl SharedLineNetworkBuilder {
     /// to [`finish`](Self::finish), without deriving render products. For
     /// consumers such as the routing compiler that would discard them.
     pub fn finish_topology_only(self) -> SharedLineNetwork {
-        self.finish_inner(&mut |_| {}, false, false).0
+        self.finish_inner(&mut |_| {}, false, EdgeSink::Topology)
     }
 
     /// Build topology only, as [`finish_topology_only`](Self::finish_topology_only)
@@ -84,7 +81,7 @@ impl SharedLineNetworkBuilder {
     /// vector of them all stays allocated, or is copied as it shrinks, until
     /// the last edge is taken.
     pub fn finish_topology_batches(self) -> (SharedLineNetwork, Vec<Vec<SharedTopologyEdge>>) {
-        self.finish_inner(&mut |_| {}, false, true)
+        self.finish_topology_batches_with_observer(&mut |_| {})
     }
 
     /// [`finish_topology_batches`](Self::finish_topology_batches), reporting a
@@ -94,7 +91,23 @@ impl SharedLineNetworkBuilder {
         self,
         observer: &mut dyn FnMut(&str),
     ) -> (SharedLineNetwork, Vec<Vec<SharedTopologyEdge>>) {
-        self.finish_inner(observer, false, true)
+        let mut batches = Vec::new();
+        let network = self.finish_inner(observer, false, EdgeSink::Batches(&mut batches));
+        (network, batches)
+    }
+
+    /// Build topology only, as [`finish_topology_only`](Self::finish_topology_only)
+    /// does, with its edges and nodes in a compact form instead of in
+    /// `topology` (left empty): a few flat vectors rather than several
+    /// allocations an edge. The observer is called as by
+    /// [`finish_with_observer`](Self::finish_with_observer).
+    pub fn finish_segment_runs(
+        self,
+        observer: &mut dyn FnMut(&str),
+    ) -> (SharedLineNetwork, SegmentRuns) {
+        let mut runs = SegmentRuns::default();
+        let network = self.finish_inner(observer, false, EdgeSink::Runs(&mut runs));
+        (network, runs)
     }
 
     /// Build the network, reporting a named checkpoint at each internal phase.
@@ -104,50 +117,50 @@ impl SharedLineNetworkBuilder {
     /// and the render products derived from it. A caller with allocation
     /// counters can attribute the peak to a phase instead of to the call.
     pub fn finish_with_observer(self, observer: &mut dyn FnMut(&str)) -> SharedLineNetwork {
-        self.finish_inner(observer, true, false).0
+        self.finish_inner(observer, true, EdgeSink::Topology)
     }
 
     pub fn finish_topology_only_with_observer(
         self,
         observer: &mut dyn FnMut(&str),
     ) -> SharedLineNetwork {
-        self.finish_inner(observer, false, false).0
+        self.finish_inner(observer, false, EdgeSink::Topology)
     }
 
     fn finish_inner(
         mut self,
         observer: &mut dyn FnMut(&str),
         render_products: bool,
-        batched: bool,
-    ) -> (SharedLineNetwork, Vec<Vec<SharedTopologyEdge>>) {
+        mut edges: EdgeSink<'_>,
+    ) -> SharedLineNetwork {
         // Layer processing order decides topology id assignment; do not reorder.
         // Equal inputs keep their push order (the index breaks ties), as the
-        // stable `sort_by` this replaces kept them. Sorting indices and
-        // permuting in place needs 4 bytes an input, where sorting the
-        // ~250-byte inputs themselves allocated a buffer as large as them.
+        // stable `sort_by` this replaces kept them. Sorting keys and permuting
+        // in place needs 16 bytes an input, where sorting the inputs
+        // themselves allocated a buffer as large as them.
         let inputs = &self.inputs;
-        let mut order =
-            (0..u32::try_from(inputs.len()).expect("fewer than 2^32 inputs")).collect::<Vec<u32>>();
-        order.par_sort_unstable_by(|&left, &right| {
-            let (l, r) = (&inputs[left as usize], &inputs[right as usize]);
-            (
-                l.layer,
-                l.min_zoom,
-                l.sort_order,
-                l.feature_id,
-                &l.attrs,
-                left,
-            )
-                .cmp(&(
-                    r.layer,
-                    r.min_zoom,
-                    r.sort_order,
-                    r.feature_id,
-                    &r.attrs,
-                    right,
-                ))
+        let mut order = inputs
+            .par_iter()
+            .enumerate()
+            .map(|(index, input)| InputKey {
+                class: (input.layer as u32) << 16
+                    | u32::from(input.min_zoom) << 8
+                    | u32::from(input.sort_order),
+                index: u32::try_from(index).expect("fewer than 2^32 inputs"),
+                feature_id: input.feature_id,
+            })
+            .collect::<Vec<_>>();
+        order.par_sort_unstable_by(|left, right| {
+            let attrs = |key: &InputKey| &inputs[key.index as usize].attrs;
+            (left.class, left.feature_id)
+                .cmp(&(right.class, right.feature_id))
+                .then_with(|| attrs(left).cmp(attrs(right)))
+                .then_with(|| left.index.cmp(&right.index))
         });
-        permute_in_place(&mut self.inputs, &order);
+        permute_in_place(
+            &mut self.inputs,
+            order.iter().map(|key| key.index).collect(),
+        );
         drop(order);
 
         let mut network = SharedLineNetwork::default();
@@ -171,7 +184,6 @@ impl SharedLineNetworkBuilder {
         debug_assert!(self.inputs.is_empty());
 
         observer("inputs_bucketed");
-        let mut batches = Vec::new();
         for layer_inputs in buckets {
             if layer_inputs.is_empty() {
                 continue;
@@ -181,14 +193,22 @@ impl SharedLineNetworkBuilder {
                 layer_inputs,
                 observer,
                 render_products,
-                batched.then_some(&mut batches),
+                edges.reborrow(),
             );
         }
 
         observer("layers_appended");
-        network.stats.topology_nodes = network.topology.nodes.len();
-        network.stats.topology_edges =
-            network.topology.edges.len() + batches.iter().map(Vec::len).sum::<usize>();
+        (network.stats.topology_nodes, network.stats.topology_edges) = match &edges {
+            EdgeSink::Topology => (network.topology.nodes.len(), network.topology.edges.len()),
+            EdgeSink::Batches(batches) => (
+                network.topology.nodes.len(),
+                batches.iter().map(Vec::len).sum(),
+            ),
+            EdgeSink::Runs(runs) => (
+                runs.node_source_ids.len(),
+                runs.runs.iter().map(|run| run.segments.len()).sum(),
+            ),
+        };
         network.stats.render_lines = network.render.render_lines.len();
         network.render.render_lines.sort_by(|left, right| {
             (
@@ -208,24 +228,28 @@ impl SharedLineNetworkBuilder {
                     right.end_node,
                 ))
         });
-        (network, batches)
+        network
     }
 }
 
+/// What decides an input's place in the network: its layer, minimum zoom and
+/// sort order as one number, then its feature id, its attributes, and its
+/// index.
+struct InputKey {
+    class: u32,
+    index: u32,
+    feature_id: i64,
+}
+
 /// Puts `items[order[i]]` at `i`, following each cycle of the permutation
-/// with swaps.
-pub(crate) fn permute_in_place<T>(items: &mut [T], order: &[u32]) {
+/// with swaps. A place that is done leads to itself.
+pub(crate) fn permute_in_place<T>(items: &mut [T], mut order: Vec<u32>) {
     debug_assert_eq!(items.len(), order.len());
-    let mut placed = vec![false; items.len()];
     for start in 0..items.len() {
-        if placed[start] {
-            continue;
-        }
         let mut at = start;
         loop {
-            placed[at] = true;
-            let from = order[at] as usize;
-            if from == start {
+            let from = std::mem::replace(&mut order[at], at as u32) as usize;
+            if from == start || from == at {
                 break;
             }
             items.swap(at, from);

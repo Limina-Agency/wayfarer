@@ -60,7 +60,8 @@ impl<'a> CostingPolicy<'a> {
         classes: EdgeCostClasses,
     ) -> EdgeCostDecision {
         self.model.edge_cost_inputs(
-            &EdgeCostInputs::from_parts(&record.edge, &record.shared_info, classes),
+            &EdgeCostInputs::from_parts(&record.edge, &record.shared_info, classes)
+                .with_elevation(record.elevation),
             self,
         )
     }

@@ -32,6 +32,11 @@ curl 'http://127.0.0.1:5000/route/v1/driving/7.4275,43.7397;7.4160,43.7290?steps
 | `--timeout-ms N` | 30000 | How long one request may compute before its cancel token stops it (`0`: no limit) |
 | `--cors-origin ORIGIN` | off | Send `Access-Control-Allow-Origin: ORIGIN` (e.g. `*`) and answer CORS preflights, so web pages on other origins can call the server |
 
+Each request but a matrix or a trip searches on one thread of its own, so
+requests don't wait for each other's work. Matrices and trips search on every
+core, on threads routes don't use: beside them a route gets a smaller share of
+the CPU, not a place behind them in a queue.
+
 Packages are opened and verified at start. Requests are bounded by the
 engine's own limits (`wayfarer::limits`: locations, matrix cells, trip
 stops, candidates, correlation radius, overlay sizes); the server adds a
