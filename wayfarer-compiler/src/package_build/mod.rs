@@ -747,6 +747,12 @@ pub(crate) fn numbers_nodes_by_rank(options: &PackageBuildOptions) -> bool {
     options.package_format == PackageFormat::V3 && options.cch_order
 }
 
+/// Whether an E7 value is one [`is_exact_e7`] takes: `from_e7` of it then is
+/// exact.
+fn is_e7(value: i32) -> bool {
+    (-2_000_000_000..=2_000_000_000).contains(&value)
+}
+
 /// What the package derives from an attribute class of the graph alone.
 struct ClassFacts {
     legal_reason: u8,
@@ -1696,15 +1702,23 @@ fn build_package_from(
         let (from, to) = si_nodes[shared];
         let endpoints =
             si_consistent[shared].then(|| (node_e7_of(&network, from), node_e7_of(&network, to)));
-        let exact = info
+        // Points kept as E7 pairs within the E7 range are exact as they are.
+        let as_kept = info
             .geometry
-            .iter()
-            .all(|(lat, lng)| is_exact_e7(lat) && is_exact_e7(lng));
-        let points = info
-            .geometry
-            .iter()
-            .map(|(lat, lng)| (to_e7(lat), to_e7(lng)))
-            .collect::<Vec<_>>();
+            .as_fixed()
+            .filter(|points| points.iter().all(|&(lat, lng)| is_e7(lat) && is_e7(lng)));
+        let converted;
+        let (points, exact) = match as_kept {
+            Some(points) => (points, true),
+            None => {
+                converted = (info.geometry.iter())
+                    .map(|(lat, lng)| (to_e7(lat), to_e7(lng)))
+                    .collect::<Vec<_>>();
+                let exact =
+                    (info.geometry.iter()).all(|(lat, lng)| is_exact_e7(lat) && is_exact_e7(lng));
+                (converted.as_slice(), exact)
+            }
+        };
         report.shape_point_count += points.len();
         if !exact {
             report.shape_inexact_count += 1;
@@ -1715,7 +1729,7 @@ fn build_package_from(
             exact_shape_start.push((exact_shape_points.len() / 2) as u32);
         }
         let before = shape_bytes.len();
-        encode_shape(&mut shape_bytes, &points, endpoints);
+        encode_shape(&mut shape_bytes, points, endpoints);
         if shape_bytes
             .get(before)
             .is_some_and(|header| header & 1 != 0)

@@ -107,6 +107,12 @@ impl<'a> InfoGeometry<'a> {
         self.iter().collect()
     }
 
+    /// The points as they are kept, E7 (latitude, longitude) pairs; `None` if
+    /// one of them is no E7 value.
+    pub fn as_fixed(&self) -> Option<&'a [(i32, i32)]> {
+        self.exact.is_empty().then_some(self.fixed)
+    }
+
     /// The points into `buffer`, which is cleared first.
     pub fn read_into<'b>(&self, buffer: &'b mut Vec<(f64, f64)>) -> &'b [(f64, f64)] {
         buffer.clear();
