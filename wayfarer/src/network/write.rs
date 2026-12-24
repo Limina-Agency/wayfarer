@@ -691,7 +691,7 @@ fn write_edge(
 /// The edge's line in its direction of travel, from the package.
 fn edge_line(view: &wayfarer_package::format::Sections<'_>, edge: u32, shape: &mut Vec<GeoPoint>) {
     view.edge_shape(edge, shape);
-    if view.edge_flags[edge as usize] & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED != 0 {
+    if view.edge_flags(edge as usize) & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED != 0 {
         shape.reverse();
     }
 }

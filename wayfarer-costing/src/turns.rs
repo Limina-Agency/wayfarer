@@ -53,7 +53,7 @@ pub fn gate_s(profile: MobilityProfile) -> f64 {
 /// `profile_bit`.
 #[inline]
 pub fn simple_restricted(g: &Sections<'_>, from_edge: u32, to_edge: u32, profile_bit: u16) -> bool {
-    g.edge_flags[from_edge as usize] & EDGE_FLAG_SIMPLE_RESTRICTION_FROM != 0
+    g.edge_flags(from_edge as usize) & EDGE_FLAG_SIMPLE_RESTRICTION_FROM != 0
         && simple_restricted_rows(g, from_edge, to_edge, profile_bit)
 }
 
@@ -74,7 +74,7 @@ pub fn simple_restricted_rows(
 /// What the barrier between `previous` and `next` costs the profile with
 /// `profile_bit`, which loses `gate_s` at a gate (infinite: it is closed to
 /// it); 0 when the turn passes none.
-#[inline]
+#[inline(always)]
 pub fn barrier_cost(
     g: &Sections<'_>,
     previous: u32,
@@ -82,10 +82,22 @@ pub fn barrier_cost(
     profile_bit: u16,
     gate_s: f64,
 ) -> f64 {
-    if g.edge_flags[previous as usize] & EDGE_FLAG_BARRIER_AT_TARGET == 0 {
+    if g.edge_flags(previous as usize) & EDGE_FLAG_BARRIER_AT_TARGET == 0 {
         return 0.0;
     }
-    let node = g.edge_target[previous as usize];
+    cost_at_barrier(g, previous, next, profile_bit, gate_s)
+}
+
+/// [`barrier_cost`] where `previous` ends at a barrier.
+#[cold]
+fn cost_at_barrier(
+    g: &Sections<'_>,
+    previous: u32,
+    next: u32,
+    profile_bit: u16,
+    gate_s: f64,
+) -> f64 {
+    let node = g.edge_target(previous as usize);
     let Some((_, access)) = g.barrier_at(node) else {
         return 0.0;
     };
@@ -199,7 +211,7 @@ pub fn turns_of(
     v: u32,
     add: &mut dyn FnMut(u32, f32),
 ) {
-    let head = g.edge_target[states.edge(v) as usize] as usize;
+    let head = g.edge_target(states.edge(v) as usize) as usize;
     for f in g.first_out[head]..g.first_out[head + 1] {
         let weight = state_turn_weight(g, states, cost, profile_bit, barriers, v, f);
         add(states.next(v, f), weight);
@@ -233,7 +245,7 @@ pub fn metric_costs(g: &Sections<'_>, column: usize, masked: bool) -> Vec<f32> {
 pub fn node_graph<'g>(g: &Sections<'g>) -> CchGraph<'g> {
     CchGraph {
         first_out: g.first_out,
-        edge_target: g.edge_target,
+        edge_target: g.edge_targets(),
         lone_in_edge: g.lone_in_edge,
         lone_in_present: g.lone_in_present,
     }

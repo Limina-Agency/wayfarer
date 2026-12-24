@@ -3,6 +3,8 @@
 //! components with them (the correlator's reach saturation), and the
 //! engine's network diagnostics find each profile's islands with them.
 
+use crate::edges::EdgeTargets;
+
 /// No index assigned yet.
 const UNVISITED: u32 = u32::MAX;
 
@@ -12,11 +14,12 @@ const UNVISITED: u32 = u32::MAX;
 /// not overflow the stack). Returns each node's component and the number of
 /// components; components are numbered in the order Tarjan completes them
 /// (a component's successors before it).
-pub fn strongly_connected_components(
+pub fn strongly_connected_components<'a>(
     first_out: &[u32],
-    targets: &[u32],
+    targets: impl Into<EdgeTargets<'a>>,
     usable: impl Fn(usize) -> bool,
 ) -> (Vec<u32>, u32) {
+    let targets = targets.into();
     let node_count = first_out.len().saturating_sub(1);
     let mut index = vec![UNVISITED; node_count];
     let mut low = vec![0u32; node_count];
@@ -43,7 +46,7 @@ pub fn strongly_connected_components(
                 if !usable(edge) {
                     continue;
                 }
-                let next = targets[edge];
+                let next = targets.get(edge);
                 if index[next as usize] == UNVISITED {
                     index[next as usize] = next_index;
                     low[next as usize] = next_index;

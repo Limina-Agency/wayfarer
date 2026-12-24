@@ -148,6 +148,14 @@ instead of 113.0 in 791 major faults instead of 967, and without it
 (`MADV_RANDOM`, what it needs) 14.2 MiB instead of 19.8, 265 ms instead of
 315.
 
+With the edges packed as well (`docs/design/packed-edges.md`; the search arcs
+now count turns, which made the package a little larger), on Poland, builds
+before and after run in turn on one 4-core machine (2026-12-24): the package
+is 1,870.6 MiB instead of 2,302.5 (Małopolskie 173.1 instead of 213.5), and
+the same 25 cold drives read 69.8 MiB instead of 92.0 in 591 major faults
+instead of 785, or without the system's read-ahead 11.2 MiB instead of 13.7.
+Warm drives, walks and matrices take as long as before.
+
 ### Requests on Małopolskie
 
 `nightly.sh` with `REGION=malopolskie`: the gate passes (324 cases, every

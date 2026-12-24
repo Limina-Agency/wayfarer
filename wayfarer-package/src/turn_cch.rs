@@ -267,7 +267,7 @@ impl TurnGraph {
             .for_each(|(start, chunk)| {
                 let mut at = 0;
                 for e in start..(start + EDGE_CHUNK).min(m) {
-                    let head = g.edge_target[states.edge(e as u32) as usize] as usize;
+                    let head = g.edge_target.get(states.edge(e as u32) as usize) as usize;
                     let out = g.first_out[head]..g.first_out[head + 1];
                     let len = out.len();
                     for (slot, f) in chunk[at..at + len].iter_mut().zip(out) {
@@ -309,7 +309,7 @@ impl TurnGraph {
     pub fn graph(&self) -> CchGraph<'_> {
         CchGraph {
             first_out: &self.first_out,
-            edge_target: &self.arc_target,
+            edge_target: (&self.arc_target).into(),
             lone_in_edge: &self.lone_in,
             lone_in_present: &self.lone_present,
         }
@@ -380,7 +380,7 @@ fn turn_offsets(g: &CchGraph<'_>, states: &TurnStates) -> Option<Vec<u32>> {
     first.push(0u32);
     let mut total = 0u64;
     for e in 0..m {
-        let head = g.edge_target[states.edge(e as u32) as usize] as usize;
+        let head = g.edge_target.get(states.edge(e as u32) as usize) as usize;
         total += u64::from(g.first_out[head + 1] - g.first_out[head]);
         if total >= u64::from(u32::MAX) {
             return None;
@@ -429,7 +429,10 @@ pub fn derived_ranks(
     let mut keys = Vec::with_capacity(m);
     for u in 0..n {
         for e in g.first_out[u]..g.first_out[u + 1] {
-            let (tail, head) = (node_rank[u], node_rank[g.edge_target[e as usize] as usize]);
+            let (tail, head) = (
+                node_rank[u],
+                node_rank[g.edge_target.get(e as usize) as usize],
+            );
             let (first, second) = match order {
                 DerivedOrder::Head => (head, tail),
                 DerivedOrder::Tail => (tail, head),
@@ -468,7 +471,7 @@ mod tests {
         let (first_out, edge_target, lone_in_edge, lone_in_present) = square();
         let g = CchGraph {
             first_out: &first_out,
-            edge_target: &edge_target,
+            edge_target: (&edge_target).into(),
             lone_in_edge: &lone_in_edge,
             lone_in_present: &lone_in_present,
         };

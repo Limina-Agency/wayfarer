@@ -60,6 +60,7 @@ use wayfarer_package::MobilityProfile;
 use wayfarer_package::cch::{CchArcs, CchGraph, CustomizationArrays};
 use wayfarer_package::cch_order::CellTreeEntry;
 use wayfarer_package::cell_directory::CELL_LEVEL_NODES;
+use wayfarer_package::edges::Paces;
 use wayfarer_package::elevation::SegmentElevation;
 use wayfarer_package::format::{
     EDGE_FLAG_BARRIER_AT_TARGET, EDGE_FLAG_COMPLEX_RESTRICTION_FIRST,
@@ -105,6 +106,10 @@ pub struct PackageBuildOptions {
     /// `docs/design/paged-package.md` section 4.2), the default. Derived
     /// data: a package without it routes the same.
     pub cell_directory: bool,
+    /// Pack the edges' fields (format 3; `docs/design/packed-edges.md`), the
+    /// default. A package with an array per field routes the same, and
+    /// engines of 0.8 read it, but it is larger.
+    pub packed_edges: bool,
     /// The optional attribute groups the attribute classes store (format 3
     /// only: format 2's records have no fields for them). None writes leg
     /// attribute revision 1, the bytes of a build without them.
@@ -129,6 +134,7 @@ impl Default for PackageBuildOptions {
             stored_turn_metrics: StoredTurnMetrics::default(),
             time_zone: None,
             cell_directory: true,
+            packed_edges: true,
             attribute_groups: AttributeGroups::NONE,
             terrain: None,
             container: None,
@@ -359,6 +365,9 @@ pub struct PackageBuildReport {
     pub skipped_restriction_count: usize,
     pub skipped_simple_missing_to_edge: usize,
     pub byte_len: usize,
+    /// Whether the edges' fields are packed (`docs/design/packed-edges.md`):
+    /// yes, unless they have too many classes or the request says otherwise.
+    pub packed_edges: bool,
     pub heuristic_cost_per_m: Vec<(MobilityProfile, f64)>,
     /// Points across all stored shapes (one per shared info).
     pub shape_point_count: usize,
@@ -1517,7 +1526,7 @@ fn build_package_from(
             )
         })
         .collect::<Vec<_>>();
-    // Edge `edge`'s cost and duration, with its elevation when given; `None`
+    // Edge `edge`'s cost and (unrounded) duration, with its elevation when given; `None`
     // where the profile may not use it.
     let cost_edge = |policy: &CostModel<'_>, edge: usize, elevation: Option<SegmentElevation>| {
         let class = shared_graph_class[edge_shared_info[edge] as usize] as usize;
@@ -1533,26 +1542,29 @@ fn build_package_from(
         }
         .with_elevation(elevation);
         match policy.edge_cost_inputs(&inputs, &NoOverrides) {
-            EdgeCostDecision::Allowed(costed) => {
-                Some((costed.cost as f32, costed.duration_s as f32))
-            }
+            EdgeCostDecision::Allowed(costed) => Some((costed.cost as f32, costed.duration_s)),
             _ => None,
         }
     };
     let mut edge_cost = vec![f32::INFINITY; edge_count * column_count];
     let mut edge_duration = vec![f32::INFINITY; edge_count * column_count];
+    let mut edge_paces = Vec::with_capacity(column_count);
     for (column, profile) in column_profiles.iter().enumerate() {
         let policy = CostModel::new(*profile, &costing);
         let range = column * edge_count..(column + 1) * edge_count;
-        edge_cost[range.clone()]
+        let paces = edge_cost[range.clone()]
             .par_iter_mut()
             .zip(&mut edge_duration[range])
             .enumerate()
-            .for_each(|(edge, (cost, duration))| {
-                if let Some(costed) = cost_edge(&policy, edge, None) {
-                    (*cost, *duration) = costed;
+            .fold(Paces::default, |mut paces, (edge, (cost, duration))| {
+                if let Some((costed, seconds)) = cost_edge(&policy, edge, None) {
+                    (*cost, *duration) = (costed, seconds as f32);
+                    paces.add(edge_length[edge], seconds);
                 }
-            });
+                paces
+            })
+            .reduce(Paces::default, Paces::merge);
+        edge_paces.push(paces.into_vec());
     }
     let wheeled = 1u8 << profile_slot(MobilityProfile::Wheeled);
     for edge in 0..edge_count {
@@ -1959,6 +1971,7 @@ fn build_package_from(
         node_e7_derived,
         edge_id_base,
         nodes_by_rank,
+        packed_edges: false,
     };
 
     // Out-adjacency.
@@ -2109,7 +2122,7 @@ fn build_package_from(
         };
         let graph = CchGraph {
             first_out: &first_out,
-            edge_target: &edge_target,
+            edge_target: (&edge_target).into(),
             lone_in_edge: &lone_in_edge,
             lone_in_present: &lone_in_present,
         };
@@ -2307,6 +2320,11 @@ fn build_package_from(
             .collect::<Vec<u8>>(),
     );
     writer.put(Section::EdgeTarget, edge_target);
+
+    if options.packed_edges {
+        report.packed_edges = writer.pack_edges(&edge_paces)?;
+        clock.lap("packed edges")?;
+    }
 
     // The cell directory, last: its hashes cover the sections above.
     if nodes_by_rank && options.cell_directory {
@@ -3219,7 +3237,7 @@ mod tests {
                 assert!(expected.len() >= 3);
                 assert_eq!(shape, expected, "edge {edge} stored={stored}");
                 reversed += usize::from(
-                    view.edge_flags[edge as usize]
+                    view.edge_flags(edge as usize)
                         & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED
                         != 0,
                 );
@@ -3348,7 +3366,7 @@ mod tests {
             assert_eq!(leg.shared_info.osm_way_id, info.osm_way_id);
             for (node, expected) in [
                 (view.edge_source(edge as usize), &record.source),
-                (view.edge_target[edge as usize], &record.target),
+                (view.edge_target(edge as usize), &record.target),
             ] {
                 let (lat, lng) = view.node_lat_lng(node);
                 assert_eq!(

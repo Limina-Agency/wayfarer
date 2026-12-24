@@ -9,6 +9,23 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Packages are a fifth smaller, and need this version to open.** What
+  searches read of an edge (target, twin, access, flags, road rank, junction
+  byte, inferred speed, durations) is packed ten edges to a cache line: 6.4
+  bytes an edge and small tables instead of 23
+  (`docs/design/packed-edges.md`). Poland is 1.96 GB instead of 2.41,
+  Małopolskie 181 MB instead of 224. A cold drive of 322 km on average on
+  Poland needs 11.2 MiB of the file instead of 13.7 (70 MiB read instead of
+  92 with the system's read-ahead). Warm requests and compiles take as long
+  as before; routes and costs are the same.
+  - Engines of 0.8 and before refuse a new package as too new
+    (`RoutingPackageError::TooNew`). This version opens theirs as before.
+  - A package's dataset hash changes when it is compiled again, so overlay
+    sets bound to the old one don't match the new one.
+  - In `wayfarer-package`, `Sections` has accessors (`edge_target(edge)`,
+    `edge_twin`, `edge_flags`, `edge_road_rank`, `edge_inferred_speed`,
+    `edge_access`, `edge_durations(column)`) in place of the arrays of those
+    names. The compile report has `packedEdges`.
 - **A bundle's first routes wait less for the disk**
   (`experimental-regions`). A cold route found its containers one after
   another and waited for the disk at every step. Once its overlay is done,

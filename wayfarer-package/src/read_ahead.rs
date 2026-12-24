@@ -8,6 +8,7 @@
 //! read from the mapping: a hint that asks for the wrong part costs time
 //! only. Packages in memory, and platforms without the hint, ignore it.
 
+use crate::edges::{EdgeDurations, EdgeFields, PackedEdges};
 use crate::format::{ColumnPieceKinds, Sections};
 
 /// The least [`ReadAhead::blocks`] asks for: disks read this much in little
@@ -95,7 +96,7 @@ impl<'f> ReadAhead<'f> {
 
     /// Asks for what a search reads to settle `node` and to go on over its
     /// edges, whose costs and durations are `cost` and `duration` (by edge).
-    pub fn node(&mut self, g: &Sections<'_>, node: u32, cost: &[f32], duration: &[f32]) {
+    pub fn node(&mut self, g: &Sections<'_>, node: u32, cost: &[f32], duration: EdgeDurations<'_>) {
         let at = node as usize;
         let Some(first_out) = g.first_out.get(at..at + 2) else {
             return;
@@ -109,15 +110,27 @@ impl<'f> ReadAhead<'f> {
         self.blocks(next(), part(g.node_source_low, at..at + 1));
         self.blocks(next(), part(g.node_source_high, at..at + 1));
         let edges = first_out[0] as usize..first_out[1] as usize;
-        for array in [g.edge_target, g.edge_shared_info, g.edge_twin] {
+        self.blocks(next(), part(g.edge_shared_info, edges.clone()));
+        for array in [g.edge_length, cost] {
             self.blocks(next(), part(array, edges.clone()));
         }
-        for array in [g.edge_length, cost, duration] {
-            self.blocks(next(), part(array, edges.clone()));
+        if let EdgeDurations::Wide(duration) = duration {
+            self.blocks(next(), part(duration, edges.clone()));
         }
         self.blocks(next(), part(g.heading_start, edges.clone()));
-        for array in [g.edge_flags, g.edge_junction, g.road_rank] {
-            self.blocks(next(), part(array, edges.clone()));
+        match &g.edges {
+            EdgeFields::Wide(wide) => {
+                for array in [wide.target, wide.twin] {
+                    self.blocks(next(), part(array, edges.clone()));
+                }
+                for array in [wide.flags, wide.junction, wide.road_rank] {
+                    self.blocks(next(), part(array, edges.clone()));
+                }
+            }
+            EdgeFields::Packed(packed) => {
+                let blocks = PackedEdges::blocks_of(edges.clone());
+                self.blocks(next(), part(packed.blocks, blocks));
+            }
         }
         // The edges' shared infos lie together (each follows its first
         // edge), but for those of twins that came before: the ends do.

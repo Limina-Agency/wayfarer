@@ -460,7 +460,7 @@ impl Region {
         let ends = self.entering.iter().chain(&self.leaving).flat_map(|edge| {
             [
                 view.edge_source(*edge as usize),
-                view.edge_target[*edge as usize],
+                view.edge_target(*edge as usize),
             ]
         });
         let usable = |edge: u32| cost[edge as usize].is_finite();
@@ -1178,7 +1178,7 @@ impl Bundle {
                 .into_iter()
                 .any(|entry| {
                     let entry = entry as usize;
-                    !view.is_stub(view.edge_source(entry)) || !view.is_stub(view.edge_target[entry])
+                    !view.is_stub(view.edge_source(entry)) || !view.is_stub(view.edge_target(entry))
                 })
         });
         found
@@ -1402,14 +1402,14 @@ impl Bundle {
             let remaining = (1.0 - location.fraction_along_edge).clamp(0.0, 1.0);
             let view = views[end.region];
             // The node the seed reaches, in the container that owns it.
-            let at = if view.is_stub(view.edge_target[end.edge as usize]) {
+            let at = if view.is_stub(view.edge_target(end.edge as usize)) {
                 self.cross(end.region, end.edge)
             } else {
                 Some((end.region, end.edge))
             };
             if let (true, Some((region, edge))) = (cost.is_finite(), at) {
                 sources[region].push((
-                    views[region].edge_target[edge as usize],
+                    views[region].edge_target(edge as usize),
                     cost * remaining + origin_approach[index],
                 ));
             }
@@ -2341,7 +2341,7 @@ fn find_edge(
             view.node_xyz_fixed[at + 2],
         ]
     };
-    let (source, target) = (from.edge_source(edge), from.edge_target[edge]);
+    let (source, target) = from.edge_ends(edge);
     let (source_at, target_at) = (position(from, source), position(from, target));
     let way = from.portal_ref_of_edge(edge).way_id;
     let length = from.edge_length[edge];
@@ -2354,7 +2354,7 @@ fn find_edge(
     let mut found = Vec::new();
     for node in sources {
         for other in to.first_out[node as usize]..to.first_out[node as usize + 1] {
-            let other_target = to.edge_target[other as usize];
+            let other_target = to.edge_target(other as usize);
             if position(to, other_target) == target_at
                 && to.portal_ref_of_edge(other as usize).way_id == way
             {

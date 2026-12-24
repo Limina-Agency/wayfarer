@@ -171,7 +171,7 @@ impl Query<'_> {
             }
             let node = metric.node(tail) as usize;
             (g.first_out[node]..g.first_out[node + 1]).find_map(|edge| {
-                let head = metric.rank(g.edge_target[edge as usize]);
+                let head = metric.rank(g.edge_target(edge as usize));
                 let found = head != tail && costs.on_plateau(edge, at_tail, at(head), bound);
                 found.then_some((tail, edge, head))
             })
@@ -419,7 +419,7 @@ fn edges_without_arc(
             (g.first_out[node]..g.first_out[node + 1])
                 .filter(|edge| costs.is_usable(*edge))
                 .map(move |edge| {
-                    let head = metric.rank(g.edge_target[edge as usize]);
+                    let head = metric.rank(g.edge_target(edge as usize));
                     (rank.min(head), rank.max(head))
                 })
         })
@@ -845,7 +845,7 @@ impl Limits {
             .map(|rank| {
                 let node = metric.node(rank) as usize;
                 let out = g.first_out[node]..g.first_out[node + 1];
-                let mut out = out.map(|edge| (edge, g.edge_target[edge as usize]));
+                let mut out = out.map(|edge| (edge, g.edge_target(edge as usize)));
                 (
                     costliest(rank, &mut out),
                     costliest(rank, &mut g.in_edges(node)),
@@ -1204,7 +1204,7 @@ impl<A: Arcs> Trees<'_, A> {
     fn edges_out(&self, rank: u32) -> impl Iterator<Item = (u32, u32)> + use<'_, A> {
         let node = self.metric.node(rank) as usize;
         (self.g.first_out[node]..self.g.first_out[node + 1])
-            .map(|edge| (edge, self.metric.rank(self.g.edge_target[edge as usize])))
+            .map(|edge| (edge, self.metric.rank(self.g.edge_target(edge as usize))))
             .filter(move |(edge, head)| *head != rank && self.costs.is_usable(*edge))
     }
 
@@ -1325,7 +1325,7 @@ impl<A: Arcs> PlateauSearch<'_, A> {
         let node = self.trees.metric.node(tail) as usize;
         let (g, metric, costs) = (self.trees.g, self.trees.metric, self.trees.costs);
         (g.first_out[node]..g.first_out[node + 1]).find_map(|edge| {
-            let head = metric.rank(g.edge_target[edge as usize]);
+            let head = metric.rank(g.edge_target(edge as usize));
             if head == tail || !costs.is_usable(edge) {
                 return None;
             }

@@ -79,10 +79,10 @@ Graph compilation, Małopolskie (194 MiB extract), one run on 10 threads
 That package (format 1) stored ALT landmark distances, 88.7 MiB of it.
 Format 2 replaced them with CCH potentials computed when the package opens
 from a stored node order. Format 3 packages store the CCH search arcs for
-driving and walking (`--stored-potentials`, 34.2 MiB on Małopolskie), so
-Małopolskie's package is now 204 MiB, 0.91× Valhalla's output, or 170 MiB
-(0.76×) with `--stored-potentials none` (`wayfarer verify` lists the
-sections).
+driving and walking (`--stored-potentials`, 43.9 MiB on Małopolskie) and
+pack what searches read of the edges, so Małopolskie's package is now 173
+MiB, 0.77× Valhalla's output, or 129 MiB (0.58×) with
+`--stored-potentials none` (`wayfarer verify` lists the sections).
 
 Route quality, Małopolskie, 212 pairs (147 drives, 65 walks), with junction
 delay:

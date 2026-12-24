@@ -143,7 +143,7 @@ impl<P: Fn(u32) -> f64> Run<'_, '_, P> {
             }
             let remaining = (1.0 - origin.fraction_along_edge).clamp(0.0, 1.0);
             let start = cost * remaining + self.origin_approach[origin_index];
-            let potential = (self.potential)(g.edge_target[*edge as usize]);
+            let potential = (self.potential)(g.edge_target(*edge as usize));
             if potential.is_infinite() {
                 continue;
             }
@@ -177,7 +177,7 @@ impl<P: Fn(u32) -> f64> Run<'_, '_, P> {
                 continue;
             }
             self.counters.settled += 1;
-            let node = g.edge_target[label.edge as usize];
+            let node = g.edge_target(label.edge as usize);
             let last_traversed = label.traversed.then_some(label.edge);
 
             for (index, destination) in destinations.iter().enumerate() {
@@ -231,7 +231,7 @@ impl<P: Fn(u32) -> f64> Run<'_, '_, P> {
                 if !turn.is_finite() {
                     continue;
                 }
-                let target = g.edge_target[next as usize];
+                let target = g.edge_target(next as usize);
                 let potential = (self.potential)(target);
                 if potential.is_infinite() {
                     continue;

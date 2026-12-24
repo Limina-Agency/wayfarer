@@ -205,8 +205,8 @@ fn read(sections: &Sections<'_>, edges: &[u64]) -> Lines {
     let mut last = None;
     for key in edges {
         let (shared, edge) = ((key >> 32) as u32, *key as u32 as usize);
-        let reversed = sections.edge_flags[edge] & EDGE_FLAG_SHAPE_REVERSED != 0;
-        let (source, target) = (sections.edge_source(edge), sections.edge_target[edge]);
+        let reversed = sections.edge_flags(edge) & EDGE_FLAG_SHAPE_REVERSED != 0;
+        let (source, target) = sections.edge_ends(edge);
         let ends = if reversed {
             (target, source)
         } else {

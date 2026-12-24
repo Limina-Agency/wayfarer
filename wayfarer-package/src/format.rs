@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 
+use crate::edges::{EdgeBlock, EdgeDurations, EdgeFields, EdgeTargets, PackedEdges, WideEdges};
 use crate::{GeoPoint, MobilityProfile, RoadType, TrafficControl, math};
 
 #[cfg(not(target_endian = "little"))]
@@ -454,7 +455,42 @@ pub enum Section {
     /// Derived data: neither REQUIRED nor IDENTITY. Needs nodes numbered by
     /// rank.
     CchSearchArcs,
+    /// Format 3 (id 143), with [`PackageLayout::packed_edges`], as the
+    /// sections after it: the edges' targets, twins and classes, in blocks of
+    /// one cache line ([`crate::edges::EdgeBlock`]). They replace
+    /// [`WIDE_EDGE_SECTIONS`].
+    EdgeBlocks,
+    /// Format 3 (id 144): the targets that don't fit a block, as `[edge,
+    /// target]` by edge.
+    EdgeFarTarget,
+    /// Format 3 (id 145): the twins that don't, as `[edge, twin]` by edge.
+    EdgeFarTwin,
+    /// Format 3 (id 146): per edge class its access, inferred speed, flags,
+    /// road rank and junction byte ([`crate::edges::ClassFields`]).
+    EdgeClassFields,
+    /// Format 3 (id 147): per edge class and cost column (a class's columns
+    /// together) the f64 seconds a metre takes.
+    EdgeClassPace,
+    /// Format 3 (id 148): the durations no pace gives, as `[column, edge, f32
+    /// bits]`, in that order.
+    EdgeExactDuration,
+    /// Format 3 (id 149): the targets of [`Section::LoneInEdge`]'s edges, in
+    /// its order, which is by target: what a search for a node's own reads.
+    LoneInTarget,
 }
+
+/// The sections [`PackageLayout::packed_edges`] replaces: an array per edge
+/// field.
+pub const WIDE_EDGE_SECTIONS: [Section; 8] = [
+    Section::EdgeTarget,
+    Section::EdgeTwin,
+    Section::EdgeAccess,
+    Section::EdgeFlags,
+    Section::EdgeRoadRank,
+    Section::EdgeJunction,
+    Section::EdgeInferredSpeed,
+    Section::EdgeDuration,
+];
 
 /// The `param` of a section whose values count turn floors
 /// ([`Section::counts_turn_floors`]): the bitmask of its `columns` (a package
@@ -473,7 +509,7 @@ fn turn_floor_revision(param: u32) -> u32 {
 
 /// Every section this build knows, of any format; the internal index of
 /// [`Section`] (not its format-3 id, see [`Section::id`]).
-pub const SECTION_COUNT: usize = Section::CchSearchArcs as usize + 1;
+pub const SECTION_COUNT: usize = Section::LoneInTarget as usize + 1;
 /// The sections a format-2 table lists, in slot order: `Metadata` to
 /// `CchRank`.
 pub const FORMAT2_SECTION_COUNT: usize = Section::CchRank as usize + 1;
@@ -607,6 +643,13 @@ pub const SECTIONS: [Section; SECTION_COUNT] = [
     Section::TurnArcHead,
     Section::TurnArcWeight,
     Section::CchSearchArcs,
+    Section::EdgeBlocks,
+    Section::EdgeFarTarget,
+    Section::EdgeFarTwin,
+    Section::EdgeClassFields,
+    Section::EdgeClassPace,
+    Section::EdgeExactDuration,
+    Section::LoneInTarget,
 ];
 
 /// Whether a section is in format-3 packages.
@@ -615,7 +658,8 @@ pub enum Presence {
     /// In every format-3 package.
     Mandatory,
     /// In a format-3 package exactly when its header says so
-    /// (`NodeLatE7`, `NodeLngE7`: when positions are not derived).
+    /// (`NodeLatE7`, `NodeLngE7`: when positions are not derived; the edge
+    /// fields' two layouts).
     Conditional,
     /// Not in format 3; its id is never reused.
     Retired,
@@ -652,6 +696,13 @@ impl Section {
             Self::GridBlocks => 138,
             Self::GridBlockCellStart => 139,
             Self::SharedInfoCostTuple32 => 142,
+            Self::EdgeBlocks => 143,
+            Self::EdgeFarTarget => 144,
+            Self::EdgeFarTwin => 145,
+            Self::EdgeClassFields => 146,
+            Self::EdgeClassPace => 147,
+            Self::EdgeExactDuration => 148,
+            Self::LoneInTarget => 149,
             Self::CchFirstUp => 322,
             Self::CchUpHead => 323,
             Self::CchSearchArcs => 326,
@@ -692,6 +743,13 @@ impl Section {
             138 => Some(Self::GridBlocks),
             139 => Some(Self::GridBlockCellStart),
             142 => Some(Self::SharedInfoCostTuple32),
+            143 => Some(Self::EdgeBlocks),
+            144 => Some(Self::EdgeFarTarget),
+            145 => Some(Self::EdgeFarTwin),
+            146 => Some(Self::EdgeClassFields),
+            147 => Some(Self::EdgeClassPace),
+            148 => Some(Self::EdgeExactDuration),
+            149 => Some(Self::LoneInTarget),
             322 => Some(Self::CchFirstUp),
             323 => Some(Self::CchUpHead),
             326 => Some(Self::CchSearchArcs),
@@ -720,6 +778,14 @@ impl Section {
     /// The element size in bytes.
     pub fn element_bytes(self) -> usize {
         SECTION_ELEMENT_BYTES[self as usize]
+    }
+
+    fn is_wide_edge_section(self) -> bool {
+        WIDE_EDGE_SECTIONS.contains(&self)
+    }
+
+    fn is_packed_edge_section(self) -> bool {
+        self as usize >= Self::EdgeBlocks as usize && self as usize <= Self::LoneInTarget as usize
     }
 
     /// Whether a format-2 table lists the section.
@@ -759,6 +825,9 @@ impl Section {
             | Self::GridCellStart
             | Self::SharedInfoCostTuple => Presence::Retired,
             Self::NodeLatE7 | Self::NodeLngE7 | Self::CchCellTree => Presence::Conditional,
+            _ if self.is_wide_edge_section() || self.is_packed_edge_section() => {
+                Presence::Conditional
+            }
             Self::CchFirstUp
             | Self::CchUpHead
             | Self::CchMetric
@@ -840,6 +909,8 @@ impl Section {
                 Presence::Mandatory => true,
                 Presence::Conditional => match self {
                     Self::CchCellTree => layout.nodes_by_rank,
+                    _ if self.is_wide_edge_section() => !layout.packed_edges,
+                    _ if self.is_packed_edge_section() => layout.packed_edges,
                     _ => !layout.node_e7_derived,
                 },
                 Presence::Retired | Presence::Optional => false,
@@ -1019,6 +1090,13 @@ pub const SECTION_ELEMENT_BYTES: [usize; SECTION_COUNT] = [
     4, // TurnArcHead (format 3, optional)
     4, // TurnArcWeight (format 3, optional)
     4, // CchSearchArcs: u32 words (format 3, optional)
+    size_of::<EdgeBlock>(), // EdgeBlocks: ten edges each (format 3)
+    8, // EdgeFarTarget: edge u32, target u32 (format 3)
+    8, // EdgeFarTwin: edge u32, twin u32 (format 3)
+    8, // EdgeClassFields: one ClassFields (format 3)
+    8, // EdgeClassPace: f64 per class and column (format 3)
+    12, // EdgeExactDuration: column u32, edge u32, f32 (format 3)
+    4, // LoneInTarget: the targets of LoneInEdge (format 3)
 ];
 
 pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
@@ -1149,6 +1227,13 @@ pub const SECTION_NAMES: [&str; SECTION_COUNT] = [
     "TurnArcHead",
     "TurnArcWeight",
     "CchSearchArcs",
+    "EdgeBlocks",
+    "EdgeFarTarget",
+    "EdgeFarTwin",
+    "EdgeClassFields",
+    "EdgeClassPace",
+    "EdgeExactDuration",
+    "LoneInTarget",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1526,7 +1611,9 @@ macro_rules! pod {
         impl Pod for $t {}
     )*};
 }
-pod!(u8, u16, u32, i32, u64, i64, f32, f64, [u64; 2]);
+pod!(
+    u8, u16, u32, i32, u64, i64, f32, f64, [u64; 2], [u32; 2], [u32; 3], EdgeBlock
+);
 
 pub(crate) enum Storage {
     Mapped(Mmap),
@@ -1663,6 +1750,10 @@ pub struct PackageLayout {
     /// whose dissection tree is [`Section::CchCellTree`]. Format 3 stores no
     /// [`Section::CchRank`]; without this flag the package has no order.
     pub nodes_by_rank: bool,
+    /// Format 3: the edges' targets, twins, access, flags, road ranks,
+    /// junctions, inferred speeds and durations are packed
+    /// ([`crate::edges`]), not an array each.
+    pub packed_edges: bool,
 }
 
 // Header layout (little endian).
@@ -1679,6 +1770,8 @@ pub const HEADER_ROOT_CHECKSUM: usize = 152; // 32 bytes
 pub const LAYOUT_NODE_E7_DERIVED: u32 = 1 << 0;
 /// Format 3's header layout flag [`PackageLayout::nodes_by_rank`].
 pub const LAYOUT_NODES_BY_RANK: u32 = 1 << 1;
+/// Format 3's header layout flag [`PackageLayout::packed_edges`].
+pub const LAYOUT_PACKED_EDGES: u32 = 1 << 2;
 
 // Format 3 header (little endian; `docs/design/format-3.md`, section 2.1).
 // The magic and version are where format 2 has them, and the table entry
@@ -1686,7 +1779,7 @@ pub const LAYOUT_NODES_BY_RANK: u32 = 1 << 1;
 pub const HEADER_V3_TABLE_OFFSET: usize = 16; // u64, 64-aligned
 pub const HEADER_V3_COUNTS: usize = 24; // 6 x u64 (see [`PackageCounts`])
 /// u64; bit 0 [`LAYOUT_NODE_E7_DERIVED`], bit 1 [`LAYOUT_NODES_BY_RANK`],
-/// every other bit must be zero.
+/// bit 2 [`LAYOUT_PACKED_EDGES`], every other bit must be zero.
 pub const HEADER_V3_LAYOUT_FLAGS: usize = 72;
 pub const HEADER_V3_EDGE_ID_BASE: usize = 80;
 pub const HEADER_V3_ROOT_CHECKSUM: usize = 224; // 32 bytes
@@ -2476,41 +2569,24 @@ impl CostTuples<'_> {
     }
 }
 
-/// Per edge its profile bits and SAR bits: [`Section::EdgeProfileAccess`]
-/// (format 2: slot bits 0-5, SAR bits 6-7) or [`Section::EdgeAccess`]
-/// (format 3: slot bits 0-13, SAR bits 14-15).
-#[derive(Debug, Clone, Copy)]
-pub struct EdgeAccess<'g>(pub ProfileMasks<'g>);
+/// The profile bits and SAR bits of an edge, as [`Section::EdgeAccess`] has
+/// them: slot bits 0-13, SAR bits 14-15. Format 2's slot bits are 0-5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeAccess(pub u16);
 
-impl EdgeAccess<'_> {
-    /// The slot bits of the profiles with legal access to `edge`.
+impl EdgeAccess {
+    /// The slot bits of the profiles with legal access to the edge.
     #[inline]
-    pub fn profiles(&self, edge: usize) -> u16 {
-        match self.0 {
-            ProfileMasks::Narrow(masks) => u16::from(masks[edge] & crate::sar::ACCESS_PROFILE_BITS),
-            ProfileMasks::Wide(masks) => masks[edge] & 0x3fff,
-        }
+    pub fn profiles(self) -> u16 {
+        self.0 & !EDGE_ACCESS_SAR_BITS
     }
 
-    /// The SAR bits of `edge`, in format 2's places
+    /// The SAR bits of the edge, in format 2's places
     /// ([`crate::sar::ACCESS_VEHICLE_PHYSICAL`],
     /// [`crate::sar::ACCESS_WRONG_WAY`]) whatever the format.
     #[inline]
-    pub fn sar(&self, edge: usize) -> u8 {
-        match self.0 {
-            ProfileMasks::Narrow(masks) => masks[edge] & !crate::sar::ACCESS_PROFILE_BITS,
-            ProfileMasks::Wide(masks) => {
-                (masks[edge] >> 8) as u8 & !crate::sar::ACCESS_PROFILE_BITS
-            }
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    pub fn sar(self) -> u8 {
+        (self.0 >> 8) as u8 & !crate::sar::ACCESS_PROFILE_BITS
     }
 }
 
@@ -2896,11 +2972,11 @@ impl PackageFile {
     /// cell holds, which a route's search reaches first).
     fn check_trusted(&self) -> Result<(), RoutingPackageError> {
         // The directory's check reads the adjacency at every cell's start.
-        self.read_ahead_pages(
-            [Section::NodeFirstOut],
+        self.read_ahead_pages::<u32>(
+            Section::NodeFirstOut,
             self.stored_cell_entries()
                 .flatten()
-                .map(|entry| entry.node_start),
+                .map(|entry| entry.node_start as usize),
         );
         if self.layout.nodes_by_rank
             && !crate::cch_order::is_cell_tree(&self.cell_tree(), self.counts.node_count)
@@ -2909,6 +2985,7 @@ impl PackageFile {
                 "the cell tree is invalid".into(),
             ));
         }
+        self.check_edge_classes()?;
         self.check_cell_directory()?;
         let Some(directory) = self.cell_directory() else {
             return Ok(());
@@ -2927,20 +3004,24 @@ impl PackageFile {
         }
         // A twin can lie anywhere in the package, and its edge is checked
         // against it.
-        let twins = self.slice::<u32>(Section::EdgeTwin);
-        self.read_ahead_pages(
-            [
-                Section::EdgeTwin,
-                Section::EdgeTarget,
-                Section::EdgeSharedInfo,
-            ],
-            top_runs()
-                .map(|index| directory.ranges(top, index).edges)
-                .filter_map(|edges| twins.get(edges.start as usize..edges.end as usize))
-                .flatten()
-                .filter(|twin| **twin != NO_TWIN)
-                .map(|twin| u64::from(*twin)),
-        );
+        let fields = self.edge_fields();
+        let twins = top_runs()
+            .flat_map(|index| directory.ranges(top, index).edges)
+            .map(|edge| fields.twin(edge as usize))
+            .filter(|twin| *twin != NO_TWIN)
+            .map(|twin| twin as usize)
+            .collect::<Vec<_>>();
+        self.read_ahead_pages::<u32>(Section::EdgeSharedInfo, twins.iter().copied());
+        if self.layout.packed_edges {
+            self.read_ahead_pages::<EdgeBlock>(
+                Section::EdgeBlocks,
+                twins.iter().map(|twin| twin / crate::edges::BLOCK_EDGES),
+            );
+        } else {
+            for section in [Section::EdgeTwin, Section::EdgeTarget] {
+                self.read_ahead_pages::<u32>(section, twins.iter().copied());
+            }
+        }
         for index in top_runs() {
             self.check_cell(&directory, top, index)?;
         }
@@ -2967,25 +3048,21 @@ impl PackageFile {
         let _ = (section, elements, std::mem::size_of::<T>());
     }
 
-    /// [`Self::read_ahead`] of the pages that hold `elements` (four bytes
-    /// each) of every one of `sections`. Elements far from each other each
-    /// cost a fault otherwise, which reads far more around it than its page.
-    fn read_ahead_pages<const N: usize>(
-        &self,
-        sections: [Section; N],
-        elements: impl Iterator<Item = u64>,
-    ) {
-        const PAGE_ELEMENTS: usize = 4096 / size_of::<u32>();
+    /// [`Self::read_ahead`] of the pages that hold `elements` of `section`.
+    /// Elements far from each other each cost a fault otherwise, which reads
+    /// far more around it than its page.
+    fn read_ahead_pages<T>(&self, section: Section, elements: impl Iterator<Item = usize>) {
+        let page_elements = 4096 / size_of::<T>();
         let mut pages = elements
-            .map(|element| element as usize / PAGE_ELEMENTS)
+            .map(|element| element / page_elements)
             .collect::<Vec<_>>();
         pages.sort_unstable();
         pages.dedup();
         for run in pages.chunk_by(|a, b| a + 1 == *b) {
-            let elements = run[0] * PAGE_ELEMENTS..(run[run.len() - 1] + 1) * PAGE_ELEMENTS;
-            for section in sections {
-                self.read_ahead::<u32>(section, elements.clone());
-            }
+            self.read_ahead::<T>(
+                section,
+                run[0] * page_elements..(run[run.len() - 1] + 1) * page_elements,
+            );
         }
     }
 
@@ -3009,12 +3086,12 @@ impl PackageFile {
         let shared = range(&ranges.shared);
         self.read_ahead::<u16>(Section::NodeSourceIdHigh, nodes.clone());
         self.read_ahead::<u32>(Section::NodeSourceIdLow, nodes.clone());
-        for section in [
-            Section::EdgeTarget,
-            Section::EdgeSharedInfo,
-            Section::EdgeTwin,
-            Section::EdgeLength,
-        ] {
+        for section in [Section::EdgeSharedInfo, Section::EdgeLength] {
+            self.read_ahead::<u32>(section, edges.clone());
+        }
+        // Whichever of the two the package has.
+        self.read_ahead::<EdgeBlock>(Section::EdgeBlocks, PackedEdges::blocks_of(edges.clone()));
+        for section in [Section::EdgeTarget, Section::EdgeTwin] {
             self.read_ahead::<u32>(section, edges.clone());
         }
         self.read_ahead::<u16>(Section::EdgeHeadingStart, edges.clone());
@@ -3467,20 +3544,34 @@ impl PackageFile {
                 Section::EdgeProfileAccess,
             )
         };
+        // The edge fields in arrays, or packed.
+        let packed = self.layout.packed_edges;
+        let wide = |elements: usize| Some(if packed { 0 } else { elements });
+        let blocks = if packed {
+            c.edge_count.div_ceil(crate::edges::BLOCK_EDGES)
+        } else {
+            0
+        };
+        let classes = self.slice::<u64>(Section::EdgeClassFields).len();
         let fixed = [
             (Section::NodeFirstOut, plus_one(c.node_count)),
             (Section::NodeXyzFixed, mul(c.node_count, 3)),
             (Section::NodeLatE7, Some(stored_nodes)),
             (Section::NodeLngE7, Some(stored_nodes)),
-            (Section::EdgeTarget, Some(c.edge_count)),
+            (Section::EdgeTarget, wide(c.edge_count)),
             (Section::EdgeId, Some(stored_edge_ids)),
             (Section::EdgeLength, Some(c.edge_count)),
             (Section::EdgeSharedInfo, Some(c.edge_count)),
             (Section::EdgeHeadingStart, Some(c.edge_count)),
-            (Section::EdgeFlags, Some(c.edge_count)),
-            (Section::EdgeRoadRank, Some(c.edge_count)),
+            (Section::EdgeFlags, wide(c.edge_count)),
+            (Section::EdgeRoadRank, wide(c.edge_count)),
             (Section::EdgeCost, mul(c.edge_count, c.column_count)),
-            (Section::EdgeDuration, mul(c.edge_count, c.column_count)),
+            (
+                Section::EdgeDuration,
+                mul(c.edge_count, c.column_count).and_then(wide),
+            ),
+            (Section::EdgeBlocks, Some(blocks)),
+            (Section::EdgeClassPace, mul(classes, c.column_count)),
             (Section::SharedInfoWay, Some(c.shared_info_count)),
             (Section::SharedInfoName, Some(token_rows)),
             (Section::SharedInfoRef, Some(token_rows)),
@@ -3495,8 +3586,8 @@ impl PackageFile {
                 Section::ComplexPrefixStart,
                 plus_one(c.complex_restriction_count),
             ),
-            (Section::EdgeTwin, Some(c.edge_count)),
-            (edge_access, Some(c.edge_count)),
+            (Section::EdgeTwin, wide(c.edge_count)),
+            (edge_access, wide(c.edge_count)),
             (Section::Reserved1, Some(0)),
             (Section::Reserved2, Some(0)),
             (Section::Reserved3, Some(0)),
@@ -3522,7 +3613,7 @@ impl PackageFile {
             (Section::SharedInfoCostFlags, Some(cost_rows)),
             (Section::SharedInfoCostClasses, Some(cost_rows)),
             (Section::SharedInfoSpeeds, mul(cost_rows, 3)),
-            (Section::EdgeInferredSpeed, Some(c.edge_count)),
+            (Section::EdgeInferredSpeed, wide(c.edge_count)),
             (
                 if format_3 {
                     Section::SharedInfoCostTuple32
@@ -3532,7 +3623,7 @@ impl PackageFile {
                 Some(c.shared_info_count),
             ),
             (Section::SharedInfoLegalReason, Some(c.shared_info_count)),
-            (Section::EdgeJunction, Some(c.edge_count)),
+            (Section::EdgeJunction, wide(c.edge_count)),
             (Section::NodeSourceIdLow, Some(source_ids)),
             (Section::NodeSourceIdHigh, Some(source_ids)),
             (Section::RegionInfo, Some(usize::from(format_3))),
@@ -3643,6 +3734,12 @@ impl PackageFile {
         }
         if !distinct_below(self.slice::<u32>(Section::EdgeId), span_limit) {
             return invalid("edge ids are not distinct or span too many values");
+        }
+        self.check_edge_classes()?;
+        if let EdgeFields::Packed(packed) = self.edge_fields()
+            && !packed.check_lists(c.node_count)
+        {
+            return invalid("the edges' far ends or listed durations are invalid");
         }
         // Everything per node, edge and shared info, over the whole package.
         let lone = self.check_ranges(0..c.node_count, 0..c.edge_count, 0..c.shared_info_count)?;
@@ -3838,7 +3935,7 @@ impl PackageFile {
             let view = self.view();
             let graph = crate::cch::CchGraph {
                 first_out: view.first_out,
-                edge_target: view.edge_target,
+                edge_target: view.edge_targets(),
                 lone_in_edge: view.lone_in_edge,
                 lone_in_present: view.lone_in_present,
             };
@@ -4085,7 +4182,7 @@ impl PackageFile {
         let view = self.view();
         let graph = CchGraph {
             first_out: view.first_out,
-            edge_target: view.edge_target,
+            edge_target: view.edge_targets(),
             lone_in_edge: view.lone_in_edge,
             lone_in_present: view.lone_in_present,
         };
@@ -4195,7 +4292,7 @@ impl PackageFile {
             }
             previous = Some(portal.edge);
             let source_stub = view.is_stub(view.edge_source(edge));
-            let target_stub = view.is_stub(view.edge_target[edge]);
+            let target_stub = view.is_stub(view.edge_target(edge));
             if source_stub == target_stub || portal.entering() != source_stub {
                 return invalid("portal edges");
             }
@@ -4244,7 +4341,7 @@ impl PackageFile {
         let count = view.portal_edge_count();
         for edge in 0..self.counts.edge_count {
             let crossing =
-                view.is_stub(view.edge_source(edge)) != view.is_stub(view.edge_target[edge]);
+                view.is_stub(view.edge_source(edge)) != view.is_stub(view.edge_target(edge));
             if !crossing {
                 continue;
             }
@@ -4332,23 +4429,31 @@ impl PackageFile {
             return invalid("node source ids are invalid");
         }
         let (n, s) = (c.node_count as u32, c.shared_info_count as u32);
-        if !all_of(
-            &self.slice::<u32>(Section::EdgeTarget)[edges.clone()],
-            |v| *v < n,
-        ) || !all_of(
-            &self.slice::<u32>(Section::EdgeSharedInfo)[edges.clone()],
-            |v| *v < s,
-        ) {
+        let fields = self.edge_fields();
+        let targets_ok = match &fields {
+            EdgeFields::Wide(wide) => all_of(&wide.target[edges.clone()], |v| *v < n),
+            // Their classes were checked once for all.
+            EdgeFields::Packed(packed) => packed.check_edges(edges.clone(), c.node_count),
+        };
+        if !targets_ok
+            || !all_of(
+                &self.slice::<u32>(Section::EdgeSharedInfo)[edges.clone()],
+                |v| *v < s,
+            )
+        {
             return invalid("edge reference out of range");
         }
-        if !all_of(
-            &self.slice::<u8>(Section::EdgeJunction)[edges.clone()],
-            |byte| {
-                byte & !(junction::CONTROL_MASK | junction::MINOR_APPROACH) == 0
-                    && byte & junction::CONTROL_MASK <= TrafficControl::MAX_CODE
-            },
-        ) {
-            return invalid("edge junction section is malformed");
+        if let EdgeFields::Wide(wide) = &fields {
+            if !all_of(&wide.junction[edges.clone()], |byte| {
+                junction_is_valid(*byte)
+            }) {
+                return invalid("edge junction section is malformed");
+            }
+            if !all_of(&wide.road_rank[edges.clone()], |rank| {
+                road_type_from_rank(*rank).is_some()
+            }) {
+                return invalid("edge road rank out of range");
+            }
         }
         if !all_of(
             &self.slice::<u16>(Section::EdgeHeadingStart)[edges.clone()],
@@ -4356,24 +4461,22 @@ impl PackageFile {
         ) {
             return invalid("edge headings out of range");
         }
-        if !all_of(
-            &self.slice::<u8>(Section::EdgeRoadRank)[edges.clone()],
-            |rank| road_type_from_rank(*rank).is_some(),
-        ) {
-            return invalid("edge road rank out of range");
-        }
         // The searches need non-negative arc costs: a negative or NaN one
         // breaks the label order (a path's predecessors can then form a
         // cycle). Infinity marks an edge a column can't use.
-        let columns_ok = |section: Section| {
-            let values = self.slice::<f32>(section);
+        let columns_ok = |values: &[f32]| {
             (0..c.column_count).all(|column| {
                 let base = column * c.edge_count;
                 all_of(&values[base + edges.start..base + edges.end], |v| *v >= 0.0)
             })
         };
-        if !columns_ok(Section::EdgeCost)
-            || !columns_ok(Section::EdgeDuration)
+        let durations_ok = match &fields {
+            EdgeFields::Wide(wide) => columns_ok(wide.duration),
+            // Not negative, as the lengths and the paces aren't.
+            EdgeFields::Packed(_) => true,
+        };
+        if !columns_ok(self.slice(Section::EdgeCost))
+            || !durations_ok
             || !all_of(
                 &self.slice::<f32>(Section::EdgeLength)[edges.clone()],
                 |v| v.is_finite() && *v >= 0.0,
@@ -4400,9 +4503,7 @@ impl PackageFile {
         // Twins, by blocks of nodes in parallel: the edges without a twin,
         // or `None` at a bad twin.
         let first_out = self.slice::<u32>(Section::NodeFirstOut);
-        let targets = self.slice::<u32>(Section::EdgeTarget);
         let edge_shared = self.slice::<u32>(Section::EdgeSharedInfo);
-        let twins = self.slice::<u32>(Section::EdgeTwin);
         nodes
             .into_par_iter()
             .with_min_len(CHECK_NODES)
@@ -4410,7 +4511,7 @@ impl PackageFile {
                 || 0usize,
                 |mut lone, node| {
                     for edge in first_out[node]..first_out[node + 1] {
-                        let twin = twins[edge as usize];
+                        let twin = fields.twin(edge as usize);
                         if twin == NO_TWIN {
                             lone += 1;
                             continue;
@@ -4418,8 +4519,8 @@ impl PackageFile {
                         let at = twin as usize;
                         if at >= c.edge_count
                             || twin == edge
-                            || twins[at] != edge
-                            || targets[at] as usize != node
+                            || fields.twin(at) != edge
+                            || fields.target(at) as usize != node
                             || edge_shared[at] != edge_shared[edge as usize]
                         {
                             return None;
@@ -4507,6 +4608,24 @@ impl PackageFile {
         Ok(())
     }
 
+    /// The edge classes' own checks, which the edges' rely on
+    /// ([`PackedEdges::check_classes`]).
+    fn check_edge_classes(&self) -> Result<(), RoutingPackageError> {
+        let EdgeFields::Packed(packed) = self.edge_fields() else {
+            return Ok(());
+        };
+        let fields_ok = |fields: crate::edges::ClassFields| {
+            junction_is_valid(fields.junction())
+                && road_type_from_rank(fields.road_rank()).is_some()
+        };
+        if !packed.check_classes(fields_ok) {
+            return Err(RoutingPackageError::Invalid(
+                "the edge classes are invalid".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Twins pair edges
     /// of one shared info between the same two nodes in opposite directions
     /// (an involution without fixed points), and `LoneInEdge` lists exactly
@@ -4518,8 +4637,7 @@ impl PackageFile {
     fn check_twins(&self, lone: usize) -> Result<(), RoutingPackageError> {
         let c = self.counts;
         let invalid = || RoutingPackageError::Invalid("edge twins are invalid".into());
-        let targets = self.slice::<u32>(Section::EdgeTarget);
-        let twins = self.slice::<u32>(Section::EdgeTwin);
+        let fields = self.edge_fields();
         let rank = self.slice::<u32>(Section::CchRank);
         // n distinct ranks below n: a permutation.
         if !rank.is_empty() && (rank.len() != c.node_count || !distinct_below(rank, c.node_count)) {
@@ -4540,14 +4658,20 @@ impl PackageFile {
         {
             return Err(invalid());
         }
+        let targets = self.slice::<u32>(Section::LoneInTarget);
+        if self.layout.packed_edges && targets.len() != lone {
+            return Err(invalid());
+        }
         let mut bits = vec![0u64; present.len()];
         let mut previous = None;
-        for edge in list {
-            if *edge as usize >= c.edge_count || twins[*edge as usize] != NO_TWIN {
+        for (at, edge) in list.iter().enumerate() {
+            if *edge as usize >= c.edge_count || fields.twin(*edge as usize) != NO_TWIN {
                 return Err(invalid());
             }
-            let target = targets[*edge as usize];
-            if previous.is_some_and(|key| key >= (target, *edge)) {
+            let target = fields.target(*edge as usize);
+            if previous.is_some_and(|key| key >= (target, *edge))
+                || targets.get(at).is_some_and(|stored| *stored != target)
+            {
                 return Err(invalid());
             }
             previous = Some((target, *edge));
@@ -4732,6 +4856,32 @@ impl PackageFile {
         }
     }
 
+    /// The edge fields the package packs, or has an array each of.
+    fn edge_fields(&self) -> EdgeFields<'_> {
+        if self.layout.packed_edges {
+            return EdgeFields::Packed(PackedEdges {
+                edge_count: self.counts.edge_count,
+                column_count: self.counts.column_count,
+                blocks: self.slice(Section::EdgeBlocks),
+                far_target: self.slice(Section::EdgeFarTarget),
+                far_twin: self.slice(Section::EdgeFarTwin),
+                class_fields: self.slice(Section::EdgeClassFields),
+                class_pace: self.slice(Section::EdgeClassPace),
+                exact_duration: self.slice(Section::EdgeExactDuration),
+            });
+        }
+        EdgeFields::Wide(WideEdges {
+            target: self.slice(Section::EdgeTarget),
+            twin: self.slice(Section::EdgeTwin),
+            access: self.profile_masks(Section::EdgeProfileAccess, Section::EdgeAccess),
+            flags: self.slice(Section::EdgeFlags),
+            road_rank: self.slice(Section::EdgeRoadRank),
+            junction: self.slice(Section::EdgeJunction),
+            inferred_speed: self.slice(Section::EdgeInferredSpeed),
+            duration: self.slice(Section::EdgeDuration),
+        })
+    }
+
     fn barrier_accesses(&self) -> BarrierAccesses<'_> {
         if self.format_version >= 3 {
             BarrierAccesses::Wide(self.slice(Section::BarrierAccess32))
@@ -4776,7 +4926,7 @@ impl PackageFile {
             node_lng_e7: self.slice(Section::NodeLngE7),
             node_lat_lng: self.slice(Section::NodeLatLng),
             node_lat_lng_nodes: self.slice(Section::NodeLatLngNodes),
-            edge_target: self.slice(Section::EdgeTarget),
+            edges: self.edge_fields(),
             edge_id_delta: self.slice(Section::EdgeId),
             edge_ids_implied: self.format_version >= 3,
             built_edge_id_lookup: &self.edge_id_lookup,
@@ -4790,11 +4940,7 @@ impl PackageFile {
             lone_heading_end: self.slice(Section::LoneHeadingEnd),
             cch_rank: self.slice(Section::CchRank),
             nodes_by_rank: self.layout.nodes_by_rank,
-            edge_flags: self.slice(Section::EdgeFlags),
-            road_rank: self.slice(Section::EdgeRoadRank),
-            edge_junction: self.slice(Section::EdgeJunction),
             edge_cost: self.slice(Section::EdgeCost),
-            edge_duration: self.slice(Section::EdgeDuration),
             si_way: WayIds {
                 ids: self.slice(Section::SharedInfoWay),
                 wide_shared: self.slice(Section::SharedInfoWayWideShared),
@@ -4815,12 +4961,9 @@ impl PackageFile {
             complex_mask: self.profile_masks(Section::ComplexMask, Section::ComplexMask16),
             complex_prefix_start: self.slice(Section::ComplexPrefixStart),
             complex_prefix_pool: self.slice(Section::ComplexPrefixPool),
-            edge_twin: self.slice(Section::EdgeTwin),
             lone_in_present: self.slice(Section::LoneInPresent),
             lone_in_edge: self.slice(Section::LoneInEdge),
-            edge_access: EdgeAccess(
-                self.profile_masks(Section::EdgeProfileAccess, Section::EdgeAccess),
-            ),
+            lone_in_target: self.slice(Section::LoneInTarget),
             shape_start: self.byte_offsets(Section::ShapeStart, Section::ShapeStart64),
             shape_bytes: self.slice(Section::ShapeBytes),
             exact_shape_shared: self.slice(Section::ExactShapeShared),
@@ -4842,7 +4985,6 @@ impl PackageFile {
                 words: self.counts.node_count.div_ceil(64),
             },
             sar: self.metadata.sar,
-            edge_inferred_speed: self.slice(Section::EdgeInferredSpeed),
             conditional_edges: self.slice(Section::ConditionalEdges),
             conditional_shared: self.slice(Section::ConditionalShared),
             conditional_start: self.slice(Section::ConditionalStart),
@@ -5055,6 +5197,7 @@ fn parse_header_v2(
         node_e7_derived: read_u32(header, HEADER_LAYOUT_FLAGS) & LAYOUT_NODE_E7_DERIVED != 0,
         edge_id_base: read_u64(header, HEADER_EDGE_ID_BASE),
         nodes_by_rank: false,
+        packed_edges: false,
     };
     let (profile_columns, heuristic_cost_per_m) =
         read_profiles(header, HEADER_PROFILE_COLUMNS, HEADER_HEURISTIC);
@@ -5146,7 +5289,8 @@ fn parse_header_v3(
     }
     let counts = read_counts(header, HEADER_V3_COUNTS)?;
     let flags = read_u64(header, HEADER_V3_LAYOUT_FLAGS);
-    let unknown_flags = flags & !u64::from(LAYOUT_NODE_E7_DERIVED | LAYOUT_NODES_BY_RANK);
+    let unknown_flags =
+        flags & !u64::from(LAYOUT_NODE_E7_DERIVED | LAYOUT_NODES_BY_RANK | LAYOUT_PACKED_EDGES);
     if unknown_flags != 0 {
         return Err(RoutingPackageError::TooNew(format!(
             "the package needs layout flags {unknown_flags:#x}, which this build doesn't read"
@@ -5156,6 +5300,7 @@ fn parse_header_v3(
         node_e7_derived: flags & u64::from(LAYOUT_NODE_E7_DERIVED) != 0,
         edge_id_base: read_u64(header, HEADER_V3_EDGE_ID_BASE),
         nodes_by_rank: flags & u64::from(LAYOUT_NODES_BY_RANK) != 0,
+        packed_edges: flags & u64::from(LAYOUT_PACKED_EDGES) != 0,
     };
     if header[HEADER_V3_ZERO].iter().any(|byte| *byte != 0) {
         return Err(invalid("reserved header bytes are not zero".into()));
@@ -5388,7 +5533,10 @@ pub struct Sections<'g> {
     pub node_lat_lng: &'g [f64],
     /// The sorted nodes that are not their E7 position.
     pub node_lat_lng_nodes: &'g [u32],
-    pub edge_target: &'g [u32],
+    /// The edges' targets, twins, access, flags, road ranks, junctions,
+    /// inferred speeds and durations, packed or not: read them through
+    /// [`Self::edge_target`] and its siblings.
+    pub edges: EdgeFields<'g>,
     /// Edge id - `edge_id_base` per edge (see [`Self::edge_id`]); empty
     /// when the ids are implied.
     pub edge_id_delta: &'g [u32],
@@ -5407,12 +5555,7 @@ pub struct Sections<'g> {
     pub edge_length: &'g [f32],
     pub edge_shared_info: &'g [u32],
     pub heading_start: &'g [u16],
-    pub edge_flags: &'g [u8],
-    pub road_rank: &'g [u8],
-    /// [`junction::encode`] per edge.
-    pub edge_junction: &'g [u8],
     pub edge_cost: &'g [f32],
-    pub edge_duration: &'g [f32],
     pub si_way: WayIds<'g>,
     /// Name and ref tokens of a shared info (`si_name[shared]`).
     pub si_name: ClassTokens<'g>,
@@ -5429,17 +5572,15 @@ pub struct Sections<'g> {
     pub complex_mask: ProfileMasks<'g>,
     pub complex_prefix_start: &'g [u32],
     pub complex_prefix_pool: &'g [u32],
-    /// Per edge its twin or [`NO_TWIN`] (see [`Section::EdgeTwin`]).
-    pub edge_twin: &'g [u32],
     /// `[node / 64]` bits at the targets of `lone_in_edge`.
     pub lone_in_present: &'g [u64],
     /// The edges without a twin, sorted by (target, edge).
     pub lone_in_edge: &'g [u32],
+    /// The targets of `lone_in_edge`, with packed edges; empty without
+    /// (see [`Sections::lone_in_edges`]).
+    pub lone_in_target: &'g [u32],
     /// Their end headings.
     pub lone_heading_end: &'g [u16],
-    /// Per edge the slot bits of the profiles with legal access, and the
-    /// SAR bits.
-    pub edge_access: EdgeAccess<'g>,
     /// Byte offsets of every [`SHAPE_START_STRIDE`]th shape in
     /// `shape_bytes`, then its length.
     pub shape_start: ByteOffsets<'g>,
@@ -5467,7 +5608,6 @@ pub struct Sections<'g> {
     pub piece_kinds: PieceKinds<'g>,
     /// The package's SAR data.
     pub sar: crate::sar::SarPackageInfo,
-    pub edge_inferred_speed: &'g [u16],
     pub conditional_edges: &'g [u32],
     pub conditional_shared: &'g [u32],
     pub conditional_start: &'g [u32],
@@ -5716,24 +5856,17 @@ fn chain_node_is_valid(
     // The in-edges are the out-edges' twins and the lone in-edges (see
     // `Sections::in_edges`), in any order.
     for edge in view.first_out[n]..view.first_out[n + 1] {
-        let target = view.edge_target[edge as usize];
+        let target = view.edge_target(edge as usize);
         if !visit(0, edge, target) {
             return false;
         }
-        let twin = view.edge_twin[edge as usize];
+        let twin = view.edge_twin(edge as usize);
         if twin != NO_TWIN && !visit(1, twin, target) {
             return false;
         }
     }
     if view.lone_in_present[n / 64] & (1 << (n % 64)) != 0 {
-        let target = |edge: &u32| view.edge_target[*edge as usize];
-        let start = view
-            .lone_in_edge
-            .partition_point(|edge| target(edge) < node);
-        for edge in &view.lone_in_edge[start..] {
-            if target(edge) != node {
-                break;
-            }
+        for edge in &view.lone_in_edge[view.lone_in_edges(node)] {
             if !visit(1, *edge, view.edge_source(*edge as usize)) {
                 return false;
             }
@@ -5840,6 +5973,11 @@ fn heading_is_valid(heading: &u16) -> bool {
     *heading < 360 || *heading == NO_HEADING
 }
 
+fn junction_is_valid(byte: u8) -> bool {
+    byte & !(junction::CONTROL_MASK | junction::MINOR_APPROACH) == 0
+        && byte & junction::CONTROL_MASK <= TrafficControl::MAX_CODE
+}
+
 pub(crate) fn all_of<T: Sync>(values: &[T], ok: impl Fn(&T) -> bool + Sync) -> bool {
     use rayon::prelude::*;
     values
@@ -5914,6 +6052,55 @@ impl<'g> Sections<'g> {
         self.profiles.bit(profile)
     }
 
+    /// The node `edge` enters.
+    #[inline]
+    pub fn edge_target(&self, edge: usize) -> u32 {
+        self.edges.target(edge)
+    }
+
+    /// Every edge's [`Self::edge_target`].
+    #[inline]
+    pub fn edge_targets(&self) -> EdgeTargets<'g> {
+        self.edges.targets()
+    }
+
+    /// The twin of `edge` or [`NO_TWIN`] (see [`Section::EdgeTwin`]).
+    #[inline]
+    pub fn edge_twin(&self, edge: usize) -> u32 {
+        self.edges.twin(edge)
+    }
+
+    /// The `EDGE_FLAG_*` bits of `edge`.
+    #[inline]
+    pub fn edge_flags(&self, edge: usize) -> u8 {
+        self.edges.flags(edge)
+    }
+
+    /// The [`road_type_rank`] of `edge`.
+    #[inline]
+    pub fn edge_road_rank(&self, edge: usize) -> u8 {
+        self.edges.road_rank(edge)
+    }
+
+    /// The inferred speed of `edge` in km/h, plus one; 0 for none.
+    #[inline]
+    pub fn edge_inferred_speed(&self, edge: usize) -> u16 {
+        self.edges.inferred_speed(edge)
+    }
+
+    /// The slot bits of the profiles with legal access to `edge`, and its
+    /// SAR bits.
+    #[inline]
+    pub fn edge_access(&self, edge: usize) -> EdgeAccess {
+        self.edges.access(edge)
+    }
+
+    /// Cost column `column`'s durations of the edges.
+    #[inline]
+    pub fn edge_durations(&self, column: usize) -> EdgeDurations<'g> {
+        self.edges.durations(column, self.edge_length)
+    }
+
     /// The edges into `node` with their sources, in ascending edge order:
     /// the twins of the node's out-edges, whose sources are those out-edges'
     /// targets, and the node's edges without a twin (see
@@ -5922,24 +6109,34 @@ impl<'g> Sections<'g> {
     pub fn in_edges(&self, node: usize) -> InEdges {
         let mut items = InEdgeBuffer::default();
         for out in self.first_out[node]..self.first_out[node + 1] {
-            let twin = self.edge_twin[out as usize];
+            let (target, twin) = self.edges.target_and_twin(out as usize);
             if twin != NO_TWIN {
-                items.push((twin, self.edge_target[out as usize]));
+                items.push((twin, target));
             }
         }
         if self.lone_in_present[node / 64] & (1 << (node % 64)) != 0 {
-            let target = |edge: &u32| self.edge_target[*edge as usize] as usize;
-            let start = self
-                .lone_in_edge
-                .partition_point(|edge| target(edge) < node);
-            for edge in &self.lone_in_edge[start..] {
-                if target(edge) != node {
-                    break;
-                }
+            for edge in &self.lone_in_edge[self.lone_in_edges(node as u32)] {
                 items.push((*edge, self.edge_source(*edge as usize)));
             }
         }
         items.into_sorted()
+    }
+
+    /// The rows of `lone_in_edge` whose edges enter `node`.
+    #[inline]
+    pub fn lone_in_edges(&self, node: u32) -> std::ops::Range<usize> {
+        fn run<T>(rows: &[T], node: u32, target: impl Fn(&T) -> u32) -> std::ops::Range<usize> {
+            let start = rows.partition_point(|row| target(row) < node);
+            let more = rows[start..].iter().take_while(|row| target(row) == node);
+            start..start + more.count()
+        }
+        if self.lone_in_target.is_empty() {
+            run(self.lone_in_edge, node, |edge| {
+                self.edge_target(*edge as usize)
+            })
+        } else {
+            run(self.lone_in_target, node, |target| *target)
+        }
     }
 
     /// The node `edge` leaves: its twin's target, or for an edge without a
@@ -5947,10 +6144,29 @@ impl<'g> Sections<'g> {
     /// `first_out`).
     #[inline]
     pub fn edge_source(&self, edge: usize) -> u32 {
-        match self.edge_twin[edge] {
+        match self.edge_twin(edge) {
             NO_TWIN => self.lone_edge_source(edge),
-            twin => self.edge_target[twin as usize],
+            twin => self.edge_target(twin as usize),
         }
+    }
+
+    /// The nodes `edge` leaves and enters ([`Self::edge_source`],
+    /// [`Self::edge_target`]), for less than one at a time.
+    #[inline]
+    pub fn edge_ends(&self, edge: usize) -> (u32, u32) {
+        let (target, twin) = self.edges.target_and_twin(edge);
+        let source = match twin {
+            NO_TWIN => self.lone_edge_source(edge),
+            twin => self.edge_target(twin as usize),
+        };
+        (source, target)
+    }
+
+    /// Reads the memory `edge`'s fields are in
+    /// ([`crate::edges::EdgeFields::touch`]).
+    #[inline]
+    pub fn touch_edge(&self, edge: usize) -> u32 {
+        self.edges.touch(edge)
     }
 
     /// The heading in which `edge` ends ([`NO_HEADING`] for none): its
@@ -5959,7 +6175,7 @@ impl<'g> Sections<'g> {
     /// `LoneHeadingEnd`.
     #[inline]
     pub fn heading_end(&self, edge: usize) -> u16 {
-        match self.edge_twin[edge] {
+        match self.edge_twin(edge) {
             NO_TWIN => self.lone_heading_end(edge),
             twin => reverse_heading(self.heading_start[twin as usize]),
         }
@@ -5968,11 +6184,10 @@ impl<'g> Sections<'g> {
     /// `edge`'s row of `LoneHeadingEnd`, found by (target, edge).
     #[cold]
     fn lone_heading_end(&self, edge: usize) -> u16 {
-        let key = (self.edge_target[edge], edge as u32);
-        let at = self
-            .lone_in_edge
-            .partition_point(|lone| (self.edge_target[*lone as usize], *lone) < key);
-        self.lone_heading_end[at]
+        let rows = self.lone_in_edges(self.edge_target(edge));
+        let before =
+            self.lone_in_edge[rows.clone()].partition_point(|lone| (*lone as usize) < edge);
+        self.lone_heading_end[rows.start + before]
     }
 
     /// The node whose out-edges hold `edge`: the last with its first
@@ -5988,7 +6203,7 @@ impl<'g> Sections<'g> {
     /// The edge's [`junction`] byte.
     #[inline]
     pub fn junction(&self, edge: usize) -> u8 {
-        self.edge_junction[edge]
+        self.edges.junction(edge)
     }
 
     /// The [`crate::sar::LegalReason`] of shared info `shared`.
@@ -6156,7 +6371,7 @@ impl<'g> Sections<'g> {
         PortalRef {
             way_id: self.si_way.get(self.edge_shared_info[edge] as usize),
             from_node: node(self.edge_source(edge)),
-            to_node: node(self.edge_target[edge]),
+            to_node: node(self.edge_target(edge)),
         }
     }
 
@@ -6184,7 +6399,7 @@ impl<'g> Sections<'g> {
                 let source = *source as usize;
                 for edge in self.first_out[source]..self.first_out[source + 1] {
                     let edge = edge as usize;
-                    if self.is_portal_end(self.edge_target[edge], reference.to_node) && on_way(edge)
+                    if self.is_portal_end(self.edge_target(edge), reference.to_node) && on_way(edge)
                     {
                         edges.push(edge as u32);
                     }
@@ -6211,7 +6426,7 @@ impl<'g> Sections<'g> {
                 let source = source as usize;
                 for edge in self.first_out[source]..self.first_out[source + 1] {
                     let edge = edge as usize;
-                    if self.is_portal_end(self.edge_target[edge], reference.to_node) && on_way(edge)
+                    if self.is_portal_end(self.edge_target(edge), reference.to_node) && on_way(edge)
                     {
                         edges.push(edge as u32);
                     }
@@ -6380,7 +6595,7 @@ impl<'g> Sections<'g> {
     #[inline]
     pub fn edge_elevation(&self, edge: usize) -> Option<crate::elevation::SegmentElevation> {
         let record = self.segment_elevation(*self.edge_shared_info.get(edge)? as usize)?;
-        Some(if self.edge_flags[edge] & EDGE_FLAG_SHAPE_REVERSED != 0 {
+        Some(if self.edge_flags(edge) & EDGE_FLAG_SHAPE_REVERSED != 0 {
             record.reversed()
         } else {
             record
@@ -6546,11 +6761,12 @@ impl<'g> Sections<'g> {
     pub fn edge_shape(&self, edge: u32, out: &mut Vec<GeoPoint>) {
         let index = edge as usize;
         let shared = self.edge_shared_info[index];
-        let reversed = self.edge_flags[index] & EDGE_FLAG_SHAPE_REVERSED != 0;
+        let reversed = self.edge_flags(index) & EDGE_FLAG_SHAPE_REVERSED != 0;
+        let (source, target) = self.edge_ends(index);
         let (from, to) = if reversed {
-            (self.edge_target[index], self.edge_source(index))
+            (target, source)
         } else {
-            (self.edge_source(index), self.edge_target[index])
+            (source, target)
         };
         self.shared_shape(shared, from, to, out);
         if reversed {
@@ -6880,6 +7096,8 @@ pub struct PackageWriter {
     /// Whether nodes are numbered by rank (format 3 then holds
     /// `CchCellTree`).
     nodes_by_rank: bool,
+    /// Whether [`Self::pack_edges`] packed the edge fields.
+    packed_edges: bool,
     sections: Vec<Option<SectionData>>,
     /// [`Section::CchMetric`]'s columns (its `param`), set by
     /// [`Self::put_cch_metric`].
@@ -6990,6 +7208,7 @@ impl PackageWriter {
             header: Vec::new(),
             node_e7_derived: false,
             nodes_by_rank: false,
+            packed_edges: false,
             sections: (0..SECTION_COUNT).map(|_| None).collect(),
             cch_metric_columns: 0,
             portal_bound_columns: 0,
@@ -7083,6 +7302,7 @@ impl PackageWriter {
         }
         self.node_e7_derived = layout.node_e7_derived;
         self.nodes_by_rank = layout.nodes_by_rank;
+        debug_assert!(!layout.packed_edges, "`pack_edges` packs them");
         self.counts = Some(counts);
         if self.format == PackageFormat::V2 {
             let words = counts.column_count * counts.node_count.div_ceil(64);
@@ -7117,6 +7337,7 @@ impl PackageWriter {
                 node_e7_derived: self.node_e7_derived,
                 edge_id_base: 0,
                 nodes_by_rank: self.nodes_by_rank,
+                packed_edges: self.packed_edges,
             },
         )
     }
@@ -7316,6 +7537,98 @@ impl PackageWriter {
         self.cch_search_columns = columns;
         self.cch_search_slopes = slopes;
         self.put(Section::CchSearchArcs, words);
+    }
+
+    /// Packs the edge fields put so far ([`crate::edges::pack`]): puts the
+    /// packed sections in the place of [`WIDE_EDGE_SECTIONS`]. `paces` are
+    /// each cost column's ([`crate::edges::Paces`]). It comes after the
+    /// header, those sections and the lengths, before the cell directory.
+    /// Only format 3 packs them, and not edges of too many classes: the
+    /// arrays then stay. Returns whether they were packed.
+    pub fn pack_edges(&mut self, paces: &[Vec<f64>]) -> std::io::Result<bool> {
+        let Some(counts) = self.counts else {
+            return Ok(false);
+        };
+        if self.format != PackageFormat::V3
+            || self.packed_edges
+            || paces.len() != counts.column_count
+        {
+            return Ok(false);
+        }
+        if let Some(error) = &self.spill_error {
+            return Err(std::io::Error::new(error.kind(), error.to_string()));
+        }
+        let spill = match &self.spill {
+            Some((file, _)) => Some(map_spill(file)?),
+            None => None,
+        };
+        let edges = counts.edge_count;
+        let packed = {
+            let wide = WideEdges {
+                target: self.put_slice(spill.as_ref(), Section::EdgeTarget, edges)?,
+                twin: self.put_slice(spill.as_ref(), Section::EdgeTwin, edges)?,
+                access: ProfileMasks::Wide(self.put_slice(
+                    spill.as_ref(),
+                    Section::EdgeAccess,
+                    edges,
+                )?),
+                flags: self.put_slice(spill.as_ref(), Section::EdgeFlags, edges)?,
+                road_rank: self.put_slice(spill.as_ref(), Section::EdgeRoadRank, edges)?,
+                junction: self.put_slice(spill.as_ref(), Section::EdgeJunction, edges)?,
+                inferred_speed: self.put_slice(
+                    spill.as_ref(),
+                    Section::EdgeInferredSpeed,
+                    edges,
+                )?,
+                duration: self.put_slice(
+                    spill.as_ref(),
+                    Section::EdgeDuration,
+                    edges * counts.column_count,
+                )?,
+            };
+            let length = self.put_slice(spill.as_ref(), Section::EdgeLength, edges)?;
+            let lone_in_target = u32s(self.bytes_in(spill.as_ref(), Section::LoneInEdge)?)
+                .iter()
+                .map(|edge| wide.target[*edge as usize])
+                .collect::<Vec<_>>();
+            crate::edges::pack(&wide, length, paces).map(|packed| (packed, lone_in_target))
+        };
+        drop(spill);
+        let Some((packed, lone_in_target)) = packed else {
+            return Ok(false);
+        };
+        for section in WIDE_EDGE_SECTIONS {
+            self.sections[section as usize] = None;
+        }
+        self.put(Section::EdgeBlocks, packed.blocks);
+        self.put(Section::EdgeFarTarget, packed.far_target);
+        self.put(Section::EdgeFarTwin, packed.far_twin);
+        self.put(Section::EdgeClassFields, packed.class_fields);
+        self.put(Section::EdgeClassPace, packed.class_pace);
+        self.put(Section::EdgeExactDuration, packed.exact_duration);
+        self.put(Section::LoneInTarget, lone_in_target);
+        self.header[HEADER_V3_LAYOUT_FLAGS] |= LAYOUT_PACKED_EDGES as u8;
+        self.packed_edges = true;
+        Ok(true)
+    }
+
+    /// The `len` elements put as `section`, read in place.
+    fn put_slice<'s, T: Pod>(
+        &'s self,
+        spill: Option<&'s Mmap>,
+        section: Section,
+        len: usize,
+    ) -> std::io::Result<&'s [T]> {
+        let bytes = self.bytes_in(spill, section)?;
+        // SAFETY: every `Pod` type accepts any bit pattern.
+        let (before, elements, after) = unsafe { bytes.align_to::<T>() };
+        if !before.is_empty() || !after.is_empty() || elements.len() != len {
+            return Err(std::io::Error::other(format!(
+                "{} was not put for every edge",
+                section.name()
+            )));
+        }
+        Ok(elements)
     }
 
     /// Puts [`Section::CellDirectory`], built from the sections put so far

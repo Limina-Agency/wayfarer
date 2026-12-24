@@ -50,8 +50,8 @@ connectivity, on roads that change by the hour.
   `verify` has checked opens with its trust token without checking again (2
   ms instead of 40 ms on Małopolskie), and a memory budget bounds what a
   package keeps between requests (64 MiB by default on the Mobile profile).
-  Packages are compact: Małopolskie's is 220 MiB with the stored potentials
-  and 170 MiB without them, against 224 MiB of Valhalla tiles for the same
+  Packages are compact: Małopolskie's is 173 MiB with the stored potentials
+  and 129 MiB without them, against 224 MiB of Valhalla tiles for the same
   region.
 - **Change the roads per request.** Closures, blocked bridges, slow-go
   stretches, newly opened tracks and ad-hoc connectors are overlays on a
@@ -79,14 +79,15 @@ overlap 0.97.
 
   | Extract | Nodes, edges | Package | Compile | Peak memory |
   |---|---|---|---|---|
-  | Małopolskie (194 MiB) | 1.07 M, 2.57 M | 204 MiB | about 16 s | 0.5 GiB |
-  | Poland (2.3 GiB) | 10.6 M, 27.4 M | 2.14 GiB | about 3.5 min | 4.8 GiB |
+  | Małopolskie (194 MiB) | 1.07 M, 2.57 M | 173 MiB | about 16 s | 0.5 GiB |
+  | Poland (2.3 GiB) | 10.6 M, 27.4 M | 1.83 GiB | about 3.5 min | 4.8 GiB |
   | Germany (5.5 GiB) | 23.7 M, 60.5 M | 5.48 GiB | about 9.5 min | 12.6 GiB |
 
   Packages include the stored CCH search arcs for driving and walking (the
-  default; with `--stored-potentials none` they are 170 MiB, 1.74 GiB and
-  4.04 GiB; `benchmarks/README.md` has the details). Germany was measured
-  before the search arcs, with the larger topology and drive metric.
+  default; with `--stored-potentials none` Małopolskie's is 129 MiB and
+  Poland's 1.32 GiB; `benchmarks/README.md` has the details). Germany was
+  measured before the search arcs and the packed edges, which make it
+  smaller.
 
   Compile memory grows
   with the road network, so a compile of Germany as one package needs about
@@ -420,8 +421,11 @@ module is about 2.8 MB, 1.0 MB gzipped. See
 - **Package format.** An engine opens formats
   `MIN_READ_FORMAT_VERSION..=ROUTING_PACKAGE_FORMAT_VERSION` (2..=3 since
   0.6, which writes format 3; 0.2.0 dropped format 1, so recompile older
-  packages). Engines before 0.6 don't open format 3. A layout change bumps
-  the format and keeps reading the previous one for at least a release;
+  packages). Engines before 0.6 don't open format 3, and engines of 0.8 and
+  before don't open the packed edges packages have had since
+  (`docs/design/packed-edges.md`): they say that the package is too new. A
+  layout change bumps the format, or sets a layout flag that engines without
+  it refuse, and keeps reading the previous one for at least a release;
   every readable format has a frozen package under
   `fixtures/routing/format-<N>/` that the tests open and route. New
   optional sections, such as the stored potentials, the cell directory or

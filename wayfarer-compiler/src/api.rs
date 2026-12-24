@@ -155,12 +155,22 @@ pub struct CompileRequest {
     #[doc(hidden)]
     #[serde(skip)]
     pub package_format: PackageFormat,
+    /// Pack the edges' fields (`docs/design/packed-edges.md`), the default.
+    /// Without it a package is about a quarter larger and routes the same,
+    /// and engines of 0.8 open it; it is not part of the JSON request.
+    #[doc(hidden)]
+    #[serde(skip, default = "packed_by_default")]
+    pub packed_edges: bool,
     /// Test support (feature `road-graph-snapshot`): also writes the road
     /// graph the package is built from to this snapshot file, for the
     /// reference oracle of parity harnesses (`REFERENCE_ROAD_GRAPH`).
     #[doc(hidden)]
     #[serde(skip)]
     pub road_graph_snapshot: Option<PathBuf>,
+}
+
+fn packed_by_default() -> bool {
+    true
 }
 
 impl CompileRequest {
@@ -181,6 +191,7 @@ impl CompileRequest {
             attribute_groups: AttributeGroups::NONE,
             terrain: None,
             container: None,
+            packed_edges: true,
             package_format: PackageFormat::V3,
             road_graph_snapshot: None,
         }
@@ -281,6 +292,7 @@ impl CompileRequest {
             options.profiles = profiles;
         }
         options.package_format = self.package_format;
+        options.packed_edges = self.packed_edges;
         options.stored_potentials = self.stored_potentials.clone();
         options.stored_turn_metrics = self.stored_turn_metrics.clone();
         options.time_zone = self

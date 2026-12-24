@@ -391,10 +391,8 @@ fn twins_derive_in_edges_sources_and_end_headings() {
     let reader = persist(&graph, &dir.path().join("twins.mrt"));
     let view = reader.package.view();
     use wayfarer_package::format::{NO_HEADING, NO_TWIN};
-    let lone = view
-        .edge_twin
-        .iter()
-        .filter(|twin| **twin == NO_TWIN)
+    let lone = (0..view.edge_count)
+        .filter(|edge| view.edge_twin(*edge) == NO_TWIN)
         .count();
     assert!(
         lone > 0 && lone < view.edge_count,
@@ -410,7 +408,7 @@ fn twins_derive_in_edges_sources_and_end_headings() {
     };
     for node in 0..view.node_count {
         let expected = (0..view.edge_count as u32)
-            .filter(|edge| view.edge_target[*edge as usize] as usize == node)
+            .filter(|edge| view.edge_target(*edge as usize) as usize == node)
             .map(|edge| (edge, source_of(edge)))
             .collect::<Vec<_>>();
         assert_eq!(

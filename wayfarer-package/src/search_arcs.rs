@@ -894,7 +894,7 @@ mod tests {
         fn graph(&self) -> CchGraph<'_> {
             CchGraph {
                 first_out: &self.first_out,
-                edge_target: &self.edge_target,
+                edge_target: (&self.edge_target).into(),
                 lone_in_edge: &self.lone_in_edge,
                 lone_in_present: &self.lone_in_present,
             }

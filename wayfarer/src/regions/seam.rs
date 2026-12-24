@@ -172,7 +172,7 @@ impl VirtualSeam {
         for node in 0..n {
             for edge in g.first_out[node]..g.first_out[node + 1] {
                 source[edge as usize] = node as u32;
-                let target = g.edge_target[edge as usize];
+                let target = g.edge_target(edge as usize);
                 if let Some(index) = separator_index(node as u32) {
                     incident[index].push(target);
                 }
@@ -205,7 +205,7 @@ impl VirtualSeam {
             let region = usize::from(owner[source[edge] as usize]);
             local[edge] = region_edges[region].len() as u32;
             region_edges[region].push(edge as u32);
-            if owner[source[edge] as usize] != owner[g.edge_target[edge] as usize] {
+            if owner[source[edge] as usize] != owner[g.edge_target(edge) as usize] {
                 portal_edge_count += 1;
             }
         }

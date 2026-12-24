@@ -144,6 +144,10 @@ pub(crate) struct CompileArgs {
         conflicts_with = "request"
     )]
     package_format: Option<PackageFormat>,
+    /// Keep an array per edge field instead of packing them, for engines of
+    /// 0.8: the package is about a quarter larger.
+    #[arg(long, hide = true, conflicts_with = "request")]
+    unpacked_edges: bool,
     /// Compile one container of a bundle, as the JSON in FILE says (the
     /// request's "container"): {"map": "map.json", "container": N, "haloM"}
     /// for a container of a map from `wayfarer partition`, or
@@ -185,6 +189,7 @@ impl CompileArgs {
         request.attribute_groups = self.attributes.unwrap_or_default();
         request.terrain = self.terrain.clone();
         request.package_format = self.package_format.unwrap_or_default();
+        request.packed_edges = !self.unpacked_edges;
         if let Some(path) = &self.container {
             let spec = std::fs::read_to_string(path)
                 .map_err(|error| format!("{}: {error}", path.display()))
