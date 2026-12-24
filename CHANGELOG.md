@@ -292,6 +292,33 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   still bound walks with the flat costs. `RoutingPackage::verify` checks the
   arcs. New in `wayfarer-costing`: `slopes`; new in `wayfarer-package`:
   `Sections::stored_slope_arcs`.
+- **Isochrones take about half the time.** The results are the same to the
+  bit. The expansion keeps one record per edge it reaches, where it kept
+  several tables, queues its labels in buckets of cost instead of a heap, in
+  the same order, and asks for the memory it is about to read. On
+  Małopolskie, 4 cores, an hour's drive around Kraków takes 0.50 s instead
+  of 0.97 and a three-hour walk 0.21 s instead of 0.37; 36 cases on foot,
+  off-road and by car are 1.3 to 2.2 times as fast, most of them 1.6 to 2.0.
+  Reverse isochrones take 0.31 s by car (0.49) and 0.08 s on foot (0.14).
+- **Travel-time rasters are 2.3 to 3.1 times as fast, and isochrone polygons
+  1.6 to 2.2 times.** The results are the same to the bit. A raster's road
+  pieces go into a packed tree in Hilbert order, sixteen boxes to a node,
+  instead of an R-tree, and a cell's search starts from the piece that won
+  the cell before it. A road travelled both ways is decoded and cut once
+  (`wayfarer_package::format::ShapeReader` reads the shapes of consecutive
+  roads without starting over at each). Polygons draw in small copies of
+  the grid that are merged, so threads no longer wait for each other's
+  rows, and measure a grid node's distance once, not once per road near it.
+  Contours that hold one another draw only what each adds to the one before.
+  On Małopolskie, 4 cores, a raster from 20 facilities takes 250 ms on foot
+  (781) and 592 ms by car (1,374), most of it now the search; an isochrone
+  with a polygon 138 ms on foot (260) and 453 ms by car (742), and with four
+  contours 195 ms (419) and 594 ms (1,115). A wide `spreadM` gains the most:
+  1,000 m on a 30 m grid takes 0.29 s on foot instead of 5.2 s. Rasters
+  need a little less memory. Polygons need more, 40 to 175 MB in these
+  runs, for the shapes they keep, the copies and, with several contours,
+  a second grid. All three are bounded.
+
 - **`wayfarer split --roads DIR` no longer reads the extract.** `wayfarer
   partition --keep-roads DIR` keeps the tagged road nodes too (barriers,
   traffic controls and motorway exits, with their tags), so the split from

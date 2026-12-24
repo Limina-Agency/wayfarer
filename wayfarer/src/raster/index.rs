@@ -9,21 +9,20 @@
 //!
 //! The pieces are kept in a local plane (metres from the grid's centre, east
 //! scaled by the cosine of the area's most poleward latitude, so that plane
-//! distances never exceed true ones) and indexed by an R-tree over (east,
-//! north, time). A cell finds its fastest piece by a best-first walk of the
-//! tree: a node's key is a lower bound (the walking time to its box plus its
-//! least network time), a piece's key its exact cost, so the first piece
-//! taken is the best. Row by row, east distances are rescaled by the
-//! cosine of the row's own latitude.
+//! distances never exceed true ones) and indexed by a packed tree over
+//! (east, north, time) (see [`super::tree`]). Row by row, east distances are
+//! rescaled by the cosine of the row's own latitude.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 
-use rstar::{AABB, RTree, RTreeNode, RTreeObject};
+use rayon::prelude::*;
+use wayfarer_package::format::{EDGE_FLAG_SHAPE_REVERSED, Sections, ShapeReader};
+use wayfarer_package::math::{asin, cos, sin};
 
+use super::keys::sort_keys;
 use super::{GridSpec, OffRoad, TICKS_PER_DEG};
-use crate::graph_view::PackageGraphView;
-use crate::package::search::analysis::IsochroneOutcome;
+use crate::graph_view::{GraphViewEdge, PackageGraphView};
+use crate::package::search::analysis::{BoundaryCrossing, IsochroneOutcome, ReachedEdge};
 
 /// Mean Earth radius of `wayfarer_package::haversine_m`, metres.
 const EARTH_RADIUS_M: f64 = 6_371_000.0;
@@ -108,22 +107,11 @@ pub(crate) struct Piece {
     pub(crate) facility: u32,
 }
 
-impl RTreeObject for Piece {
-    type Envelope = AABB<[f32; 3]>;
-
-    fn envelope(&self) -> Self::Envelope {
-        AABB::from_corners(
-            [self.x[0], self.y[0], self.t[0]],
-            [self.x[1], self.y[1], self.t[1]],
-        )
-    }
-}
-
 impl Piece {
     /// The least time to walk from `at` to some point of the piece within
-    /// `max_m` and travel the network from there (or the reverse), with
-    /// the walk's length: `None` when no point is that close.
-    fn cost(&self, local: &Local, at: [f64; 2], off_road: OffRoad) -> Option<(f64, f64)> {
+    /// `max_m` and travel the network from there (or the reverse): `None`
+    /// when no point is that close.
+    pub(super) fn cost(&self, local: &Local, at: [f64; 2], off_road: OffRoad) -> Option<f64> {
         let ax = (f64::from(self.x[0]) - at[0]) * local.sx;
         let ay = f64::from(self.y[0]) - at[1];
         let bx = (f64::from(self.x[1]) - at[0]) * local.sx;
@@ -134,7 +122,7 @@ impl Piece {
         let length = (ux * ux + uy * uy).sqrt();
         if length <= 0.0 {
             let d = (ax * ax + ay * ay).sqrt();
-            return (d <= off_road.max_m).then_some((ta.min(tb) + w * d, d));
+            return (d <= off_road.max_m).then_some(ta.min(tb) + w * d);
         }
         let (ex, ey) = (ux / length, uy / length);
         // The cell is at the origin: its projection on the line and its
@@ -161,11 +149,11 @@ impl Piece {
         };
         let s = s.clamp(lo, hi);
         let d = (h * h + (s - s0) * (s - s0)).sqrt();
-        Some((ta + k * s + w * d, d))
+        Some(ta + k * s + w * d)
     }
 
     /// The true distance from `at` to the piece.
-    fn distance(&self, local: &Local, at: [f64; 2]) -> f64 {
+    pub(super) fn distance(&self, local: &Local, at: [f64; 2]) -> f64 {
         let ax = (f64::from(self.x[0]) - at[0]) * local.sx;
         let ay = f64::from(self.y[0]) - at[1];
         let bx = (f64::from(self.x[1]) - at[0]) * local.sx;
@@ -182,192 +170,6 @@ impl Piece {
     }
 }
 
-/// The true distance from `at` to a node's box in the plane: a lower bound
-/// on the distance to anything inside.
-fn box_distance(envelope: &AABB<[f32; 3]>, local: &Local, at: [f64; 2]) -> f64 {
-    let (lower, upper) = (envelope.lower(), envelope.upper());
-    let gap = |least: f32, most: f32, value: f64| {
-        (f64::from(least) - value)
-            .max(value - f64::from(most))
-            .max(0.0)
-    };
-    let dx = gap(lower[0], upper[0], at[0]) * local.sx;
-    let dy = gap(lower[1], upper[1], at[1]);
-    (dx * dx + dy * dy).sqrt()
-}
-
-/// Every piece near a raster, indexed.
-pub(crate) struct PieceIndex {
-    tree: RTree<Piece>,
-}
-
-/// A node or piece waiting in a best-first walk.
-struct Entry<'a> {
-    key: f64,
-    seq: u64,
-    node: &'a RTreeNode<Piece>,
-}
-
-impl PartialEq for Entry<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for Entry<'_> {}
-
-impl PartialOrd for Entry<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Entry<'_> {
-    // The least key first, then the first queued: a max-heap reversed.
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .key
-            .total_cmp(&self.key)
-            .then_with(|| other.seq.cmp(&self.seq))
-    }
-}
-
-/// A best-first walk's queue, reused across the cells of a row.
-#[derive(Default)]
-pub(crate) struct Search<'a> {
-    heap: BinaryHeap<Entry<'a>>,
-    seq: u64,
-}
-
-impl<'a> Search<'a> {
-    fn reset(&mut self) {
-        self.heap.clear();
-        self.seq = 0;
-    }
-
-    fn push(&mut self, key: f64, node: &'a RTreeNode<Piece>) {
-        self.seq += 1;
-        self.heap.push(Entry {
-            key,
-            seq: self.seq,
-            node,
-        });
-    }
-}
-
-impl PieceIndex {
-    pub(crate) fn new(pieces: Vec<Piece>) -> Self {
-        Self {
-            tree: RTree::bulk_load(pieces),
-        }
-    }
-
-    #[cfg(feature = "terrain")]
-    /// Every piece, in the tree's order.
-    pub(crate) fn pieces(&self) -> impl Iterator<Item = &Piece> {
-        self.tree.iter()
-    }
-
-    /// The least time from the cell at `at` over every piece, with the
-    /// piece's facility: on a tie, the lowest facility. `None` when no
-    /// piece is within the off-road reach or `limit_s`.
-    pub(crate) fn fastest<'a>(
-        &'a self,
-        search: &mut Search<'a>,
-        local: &Local,
-        at: [f64; 2],
-        off_road: OffRoad,
-        limit_s: f64,
-    ) -> Option<(f64, u32)> {
-        search.reset();
-        let key = |node: &RTreeNode<Piece>| -> Option<f64> {
-            match node {
-                RTreeNode::Leaf(piece) => piece
-                    .cost(local, at, off_road)
-                    .map(|(cost, _)| cost)
-                    .filter(|cost| *cost <= limit_s),
-                RTreeNode::Parent(parent) => {
-                    let envelope = parent.envelope();
-                    let planar = box_distance(&envelope, local, at);
-                    let bound = off_road.s_per_m * planar + f64::from(envelope.lower()[2]);
-                    (planar <= off_road.max_m && bound <= limit_s).then_some(bound)
-                }
-            }
-        };
-        for child in self.tree.root().children() {
-            if let Some(k) = key(child) {
-                search.push(k, child);
-            }
-        }
-        let mut best: Option<(f64, u32)> = None;
-        while let Some(entry) = search.heap.pop() {
-            if best.is_some_and(|(cost, _)| entry.key > cost) {
-                break;
-            }
-            match entry.node {
-                RTreeNode::Leaf(piece) => {
-                    let better = match best {
-                        None => true,
-                        Some((cost, facility)) => {
-                            entry.key < cost || (entry.key == cost && piece.facility < facility)
-                        }
-                    };
-                    if better {
-                        best = Some((entry.key, piece.facility));
-                    }
-                }
-                RTreeNode::Parent(parent) => {
-                    for child in parent.children() {
-                        if let Some(k) = key(child)
-                            && best.is_none_or(|(cost, _)| k <= cost)
-                        {
-                            search.push(k, child);
-                        }
-                    }
-                }
-            }
-        }
-        best
-    }
-
-    /// The true distance from `at` to the nearest piece, if one is within
-    /// `max_m`.
-    pub(crate) fn nearest<'a>(
-        &'a self,
-        search: &mut Search<'a>,
-        local: &Local,
-        at: [f64; 2],
-        max_m: f64,
-    ) -> Option<f64> {
-        search.reset();
-        let key = |node: &RTreeNode<Piece>| -> Option<f64> {
-            let distance = match node {
-                RTreeNode::Leaf(piece) => piece.distance(local, at),
-                RTreeNode::Parent(parent) => box_distance(&parent.envelope(), local, at),
-            };
-            (distance <= max_m).then_some(distance)
-        };
-        for child in self.tree.root().children() {
-            if let Some(k) = key(child) {
-                search.push(k, child);
-            }
-        }
-        while let Some(entry) = search.heap.pop() {
-            match entry.node {
-                RTreeNode::Leaf(_) => return Some(entry.key),
-                RTreeNode::Parent(parent) => {
-                    for child in parent.children() {
-                        if let Some(k) = key(child) {
-                            search.push(k, child);
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-}
-
 /// How time runs along one reached stretch of an edge: `a + b · f` at
 /// fraction `f` of its length, for `f` in `lo..=hi`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -379,163 +181,362 @@ struct Timing {
     facility: u32,
 }
 
-/// The timed stretches of every edge the outcomes reach, by edge.
-fn timings(outcomes: &[IsochroneOutcome], reverse: bool, max_time_s: f64) -> Vec<(u32, Timing)> {
-    let mut timings = Vec::new();
-    for outcome in outcomes {
-        for (index, edge) in outcome.reached.iter().enumerate() {
-            let d = outcome
-                .edge_durations_s
-                .get(index)
-                .map_or(0.0, |d| f64::from(*d).max(0.0));
-            let t = edge.duration_s;
-            let facility = u32::from(edge.origins[1]);
-            let timing = if !reverse {
-                // `t` at the edge's end; an origin's own edge starts where
-                // its time is zero.
-                let lo = if d > 0.0 { (1.0 - t / d).max(0.0) } else { 0.0 };
-                Timing {
-                    lo,
-                    hi: 1.0,
-                    a: t - d,
-                    b: d,
-                    facility,
-                }
-            } else {
-                // `t` at the edge's start, with the whole edge to travel; an
-                // origin's own edge ends where its time is zero.
-                let hi = if d > 0.0 { (t / d).min(1.0) } else { 1.0 };
-                Timing {
-                    lo: 0.0,
-                    hi,
-                    a: t,
-                    b: -d,
-                    facility,
-                }
-            };
-            timings.push((edge.edge, timing));
-        }
-        for crossing in &outcome.crossings {
-            let (start, end) = (crossing.start_fraction, crossing.end_fraction);
-            let span = (end - start).abs();
-            let rate = if span > 0.0 {
-                (max_time_s - crossing.start_metric) / span
-            } else {
-                0.0
-            };
-            let facility = u32::from(crossing.origin);
-            let timing = if !reverse {
-                Timing {
-                    lo: start,
-                    hi: end,
-                    a: crossing.start_metric - rate * start,
-                    b: rate,
-                    facility,
-                }
-            } else {
-                Timing {
-                    lo: end,
-                    hi: start,
-                    a: crossing.start_metric + rate * start,
-                    b: -rate,
-                    facility,
-                }
-            };
-            timings.push((crossing.edge, timing));
+impl Timing {
+    /// A total order, equal only for the same bits.
+    fn order(&self, other: &Self) -> Ordering {
+        [self.lo, self.hi, self.a, self.b]
+            .iter()
+            .zip([other.lo, other.hi, other.a, other.b].iter())
+            .map(|(l, r)| l.total_cmp(r))
+            .find(|order| order.is_ne())
+            .unwrap_or(Ordering::Equal)
+            .then(self.facility.cmp(&other.facility))
+    }
+}
+
+/// The reached edges and crossed edges of a raster's outcomes, numbered
+/// through: the first outcome's reached edges, its crossings, then the next
+/// outcome's.
+struct Stretches<'a> {
+    outcomes: &'a [IsochroneOutcome],
+    /// The number of each outcome's first item.
+    first: Vec<usize>,
+    count: usize,
+    reverse: bool,
+    max_time_s: f64,
+}
+
+/// One edge's timed stretch.
+#[derive(Debug, Clone, Copy)]
+struct Stretch {
+    edge: u32,
+    /// From a reached edge, not a crossing.
+    reached: bool,
+    timing: Timing,
+}
+
+impl<'a> Stretches<'a> {
+    fn new(outcomes: &'a [IsochroneOutcome], reverse: bool, max_time_s: f64) -> Self {
+        let mut count = 0;
+        let first = outcomes
+            .iter()
+            .map(|outcome| {
+                let first = count;
+                count += outcome.reached.len() + outcome.crossings.len();
+                first
+            })
+            .collect();
+        Self {
+            outcomes,
+            first,
+            count,
+            reverse,
+            max_time_s,
         }
     }
-    timings.retain(|(_, timing)| timing.lo <= timing.hi && timing.lo.is_finite());
-    timings.sort_by(|(left_edge, left), (right_edge, right)| {
-        left_edge.cmp(right_edge).then_with(|| {
-            [left.lo, left.hi, left.a, left.b]
-                .iter()
-                .zip([right.lo, right.hi, right.a, right.b].iter())
-                .map(|(l, r)| l.total_cmp(r))
-                .find(|order| order.is_ne())
-                .unwrap_or(Ordering::Equal)
-                .then(left.facility.cmp(&right.facility))
-        })
-    });
-    timings.dedup();
-    timings
+
+    /// Every item's edge with the item's number, in the items' order.
+    fn edges(&self) -> impl ParallelIterator<Item = (u32, usize)> + '_ {
+        self.outcomes
+            .par_iter()
+            .zip(&self.first)
+            .flat_map(|(outcome, first)| {
+                let reached = outcome.reached.par_iter().map(|edge| edge.edge);
+                let crossed = outcome.crossings.par_iter().map(|crossing| crossing.edge);
+                reached
+                    .chain(crossed)
+                    .with_min_len(CHUNK)
+                    .enumerate()
+                    .map(move |(index, edge)| (edge, first + index))
+            })
+    }
+
+    /// Item `item`'s stretch.
+    fn get(&self, item: usize) -> Stretch {
+        let at = self.first.partition_point(|first| *first <= item) - 1;
+        let outcome = &self.outcomes[at];
+        let index = item - self.first[at];
+        match outcome.reached.get(index) {
+            Some(edge) => {
+                let d = outcome
+                    .edge_durations_s
+                    .get(index)
+                    .map_or(0.0, |d| f64::from(*d).max(0.0));
+                Stretch {
+                    edge: edge.edge,
+                    reached: true,
+                    timing: self.reached(edge, d),
+                }
+            }
+            None => {
+                let crossing = &outcome.crossings[index - outcome.reached.len()];
+                Stretch {
+                    edge: crossing.edge,
+                    reached: false,
+                    timing: self.crossed(crossing),
+                }
+            }
+        }
+    }
+
+    /// A reached edge that takes `d` seconds.
+    fn reached(&self, edge: &ReachedEdge, d: f64) -> Timing {
+        let t = edge.duration_s;
+        let facility = u32::from(edge.origins[1]);
+        if !self.reverse {
+            // `t` at the edge's end; an origin's own edge starts where its
+            // time is zero.
+            let lo = if d > 0.0 { (1.0 - t / d).max(0.0) } else { 0.0 };
+            Timing {
+                lo,
+                hi: 1.0,
+                a: t - d,
+                b: d,
+                facility,
+            }
+        } else {
+            // `t` at the edge's start, with the whole edge to travel; an
+            // origin's own edge ends where its time is zero.
+            let hi = if d > 0.0 { (t / d).min(1.0) } else { 1.0 };
+            Timing {
+                lo: 0.0,
+                hi,
+                a: t,
+                b: -d,
+                facility,
+            }
+        }
+    }
+
+    /// An edge the cut-off crosses.
+    fn crossed(&self, crossing: &BoundaryCrossing) -> Timing {
+        let (start, end) = (crossing.start_fraction, crossing.end_fraction);
+        let span = (end - start).abs();
+        let rate = if span > 0.0 {
+            (self.max_time_s - crossing.start_metric) / span
+        } else {
+            0.0
+        };
+        let facility = u32::from(crossing.origin);
+        if !self.reverse {
+            Timing {
+                lo: start,
+                hi: end,
+                a: crossing.start_metric - rate * start,
+                b: rate,
+                facility,
+            }
+        } else {
+            Timing {
+                lo: end,
+                hi: start,
+                a: crossing.start_metric + rate * start,
+                b: -rate,
+                facility,
+            }
+        }
+    }
+}
+
+/// Items one parallel task takes at a time, at least.
+const CHUNK: usize = 4_096;
+
+/// What [`cut_pieces`] cut.
+pub(crate) struct Cut {
+    pub(crate) pieces: Vec<Piece>,
+    /// The distinct edges some outcome reached.
+    pub(crate) reached_edge_count: usize,
 }
 
 /// Cuts every reached stretch a walker may join into pieces near the raster
-/// (see the module docs), appended to `out` in edge order. Edges are cut in
-/// parallel chunks and joined in order, so the pieces never depend on the
-/// thread count.
+/// (see the module docs), road by road: a road's two directions share a
+/// shape, and roads in shared info order have theirs stored one after
+/// another. Roads are cut in parallel chunks and joined in order, so the
+/// pieces never depend on the thread count.
 pub(crate) fn cut_pieces(
     view: &PackageGraphView,
     outcomes: &[IsochroneOutcome],
     reverse: bool,
     max_time_s: f64,
     frame: &Frame,
-    out: &mut Vec<Piece>,
-) {
-    use rayon::prelude::*;
-    let timings = timings(outcomes, reverse, max_time_s);
-    // Each edge's run of timings.
-    let mut groups = Vec::new();
-    let mut at = 0;
-    while at < timings.len() {
-        let edge = timings[at].0;
-        let end = timings[at..]
-            .iter()
-            .position(|(other, _)| *other != edge)
-            .map_or(timings.len(), |offset| at + offset);
-        groups.push(&timings[at..end]);
-        at = end;
+) -> Cut {
+    let g = view.routing_package().view();
+    let stretches = Stretches::new(outcomes, reverse, max_time_s);
+    // The items by road: the shared info in the high half of a key, the
+    // item's number in the low half.
+    assert!(
+        u32::try_from(stretches.count).is_ok(),
+        "a raster's searches reach fewer than 2^32 edges"
+    );
+    let mut items = Vec::with_capacity(stretches.count);
+    items.par_extend(
+        stretches
+            .edges()
+            .map(|(edge, item)| u64::from(g.edge_shared_info[edge as usize]) << 32 | item as u64),
+    );
+    let items = sort_keys(items);
+    let road_of = |item: u64| (item >> 32) as u32;
+    // Chunks that do not split a road.
+    let mut chunks = Vec::new();
+    let mut rest = items.as_slice();
+    while !rest.is_empty() {
+        let mut end = rest.len().min(CHUNK);
+        while end < rest.len() && road_of(rest[end]) == road_of(rest[end - 1]) {
+            end += 1;
+        }
+        let (chunk, after) = rest.split_at(end);
+        chunks.push(chunk);
+        rest = after;
     }
-    let chunks: Vec<Vec<Piece>> = groups
-        .par_chunks(4_096)
+    let exits = Exits::new(view);
+    let cut: Vec<(Vec<Piece>, usize)> = chunks
+        .into_par_iter()
         .map(|chunk| {
-            let mut cutter = Cutter::default();
-            let mut pieces = Vec::new();
-            for group in chunk {
-                cutter.cut(view, group, frame, &mut pieces);
+            let mut cutter = Cutter::new(&g);
+            let mut pieces = Vec::with_capacity(2 * chunk.len());
+            let mut reached_edge_count = 0;
+            // All stretches of the chunk first: the outcomes list edges in
+            // the order the search reached them, so each is a read from
+            // memory, and a short loop has many of them under way at once.
+            let mut stretches: Vec<Stretch> = chunk
+                .iter()
+                // The low half of a key is the item.
+                .map(|item| stretches.get(*item as u32 as usize))
+                .collect();
+            let mut rest = stretches.as_mut_slice();
+            for items in chunk.chunk_by(|a, b| road_of(*a) == road_of(*b)) {
+                let (road, after) = rest.split_at_mut(items.len());
+                rest = after;
+                road.sort_unstable_by(|a, b| {
+                    a.edge.cmp(&b.edge).then_with(|| a.timing.order(&b.timing))
+                });
+                reached_edge_count += road
+                    .chunk_by(|a, b| a.edge == b.edge)
+                    .filter(|edge| edge.iter().any(|stretch| stretch.reached))
+                    .count();
+                let shared = road_of(items[0]);
+                if !exits.allowed(shared) {
+                    continue;
+                }
+                for stretches in road.chunk_by(|a, b| a.edge == b.edge) {
+                    cutter.cut(shared, stretches, frame, &mut pieces);
+                }
             }
-            pieces
+            (pieces, reached_edge_count)
         })
         .collect();
-    out.reserve(chunks.iter().map(Vec::len).sum());
-    for chunk in chunks {
-        out.extend(chunk);
+    let mut pieces = Vec::with_capacity(cut.iter().map(|(pieces, _)| pieces.len()).sum());
+    let mut reached_edge_count = 0;
+    for (cut, reached) in cut {
+        pieces.extend_from_slice(&cut);
+        reached_edge_count += reached;
+    }
+    Cut {
+        pieces,
+        reached_edge_count,
     }
 }
 
-/// Scratch buffers for cutting one edge after another.
-#[derive(Default)]
-struct Cutter {
-    shape: Vec<wayfarer_package::GeoPoint>,
-    fractions: Vec<f64>,
-    plane: Vec<[f64; 2]>,
+/// Whether a walker may leave or join a road, which only its attribute class
+/// decides: read once per class.
+struct Exits<'g> {
+    request: wayfarer_package::request::RequestView<'g>,
+    class_of: &'g [u32],
+    /// 0 for a class not looked at yet, else 1 plus the answer.
+    classes: Vec<std::sync::atomic::AtomicU8>,
 }
 
-impl Cutter {
-    /// The pieces of one edge's timings (all for the same edge).
-    fn cut(
-        &mut self,
-        view: &PackageGraphView,
-        group: &[(u32, Timing)],
-        frame: &Frame,
-        out: &mut Vec<Piece>,
-    ) {
-        let edge = group[0].0;
-        let Some(record) = view.request().leg_record(edge) else {
-            return;
+impl<'g> Exits<'g> {
+    fn new(view: &'g PackageGraphView) -> Self {
+        let request = view.request();
+        let mut classes = Vec::new();
+        classes.resize_with(request.attr_class_count(), Default::default);
+        Self {
+            request,
+            class_of: view.routing_package().view().si_attr_class,
+            classes,
+        }
+    }
+
+    fn allowed(&self, shared: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(class) = self.class_of.get(shared as usize) else {
+            return false;
         };
-        if !crate::access::exit_allowed_on(&record, true) {
-            return;
+        let class = *class as usize;
+        let Some(known) = self.classes.get(class) else {
+            return false;
+        };
+        match known.load(Relaxed) {
+            0 => {
+                let allowed = self.request.class_leg_info(class).is_some_and(|info| {
+                    // An edge of the class, with nothing of its own.
+                    let edge = GraphViewEdge {
+                        edge: Default::default(),
+                        source: Default::default(),
+                        target: Default::default(),
+                        source_index: 0,
+                        target_index: 0,
+                        raw_edge_index: 0,
+                        shared_info: info,
+                        elevation: None,
+                    };
+                    crate::access::exit_allowed_on(&edge, true)
+                });
+                known.store(1 + u8::from(allowed), Relaxed);
+                allowed
+            }
+            answer => answer == 2,
         }
+    }
+}
+
+/// Cuts one edge after another, keeping the last shape: a road's two
+/// directions come one after the other, and the second reads the first's
+/// shape backwards.
+struct Cutter<'v, 'g> {
+    g: &'v Sections<'g>,
+    shapes: ShapeReader<'v, 'g>,
+    /// The kept shape's shared info and its first and last node, in shape
+    /// order.
+    kept: Option<(u32, u32, u32)>,
+    /// Whether `plane` and `lengths` run against the shape.
+    reversed: bool,
+    shape: Vec<wayfarer_package::GeoPoint>,
+    plane: Vec<[f64; 2]>,
+    /// Whether the kept shape comes near the raster.
+    near: bool,
+    /// The length of each segment, metres.
+    lengths: Vec<f64>,
+    fractions: Vec<f64>,
+}
+
+impl<'v, 'g> Cutter<'v, 'g> {
+    fn new(g: &'v Sections<'g>) -> Self {
+        Self {
+            g,
+            shapes: ShapeReader::new(g),
+            kept: None,
+            reversed: false,
+            shape: Vec::new(),
+            plane: Vec::new(),
+            near: false,
+            lengths: Vec::new(),
+            fractions: Vec::new(),
+        }
+    }
+
+    /// Reads the shape between two nodes into the plane, with the length of
+    /// each segment.
+    fn read(&mut self, (shared, from, to): (u32, u32, u32), frame: &Frame) {
         let Self {
+            shapes,
             shape,
-            fractions,
             plane,
+            lengths,
+            ..
         } = self;
-        view.routing_package().view().edge_shape(edge, shape);
-        if shape.is_empty() {
-            return;
-        }
+        shapes.shared_shape(shared, from, to, shape);
         plane.clear();
         plane.extend(shape.iter().map(|point| frame.point(point.lat, point.lng)));
         let [bx0, by0, bx1, by1] = plane.iter().fold(
@@ -547,25 +548,74 @@ impl Cutter {
             ],
             |[x0, y0, x1, y1], [x, y]| [x0.min(*x), y0.min(*y), x1.max(*x), y1.max(*y)],
         );
-        if !frame.overlaps_region([bx0, bx1], [by0, by1]) {
+        self.near = !shape.is_empty() && frame.overlaps_region([bx0, bx1], [by0, by1]);
+        self.reversed = false;
+        lengths.clear();
+        if !self.near {
             return;
         }
+        // Each length is `haversine_m` of its ends, which is the same both
+        // ways; a point's cosine serves the segments on both its sides.
+        let mut last: Option<(&wayfarer_package::GeoPoint, f64)> = None;
+        for point in shape.iter() {
+            let cos_lat = cos(point.lat.to_radians());
+            if let Some((before, cos_before)) = last {
+                let half_dlat = sin((point.lat - before.lat).to_radians() / 2.0);
+                let half_dlng = sin((point.lng - before.lng).to_radians() / 2.0);
+                let a = half_dlat * half_dlat + cos_before * cos_lat * half_dlng * half_dlng;
+                lengths.push(EARTH_RADIUS_M * (2.0 * asin(a.sqrt())));
+            }
+            last = Some((point, cos_lat));
+        }
+    }
+
+    /// The pieces of one edge's stretches, on the road `shared`.
+    fn cut(&mut self, shared: u32, stretches: &[Stretch], frame: &Frame, out: &mut Vec<Piece>) {
+        let edge = stretches[0].edge as usize;
+        let reversed = self.g.edge_flags[edge] & EDGE_FLAG_SHAPE_REVERSED != 0;
+        let (source, target) = (self.g.edge_source(edge), self.g.edge_target[edge]);
+        let (from, to) = if reversed {
+            (target, source)
+        } else {
+            (source, target)
+        };
+        let shape = (shared, from, to);
+        if self.kept != Some(shape) {
+            self.read(shape, frame);
+            self.kept = Some(shape);
+        }
+        if !self.near {
+            return;
+        }
+        if self.reversed != reversed {
+            self.plane.reverse();
+            self.lengths.reverse();
+            self.reversed = reversed;
+        }
+        let Self {
+            plane,
+            lengths,
+            fractions,
+            ..
+        } = self;
         // Fractions of the shape's length at each point.
         fractions.clear();
         fractions.push(0.0);
         let mut total = 0.0;
-        for pair in shape.windows(2) {
-            total += wayfarer_package::math::haversine_m(
-                (pair[0].lat, pair[0].lng),
-                (pair[1].lat, pair[1].lng),
-                EARTH_RADIUS_M,
-            );
+        for length in lengths.iter() {
+            total += length;
             fractions.push(total);
         }
         if total > 0.0 {
             fractions.iter_mut().for_each(|length| *length /= total);
         }
-        for (_, timing) in group {
+        let mut last = None;
+        for Stretch { timing, .. } in stretches {
+            // Not a stretch, or the one before again.
+            if !(timing.lo <= timing.hi && timing.lo.is_finite()) || last == Some(timing) {
+                continue;
+            }
+            last = Some(timing);
             let time = |f: f64| (timing.a + timing.b * f).max(0.0);
             if total <= 0.0 || plane.len() < 2 {
                 let t = time(timing.lo) as f32;
@@ -640,80 +690,18 @@ mod tests {
         // where the walk's slope equals the road's: tan = 0.1 / 2, a little
         // back towards the origin.
         let road = piece([0.0, 1_000.0], [0.0, 0.0], [0.0, 100.0]);
-        let (cost, walked) = road.cost(&FLAT, [500.0, 100.0], OFF_ROAD).unwrap();
+        let cost = road.cost(&FLAT, [500.0, 100.0], OFF_ROAD).unwrap();
         let k: f64 = 0.1;
         let w: f64 = 2.0;
         let s = 500.0 - k * 100.0 / (w * w - k * k).sqrt();
         let expected = k * s + w * (100.0f64.powi(2) + (s - 500.0).powi(2)).sqrt();
         assert!((cost - expected).abs() < 1e-6, "{cost} {expected}");
-        assert!(walked > 100.0 && walked < 100.2);
         // Better than walking straight down to x = 500.
         assert!(cost < 50.0 + 200.0);
         // On the road, the cost is the road's time.
-        let (on_road, _) = road.cost(&FLAT, [300.0, 0.0], OFF_ROAD).unwrap();
+        let on_road = road.cost(&FLAT, [300.0, 0.0], OFF_ROAD).unwrap();
         assert!((on_road - 30.0).abs() < 1e-9);
         // Beyond the reach, nothing.
         assert!(road.cost(&FLAT, [500.0, 1_500.0], OFF_ROAD).is_none());
-    }
-
-    #[test]
-    fn the_walk_is_never_shorter_than_its_plane_bound() {
-        let road = piece([10.0, 20.0], [-5.0, 30.0], [3.0, 9.0]);
-        for (x, y) in [(0.0, 0.0), (50.0, 50.0), (15.0, 12.0), (-40.0, 60.0)] {
-            let local = Local { sx: 1.3 };
-            let (cost, walked) = road.cost(&local, [x, y], OFF_ROAD).unwrap();
-            let bound = box_distance(&road.envelope(), &local, [x, y]);
-            assert!(walked + 1e-9 >= bound);
-            assert!(cost + 1e-9 >= OFF_ROAD.s_per_m * bound + 3.0);
-            assert!(road.distance(&local, [x, y]) <= walked + 1e-9);
-        }
-    }
-
-    #[test]
-    fn the_index_finds_the_brute_force_minimum() {
-        let mut pieces = Vec::new();
-        let mut state = 12_345u64;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            ((state >> 33) as f64 / (1u64 << 31) as f64) as f32
-        };
-        for facility in 0..500 {
-            let (x, y) = (next() * 5_000.0, next() * 5_000.0);
-            let t = next() * 600.0;
-            pieces.push(Piece {
-                x: [x, x + next() * 200.0 - 100.0],
-                y: [y, y + next() * 200.0 - 100.0],
-                t: [t, t + next() * 60.0],
-                facility,
-            });
-        }
-        let index = PieceIndex::new(pieces.clone());
-        let local = Local { sx: 1.1 };
-        let mut search = Search::default();
-        for _ in 0..200 {
-            let at = [f64::from(next()) * 5_000.0, f64::from(next()) * 5_000.0];
-            let brute = pieces
-                .iter()
-                .filter_map(|piece| {
-                    piece
-                        .cost(&local, at, OFF_ROAD)
-                        .map(|(cost, _)| (cost, piece.facility))
-                })
-                .filter(|(cost, _)| *cost <= 3_000.0)
-                .min_by(|l, r| l.0.total_cmp(&r.0).then(l.1.cmp(&r.1)));
-            let found = index.fastest(&mut search, &local, at, OFF_ROAD, 3_000.0);
-            assert_eq!(found, brute);
-            let nearest = pieces
-                .iter()
-                .map(|piece| piece.distance(&local, at))
-                .filter(|d| *d <= OFF_ROAD.max_m)
-                .min_by(f64::total_cmp);
-            assert_eq!(
-                index.nearest(&mut search, &local, at, OFF_ROAD.max_m),
-                nearest
-            );
-        }
     }
 }

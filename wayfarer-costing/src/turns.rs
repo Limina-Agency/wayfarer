@@ -25,7 +25,7 @@ use wayfarer_package::turn_cch::{
 };
 use wayfarer_package::turn_metric::{DirectedArcs, TurnMetrics, is_customized, metric_bit};
 
-pub use wayfarer_package::turn_cost::turn_cost;
+pub use wayfarer_package::turn_cost::{Turn, TurnFrom, turn_cost};
 
 use crate::EdgeCostFlags;
 

@@ -76,12 +76,15 @@ use crate::types::{
 
 pub mod geotiff;
 mod index;
+pub(crate) mod keys;
 #[cfg(feature = "terrain")]
 mod terrain;
+mod tree;
 
 pub use geotiff::{GeoTiffCompression, GeoTiffWriter};
 
-use index::{Frame, PieceIndex};
+use index::Frame;
+use tree::Tree;
 
 /// Lattice ticks per arc-second (the terrain lattice's, `wayfarer_layer`).
 pub const TICKS_PER_ARCSEC: i64 = 120;
@@ -874,25 +877,20 @@ impl RoutingEngine {
         let frame = Frame::new(&grid, reach_m);
         let reverse = request.direction == RouteIsochroneDirection::Reverse;
         let view = self.route_graph_view();
-        let mut reached_edges = rustc_hash::FxHashSet::default();
         let mut visited_edge_count = 0;
         let mut truncated = false;
-        let mut pieces = Vec::new();
         for outcome in &outcomes {
             visited_edge_count += outcome.counters.visited_edge_count;
             truncated |= outcome.truncated;
-            reached_edges.extend(outcome.reached.iter().map(|edge| edge.edge));
         }
-        index::cut_pieces(
-            view,
-            &outcomes,
-            reverse,
-            request.max_time_s,
-            &frame,
-            &mut pieces,
-        );
+        let index::Cut {
+            pieces,
+            reached_edge_count,
+        } = index::cut_pieces(view, &outcomes, reverse, request.max_time_s, &frame);
+        drop(outcomes);
         let road_piece_count = pieces.len();
-        let index = PieceIndex::new(pieces);
+        let index = Tree::new(&pieces);
+        drop(pieces);
         let index_ms = indexed.elapsed_ms();
 
         let facility_ids = request
@@ -993,7 +991,7 @@ impl RoutingEngine {
                 straight_line_cells: terrain_on.then_some(straight_line_cells),
                 surface_hash,
             },
-            reached_edge_count: reached_edges.len(),
+            reached_edge_count,
             visited_edge_count,
             road_piece_count,
             truncated,
@@ -1133,7 +1131,7 @@ struct Row {
 /// What every row reads.
 struct RowContext<'a> {
     layout: &'a RasterLayout,
-    index: &'a PieceIndex,
+    index: &'a Tree,
     frame: &'a Frame,
     off_road: OffRoad,
     max_time_s: f64,
@@ -1160,7 +1158,7 @@ impl RowContext<'_> {
         let wants_distance = bands.contains(&RasterBand::RoadDistance);
         let (lat, _) = layout.centre(row, 0);
         let local = self.frame.row(lat);
-        let mut search = index::Search::default();
+        let (mut by_time, mut by_distance) = (tree::Search::default(), tree::Search::default());
         let mut reached = 0;
         let mut straight_line = 0;
         for col in 0..layout.width {
@@ -1173,7 +1171,7 @@ impl RowContext<'_> {
                     None => {
                         straight_line += 1;
                         self.index
-                            .fastest(&mut search, &local, at, self.off_road, self.max_time_s)
+                            .fastest(&mut by_time, &local, at, self.off_road, self.max_time_s)
                     }
                 }
             } else {
@@ -1185,7 +1183,7 @@ impl RowContext<'_> {
             }
             let distance = if wants_distance {
                 self.index
-                    .nearest(&mut search, &local, at, self.off_road.max_m)
+                    .nearest(&mut by_distance, &local, at, self.off_road.max_m)
             } else {
                 None
             };

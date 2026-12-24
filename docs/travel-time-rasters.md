@@ -148,10 +148,11 @@ time(cell) = min over reached road points p of (network time at p + off-road leg
    - Snapping, closures, turn restrictions and departure-time rules work as
      they do for `isochrone`.
 2. **Joining the road.** Each reached stretch that a walker may leave is cut
-   into straight pieces and put in a 3D R-tree (east, north, time).
+   into straight pieces and put in a packed tree over their places and
+   their least times.
    - Walkers may not leave motorways, motorroads, bridges, tunnels, ferries
      or roads off the ground layer.
-   - For each cell, a best-first search over the tree finds the piece and
+   - For each cell, a search over the tree finds the piece and
      the point on it with the least network time plus walk, in closed form.
      So a cell can join a road at a faster point that is not the nearest one.
 3. **The off-road leg.** The leg from the cell centre to the road is always

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::correlator::Correlator;
 use crate::costing::CostingPolicy;
@@ -434,20 +434,63 @@ pub(crate) fn bucket_edges(
     reached: impl IntoIterator<Item = (u64, f64, u16)>,
     contour: &RouteIsochroneContour,
 ) -> (Vec<u64>, Vec<u16>) {
-    let mut edges = BTreeMap::<u64, (f64, u16)>::new();
-    for (edge_id, value, origin) in reached {
-        if value > contour.contour {
-            continue;
-        }
-        let entry = edges.entry(edge_id).or_insert((value, origin));
-        if (value, origin) < *entry {
-            *entry = (value, origin);
-        }
+    let mut edges = reached
+        .into_iter()
+        .filter(|(_, value, _)| *value <= contour.contour)
+        .collect::<Vec<_>>();
+    if let Some(unzipped) = sorted_by_dense_id(&edges) {
+        return unzipped;
     }
+    edges.sort_unstable_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then(left.1.total_cmp(&right.1))
+            .then(left.2.cmp(&right.2))
+    });
+    edges.dedup_by_key(|(edge_id, _, _)| *edge_id);
     edges
         .into_iter()
-        .map(|(edge_id, (_, origin))| (edge_id, origin))
+        .map(|(edge_id, _, origin)| (edge_id, origin))
         .unzip()
+}
+
+/// The ids and origins of `edges` in id order, through a bit per id of
+/// their range; `None` when that is too sparse to pay, or an id repeats.
+/// A package's ids are dense, so a large isochrone's are too.
+fn sorted_by_dense_id(edges: &[(u64, f64, u16)]) -> Option<(Vec<u64>, Vec<u16>)> {
+    let first = edges.iter().map(|(edge_id, _, _)| *edge_id).min()?;
+    let last = edges.iter().map(|(edge_id, _, _)| *edge_id).max()?;
+    let words = usize::try_from((last - first) / 64).ok()? + 1;
+    if words > edges.len() {
+        return None;
+    }
+    let place = |edge_id: u64| ((edge_id - first) as usize / 64, (edge_id - first) % 64);
+    // Each word's bits, and the ids before it.
+    let mut ids = vec![(0u64, 0usize); words];
+    for (edge_id, _, _) in edges {
+        let (word, bit) = place(*edge_id);
+        if ids[word].0 & (1 << bit) != 0 {
+            return None;
+        }
+        ids[word].0 |= 1 << bit;
+    }
+    let mut edge_ids = Vec::with_capacity(edges.len());
+    for (word, (bits, before)) in ids.iter_mut().enumerate() {
+        *before = edge_ids.len();
+        let mut left = *bits;
+        while left != 0 {
+            edge_ids.push(first + word as u64 * 64 + u64::from(left.trailing_zeros()));
+            left &= left - 1;
+        }
+    }
+    let mut origins = vec![0; edges.len()];
+    for (edge_id, _, origin) in edges.iter().filter(|(_, _, origin)| *origin != 0) {
+        let (word, bit) = place(*edge_id);
+        let (bits, before) = ids[word];
+        let rank = (bits & ((1 << bit) - 1)).count_ones() as usize;
+        origins[before + rank] = *origin;
+    }
+    Some((edge_ids, origins))
 }
 
 /// The index of `metric` in `ReachedEdge::origins` (cost, time, distance).
@@ -633,7 +676,8 @@ impl RoutingEngine {
                 request.profile,
                 graph.profile_bit(request.profile),
             ));
-        let column = handle.column(&view);
+        // Its search is bounded by the contours, not by potentials.
+        let column = handle.column_only(&view);
         let edges = candidates
             .iter()
             .map(|candidate| {
@@ -774,7 +818,7 @@ impl RoutingEngine {
                     seeding,
                 )
             }
-            None => crate::package::search::analysis::isochrone(
+            None => crate::package::search::isochrone::isochrone(
                 view, &mut state, &query, &origins, &contours, seeding,
             ),
         };
