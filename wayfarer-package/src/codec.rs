@@ -32,7 +32,11 @@ use crate::format::{unzigzag, zigzag};
 
 /// An encoding or decoding failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error(String);
+pub struct Error(
+    /// A box, so that a `Result` of nothing is two words: every field written
+    /// returns one.
+    Box<str>,
+);
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -44,30 +48,34 @@ impl std::error::Error for Error {}
 
 impl ser::Error for Error {
     fn custom<T: fmt::Display>(message: T) -> Self {
-        Self(message.to_string())
+        Self(message.to_string().into())
     }
 }
 
 impl de::Error for Error {
     fn custom<T: fmt::Display>(message: T) -> Self {
-        Self(message.to_string())
+        Self(message.to_string().into())
     }
 }
 
 fn error(message: &str) -> Error {
-    Error(message.to_string())
+    Error(message.into())
 }
 
 /// Encodes `value`.
 pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
+    // Room for most records: an attribute class or a way's facts are some
+    // hundred bytes, mostly absent fields.
+    let mut bytes = Vec::with_capacity(192);
     value.serialize(&mut Serializer { out: &mut bytes })?;
     Ok(bytes)
 }
 
 /// Encodes `value` into `writer`.
 pub fn to_writer<W: Write, T: Serialize + ?Sized>(writer: W, value: &T) -> Result<(), Error> {
-    value.serialize(&mut Serializer { out: writer })
+    value.serialize(&mut Serializer {
+        out: Writer(writer),
+    })
 }
 
 /// Decodes a `T` that fills `bytes` exactly; trailing bytes are an error.
@@ -117,28 +125,75 @@ const U16_MARKER: u8 = 251;
 const U32_MARKER: u8 = 252;
 const U64_MARKER: u8 = 253;
 
-struct Serializer<W> {
-    out: W,
+/// Where encoded bytes go. A vector takes them itself, not as a [`Write`]:
+/// a record of some eighty fields is mostly single bytes, one per absent
+/// field, and each was a call.
+trait Sink {
+    fn byte(&mut self, byte: u8) -> Result<(), Error>;
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), Error>;
 }
 
-impl<W: Write> Serializer<W> {
-    fn bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.out
-            .write_all(bytes)
-            .map_err(|io| Error(io.to_string()))
+impl Sink for &mut Vec<u8> {
+    #[inline(always)]
+    fn byte(&mut self, byte: u8) -> Result<(), Error> {
+        self.push(byte);
+        Ok(())
     }
 
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+struct Writer<W>(W);
+
+impl<W: Write> Sink for Writer<W> {
+    fn byte(&mut self, byte: u8) -> Result<(), Error> {
+        self.bytes(&[byte])
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.0
+            .write_all(bytes)
+            .map_err(|io| Error(io.to_string().into()))
+    }
+}
+
+struct Serializer<S> {
+    out: S,
+}
+
+impl<S: Sink> Serializer<S> {
+    #[inline(always)]
+    fn byte(&mut self, byte: u8) -> Result<(), Error> {
+        self.out.byte(byte)
+    }
+
+    #[inline(always)]
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.out.bytes(bytes)
+    }
+
+    #[inline]
     fn varint(&mut self, value: u64) -> Result<(), Error> {
         if value < u64::from(U16_MARKER) {
-            self.bytes(&[value as u8])
-        } else if let Ok(value) = u16::try_from(value) {
-            self.bytes(&[U16_MARKER])?;
+            self.byte(value as u8)
+        } else {
+            self.wide_varint(value)
+        }
+    }
+
+    #[inline(never)]
+    fn wide_varint(&mut self, value: u64) -> Result<(), Error> {
+        if let Ok(value) = u16::try_from(value) {
+            self.byte(U16_MARKER)?;
             self.bytes(&value.to_le_bytes())
         } else if let Ok(value) = u32::try_from(value) {
-            self.bytes(&[U32_MARKER])?;
+            self.byte(U32_MARKER)?;
             self.bytes(&value.to_le_bytes())
         } else {
-            self.bytes(&[U64_MARKER])?;
+            self.byte(U64_MARKER)?;
             self.bytes(&value.to_le_bytes())
         }
     }
@@ -149,7 +204,7 @@ impl<W: Write> Serializer<W> {
     }
 }
 
-impl<W: Write> ser::Serializer for &mut Serializer<W> {
+impl<S: Sink> ser::Serializer for &mut Serializer<S> {
     type Ok = ();
     type Error = Error;
     type SerializeSeq = Self;
@@ -164,8 +219,9 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
         false
     }
 
+    #[inline(always)]
     fn serialize_bool(self, value: bool) -> Result<(), Error> {
-        self.bytes(&[u8::from(value)])
+        self.byte(u8::from(value))
     }
     fn serialize_i8(self, value: i8) -> Result<(), Error> {
         self.bytes(&value.to_le_bytes())
@@ -183,7 +239,7 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
         Err(error("128-bit integers are not supported"))
     }
     fn serialize_u8(self, value: u8) -> Result<(), Error> {
-        self.bytes(&[value])
+        self.byte(value)
     }
     fn serialize_u16(self, value: u16) -> Result<(), Error> {
         self.varint(u64::from(value))
@@ -213,11 +269,14 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
         self.varint(value.len() as u64)?;
         self.bytes(value)
     }
+    #[inline(always)]
     fn serialize_none(self) -> Result<(), Error> {
-        self.bytes(&[0])
+        self.byte(0)
     }
+    // Not inlined, so that an absent field, as most are, is.
+    #[inline(never)]
     fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), Error> {
-        self.bytes(&[1])?;
+        self.byte(1)?;
         value.serialize(self)
     }
     fn serialize_unit(self) -> Result<(), Error> {
@@ -292,7 +351,7 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
 
 macro_rules! compound {
     ($trait:ident, $method:ident) => {
-        impl<W: Write> ser::$trait for &mut Serializer<W> {
+        impl<S: Sink> ser::$trait for &mut Serializer<S> {
             type Ok = ();
             type Error = Error;
             fn $method<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
@@ -309,7 +368,7 @@ compound!(SerializeTuple, serialize_element);
 compound!(SerializeTupleStruct, serialize_field);
 compound!(SerializeTupleVariant, serialize_field);
 
-impl<W: Write> ser::SerializeMap for &mut Serializer<W> {
+impl<S: Sink> ser::SerializeMap for &mut Serializer<S> {
     type Ok = ();
     type Error = Error;
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Error> {
@@ -323,9 +382,10 @@ impl<W: Write> ser::SerializeMap for &mut Serializer<W> {
     }
 }
 
-impl<W: Write> ser::SerializeStruct for &mut Serializer<W> {
+impl<S: Sink> ser::SerializeStruct for &mut Serializer<S> {
     type Ok = ();
     type Error = Error;
+    #[inline(always)]
     fn serialize_field<T: Serialize + ?Sized>(
         &mut self,
         _: &'static str,
@@ -338,9 +398,10 @@ impl<W: Write> ser::SerializeStruct for &mut Serializer<W> {
     }
 }
 
-impl<W: Write> ser::SerializeStructVariant for &mut Serializer<W> {
+impl<S: Sink> ser::SerializeStructVariant for &mut Serializer<S> {
     type Ok = ();
     type Error = Error;
+    #[inline(always)]
     fn serialize_field<T: Serialize + ?Sized>(
         &mut self,
         _: &'static str,

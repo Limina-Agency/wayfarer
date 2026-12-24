@@ -116,7 +116,7 @@ impl RoadGraph {
         F: FnMut(i64) -> Result<Option<RoadWayFacts>, E>,
     {
         let country_code = self.country_code.clone();
-        let mut merged = MergedWayFacts::with_capacity(self.shared_edge_infos.len());
+        let mut merged = MergedWayFacts::default();
         merged.push(way_facts_run(
             self.shared_edge_infos.edges(),
             self.shared_edge_infos.classes(),
@@ -167,7 +167,12 @@ impl RoadGraph {
         let country_code = self.country_code.clone();
         let edges = self.shared_edge_infos.edges();
         let classes = self.shared_edge_infos.classes();
-        let run_len = (edges.len() / (rayon::current_num_threads() * 8)).max(4096);
+        // Several runs a thread share the work out evenly, but a class that
+        // several runs have is worked out in each: one thread takes one run.
+        let run_len = match rayon::current_num_threads() {
+            1 => edges.len(),
+            threads => (edges.len() / (threads * 8)).max(4096),
+        };
         let mut runs = Vec::new();
         let mut offset = 0usize;
         while offset < edges.len() {
@@ -178,7 +183,7 @@ impl RoadGraph {
             runs.push(offset..end);
             offset = end;
         }
-        let mut merged = MergedWayFacts::with_capacity(edges.len());
+        let mut merged = MergedWayFacts::default();
         for batch in runs.chunks(rayon::current_num_threads().max(1)) {
             let batch = batch
                 .par_iter()
@@ -707,6 +712,7 @@ struct WayFactsRun {
 }
 
 /// Runs' classes merged in run order: each class is numbered by its first use.
+#[derive(Default)]
 struct MergedWayFacts {
     classes: SharedInfoClasses,
     classes_of: Vec<u32>,
@@ -714,15 +720,13 @@ struct MergedWayFacts {
 }
 
 impl MergedWayFacts {
-    fn with_capacity(len: usize) -> Self {
-        Self {
-            classes: SharedInfoClasses::default(),
-            classes_of: Vec::with_capacity(len),
-            fallback: Vec::new(),
-        }
-    }
-
     fn push(&mut self, run: WayFactsRun) {
+        self.fallback.extend(run.without_own_facts);
+        if self.classes.is_empty() {
+            self.classes = run.classes;
+            self.classes_of = run.classes_of;
+            return;
+        }
         let global = run
             .classes
             .into_boxes()
@@ -731,7 +735,6 @@ impl MergedWayFacts {
             .collect::<Vec<_>>();
         self.classes_of
             .extend(run.classes_of.iter().map(|local| global[*local as usize]));
-        self.fallback.extend(run.without_own_facts);
     }
 }
 

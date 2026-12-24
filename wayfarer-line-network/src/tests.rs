@@ -1023,6 +1023,42 @@ fn batched_topology_finish_matches_topology_only_finish() {
         whole.topology.edges
     );
     assert_eq!(batched.stats, whole.stats);
+
+    // The compact form holds the same edges and nodes.
+    let mut compact = SharedLineNetworkBuilder::default();
+    compact.extend_inputs(inputs());
+    let (compact, segments) = compact.finish_segment_runs(&mut |_| {});
+    assert_eq!(compact.stats, whole.stats);
+    assert_eq!(
+        segments.node_source_ids,
+        (whole.topology.nodes.iter())
+            .map(|node| node.source_node_id)
+            .collect::<Vec<_>>()
+    );
+    let mut edges = whole.topology.edges.iter();
+    for run in &segments.runs {
+        let (mut segment_start, mut point_start) = (0, 0);
+        for (line, &end) in segments.lines[run.first_line..].iter().zip(&run.line_ends) {
+            for segment in &run.segments[segment_start..end as usize] {
+                let edge = edges.next().unwrap();
+                assert_eq!((line.feature_id, line.layer), (edge.feature_id, edge.layer));
+                assert_eq!(
+                    (segment.start_node, segment.end_node),
+                    (edge.start_node, edge.end_node)
+                );
+                assert_eq!(
+                    run.points[point_start..segment.points_end as usize],
+                    (edge.geometry.iter())
+                        .map(|&(lat, lng)| (to_fixed(lat) as i32, to_fixed(lng) as i32))
+                        .collect::<Vec<_>>()
+                );
+                point_start = segment.points_end as usize;
+            }
+            segment_start = end as usize;
+        }
+        assert_eq!(point_start, run.points.len());
+    }
+    assert!(edges.next().is_none());
 }
 
 #[test]

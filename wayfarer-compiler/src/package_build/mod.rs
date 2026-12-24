@@ -7,10 +7,10 @@
 //! construction. Nodes are the
 //! endpoints of edges, ordered along a Hilbert curve over a fixed world
 //! lattice; edges are grouped by source node and ordered by edge id within a
-//! node, and shared infos by id. A compile first gives the road graph its
-//! package ids ([`renumber_in_package_order`]), so those ids, and with them
-//! every order and id in the package, follow from the graph itself rather
-//! than from the order the compiler built it in.
+//! node, and shared infos by id. The build, or the compile before it, first
+//! gives the road graph its package ids (`order`), so those ids, and with
+//! them every order and id in the package, follow from the graph itself
+//! rather than from the order the compiler built it in.
 
 mod elevation;
 mod order;
@@ -31,7 +31,7 @@ fn trace() -> bool {
     cfg!(feature = "debug-env") && std::env::var_os("WAYFARER_DEBUG").is_some()
 }
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::Instant;
 
@@ -442,43 +442,30 @@ where
 /// The road graph's normalized identity tokens (corridor turn discounts
 /// compare names, refs and route refs by them). Token equality is exactly
 /// the trimmed, ASCII-case-insensitive string equality the turn costing
-/// applies, and tokens are numbered in a fixed order over the shared infos.
+/// applies, and tokens are numbered in the order they are first asked for.
+#[derive(Default)]
 struct TokenInterner {
-    normalized: HashMap<String, u32>,
+    normalized: FxHashMap<String, u32>,
+    /// The value looked up, normalized: a new string only for a new token.
+    scratch: String,
 }
 
 impl TokenInterner {
-    fn from_shared_infos<'a>(shared_edge_infos: impl Iterator<Item = &'a SharedEdgeInfo>) -> Self {
-        let mut interner = Self {
-            normalized: HashMap::new(),
-        };
-        for info in shared_edge_infos {
-            interner.intern(info.ref_name.as_deref());
-            interner.intern(info.name.as_deref());
-            for route_ref in &info.route_refs {
-                interner.intern(Some(route_ref));
-            }
-        }
-        interner
-    }
-
-    fn normalize(value: Option<&str>) -> Option<String> {
+    /// `value`'s token, or `None` for an absent or blank one.
+    fn token(&mut self, value: Option<&str>) -> Option<u32> {
         let trimmed = value?.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
-    }
-
-    fn intern(&mut self, value: Option<&str>) {
-        let Some(normalized) = Self::normalize(value) else {
-            return;
-        };
-        if !self.normalized.contains_key(&normalized) {
-            let token = u32::try_from(self.normalized.len()).expect("token table overflow");
-            self.normalized.insert(normalized, token);
+        if trimmed.is_empty() {
+            return None;
         }
-    }
-
-    fn token(&self, value: Option<&str>) -> Option<u32> {
-        Self::normalize(value).and_then(|normalized| self.normalized.get(&normalized).copied())
+        self.scratch.clear();
+        self.scratch.push_str(trimmed);
+        self.scratch.make_ascii_lowercase();
+        if let Some(token) = self.normalized.get(&self.scratch) {
+            return Some(*token);
+        }
+        let token = u32::try_from(self.normalized.len()).expect("token table overflow");
+        self.normalized.insert(self.scratch.clone(), token);
+        Some(token)
     }
 }
 
@@ -722,55 +709,22 @@ fn order_ranks(
     Ok(wayfarer_package::cch_order::ranks(&order))
 }
 
-/// The cell-major CCH order of `graph`, which must be in package order
-/// ([`order::renumber_in_package_order`]): rank → node over the nodes edges
-/// use, and its dissection tree. It is the order format 2 stores, with the
-/// nodes of degree ≤ 2 moved into their cells, computed on the same node
-/// graph and positions.
+/// The cell-major CCH order of a graph in the package's order `package`:
+/// rank → node over the nodes edges use, and its dissection tree. It is the
+/// order format 2 stores, with the nodes of degree ≤ 2 moved into their
+/// cells, computed on the same node graph and positions.
 fn cell_major_order(
-    graph: &RoadGraph,
+    package: &order::PackageOrder,
     job: &Job<'_>,
 ) -> Result<(Vec<u32>, Vec<CellTreeEntry>), RoutingPackageError> {
-    let network = &graph.graph;
-    let sources = network.sources();
-    let targets = network.targets();
-    // The nodes edges use come first, and edges are grouped by source.
-    let used = sources
-        .iter()
-        .chain(targets)
-        .map(|node| *node as usize + 1)
-        .max()
-        .unwrap_or(0);
-    let mut node_used = vec![false; used];
-    for node in sources.iter().chain(targets) {
-        node_used[*node as usize] = true;
-    }
-    if !sources.is_sorted() || node_used.contains(&false) {
-        return Err(RoutingPackageError::Unsupported(
-            "format 3 numbers nodes by rank from the package order; renumber the graph first (`renumber_in_package_order`), as a compile does".into(),
-        ));
-    }
-    drop(node_used);
-    let mut first_out = vec![0u32; used + 1];
-    for source in sources {
-        first_out[*source as usize + 1] += 1;
-    }
-    for node in 0..used {
-        first_out[node + 1] += first_out[node];
-    }
-    let node_xyz = (0..used)
-        .flat_map(|node| {
-            let (lat, lng) = network.node_lat_lng(node);
-            fixed_xyz(unit_xyz(lat, lng))
-        })
-        .collect::<Vec<_>>();
-    let node_graph = wayfarer_package::cch_order::NodeGraph::new(&first_out, targets);
-    drop(first_out);
-    let (order, tree, _) =
-        wayfarer_package::cch_order::cell_major_order_until(&node_graph, &node_xyz, &|| {
-            job.cancelled()
-        })
-        .ok_or_else(cancelled_error)?;
+    let node_graph =
+        wayfarer_package::cch_order::NodeGraph::new(&package.first_out, &package.edge_target);
+    let (order, tree, _) = wayfarer_package::cch_order::cell_major_order_until(
+        &node_graph,
+        &package.node_xyz,
+        &|| job.cancelled(),
+    )
+    .ok_or_else(cancelled_error)?;
     job.check().map_err(|_| cancelled_error())?;
     Ok((order, tree))
 }
@@ -784,6 +738,19 @@ pub fn build_package(
     without_job(|job| {
         build_package_from(GraphSource::Borrowed(graph), metadata, options, job, None)
     })
+}
+
+/// Whether a package with `options` numbers its nodes by CCH rank: the build
+/// then gives the graph its ids itself, and [`renumber_in_package_order`]
+/// before it would only move the graph once more.
+pub(crate) fn numbers_nodes_by_rank(options: &PackageBuildOptions) -> bool {
+    options.package_format == PackageFormat::V3 && options.cch_order
+}
+
+/// Whether an E7 value is one [`is_exact_e7`] takes: `from_e7` of it then is
+/// exact.
+fn is_e7(value: i32) -> bool {
+    (-2_000_000_000..=2_000_000_000).contains(&value)
 }
 
 /// What the package derives from an attribute class of the graph alone.
@@ -963,10 +930,11 @@ fn build_package_from(
     let mut clock = PhaseClock::new(job);
     let mut report = PackageBuildReport::default();
 
-    // Format 3 implies the ids from the package order, so a graph that a
-    // compile hasn't renumbered (`renumber_in_package_order`) is renumbered
-    // here: its node, edge and shared-info ids change.
-    if implied_ids && !order::has_package_order_ids(&graph) {
+    // Format 3 implies the ids from the graph's order, so the graph is
+    // renumbered here (its node, edge and shared-info ids change): by rank,
+    // below, or into the package's order when it stores no CCH order.
+    let nodes_by_rank = numbers_nodes_by_rank(options);
+    if implied_ids && !nodes_by_rank && !order::has_package_order_ids(&graph) {
         order::renumber_in_package_order(&mut graph)?;
     }
     // What the package doesn't read goes before the graph is reordered, so
@@ -984,8 +952,7 @@ fn build_package_from(
     // renumbered by it, so that every dissection cell is one range of node
     // ids, edges, shared infos and shapes. It runs first, so it reports as
     // the start of the build; the CCH order stage then has nothing left.
-    let nodes_by_rank = implied_ids && options.cch_order;
-    let cell_tree = if nodes_by_rank {
+    let (cell_tree, ranked_node_xyz) = if nodes_by_rank {
         job.report(
             CompileStage::BuildPackage,
             Some(0.0),
@@ -993,8 +960,10 @@ fn build_package_from(
             "Ordering nodes for CCH potentials",
         );
         let order_started = Instant::now();
-        let (order, tree) = cell_major_order(&graph, job)?;
-        order::renumber_by_rank(&mut graph, &order)?;
+        let package = order::PackageOrder::of(&graph)?;
+        let (order, tree) = cell_major_order(&package, job)?;
+        let node_xyz = order::renumber_by_rank(&mut graph, package, &order)?;
+        drop(order);
         report.cch_order_ms = order_started.elapsed().as_millis();
         job.report(
             CompileStage::BuildPackage,
@@ -1003,9 +972,9 @@ fn build_package_from(
             "Ordered nodes for CCH potentials",
         );
         clock.lap("cch order")?;
-        tree
+        (tree, node_xyz)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     // Columns: one per distinct costing policy requested.
@@ -1446,12 +1415,36 @@ fn build_package_from(
     // follow from the package (not from every shared info the graph holds,
     // in the graph's build order).
     let mut class_used = vec![false; class_facts.len()];
-    let interner = TokenInterner::from_shared_infos(
-        shared_graph_class
-            .iter()
-            .filter(|class| !std::mem::replace(&mut class_used[**class as usize], true))
-            .map(|class| graph_classes.get(*class)),
-    );
+    let class_count = class_facts.len();
+    let mut interner = TokenInterner::default();
+    let (mut class_ref, mut class_name) =
+        (vec![NO_TOKEN; class_count], vec![NO_TOKEN; class_count]);
+    let mut route_ref_tokens = vec![Vec::new(); class_count];
+    for class in &shared_graph_class {
+        let at = *class as usize;
+        if std::mem::replace(&mut class_used[at], true) {
+            continue;
+        }
+        let attrs = graph_classes.get(*class);
+        class_ref[at] = interner
+            .token(attrs.ref_name.as_deref())
+            .unwrap_or(NO_TOKEN);
+        class_name[at] = interner.token(attrs.name.as_deref()).unwrap_or(NO_TOKEN);
+        let mut tokens = (attrs.route_refs.iter())
+            .filter_map(|route_ref| interner.token(Some(route_ref)))
+            .collect::<Vec<_>>();
+        tokens.sort_unstable();
+        tokens.dedup();
+        route_ref_tokens[at] = tokens;
+    }
+    drop(interner);
+    drop(class_used);
+    let mut class_route_ref_start = vec![0u32];
+    let mut class_route_ref_pool = Vec::new();
+    for tokens in route_ref_tokens {
+        class_route_ref_pool.extend(tokens);
+        class_route_ref_start.push(class_route_ref_pool.len() as u32);
+    }
     // Way ids: `u32`, and the others (synthetic negative ids) apart.
     let (mut si_way_wide_shared, mut si_way_wide) = (Vec::new(), Vec::new());
     let si_way = (0..shared_count as u32)
@@ -1471,34 +1464,6 @@ fn build_package_from(
     writer.put(Section::SharedInfoWay, si_way);
     writer.put(Section::SharedInfoWayWideShared, si_way_wide_shared);
     writer.put(Section::SharedInfoWayWide, si_way_wide);
-    // The classes no shared info of the package uses keep no token.
-    let used_attrs = |class: usize| class_used[class].then(|| graph_classes.get(class as u32));
-    let class_token = |value: fn(&SharedEdgeInfo) -> Option<&str>| {
-        (0..class_facts.len())
-            .map(|class| {
-                used_attrs(class)
-                    .and_then(|attrs| interner.token(value(attrs)))
-                    .unwrap_or(NO_TOKEN)
-            })
-            .collect::<Vec<_>>()
-    };
-    let class_name = class_token(|attrs| attrs.name.as_deref());
-    let class_ref = class_token(|attrs| attrs.ref_name.as_deref());
-    let mut class_route_ref_start = vec![0u32];
-    let mut class_route_ref_pool = Vec::new();
-    for class in 0..class_facts.len() {
-        let mut tokens = used_attrs(class)
-            .into_iter()
-            .flat_map(|attrs| &attrs.route_refs)
-            .filter_map(|route_ref| interner.token(Some(route_ref)))
-            .collect::<Vec<_>>();
-        tokens.sort_unstable();
-        tokens.dedup();
-        class_route_ref_pool.extend(tokens);
-        class_route_ref_start.push(class_route_ref_pool.len() as u32);
-    }
-    drop(class_used);
-    drop(interner);
     clock.lap("edge fields")?;
 
     // Costs and durations per column, from the road graph's records.
@@ -1737,15 +1702,23 @@ fn build_package_from(
         let (from, to) = si_nodes[shared];
         let endpoints =
             si_consistent[shared].then(|| (node_e7_of(&network, from), node_e7_of(&network, to)));
-        let exact = info
+        // Points kept as E7 pairs within the E7 range are exact as they are.
+        let as_kept = info
             .geometry
-            .iter()
-            .all(|(lat, lng)| is_exact_e7(lat) && is_exact_e7(lng));
-        let points = info
-            .geometry
-            .iter()
-            .map(|(lat, lng)| (to_e7(lat), to_e7(lng)))
-            .collect::<Vec<_>>();
+            .as_fixed()
+            .filter(|points| points.iter().all(|&(lat, lng)| is_e7(lat) && is_e7(lng)));
+        let converted;
+        let (points, exact) = match as_kept {
+            Some(points) => (points, true),
+            None => {
+                converted = (info.geometry.iter())
+                    .map(|(lat, lng)| (to_e7(lat), to_e7(lng)))
+                    .collect::<Vec<_>>();
+                let exact =
+                    (info.geometry.iter()).all(|(lat, lng)| is_exact_e7(lat) && is_exact_e7(lng));
+                (converted.as_slice(), exact)
+            }
+        };
         report.shape_point_count += points.len();
         if !exact {
             report.shape_inexact_count += 1;
@@ -1756,7 +1729,7 @@ fn build_package_from(
             exact_shape_start.push((exact_shape_points.len() / 2) as u32);
         }
         let before = shape_bytes.len();
-        encode_shape(&mut shape_bytes, &points, endpoints);
+        encode_shape(&mut shape_bytes, points, endpoints);
         if shape_bytes
             .get(before)
             .is_some_and(|header| header & 1 != 0)
@@ -1840,10 +1813,14 @@ fn build_package_from(
     // the others need to round-trip.
     let node_lat = |node: usize| network.node_lat_lng(node).0;
     let node_lng = |node: usize| network.node_lat_lng(node).1;
-    let mut node_xyz = Vec::with_capacity(node_count * 3);
-    for node in 0..node_count {
-        node_xyz.extend_from_slice(&fixed_xyz(unit_xyz(node_lat(node), node_lng(node))));
-    }
+    let node_xyz = if nodes_by_rank {
+        // Worked out for the order; the nodes are still in it.
+        ranked_node_xyz
+    } else {
+        (0..node_count)
+            .flat_map(|node| fixed_xyz(unit_xyz(node_lat(node), node_lng(node))))
+            .collect()
+    };
     let node_lat_e7 = (0..node_count)
         .map(|node| to_e7(node_lat(node)))
         .collect::<Vec<_>>();
@@ -2820,6 +2797,27 @@ impl Write for ProgressFile<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tokens_are_numbered_by_first_use_and_ignore_case_and_blanks() {
+        let mut interner = TokenInterner::default();
+        let values = ["A 1", " a 1 ", "", "  ", "E 40", "É", "é", "a 1", "e 40"];
+        assert_eq!(
+            values.map(|value| interner.token(Some(value))),
+            [
+                Some(0),
+                Some(0),
+                None,
+                None,
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(0),
+                Some(1)
+            ]
+        );
+        assert_eq!(interner.token(None), None);
+    }
+
     #[test]
     fn opposing_edges_pair_as_the_road_graph_does() {
         for graph in [curved_graph(), compact_layout_graph(), grid_graph(5)] {

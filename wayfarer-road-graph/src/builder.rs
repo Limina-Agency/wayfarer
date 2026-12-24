@@ -63,7 +63,7 @@ impl WayChunk {
     }
 
     /// Adds a way with two points or more.
-    fn push(&mut self, way: PushedWay<'_>) {
+    fn push(&mut self, way: &TemplateWay) {
         let start = self.points.len();
         self.points.extend(
             way.points
@@ -79,41 +79,18 @@ impl WayChunk {
                 self.exact_points.push(((start + at) as u32, point));
             }
         }
-        match way.source_node_ids {
-            SourceNodeIds::Listed(ids) => {
-                debug_assert!(ids.is_sorted_by_key(|&(index, _)| index));
-                self.source_node_ids.extend(
-                    ids.iter()
-                        .filter(|&&(index, _)| (index as usize) < way.points.len())
-                        .map(|&(index, node_id)| (start as u32 + index, node_id)),
-                );
-            }
-            SourceNodeIds::Ends(ends) => {
-                for (index, node_id) in [start as u32, points_end - 1].into_iter().zip(ends) {
-                    self.source_node_ids
-                        .extend(node_id.map(|node_id| (index, node_id)));
-                }
-            }
-        }
-        let source_lineage_ids = match way.source_lineage_ids {
-            [] => Box::default(),
-            [id] if *id == way.osm_way_id => Box::default(),
-            lineage => {
-                let mut lineage = lineage.to_vec();
-                lineage.sort_unstable();
-                lineage.dedup();
-                if lineage == [way.osm_way_id] {
-                    Box::default()
-                } else {
-                    lineage.into_boxed_slice()
-                }
-            }
-        };
+        debug_assert!(way.source_node_ids.is_sorted_by_key(|&(index, _)| index));
+        self.source_node_ids.extend(
+            way.source_node_ids
+                .iter()
+                .filter(|&&(index, _)| (index as usize) < way.points.len())
+                .map(|&(index, node_id)| (start as u32 + index, node_id)),
+        );
         self.ways.push(PendingWay {
             osm_way_id: way.osm_way_id,
             template: way.template.0,
             points_end,
-            source_lineage_ids,
+            source_lineage_ids: pending_lineage(way.osm_way_id, &way.source_lineage_ids),
         });
     }
 
@@ -143,25 +120,19 @@ impl WayChunk {
     }
 }
 
+/// A lineage as [`PendingWay::source_lineage_ids`] holds it.
+fn pending_lineage(osm_way_id: i64, lineage: &[i64]) -> Box<[i64]> {
+    if lineage.iter().all(|id| *id == osm_way_id) {
+        return Box::default();
+    }
+    let mut lineage = lineage.to_vec();
+    lineage.sort_unstable();
+    lineage.dedup();
+    lineage.into_boxed_slice()
+}
+
 fn chunk_index(index: usize) -> u32 {
     u32::try_from(index).expect("fewer than 2^32 points in a run of ways")
-}
-
-/// A way on its way into a [`WayChunk`], from a [`TemplateWay`] or a
-/// [`SegmentWay`].
-struct PushedWay<'a> {
-    template: WayTemplate,
-    osm_way_id: i64,
-    points: &'a [(f64, f64)],
-    source_node_ids: SourceNodeIds<'a>,
-    source_lineage_ids: &'a [i64],
-}
-
-enum SourceNodeIds<'a> {
-    /// [`TemplateWay::source_node_ids`].
-    Listed(&'a [(u32, i64)]),
-    /// The first and the last point's.
-    Ends([Option<i64>; 2]),
 }
 
 /// Attributes ways can share, as [`RoadGraphBuilder::way_template`] holds
@@ -183,14 +154,16 @@ pub struct TemplateWay {
     pub source_lineage_ids: Vec<i64>,
 }
 
-/// A way pushed with a [`WayTemplate`] ([`RoadGraphBuilder::push_segment_ways`]):
-/// a [`TemplateWay`] that borrows its values and has source node ids at its
+/// A way of a run pushed with [`RoadGraphBuilder::push_segment_runs`]: a
+/// [`TemplateWay`] whose points are the run's, with source node ids at its
 /// ends alone.
 #[derive(Debug, Clone, Copy)]
 pub struct SegmentWay<'a> {
-    pub template: WayTemplate,
+    /// `None` leaves the way out, uncounted.
+    pub template: Option<WayTemplate>,
     pub osm_way_id: i64,
-    pub points: &'a [(f64, f64)],
+    /// The end of its points in the run's (the start is the previous way's).
+    pub points_end: u32,
     pub start_source_node_id: Option<i64>,
     pub end_source_node_id: Option<i64>,
     /// Empty for `[osm_way_id]`.
@@ -250,9 +223,39 @@ impl WayVerdict {
     }
 }
 
-/// A pushed way's outcome, for the report: its verdict, or `None` for a way
-/// of fewer than two points.
-type PushOutcome = (Option<WayVerdict>, RoadType);
+/// What became of pushed ways, for the report.
+#[derive(Debug, Default)]
+struct PushOutcomes {
+    /// The accepted ways by road type.
+    accepted: Vec<(RoadType, usize)>,
+    sar_only: usize,
+    /// Short (fewer than two points), closed, restricted, and of no mode.
+    rejected: [usize; 4],
+}
+
+impl PushOutcomes {
+    /// Counts a way by its verdict, or `None` for one of fewer than two
+    /// points.
+    fn count(&mut self, verdict: Option<WayVerdict>, road_type: RoadType) {
+        match verdict {
+            None => self.rejected[0] += 1,
+            Some(WayVerdict::Closed) => self.rejected[1] += 1,
+            Some(WayVerdict::Restricted) => self.rejected[2] += 1,
+            Some(WayVerdict::NoMode) => self.rejected[3] += 1,
+            Some(WayVerdict::SarOnly) => self.sar_only += 1,
+            Some(WayVerdict::Accepted) => {
+                match self
+                    .accepted
+                    .iter_mut()
+                    .find(|(known, _)| *known == road_type)
+                {
+                    Some((_, count)) => *count += 1,
+                    None => self.accepted.push((road_type, 1)),
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct RoadGraphBuilder {
@@ -353,7 +356,9 @@ impl RoadGraphBuilder {
 
     pub fn push_way(&mut self, mut way: RoutableWay) {
         if way.points.len() < 2 {
-            self.record_outcomes([(None, way.road_type)]);
+            let mut outcomes = PushOutcomes::default();
+            outcomes.count(None, way.road_type);
+            self.record_outcomes(outcomes);
             return;
         }
         // Ids that do not match the points one to one are ignored.
@@ -401,51 +406,13 @@ impl RoadGraphBuilder {
     /// Pushes ways in order, each as [`push_way`](Self::push_way) of it with
     /// its template's attributes would; they are prepared in parallel.
     pub fn push_template_ways(&mut self, ways: Vec<TemplateWay>) {
-        self.push_ways(ways.len(), |index| {
-            let way = &ways[index];
-            PushedWay {
-                template: way.template,
-                osm_way_id: way.osm_way_id,
-                points: &way.points,
-                source_node_ids: SourceNodeIds::Listed(&way.source_node_ids),
-                source_lineage_ids: &way.source_lineage_ids,
-            }
-        });
-    }
-
-    /// [`Self::push_template_ways`] of the `count` ways `way(index)` gives.
-    pub fn push_segment_ways<'a>(
-        &mut self,
-        count: usize,
-        way: impl Fn(usize) -> SegmentWay<'a> + Sync,
-    ) {
-        self.push_ways(count, |index| {
-            let way = way(index);
-            PushedWay {
-                template: way.template,
-                osm_way_id: way.osm_way_id,
-                points: way.points,
-                source_node_ids: SourceNodeIds::Ends([
-                    way.start_source_node_id,
-                    way.end_source_node_id,
-                ]),
-                source_lineage_ids: way.source_lineage_ids,
-            }
-        });
-    }
-
-    fn push_ways<'a>(&mut self, count: usize, way: impl Fn(usize) -> PushedWay<'a> + Sync) {
         let templates = &self.templates;
-        let prepared = (0..count.div_ceil(ROUTABLE_WAY_CHUNK_LEN))
-            .into_par_iter()
-            .map(|chunk| {
-                let start = chunk * ROUTABLE_WAY_CHUNK_LEN;
-                let ways = start..(start + ROUTABLE_WAY_CHUNK_LEN).min(count);
-                pending_chunk(templates, ways.map(&way))
-            })
+        let prepared = ways
+            .par_chunks(ROUTABLE_WAY_CHUNK_LEN)
+            .map(|ways| pending_chunk(templates, ways))
             .collect::<Vec<_>>();
-        self.record_outcomes(prepared.iter().flat_map(|(outcomes, _)| outcomes).copied());
-        for (_, chunk) in prepared {
+        for (outcomes, chunk) in prepared {
+            self.record_outcomes(outcomes);
             match self.ways.last_mut() {
                 Some(last) if last.ways.len() + chunk.ways.len() <= ROUTABLE_WAY_CHUNK_LEN => {
                     last.append(chunk);
@@ -455,25 +422,37 @@ impl RoadGraphBuilder {
         }
     }
 
-    /// Counts pushed ways' outcomes into the report.
-    fn record_outcomes(&mut self, outcomes: impl IntoIterator<Item = PushOutcome>) {
-        let mut accepted = Vec::<(RoadType, usize)>::new();
-        let mut rejected = [0usize; 4];
-        for (verdict, road_type) in outcomes {
-            match verdict {
-                None => rejected[0] += 1,
-                Some(WayVerdict::Closed) => rejected[1] += 1,
-                Some(WayVerdict::Restricted) => rejected[2] += 1,
-                Some(WayVerdict::NoMode) => rejected[3] += 1,
-                Some(WayVerdict::SarOnly) => self.report.sar_only_way_count += 1,
-                Some(WayVerdict::Accepted) => {
-                    match accepted.iter_mut().find(|(known, _)| *known == road_type) {
-                        Some((_, count)) => *count += 1,
-                        None => accepted.push((road_type, 1)),
-                    }
-                }
+    /// Pushes runs of ways in order, each way as
+    /// [`push_template_ways`](Self::push_template_ways) would. A run comes
+    /// with how many ways it has; `read` gives them, in order, to the function
+    /// it is passed, and returns their points as E7 (latitude, longitude)
+    /// pairs. The runs are read in parallel, and each keeps its points'
+    /// vector: a few thousand ways make a good run.
+    pub fn push_segment_runs<R: Send>(
+        &mut self,
+        runs: Vec<(usize, R)>,
+        read: impl Fn(R, &mut dyn FnMut(SegmentWay<'_>)) -> Vec<(i32, i32)> + Sync,
+    ) {
+        let templates = &self.templates;
+        let prepared = runs
+            .into_par_iter()
+            .map(|(way_count, run)| pending_run(templates, way_count, |way| read(run, way)))
+            .collect::<Vec<_>>();
+        for (outcomes, chunk) in prepared {
+            self.record_outcomes(outcomes);
+            if !chunk.ways.is_empty() {
+                self.ways.push(chunk);
             }
         }
+    }
+
+    fn record_outcomes(&mut self, outcomes: PushOutcomes) {
+        let PushOutcomes {
+            accepted,
+            sar_only,
+            rejected,
+        } = outcomes;
+        self.report.sar_only_way_count += sar_only;
         self.report.dropped_short_way_count += rejected[0];
         self.report.dropped_closed_way_count += rejected[1];
         self.report.dropped_restricted_way_count += rejected[2];
@@ -716,32 +695,83 @@ impl RoadGraphBuilder {
     }
 }
 
-/// Pushed ways' outcomes, in order, and those kept as `finish` reads them.
-fn pending_chunk<'a>(
-    templates: &[Template],
-    ways: impl Iterator<Item = PushedWay<'a>> + Clone,
-) -> (Vec<PushOutcome>, WayChunk) {
-    let mut outcomes = Vec::new();
-    let mut points = 0;
-    for way in ways.clone() {
+/// Pushed ways' outcomes, and those kept as `finish` reads them.
+fn pending_chunk(templates: &[Template], ways: &[TemplateWay]) -> (PushOutcomes, WayChunk) {
+    let mut outcomes = PushOutcomes::default();
+    let mut chunk = WayChunk::default();
+    for way in ways {
         let template = &templates[way.template.0 as usize];
         let verdict = (way.points.len() >= 2).then_some(template.verdict);
-        if verdict.is_some_and(WayVerdict::keeps) {
-            points += way.points.len();
-        }
-        outcomes.push((verdict, template.way.road_type));
-    }
-    let mut chunk = WayChunk {
-        ways: Vec::with_capacity(outcomes.len()),
-        points: Vec::with_capacity(points),
-        ..Default::default()
-    };
-    for (way, (verdict, _)) in ways.zip(&outcomes) {
+        outcomes.count(verdict, template.way.road_type);
         if verdict.is_some_and(WayVerdict::keeps) {
             chunk.push(way);
         }
     }
     (outcomes, chunk)
+}
+
+/// [`pending_chunk`] of a run of ways ([`RoadGraphBuilder::push_segment_runs`]).
+fn pending_run(
+    templates: &[Template],
+    way_count: usize,
+    read: impl FnOnce(&mut dyn FnMut(SegmentWay<'_>)) -> Vec<(i32, i32)>,
+) -> (PushOutcomes, WayChunk) {
+    let mut outcomes = PushOutcomes::default();
+    let mut ways = Vec::with_capacity(way_count);
+    let mut source_node_ids = Vec::with_capacity(2 * way_count);
+    // Where the run's points of the ways left out are, and how many they are.
+    let mut left_out = Vec::<Range<usize>>::new();
+    let mut left_out_count = 0;
+    let mut start = 0;
+    let points = read(&mut |way| {
+        let range = start..way.points_end;
+        start = way.points_end;
+        let kept = way.template.filter(|template| {
+            let template = &templates[template.0 as usize];
+            let verdict = (range.len() >= 2).then_some(template.verdict);
+            outcomes.count(verdict, template.way.road_type);
+            verdict.is_some_and(WayVerdict::keeps)
+        });
+        let Some(template) = kept else {
+            left_out_count += range.len() as u32;
+            left_out.push(range.start as usize..range.end as usize);
+            return;
+        };
+        let (first, points_end) = (range.start - left_out_count, range.end - left_out_count);
+        source_node_ids.extend(way.start_source_node_id.map(|node_id| (first, node_id)));
+        source_node_ids.extend(
+            way.end_source_node_id
+                .map(|node_id| (points_end - 1, node_id)),
+        );
+        ways.push(PendingWay {
+            osm_way_id: way.osm_way_id,
+            template: template.0,
+            points_end,
+            source_lineage_ids: pending_lineage(way.osm_way_id, way.source_lineage_ids),
+        });
+    });
+    assert_eq!(start as usize, points.len(), "the ways have all points");
+    let chunk = WayChunk {
+        ways,
+        points: without_ranges(points, &left_out),
+        exact_points: Vec::new(),
+        source_node_ids,
+    };
+    (outcomes, chunk)
+}
+
+/// `values` without those at `ranges`, which are in order and apart.
+fn without_ranges<T: Copy>(mut values: Vec<T>, ranges: &[Range<usize>]) -> Vec<T> {
+    let mut kept = ranges.first().map_or(values.len(), |range| range.start);
+    for (at, range) in ranges.iter().enumerate() {
+        let next = ranges
+            .get(at + 1)
+            .map_or(values.len(), |following| following.start);
+        values.copy_within(range.end..next, kept);
+        kept += next - range.end;
+    }
+    values.truncate(kept);
+    values
 }
 
 /// Where each chunk of pending ways starts in the ways' points, flattened in
@@ -948,7 +978,7 @@ fn point_flags(
             .filter(|(_, (_, flag))| **flag & MAYBE_SHARED_POINT != 0)
             .map(move |(at, (&point, _))| (point_key(point), start + at as u32))
     });
-    keyed.par_sort_unstable();
+    wayfarer_package::sort::par_sort_unstable(&mut keyed);
 
     // Every point is in one run at most, so each flag and link is one
     // thread's: the atomics only let the runs write to scattered places.

@@ -66,6 +66,77 @@ fn builds_graph_from_routable_ways() {
 }
 
 #[test]
+fn segment_runs_build_the_graph_template_ways_do() {
+    // Open, then one no mode may use, then restricted to the search and
+    // rescue profile; `None` leaves a way out.
+    let ways = [
+        road_way(None),
+        RoutableWay {
+            highway: Some("construction".into()),
+            ..road_way(None)
+        },
+        road_way(Some("private")),
+    ];
+    let segments = [
+        (Some(1), vec![(1, 1), (1, 2)]),
+        (None, vec![(9, 9), (9, 8), (9, 7)]),
+        (Some(0), vec![(1, 2), (1, 3), (2, 3)]),
+        (Some(0), vec![(2, 3)]),
+        (Some(1), vec![(2, 3), (1, 1)]),
+        (Some(2), vec![(2, 3), (3, 3)]),
+        (Some(0), vec![(2, 3), (1, 2)]),
+        (None, vec![(7, 7), (7, 8)]),
+    ];
+    let source_id = |(lat, lng): (i32, i32)| (lat != 3).then(|| i64::from(lat * 10 + lng));
+    let build = |in_runs: bool| {
+        let mut builder = RoadGraphBuilder::new("pkg-1");
+        let templates = ways.clone().map(|way| builder.way_template(way));
+        if in_runs {
+            let runs = segments
+                .chunks(5)
+                .map(|run| (run.len(), run))
+                .collect::<Vec<_>>();
+            builder.push_segment_runs(runs, |run, push| {
+                let mut run_points = Vec::new();
+                for (template, points) in run {
+                    run_points.extend(points);
+                    push(SegmentWay {
+                        template: template.map(|template| templates[template]),
+                        osm_way_id: 10,
+                        points_end: run_points.len() as u32,
+                        start_source_node_id: source_id(points[0]),
+                        end_source_node_id: source_id(points[points.len() - 1]),
+                        source_lineage_ids: &[12, 10, 12],
+                    });
+                }
+                run_points
+            });
+        } else {
+            let listed = segments.iter().filter_map(|(template, points)| {
+                let last = points.len() - 1;
+                let ends = [0, last].map(|at| Some((at as u32, source_id(points[at])?)));
+                Some(TemplateWay {
+                    template: templates[(*template)?],
+                    osm_way_id: 10,
+                    points: (points.iter())
+                        .map(|&(lat, lng)| (f64::from(lat) / 1e7, f64::from(lng) / 1e7))
+                        .collect(),
+                    source_node_ids: ends.into_iter().flatten().collect(),
+                    source_lineage_ids: vec![12, 10, 12],
+                })
+            });
+            builder.push_template_ways(listed.collect());
+        }
+        builder.finish_with_report()
+    };
+    let (runs, runs_report) = build(true);
+    let (listed, listed_report) = build(false);
+    assert!(runs.graph.edge_count() > 4);
+    assert_eq!(format!("{runs:?}"), format!("{listed:?}"));
+    assert_eq!(format!("{runs_report:?}"), format!("{listed_report:?}"));
+}
+
+#[test]
 fn excludes_restricted_paths_without_override() {
     let mut builder = RoadGraphBuilder::new("pkg-1");
     let mut restricted = road_way(Some("private"));

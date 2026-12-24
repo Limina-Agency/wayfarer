@@ -190,6 +190,11 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
   Packages are byte-identical: Monaco, Małopolskie and Poland compile to the
   same bytes as with 0.5.0, in the same time and peak memory (Poland about
   3:40 and 4.9 GiB on 4 cores, both versions).
+- **`compile-bundle` admits about twice as many compiles at once.** A
+  container's predicted peak memory is 128 MiB plus 16 bytes per byte of its
+  input instead of 256 MiB plus 28: Europe's 297 containers peak at 0.58 to
+  1.04 times it. 8 GiB now admit 15 containers of the median size instead
+  of 8, given as many threads.
 - **A compile takes about a tenth less CPU time.** Reading a road segment's
   shared attributes searched three sparse lists (exact points, lineage and
   coverage ids) that hold nothing for nearly every segment; a bit per segment
