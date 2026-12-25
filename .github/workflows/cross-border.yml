@@ -14,8 +14,6 @@ on:
   schedule:
     - cron: "41 3 * * 1" # 03:41 UTC on Mondays, on the default branch
   workflow_dispatch:
-  push: # until the first pull request
-    branches: [feat/clip-and-merge-compile]
   pull_request:
     paths:
       - .github/workflows/cross-border.yml
