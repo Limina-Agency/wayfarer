@@ -191,6 +191,7 @@ __all__ = [
     "RouteIsochroneResult",
     "RouteLane",
     "RouteLaneIndication",
+    "RouteLastVoicePrompt",
     "RouteLeg",
     "RouteLegMode",
     "RouteLocation",
@@ -255,6 +256,9 @@ __all__ = [
     "RouteTarget",
     "RouteTargetVariant0",
     "RouteTargetVariant1",
+    "RouteVoicePrompt",
+    "RouteVoicePromptOptions",
+    "RouteVoicePromptStage",
     "RouteWorkflowMobilityInput",
     "RouteWorkflowMobilityProvenance",
     "RouteWorkflowOverlayProvenance",
@@ -1529,12 +1533,35 @@ class RouteNavigationInput(TypedDict, total=False):
     shapeSegments: NotRequired[list["RouteShapeSegment"]]
 
 
+class RouteVoicePromptOptions(TypedDict, total=False):
+    """When voice prompts are due. Each stage's distance to the maneuver is the
+    speed times its seconds: the sample's own speed, or without one the
+    route's expected speed there. A stage of 0 seconds is left out.
+    """
+    earlySeconds: NotRequired[float]
+    gapSeconds: NotRequired[float]
+    maxEarlyDistanceMeters: NotRequired[float]
+    minNowDistanceMeters: NotRequired[float]
+    nearSeconds: NotRequired[float]
+    nowSeconds: NotRequired[float]
+
+
 class RouteNavigationProgressOptions(TypedDict, total=False):
     approachingManeuverDistanceMeters: NotRequired[float]
     arrivalThresholdMeters: NotRequired[float]
     offRouteSustainMs: NotRequired[int]
     offRouteSustainSamples: NotRequired[int]
     offRouteThresholdMeters: NotRequired[float]
+    voicePrompts: NotRequired["RouteVoicePromptOptions"]
+
+
+class RouteLastVoicePrompt(TypedDict, total=False):
+    """The last prompt given on a route and where, which each progress takes
+    from the one before so that no prompt is given twice.
+    """
+    maneuverIndex: Required[int]
+    routeFraction: Required[float]
+    stage: Required["RouteVoicePromptStage"]
 
 
 class RouteNavigationSnapCandidate(TypedDict, total=False):
@@ -1569,6 +1596,17 @@ class RouteNavigationSnapDiagnostics(TypedDict, total=False):
 RouteNavigationStatus = Literal["on_route", "approaching_maneuver", "off_route_candidate", "off_route", "arrived"]
 
 
+class RouteVoicePrompt(TypedDict, total=False):
+    """A prompt to speak with this sample."""
+    distanceMeters: Required[float]
+    maneuverIndex: Required[int]
+    stage: Required["RouteVoicePromptStage"]
+    thenManeuverIndex: NotRequired[Union[int, None]]
+
+
+RouteVoicePromptStage = Literal["early", "near", "now"]
+
+
 class RouteNavigationProgress(TypedDict, total=False):
     activeDynamicOverlay: NotRequired[Union["RouteShapeDynamicOverlay", None]]
     activeEdgeId: NotRequired[Union[int, None]]
@@ -1582,7 +1620,9 @@ class RouteNavigationProgress(TypedDict, total=False):
     distanceRemainingMeters: Required[float]
     distanceToNextManeuverMeters: NotRequired[Union[float, None]]
     durationRemainingSeconds: Required[float]
+    durationToNextManeuverSeconds: NotRequired[Union[float, None]]
     effectiveOffRouteThresholdMeters: Required[float]
+    lastVoicePrompt: NotRequired[Union["RouteLastVoicePrompt", None]]
     lowAccuracy: Required[bool]
     nextManeuverIndex: NotRequired[Union[int, None]]
     offRouteCandidate: Required[bool]
@@ -1598,6 +1638,7 @@ class RouteNavigationProgress(TypedDict, total=False):
     speedLimitKph: NotRequired[Union[float, None]]
     status: Required["RouteNavigationStatus"]
     upcomingManeuverIndices: Required[list[int]]
+    voicePrompt: NotRequired[Union["RouteVoicePrompt", None]]
     warnings: Required[list["Warning"]]
 
 

@@ -1013,7 +1013,7 @@ Format 4 freezes the layouts X14 writes.
 | FEAT-G3 | Lanes from `turn:lanes`, read from the approach edge (a bug fix today). **Done in 0.3** (#42) | P0 | — |
 | FEAT-G4a | Exit numbers from `motorway_junction` nodes (no format change). On `main` (#87) | P1 | — |
 | FEAT-G4b | Directional, per-lane and symbol destinations | P1 | format 3 |
-| FEAT-G5a | Voice timing | P2 | — |
+| FEAT-G5a | Voice timing. Done after 0.8: prompts at speed-dependent distances in navigation progress (`docs/guidance.md`) | P2 | — |
 | FEAT-G5b | Units and rounding per locale | P2 | FEAT-G1 |
 
 **`FEAT-D` Data and scale**
@@ -1148,7 +1148,7 @@ A sketch to show how releases pull from lanes, not a commitment:
 | 0.6 | Released 2026-11-27: Tranche 1 (first route: parallel CCH topology #98, parallel checks #102, background warm-up #105; FEAT-X1 and X6 #108; FEAT-A1, A2 core, A10; FEAT-P0a and P0d; FEAT-G0 and G4a; the walking pace model #99); package format 3 written by default (#110, from Tranche 3), format 2 still read; `wayfarer-sar` (#111); terrain: `wayfarer-layer` and `wayfarer-terrain` on crates.io (FEAT-X7 to X10, experimental, contracts v1) and the terrain compile path for apps (`wayfarer-terrain-compiler` and `wayfarer terrain compile`, FEAT-X14, #116), no prebuilt terrain file |
 | 0.7 | Released 2026-12-01: terrain portals (FEAT-X11, #122, #123, #124, #128): off-network endpoints priced by a least-cost search over an incident surface behind the engine's `terrain` feature, stretch pricing and truncation in route results; packages, costing and C ABI unchanged |
 | 0.8 | Released 2026-12-13: FEAT-X2a, A3, A8, A5; FEAT-G1 (eleven languages); FEAT-W0's package time zone; FEAT-P1 and P2 (bicycle and truck profiles, grades); API-0b (builders, `apiVersion` and `warnings`, one release tag); stored CCH topology and metric and the paged package (#130 to #132, #139); continent bundles (experimental); time-of-day speeds, hazard scenarios, rasters, network export; the Python package, QGIS plugin and WebAssembly build; format 2 still read |
-| 0.9 | Tranche 2's rest, moved from 0.8: FEAT-X1b; FEAT-G5a; FEAT-W0's request offset and per-leg departure, and W0b (decision D3); FEAT-D2 (clip) and D3 (several extracts); lean leg records |
+| 0.9 | Tranche 2's rest, moved from 0.8: FEAT-X1b; FEAT-G5a (done); FEAT-W0's request offset and per-leg departure, and W0b (decision D3); FEAT-D2 (clip) and D3 (several extracts); lean leg records |
 | 0.8 – 0.9 | Format-3 optional sections as each is ready (FEAT-P1, P2 extras, G4b, W4); QA-2 and QA-3 scheduled; QA-4 |
 | 0.10 – 0.11 | API-1 (modules and names), API-2 (internal crates), FFI-3 (release artifacts), EXP-5b step 2 (real seam) |
 | 0.12 – 0.2x | API-3, API-4, API-5; FEAT-X6 default flip (≈0.13); API-7a time object (≈0.17), with the default isochrone order (cost or fastest time), then FEAT-W1/W2 and API-7b presets; REG-4 with FFI-4 |

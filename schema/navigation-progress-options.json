@@ -4,6 +4,7 @@
   "type": "object",
   "properties": {
     "approachingManeuverDistanceMeters": {
+      "description": "The status is `approaching_maneuver` within this distance of the next\nmaneuver, or from the last voice prompt's distance when the sample has a\nspeed and that is more.",
       "type": "number",
       "format": "double",
       "default": 80.0
@@ -29,6 +30,61 @@
       "type": "number",
       "format": "double",
       "default": 35.0
+    },
+    "voicePrompts": {
+      "$ref": "#/$defs/RouteVoicePromptOptions",
+      "default": {
+        "earlySeconds": 75.0,
+        "gapSeconds": 8.0,
+        "maxEarlyDistanceMeters": 3000.0,
+        "minNowDistanceMeters": 20.0,
+        "nearSeconds": 20.0,
+        "nowSeconds": 5.0
+      }
+    }
+  },
+  "$defs": {
+    "RouteVoicePromptOptions": {
+      "description": "When voice prompts are due. Each stage's distance to the maneuver is the\nspeed times its seconds: the sample's own speed, or without one the\nroute's expected speed there. A stage of 0 seconds is left out.",
+      "type": "object",
+      "properties": {
+        "earlySeconds": {
+          "description": "Seconds ahead of the first prompt (\"In 2 km, take the exit\"): 75.",
+          "type": "number",
+          "format": "double",
+          "default": 75.0
+        },
+        "gapSeconds": {
+          "description": "An early or near prompt is left out when the next stage would follow\nit sooner than this, and the maneuver after the prompted one is told\nwith it (\"then turn left\") when it follows sooner: 8.",
+          "type": "number",
+          "format": "double",
+          "default": 8.0
+        },
+        "maxEarlyDistanceMeters": {
+          "description": "No prompt comes farther ahead than this: 3,000 m.",
+          "type": "number",
+          "format": "double",
+          "default": 3000.0
+        },
+        "minNowDistanceMeters": {
+          "description": "The last prompt comes no nearer to the maneuver than this, whatever\nthe speed: 20 m.",
+          "type": "number",
+          "format": "double",
+          "default": 20.0
+        },
+        "nearSeconds": {
+          "description": "Seconds ahead of the reminder (\"In 300 m, turn right\"): 20.",
+          "type": "number",
+          "format": "double",
+          "default": 20.0
+        },
+        "nowSeconds": {
+          "description": "Seconds ahead of the last prompt (\"Turn right\"): 5. The status is\n`approaching_maneuver` from this distance on too, when the sample has\na speed and it is more than `approaching_maneuver_distance_meters`.",
+          "type": "number",
+          "format": "double",
+          "default": 5.0
+        }
+      }
     }
   }
 }

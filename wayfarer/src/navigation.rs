@@ -7,6 +7,12 @@ use crate::types::{
 };
 use serde::{Deserialize, Serialize};
 
+mod voice;
+
+pub use voice::{
+    RouteLastVoicePrompt, RouteVoicePrompt, RouteVoicePromptOptions, RouteVoicePromptStage,
+};
+
 const DEFAULT_OFF_ROUTE_THRESHOLD_M: f64 = 35.0;
 const DEFAULT_OFF_ROUTE_SUSTAIN_MS: i64 = 15_000;
 const DEFAULT_OFF_ROUTE_SUSTAIN_SAMPLES: u32 = 3;
@@ -75,8 +81,13 @@ pub struct RouteNavigationProgressOptions {
     pub off_route_sustain_samples: u32,
     #[serde(default = "default_arrival_threshold_m")]
     pub arrival_threshold_meters: f64,
+    /// The status is `approaching_maneuver` within this distance of the next
+    /// maneuver, or from the last voice prompt's distance when the sample has a
+    /// speed and that is more.
     #[serde(default = "default_approaching_maneuver_distance_m")]
     pub approaching_maneuver_distance_meters: f64,
+    #[serde(default)]
+    pub voice_prompts: RouteVoicePromptOptions,
 }
 
 wayfarer_package::with_setters!(RouteNavigationProgressOptions {
@@ -85,6 +96,7 @@ wayfarer_package::with_setters!(RouteNavigationProgressOptions {
     with_off_route_sustain_samples(off_route_sustain_samples: u32),
     with_arrival_threshold_meters(arrival_threshold_meters: f64),
     with_approaching_maneuver_distance_meters(approaching_maneuver_distance_meters: f64),
+    with_voice_prompts(voice_prompts: RouteVoicePromptOptions),
 });
 
 impl Default for RouteNavigationProgressOptions {
@@ -95,6 +107,7 @@ impl Default for RouteNavigationProgressOptions {
             off_route_sustain_samples: DEFAULT_OFF_ROUTE_SUSTAIN_SAMPLES,
             arrival_threshold_meters: DEFAULT_ARRIVAL_THRESHOLD_M,
             approaching_maneuver_distance_meters: DEFAULT_APPROACHING_MANEUVER_DISTANCE_M,
+            voice_prompts: RouteVoicePromptOptions::default(),
         }
     }
 }
@@ -302,8 +315,19 @@ pub struct RouteNavigationProgress {
     pub next_maneuver_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance_to_next_maneuver_meters: Option<f64>,
+    /// The route's expected travel time to the next maneuver; absent when the
+    /// route has no durations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_to_next_maneuver_seconds: Option<f64>,
     #[serde(default)]
     pub upcoming_maneuver_indices: Vec<usize>,
+    /// The voice prompt to speak with this sample: each is given once on a
+    /// route followed from progress to progress, none while off the route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_prompt: Option<RouteVoicePrompt>,
+    /// The last voice prompt given, this sample's included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_voice_prompt: Option<RouteLastVoicePrompt>,
     pub off_route_candidate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off_route_candidate_since_ms: Option<i64>,
@@ -370,7 +394,8 @@ pub struct RouteNavigationSnapCandidate {
 
 /// Progress for one sample with no memory of earlier ones: the sample is
 /// snapped to the whole route. Prefer [`PreparedNavigationRoute::progress`],
-/// which follows the route from the previous progress.
+/// which follows the route from the previous progress (here a voice prompt
+/// is given again with every sample it is due for).
 pub fn evaluate_route_navigation_progress(
     input: &RouteNavigationInput,
     sample: NavigationPositionSample,
@@ -385,6 +410,7 @@ pub fn evaluate_route_navigation_progress(
             off_route_candidate_sample_count: u32::from(
                 previous_off_route_candidate_since_ms.is_some(),
             ),
+            last_voice_prompt: None,
         },
         &options,
     )
@@ -401,6 +427,8 @@ pub struct PreparedNavigationRoute<'a> {
     /// Seconds from each shape index to the end of the route.
     remaining_seconds: Vec<f64>,
     maneuver_distances: Vec<f64>,
+    /// Seconds from each maneuver to the end of the route.
+    maneuver_remaining_seconds: Vec<f64>,
 }
 
 /// What a sample's progress takes from the previous one.
@@ -408,6 +436,7 @@ struct Carry {
     distance_along_m: Option<f64>,
     off_route_candidate_since_ms: Option<i64>,
     off_route_candidate_sample_count: u32,
+    last_voice_prompt: Option<RouteLastVoicePrompt>,
 }
 
 impl<'a> PreparedNavigationRoute<'a> {
@@ -449,6 +478,16 @@ impl<'a> PreparedNavigationRoute<'a> {
                     .unwrap_or(total)
             })
             .collect();
+        let maneuver_remaining_seconds = input
+            .maneuvers
+            .iter()
+            .map(|maneuver| {
+                remaining_seconds
+                    .get(maneuver.begin_shape_index)
+                    .copied()
+                    .unwrap_or(0.0)
+            })
+            .collect();
         Ok(Self {
             input,
             geometry,
@@ -456,6 +495,7 @@ impl<'a> PreparedNavigationRoute<'a> {
             total_distance_m: total,
             remaining_seconds,
             maneuver_distances,
+            maneuver_remaining_seconds,
         })
     }
 
@@ -478,11 +518,13 @@ impl<'a> PreparedNavigationRoute<'a> {
                 distance_along_m: Some(previous.route_fraction * self.total_distance_m),
                 off_route_candidate_since_ms: previous.off_route_candidate_since_ms,
                 off_route_candidate_sample_count: previous.off_route_candidate_sample_count,
+                last_voice_prompt: previous.last_voice_prompt,
             },
             None => Carry {
                 distance_along_m: None,
                 off_route_candidate_since_ms: None,
                 off_route_candidate_sample_count: 0,
+                last_voice_prompt: None,
             },
         };
         self.evaluate(sample, carry, options)
@@ -522,6 +564,9 @@ impl<'a> PreparedNavigationRoute<'a> {
             next_maneuver_index(&input.maneuvers, &self.maneuver_distances, distance_along);
         let distance_to_next_maneuver_meters = next_maneuver_index
             .map(|index| (self.maneuver_distances[index] - distance_along).max(0.0));
+        let duration_to_next_maneuver_seconds = next_maneuver_index
+            .filter(|_| self.remaining_seconds[0] > 0.0)
+            .map(|index| (duration_remaining - self.maneuver_remaining_seconds[index]).max(0.0));
         let upcoming_maneuver_indices = upcoming_maneuver_indices(
             &input.maneuvers,
             &self.maneuver_distances,
@@ -558,9 +603,30 @@ impl<'a> PreparedNavigationRoute<'a> {
         // snap, which follows the previous progress.
         let arrived = distance_remaining <= options.arrival_threshold_meters
             && snap.distance_m <= effective_off_route_threshold_meters;
+        let speed_mps =
+            reported_speed_mps(&sample).unwrap_or_else(|| self.expected_speed_mps(&snap));
+        let approaching_distance_m = options.approaching_maneuver_distance_meters.max(
+            reported_speed_mps(&sample)
+                .map_or(0.0, |speed| options.voice_prompts.now_distance_m(speed)),
+        );
         let approaching_maneuver = distance_to_next_maneuver_meters
-            .map(|distance| distance <= options.approaching_maneuver_distance_meters)
-            .unwrap_or(false);
+            .is_some_and(|distance| distance <= approaching_distance_m);
+        let (voice_prompt, last_voice_prompt) = if off_route_candidate {
+            (None, carry.last_voice_prompt)
+        } else {
+            voice::voice_prompt(
+                &voice::Position {
+                    maneuvers: &input.maneuvers,
+                    maneuver_distances: &self.maneuver_distances,
+                    maneuver_remaining_seconds: &self.maneuver_remaining_seconds,
+                    distance_along_m: distance_along,
+                    total_distance_m: self.total_distance_m,
+                    speed_mps,
+                },
+                carry.last_voice_prompt,
+                &options.voice_prompts,
+            )
+        };
         let status = if arrived {
             RouteNavigationStatus::Arrived
         } else if sustained_off_route {
@@ -610,13 +676,29 @@ impl<'a> PreparedNavigationRoute<'a> {
             current_maneuver_index,
             next_maneuver_index,
             distance_to_next_maneuver_meters,
+            duration_to_next_maneuver_seconds,
             upcoming_maneuver_indices,
+            voice_prompt,
+            last_voice_prompt,
             off_route_candidate,
             off_route_candidate_since_ms,
             off_route_candidate_sample_count,
             reroute_suggested: matches!(status, RouteNavigationStatus::OffRoute) && !low_accuracy,
             arrived,
         })
+    }
+
+    /// The route's expected speed where a sample snapped; 0 when the route has
+    /// no duration there.
+    fn expected_speed_mps(&self, snap: &SegmentSnap) -> f64 {
+        let index = snap.segment_index;
+        let seconds = self.remaining_seconds[index] - self.remaining_seconds[index + 1];
+        let length_m = self.cumulative_distances[index + 1] - self.cumulative_distances[index];
+        if seconds > 0.0 {
+            length_m / seconds
+        } else {
+            0.0
+        }
     }
 
     /// Snaps the sample to every geometry segment in one pass, keeping the best
@@ -907,6 +989,13 @@ impl Snaps {
             self.best.truncate(SNAP_DIAGNOSTIC_CANDIDATES);
         }
     }
+}
+
+/// The speed a sample came with (a negative one is a receiver's "unknown").
+fn reported_speed_mps(sample: &NavigationPositionSample) -> Option<f64> {
+    sample
+        .speed_meters_per_second
+        .filter(|speed| speed.is_finite() && *speed >= 0.0)
 }
 
 fn effective_off_route_threshold(base_threshold_m: f64, accuracy_meters: Option<f64>) -> f64 {
@@ -1532,5 +1621,175 @@ mod tests {
         )
         .unwrap();
         assert_eq!(progress.speed_limit_kph, Some(30.0));
+    }
+
+    /// 4 km east along the 50th parallel at 20 m/s: a turn at 3 km, another
+    /// 100 m after it, the end.
+    fn voiced_input() -> RouteNavigationInput {
+        let meters = |m: f64| point(20.0 + m / point(20.0).distance_to(point(21.0)));
+        RouteNavigationInput::new(vec![
+            meters(0.0),
+            meters(3_000.0),
+            meters(3_100.0),
+            meters(4_000.0),
+        ])
+        .with_maneuvers([
+            maneuver(RouteManeuverKind::Start, 0, "Start"),
+            maneuver(RouteManeuverKind::Turn, 1, "Turn right"),
+            maneuver(RouteManeuverKind::Turn, 2, "Turn left"),
+            maneuver(RouteManeuverKind::Destination, 3, "Arrive"),
+        ])
+        .with_duration_seconds(200.0)
+    }
+
+    /// The prompts of a drive over `input` at `speed` m/s with a sample a
+    /// second: (stage, maneuver, distance rounded to 10 m, then).
+    fn drive(
+        input: &RouteNavigationInput,
+        speed: f64,
+        reported: Option<f64>,
+        options: &RouteNavigationProgressOptions,
+    ) -> Vec<(RouteVoicePromptStage, usize, i64, Option<usize>)> {
+        let prepared = PreparedNavigationRoute::new(input).unwrap();
+        let per_meter = 1.0 / point(20.0).distance_to(point(21.0));
+        let mut previous = None::<RouteNavigationProgress>;
+        let mut prompts = Vec::new();
+        for second in 0..=(prepared.total_distance_m / speed) as usize {
+            // A little past each multiple, clear of rounding.
+            let position = point(20.0 + (second as f64 * speed + 0.3) * per_meter);
+            let mut sample = NavigationPositionSample::new(position);
+            sample.speed_meters_per_second = reported;
+            let progress = prepared
+                .progress(sample, previous.as_ref(), options)
+                .unwrap();
+            if let Some(prompt) = &progress.voice_prompt {
+                prompts.push((
+                    prompt.stage,
+                    prompt.maneuver_index,
+                    (prompt.distance_meters / 10.0).round() as i64 * 10,
+                    prompt.then_maneuver_index,
+                ));
+                assert_eq!(
+                    progress.last_voice_prompt.unwrap().maneuver_index,
+                    prompt.maneuver_index
+                );
+            }
+            previous = Some(progress);
+        }
+        prompts
+    }
+
+    #[test]
+    fn voice_prompts_come_the_same_time_ahead_at_any_speed() {
+        use RouteVoicePromptStage::{Early, Near, Now};
+        let input = voiced_input();
+        let options = RouteNavigationProgressOptions::default();
+        // The second turn follows the first within 5 seconds: it is told with
+        // it, and has only its last prompt of its own.
+        assert_eq!(
+            drive(&input, 20.0, Some(20.0), &options),
+            [
+                (Early, 1, 1_500, Some(2)),
+                (Near, 1, 400, Some(2)),
+                (Now, 1, 100, Some(2)),
+                (Now, 2, 100, None),
+                (Early, 3, 900, None),
+                (Near, 3, 400, None),
+                (Now, 3, 100, None),
+            ]
+        );
+        // Without a speed in the samples, at the route's own.
+        assert_eq!(
+            drive(&input, 20.0, None, &options),
+            drive(&input, 20.0, Some(20.0), &options)
+        );
+        // A receiver's "unknown" is no speed.
+        assert_eq!(
+            drive(&input, 20.0, Some(-1.0), &options),
+            drive(&input, 20.0, None, &options)
+        );
+        // On foot: nothing between the first and the last prompt, which would
+        // be too close together.
+        assert_eq!(
+            drive(&input, 1.25, Some(1.25), &options)[..2],
+            [(Early, 1, 90, Some(2)), (Now, 1, 20, Some(2))]
+        );
+    }
+
+    #[test]
+    fn voice_prompt_stages_can_be_changed_and_left_out() {
+        use RouteVoicePromptStage::{Early, Near, Now};
+        let input = voiced_input();
+        let options = RouteNavigationProgressOptions::default().with_voice_prompts(
+            RouteVoicePromptOptions::default()
+                .with_early_seconds(100.0)
+                .with_max_early_distance_meters(1_000.0)
+                .with_near_seconds(0.0)
+                .with_gap_seconds(0.0),
+        );
+        assert_eq!(
+            drive(&input, 20.0, Some(20.0), &options)[..2],
+            [(Early, 1, 1_000, None), (Now, 1, 100, None)]
+        );
+        let silent = RouteNavigationProgressOptions::default().with_voice_prompts(
+            RouteVoicePromptOptions::default()
+                .with_early_seconds(0.0)
+                .with_near_seconds(0.0)
+                .with_now_seconds(0.0),
+        );
+        assert_eq!(drive(&input, 20.0, Some(20.0), &silent), []);
+        // From JSON, what is left out keeps its default.
+        let options: RouteNavigationProgressOptions =
+            serde_json::from_value(serde_json::json!({"voicePrompts": {"nearSeconds": 15}}))
+                .unwrap();
+        assert_eq!(options.voice_prompts.now_seconds, 5.0);
+        assert_eq!(drive(&input, 20.0, Some(20.0), &options)[1].0, Near);
+        assert_eq!(drive(&input, 20.0, Some(20.0), &options)[1].2, 300);
+    }
+
+    #[test]
+    fn voice_prompts_follow_the_position() {
+        let input = voiced_input();
+        let prepared = PreparedNavigationRoute::new(&input).unwrap();
+        let options = RouteNavigationProgressOptions::default();
+        let per_meter = 1.0 / point(20.0).distance_to(point(21.0));
+        let at = |meters: f64, previous: Option<&RouteNavigationProgress>| {
+            let sample = NavigationPositionSample::new(point(20.0 + meters * per_meter))
+                .with_speed_meters_per_second(20.0);
+            prepared.progress(sample, previous, &options).unwrap()
+        };
+        let stage = |progress: &RouteNavigationProgress| {
+            progress.voice_prompt.as_ref().map(|prompt| prompt.stage)
+        };
+        // A start within the near prompt's reach skips the early one, and the
+        // status follows the speed: at 20 m/s it changes 100 m before.
+        let near = at(2_700.0, None);
+        assert_eq!(stage(&near), Some(RouteVoicePromptStage::Near));
+        assert_eq!(near.status, RouteNavigationStatus::OnRoute);
+        assert!((near.duration_to_next_maneuver_seconds.unwrap() - 15.0).abs() < 0.1);
+        let now = at(2_905.0, Some(&near));
+        assert_eq!(stage(&now), Some(RouteVoicePromptStage::Now));
+        assert_eq!(now.status, RouteNavigationStatus::ApproachingManeuver);
+        // Noise a little way back repeats nothing; going back over the
+        // stretch does.
+        let noise = at(2_880.0, Some(&now));
+        assert_eq!(stage(&noise), None);
+        assert_eq!(noise.last_voice_prompt, now.last_voice_prompt);
+        let back = at(2_700.0, Some(&noise));
+        assert_eq!(stage(&back), Some(RouteVoicePromptStage::Near));
+        // The progress carries it through JSON.
+        let json = serde_json::to_string(&back).unwrap();
+        let back = serde_json::from_str::<RouteNavigationProgress>(&json).unwrap();
+        assert_eq!(stage(&at(2_710.0, Some(&back))), None);
+        // None while off the route, and the memory is kept.
+        let sample = NavigationPositionSample::new(GeoPoint::new(
+            50.002,
+            point(20.0 + 2_920.0 * per_meter).lng,
+        ))
+        .with_speed_meters_per_second(20.0);
+        let off = prepared.progress(sample, Some(&back), &options).unwrap();
+        assert!(off.off_route_candidate);
+        assert_eq!(stage(&off), None);
+        assert_eq!(off.last_voice_prompt, back.last_voice_prompt);
     }
 }
