@@ -236,6 +236,34 @@ fn project_polygon_edges(access: &PackageGraphView, polygon: &[GeoPoint]) -> Pro
     }
 }
 
+/// Whether `line` meets a geometry: enters or touches a polygon, or comes
+/// within `distance_m` of a point or line, as roads are projected onto it.
+pub(crate) fn line_meets_geometry(
+    line: &[GeoPoint],
+    geometry_kind: RouteOverlayGeometryKind,
+    points: &[GeoPoint],
+    distance_m: u32,
+) -> bool {
+    let near = |a: GeoPoint, b: GeoPoint| {
+        line.windows(2)
+            .any(|piece| segment_distance_m(piece[0], piece[1], a, b) <= f64::from(distance_m))
+    };
+    match geometry_kind {
+        RouteOverlayGeometryKind::Point => points.iter().any(|point| near(*point, *point)),
+        RouteOverlayGeometryKind::Line => points.windows(2).any(|side| near(side[0], side[1])),
+        RouteOverlayGeometryKind::Polygon => {
+            line.iter().any(|point| point_in_polygon(*point, points))
+                || points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .any(|(a, b)| {
+                        line.windows(2)
+                            .any(|piece| segments_intersect(piece[0], piece[1], *a, *b))
+                    })
+        }
+    }
+}
+
 fn projected_range_for_line_segment(
     record: GraphViewEdge,
     start: GeoPoint,

@@ -9,6 +9,19 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Added: automatic legs** (FEAT-X1b, `docs/design/off-road.md` section 9). A
+  route's `legs` take `"auto"` (`RouteLegMode::Auto`): the engine takes the
+  roads or a straight line, whichever costs less, and the straight line where
+  there is no route. The line costs what an off-network stretch does, so with
+  the defaults a walker goes straight when the roads cost more than twice the
+  time across; `offNetwork.costFactor` 1 compares with the time itself. It is
+  at most twice `offNetwork.maxRadiusM` long and crosses no motorway and no
+  active `no_go` overlay. The engine doesn't know water, rail or buildings, so
+  the line may cross a river. A request with an automatic leg has `offNetwork`
+  on, with the profile's defaults if it sets none. New in the result:
+  `legChoices`, with what each automatic leg chose, why, and what both ways
+  take. Requests without `"auto"` give the same results. For Rust callers
+  `RouteLegMode` has a new variant and `RouteResult` a new field.
 - **A bundle's first routes wait less for the disk**
   (`experimental-regions`). A cold route found its containers one after
   another and waited for the disk at every step. Once its overlay is done,

@@ -201,8 +201,9 @@ int32_t wayfarer_verify_w(const wchar_t *path, char **out_json);
 
 /* Routes a RouteRequest: {"locations": [{"point": GeoPoint, "options":
  * RouteEndpointOptions (optional)}, ...] (2 to 34), "profile", "options":
- * RouteOptions, "legs": ["routed" | "direct", ...] (optional, one per pair
- * of locations), "overlays": [RouteOverlay] (closures and other overlays as
+ * RouteOptions, "legs": ["routed" | "direct" | "auto", ...] (optional, one
+ * per pair of locations; "auto" takes the cheaper of the two, and the
+ * result's "legChoices" says which), "overlays": [RouteOverlay] (closures and other overlays as
  * geometry or edges), "departureAtMs", "trafficSpeeds" (TrafficSpeeds,
  * schema/traffic-speeds.json: time-banded speeds evaluated at
  * "departureAtMs"), "overlaySets", "mobility"} gives a

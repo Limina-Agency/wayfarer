@@ -941,7 +941,7 @@ Sub-lanes run independently of each other.
 | Id | Item | Pri | Depends on |
 |---|---|---|---|
 | FEAT-X1 | Costed access legs (M): endpoint `offNetwork` option on the existing candidate seeds, a cost factor on top of time, access costs as potential offsets, the stretch counted in totals; walkers too; matrix and isochrone origins | P1 | approach offsets (QW-3), two-phase snapping (QW-2) |
-| FEAT-X1b | Automatic choice between a direct and a routed leg | P1 | FEAT-X1 |
+| FEAT-X1b | Automatic choice between a direct and a routed leg: leg mode `auto`, the cheaper of the routed leg with its access stretches and a straight line at the access price (`docs/design/off-road.md` section 9). **Done** | P1 | FEAT-X1 |
 | FEAT-X2a | X2-lite: access legs don't cross motorways and trunk motorroads, derived from package edges (no format change). **Done in 0.8** (#139) | P1 | FEAT-X1 |
 | FEAT-X2 | Access legs don't cross water, rail or fences, from a linear-features section in format 4 (M–L) | P1 | format 4 |
 | FEAT-X3a | Land cover: WorldCover with OSM on top (the terrain lane's E3), rasterized onto the global lattice, in format 4 (L) | P1 | format 4, REG-11 |
