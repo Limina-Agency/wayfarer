@@ -1,12 +1,15 @@
 //! `wayfarer split`: an extract cut into the inputs of a container map's
 //! containers. `wayfarer compile-bundle`: every container of a map compiled
-//! from one extract, side by side within a memory budget, and the bundle's
-//! manifest.
+//! from one extract, side by side within a memory budget, the bundle's
+//! manifest, and beside it what its first routes would measure otherwise.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
+use wayfarer::MobilityProfile;
+use wayfarer::regions::{Bundle, BundleValidation};
 use wayfarer_compiler::bundle_compile::{BundleCompile, compile_bundle};
 use wayfarer_package::CancelToken;
 use wayfarer_package::container_map::ContainerMap;
@@ -53,8 +56,10 @@ pub(crate) struct SplitArgs {
 /// Compile every container of a container map from one extract: split it
 /// (as `wayfarer split`), compile the containers biggest first, as many at
 /// once as their predicted peak memory fits the budget, and write
-/// `manifest.json` next to the packages (`c{index}.mrt`). Prints the report
-/// as JSON.
+/// `manifest.json` next to the packages (`c{index}.mrt`), with the car's and
+/// the walker's landmarks (`manifest.landmarks-*.bin`) and the portals
+/// (`manifest.portals.bin`), which the bundle's first routes would measure
+/// otherwise. Prints the report as JSON.
 #[derive(Debug, Args)]
 pub(crate) struct CompileBundleArgs {
     /// The OpenStreetMap extract, holding every container of the map.
@@ -159,9 +164,44 @@ pub(crate) fn compile_bundle_command(args: CompileBundleArgs) -> Result<(), Fail
         roads: args.roads,
     };
     let started = std::time::Instant::now();
-    let report = compile_bundle(&job, &CancelToken::new(), &|event| {
-        eprintln!("{:8.1} s  {event}", started.elapsed().as_secs_f64());
-    })
-    .map_err(|error| Failure::new(error.to_string()))?;
+    let on_event = |event: &str| eprintln!("{:8.1} s  {event}", started.elapsed().as_secs_f64());
+    let report = compile_bundle(&job, &CancelToken::new(), &on_event)
+        .map_err(|error| Failure::new(error.to_string()))?;
+    on_event("storing the landmarks and portals");
+    // The bundle is whole without them: its first routes find them again.
+    if let Err(error) = store_overlay(&report.manifest) {
+        eprintln!("warning: the landmarks and portals were not stored: {error}");
+    }
     print_json(&report)
+}
+
+/// Stores the landmarks of the car and walking overlays and the portals of
+/// the bundle just compiled at `manifest`, beside it.
+fn store_overlay(manifest: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let bundle = Bundle::open_with(
+        manifest,
+        &BundleValidation::Trusted(compiled_tokens(manifest)?),
+    )?;
+    for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+        bundle.store_landmarks(profile)?;
+    }
+    bundle.store_portals()?;
+    Ok(())
+}
+
+/// Trust tokens for the packages of the bundle just compiled at `manifest`:
+/// each compile checked the package it wrote, and reading a continent's
+/// again takes most of a minute.
+fn compiled_tokens(manifest: &Path) -> Result<BTreeMap<String, String>, std::io::Error> {
+    let parsed: wayfarer_package::bundle::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(manifest)?)?;
+    let base = manifest.parent().unwrap_or(Path::new("."));
+    let mut tokens = BTreeMap::new();
+    for region in parsed.regions {
+        let stamp = std::fs::metadata(base.join(&region.path))?;
+        if let Some(token) = wayfarer_package::format::trust_token(&region.content_hash, &stamp) {
+            tokens.insert(region.path, token);
+        }
+    }
+    Ok(tokens)
 }
