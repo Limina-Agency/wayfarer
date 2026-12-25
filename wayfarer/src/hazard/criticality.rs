@@ -995,10 +995,10 @@ impl RoutingEngine {
                 }) else {
                     continue;
                 };
-                let key = if info.osm_way_id > 0 {
-                    (feature, info.osm_way_id, 0)
+                let key = if record.osm_way_id > 0 {
+                    (feature, record.osm_way_id, 0)
                 } else {
-                    (feature, 0, info.shared_edge_info_id)
+                    (feature, 0, record.edge.shared_edge_info_id)
                 };
                 found.entry(key).or_default().push(record.edge.edge_id);
             }
@@ -1186,13 +1186,8 @@ impl RoutingEngine {
                 impact.name = info.name.as_deref().map(str::to_string);
             }
             // Both directions share one stored shape.
-            if geometry && shared.insert(info.shared_edge_info_id) {
-                lines.push(
-                    info.geometry
-                        .iter()
-                        .map(|(lat, lng)| GeoPoint::new(*lat, *lng))
-                        .collect::<Vec<_>>(),
-                );
+            if geometry && shared.insert(record.edge.shared_edge_info_id) {
+                lines.push(record.geometry.clone());
             }
         }
         impact.geometry = join_lines(lines);

@@ -15,10 +15,7 @@ pub(crate) fn path_line(engine: &RoutingEngine, edge_ids: &[u64]) -> Option<Vec<
     let mut line: Vec<GeoPoint> = Vec::new();
     for edge_id in edge_ids {
         let record = view.edge_by_id(*edge_id)?;
-        let shape = wayfarer_package::directed_geometry(
-            &record.shared_info,
-            record.edge.traversal_direction,
-        );
+        let shape = record.directed_geometry();
         for point in shape {
             if line.last() != Some(&point) {
                 line.push(point);

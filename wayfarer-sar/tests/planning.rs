@@ -147,8 +147,8 @@ fn total(reach: &ReachResult) -> f64 {
 /// Longitude of an edge's middle, in grid columns.
 fn edge_col(engine: &RoutingEngine, edge_id: u64) -> f64 {
     let record = engine.route_graph_view().edge_by_id(edge_id).unwrap();
-    let geometry = &record.shared_info.geometry;
-    (geometry[0].1 + geometry[geometry.len() - 1].1) / 2.0 / STEP
+    let geometry = &record.geometry;
+    (geometry[0].lng + geometry[geometry.len() - 1].lng) / 2.0 / STEP
 }
 
 #[test]
@@ -293,9 +293,9 @@ fn reach_reads_slopes_where_the_package_has_elevation() {
             .iter()
             .flat_map(|id| {
                 let record = engine.route_graph_view().edge_by_id(*id).unwrap();
-                record.shared_info.geometry.clone()
+                record.geometry.clone()
             })
-            .map(|(lat, lng)| if north { lat } else { lng } / STEP - CENTRE as f64)
+            .map(|point| if north { point.lat } else { point.lng } / STEP - CENTRE as f64)
             .fold(0.0, f64::max)
     };
     let (north, east) = (
@@ -403,8 +403,8 @@ fn weight_zone_shifts_probability() {
         assert!((total(&reach) - 1.0).abs() < 1e-9);
         let rows = |edge_id: u64| {
             let record = engine.route_graph_view().edge_by_id(edge_id).unwrap();
-            let geometry = &record.shared_info.geometry;
-            (geometry[0].0 + geometry[geometry.len() - 1].0) / 2.0 / STEP
+            let geometry = &record.geometry;
+            (geometry[0].lat + geometry[geometry.len() - 1].lat) / 2.0 / STEP
         };
         reach
             .probability

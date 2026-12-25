@@ -65,12 +65,12 @@ fn used_edge(baseline: &RouteMatrixResult) -> u64 {
 /// A small square polygon around the middle of `edge_id`'s shape.
 fn square_around(edge_id: u64, half_side_deg: f64) -> Vec<GeoPoint> {
     let record = engine().route_graph_view().edge_by_id(edge_id).unwrap();
-    let shape = &record.shared_info.geometry;
-    let (lat, lng) = shape[shape.len() / 2];
+    let shape = &record.geometry;
+    let GeoPoint { lat, lng } = shape[shape.len() / 2];
     let (lat, lng) = if shape.len() == 2 {
         (
-            (shape[0].0 + shape[1].0) / 2.0,
-            (shape[0].1 + shape[1].1) / 2.0,
+            (shape[0].lat + shape[1].lat) / 2.0,
+            (shape[0].lng + shape[1].lng) / 2.0,
         )
     } else {
         (lat, lng)

@@ -12,6 +12,7 @@ use crate::types::{
     RouteShapeDynamicOverlayKind, RouteShapeQualityFlag, RouteShapeSegment, RouteStatus,
 };
 use rayon::prelude::*;
+use wayfarer_package::request::LegClassCache;
 
 const RECOST_PROFILES: [MobilityProfile; 5] = [
     MobilityProfile::Wheeled,
@@ -36,15 +37,7 @@ pub(crate) fn build_route_result(
     let costing = CostingPolicy::new(profile, options);
     let views = LegViews::of(access);
     let mut scratch = GeometryScratch::default();
-    let records = access
-        .edge_records_for_path(&route.edge_indexes, &route.edge_ids)
-        .into_iter()
-        .zip(&route.edge_ids)
-        .map(|(record, edge_id)| {
-            record.ok_or(RouteError::MissingEdgeMetadata { edge_id: *edge_id })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
+    let records = views.records(&route.edge_indexes, &route.edge_ids)?;
     let classes = records
         .iter()
         .map(|record| EdgeCostClasses::from_shared_info(&record.shared_info))
@@ -188,6 +181,38 @@ impl<'a> LegViews<'a> {
             sections: access.routing_package().file().view(),
         }
     }
+
+    /// The record of one edge of the path, by its index when the search gave
+    /// one. Each attribute class is decoded once across calls sharing
+    /// `classes` (consecutive edges usually share a street's class).
+    fn record(
+        &self,
+        edge_index: Option<usize>,
+        edge_id: u64,
+        classes: &mut LegClassCache,
+    ) -> Result<GraphViewEdge, RouteError> {
+        let edge = match edge_index {
+            Some(raw) => u32::try_from(raw).ok(),
+            None => self.sections.edge_for_id(edge_id),
+        };
+        edge.and_then(|edge| self.request.leg_record_cached(edge, classes))
+            .ok_or(RouteError::MissingEdgeMetadata { edge_id })
+    }
+
+    /// [`Self::record`] of each edge of a path.
+    fn records(
+        &self,
+        edge_indexes: &[Option<usize>],
+        edge_ids: &[u64],
+    ) -> Result<Vec<GraphViewEdge>, RouteError> {
+        let mut classes = LegClassCache::default();
+        let mut records = Vec::with_capacity(edge_ids.len());
+        for (index, edge_id) in edge_ids.iter().enumerate() {
+            let edge_index = edge_indexes.get(index).copied().flatten();
+            records.push(self.record(edge_index, *edge_id, &mut classes)?);
+        }
+        Ok(records)
+    }
 }
 
 /// The traversed graph-edge pieces of a leg, in order, for the access and
@@ -232,6 +257,7 @@ fn build_route_result_from_steps(
     let costing = CostingPolicy::new(profile, options);
     let views = LegViews::of(access);
     let mut scratch = GeometryScratch::default();
+    let mut attributes = LegClassCache::default();
     let mut records = Vec::new();
     let mut classes = Vec::<EdgeCostClasses>::new();
     let mut recost_steps = Vec::with_capacity(route.steps.len());
@@ -251,11 +277,7 @@ fn build_route_result_from_steps(
                 quality_flags,
             } => {
                 let edge_index = route.edge_indexes.get(step_index).copied().flatten();
-                let record = access
-                    .edge_records_for_path(&[edge_index], &[*edge_id])
-                    .pop()
-                    .flatten()
-                    .ok_or(RouteError::MissingEdgeMetadata { edge_id: *edge_id })?;
+                let record = views.record(edge_index, *edge_id, &mut attributes)?;
                 let append_outcome = append_edge_geometry(
                     &mut geometry,
                     &record,
@@ -514,7 +536,7 @@ fn edge_attribution(
     RouteEdgeAttribution {
         edge_id: record.edge.edge_id,
         shared_edge_info_id: record.edge.shared_edge_info_id,
-        osm_way_id: (record.shared_info.osm_way_id != 0).then_some(record.shared_info.osm_way_id),
+        osm_way_id: (record.osm_way_id != 0).then_some(record.osm_way_id),
         road_type: record.shared_info.road_type,
         name: record
             .shared_info
@@ -652,14 +674,7 @@ pub(crate) fn path_edge_attributions(
         .iter()
         .map(|(edge, _, _)| access.package().view().edge_id(*edge as usize))
         .collect::<Vec<_>>();
-    let records = access
-        .edge_records_for_path(&indexes, &edge_ids)
-        .into_iter()
-        .zip(&edge_ids)
-        .map(|(record, edge_id)| {
-            record.ok_or(RouteError::MissingEdgeMetadata { edge_id: *edge_id })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let records = views.records(&indexes, &edge_ids)?;
     let classes = records
         .iter()
         .map(|record| EdgeCostClasses::from_shared_info(&record.shared_info))
@@ -1180,14 +1195,11 @@ fn append_edge_geometry(
     end_fraction: f64,
     scratch: &mut GeometryScratch,
 ) -> AppendGeometryOutcome {
-    let raw = &record.shared_info.geometry;
+    let raw = &record.geometry;
     let n = raw.len();
     let backward =
         record.edge.traversal_direction == wayfarer_package::TraversalDirection::Backward;
-    let point = |index: usize| {
-        let (lat, lng) = raw[if backward { n - 1 - index } else { index }];
-        GeoPoint::new(lat, lng)
-    };
+    let point = |index: usize| raw[if backward { n - 1 - index } else { index }];
     let clipped = &mut scratch.clipped;
     clipped.clear();
     let segment_m = &mut scratch.segment_m;
@@ -1400,8 +1412,7 @@ fn clipped_directed_geometry(
     start_fraction: f64,
     end_fraction: f64,
 ) -> ClippedGeometry {
-    let directed =
-        wayfarer_package::directed_geometry(&record.shared_info, record.edge.traversal_direction);
+    let directed = record.directed_geometry();
     if directed.len() < 2 {
         return ClippedGeometry {
             points: directed,

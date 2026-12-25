@@ -9,6 +9,19 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Faster: leg building.** A leg's edge records share the attributes of
+  their class instead of copying them, and are read straight into the leg.
+  On the Małopolskie corpus drives, building a leg takes 11 % fewer
+  instructions and the whole request 7 % fewer (walks: 8 % and 2 %); in
+  time, 13 % and 8 % less.
+  Responses are the same bytes.
+- **Changed (Rust): `wayfarer_package::GraphViewEdge`.** `shared_info` is an
+  `Arc<SharedEdgeInfo>` that edges of a class share: its
+  `shared_edge_info_id`, `osm_way_id` and `geometry` are left at their
+  defaults. The edge's own are `edge.shared_edge_info_id`, the new
+  `osm_way_id` and `geometry` (as `GeoPoint`s in the stored direction), and
+  `directed_geometry()` gives the polyline in the direction of travel. In
+  `wayfarer::internals`, `PackageGraphView::edge_records_for_path` is gone.
 - **A bundle's first routes wait less for the disk**
   (`experimental-regions`). A cold route found its containers one after
   another and waited for the disk at every step. Once its overlay is done,

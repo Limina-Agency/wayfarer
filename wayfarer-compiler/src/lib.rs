@@ -3909,8 +3909,10 @@ mod tests {
             let view = engine.route_graph_view();
             let mut rows = std::collections::BTreeMap::new();
             for i in 0..view.raw_edge_count() {
-                let info = view.edge_record_by_raw_edge_index(i).unwrap().shared_info;
-                if let Some(previous) = rows.insert(info.osm_way_id, info.lane_connectivity.clone())
+                let record = view.edge_record_by_raw_edge_index(i).unwrap();
+                let info = &record.shared_info;
+                if let Some(previous) =
+                    rows.insert(record.osm_way_id, info.lane_connectivity.clone())
                 {
                     assert_eq!(previous, info.lane_connectivity);
                 }

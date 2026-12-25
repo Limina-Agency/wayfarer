@@ -1033,11 +1033,30 @@ pub struct GraphViewEdge {
     pub source_index: u32,
     pub target_index: u32,
     pub raw_edge_index: usize,
-    pub shared_info: SharedEdgeInfo,
+    /// The edge's attributes, one copy for all edges of an attribute class.
+    /// What the class does not share is left at its default here and is the
+    /// edge's own: `edge.shared_edge_info_id`, `osm_way_id` and `geometry`.
+    pub shared_info: Arc<SharedEdgeInfo>,
+    /// The OSM way the edge comes from, 0 when unknown.
+    pub osm_way_id: i64,
+    /// The edge's polyline in its stored direction (see
+    /// [`Self::directed_geometry`]).
+    pub geometry: Vec<GeoPoint>,
     /// The edge's elevation in its direction of travel (the `elevation`
     /// group), `None` when the package has none or the edge is off the
     /// terrain.
     pub elevation: Option<crate::elevation::SegmentElevation>,
+}
+
+impl GraphViewEdge {
+    /// The edge's polyline in its direction of travel.
+    pub fn directed_geometry(&self) -> Vec<GeoPoint> {
+        let mut points = self.geometry.clone();
+        if self.edge.traversal_direction == TraversalDirection::Backward {
+            points.reverse();
+        }
+        points
+    }
 }
 
 /// Great-circle distance in meters. Query time only (snapping, correlation):

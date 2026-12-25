@@ -599,7 +599,7 @@ impl NetworkEdges<'_> {
             edge_id: record.edge.edge_id,
             opposing_edge_id: record.edge.opposing_edge_id,
             shared_edge_info_id: record.edge.shared_edge_info_id,
-            osm_way_id: (info.osm_way_id != 0).then_some(info.osm_way_id),
+            osm_way_id: (record.osm_way_id != 0).then_some(record.osm_way_id),
             from_osm_node_id: view.osm_node_id(record.source_index),
             to_osm_node_id: view.osm_node_id(record.target_index),
             road_class: info.road_type,
@@ -626,7 +626,7 @@ impl NetworkEdges<'_> {
             elevation,
             conditional_restrictions,
             profiles,
-            geometry: wayfarer_package::directed_geometry(info, direction),
+            geometry: record.directed_geometry(),
         })
     }
 }

@@ -697,9 +697,9 @@ mod tests {
     #[test]
     fn costing_penalizes_destination_gate_and_access_metadata() {
         let mut record = first_edge_record(Some("asphalt"));
-        record.shared_info.is_destination_only = true;
-        record.shared_info.has_gate = true;
-        record.shared_info.is_access_restricted = true;
+        std::sync::Arc::make_mut(&mut record.shared_info).is_destination_only = true;
+        std::sync::Arc::make_mut(&mut record.shared_info).has_gate = true;
+        std::sync::Arc::make_mut(&mut record.shared_info).is_access_restricted = true;
 
         let mut request = LegRequest::new(
             crate::GeoPoint::new(50.0, 20.0),
@@ -756,10 +756,10 @@ mod tests {
     #[test]
     fn speed_preference_selects_requested_vehicle_speed_source() {
         let mut record = first_edge_record(Some("asphalt"));
-        record.shared_info.maxspeed_kph = Some(60.0);
+        std::sync::Arc::make_mut(&mut record.shared_info).maxspeed_kph = Some(60.0);
         record.edge.inferred_speed_kph = Some(45);
-        record.shared_info.free_flow_speed_kph = Some(90.0);
-        record.shared_info.constrained_speed_kph = Some(30.0);
+        std::sync::Arc::make_mut(&mut record.shared_info).free_flow_speed_kph = Some(90.0);
+        std::sync::Arc::make_mut(&mut record.shared_info).constrained_speed_kph = Some(30.0);
 
         assert_eq!(
             selected_vehicle_speed_source(
@@ -829,9 +829,9 @@ mod tests {
     #[test]
     fn fixed_and_top_speed_overrides_bound_vehicle_duration() {
         let mut record = first_edge_record(Some("asphalt"));
-        record.shared_info.maxspeed_kph = Some(100.0);
+        std::sync::Arc::make_mut(&mut record.shared_info).maxspeed_kph = Some(100.0);
         record.edge.inferred_speed_kph = Some(80);
-        record.shared_info.free_flow_speed_kph = Some(120.0);
+        std::sync::Arc::make_mut(&mut record.shared_info).free_flow_speed_kph = Some(120.0);
 
         let mut request = LegRequest::new(
             crate::GeoPoint::new(50.0, 20.0),
@@ -872,7 +872,7 @@ mod tests {
     #[test]
     fn active_conditional_access_blocks_matching_profile() {
         let mut record = first_edge_record(Some("asphalt"));
-        record.shared_info.conditional_restrictions =
+        std::sync::Arc::make_mut(&mut record.shared_info).conditional_restrictions =
             vec!["access:conditional=no @ (2026 May 01-2026 Jun 30)".to_string()];
         let mut request = LegRequest::new(
             crate::GeoPoint::new(50.0, 20.0),
@@ -901,7 +901,7 @@ mod tests {
     #[test]
     fn active_conditional_destination_access_makes_the_edge_destination_only() {
         let mut record = first_edge_record(Some("asphalt"));
-        record.shared_info.conditional_restrictions =
+        std::sync::Arc::make_mut(&mut record.shared_info).conditional_restrictions =
             vec!["motor_vehicle:conditional=destination @ (2026 May 01-2026 Jun 30)".to_string()];
         let mut request = LegRequest::new(
             crate::GeoPoint::new(50.0, 20.0),
@@ -946,7 +946,7 @@ mod tests {
     #[test]
     fn active_conditional_access_supports_yearless_seasonal_date_ranges() {
         let mut record = first_edge_record(Some("asphalt"));
-        record.shared_info.conditional_restrictions =
+        std::sync::Arc::make_mut(&mut record.shared_info).conditional_restrictions =
             vec!["access:conditional=no @ (May 01-Jun 30)".to_string()];
         let mut request = LegRequest::new(
             crate::GeoPoint::new(50.0, 20.0),
@@ -970,7 +970,7 @@ mod tests {
     #[test]
     fn active_conditional_access_supports_wrapping_seasonal_date_ranges() {
         let mut record = first_edge_record(Some("asphalt"));
-        record.shared_info.conditional_restrictions =
+        std::sync::Arc::make_mut(&mut record.shared_info).conditional_restrictions =
             vec!["access:conditional=no @ (Nov 01-Mar 31)".to_string()];
         let mut request = LegRequest::new(
             crate::GeoPoint::new(50.0, 20.0),
@@ -996,7 +996,7 @@ mod tests {
     #[test]
     fn active_conditional_access_supports_weekday_lists() {
         let mut record = first_edge_record(Some("asphalt"));
-        record.shared_info.conditional_restrictions =
+        std::sync::Arc::make_mut(&mut record.shared_info).conditional_restrictions =
             vec!["access:conditional=no @ (Mo,We,Fr 07:00-09:00)".to_string()];
         let mut request = LegRequest::new(
             crate::GeoPoint::new(50.0, 20.0),
@@ -1022,7 +1022,7 @@ mod tests {
     #[test]
     fn active_conditional_access_supports_multiple_time_windows() {
         let mut record = first_edge_record(Some("asphalt"));
-        record.shared_info.conditional_restrictions =
+        std::sync::Arc::make_mut(&mut record.shared_info).conditional_restrictions =
             vec!["access:conditional=no @ (Mo-Fr 07:00-09:00,16:00-18:00)".to_string()];
         let mut request = LegRequest::new(
             crate::GeoPoint::new(50.0, 20.0),
@@ -1055,7 +1055,7 @@ mod tests {
     #[test]
     fn active_conditional_access_supports_semicolon_clauses() {
         let mut record = first_edge_record(Some("asphalt"));
-        record.shared_info.conditional_restrictions = vec![
+        std::sync::Arc::make_mut(&mut record.shared_info).conditional_restrictions = vec![
             "access:conditional=yes @ (Mo-Fr 00:00-23:59); no @ (Sa-Su 00:00-23:59)".to_string(),
         ];
         let mut request = LegRequest::new(
@@ -1082,8 +1082,8 @@ mod tests {
     #[test]
     fn active_conditional_maxspeed_overrides_vehicle_duration() {
         let mut record = first_edge_record(Some("asphalt"));
-        record.shared_info.maxspeed_kph = Some(80.0);
-        record.shared_info.conditional_restrictions =
+        std::sync::Arc::make_mut(&mut record.shared_info).maxspeed_kph = Some(80.0);
+        std::sync::Arc::make_mut(&mut record.shared_info).conditional_restrictions =
             vec!["maxspeed:conditional=30 @ (Mo-Fr 07:00-09:00)".to_string()];
         let mut request = LegRequest::new(
             crate::GeoPoint::new(50.0, 20.0),
@@ -1115,8 +1115,8 @@ mod tests {
     #[test]
     fn active_conditional_maxspeed_supports_semicolon_clauses() {
         let mut record = first_edge_record(Some("asphalt"));
-        record.shared_info.maxspeed_kph = Some(80.0);
-        record.shared_info.conditional_restrictions = vec![
+        std::sync::Arc::make_mut(&mut record.shared_info).maxspeed_kph = Some(80.0);
+        std::sync::Arc::make_mut(&mut record.shared_info).conditional_restrictions = vec![
             "maxspeed:conditional=30 @ (Mo-Fr 07:00-09:00); 50 @ (Mo-Fr 16:00-18:00)".to_string(),
         ];
         let mut request = LegRequest::new(
