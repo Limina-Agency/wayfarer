@@ -86,7 +86,8 @@ impl ClipPolygon {
         })
     }
 
-    /// The BLAKE3 hash of the canonical form: [`HASH_DOMAIN`], then per set
+    /// The BLAKE3 hash of the canonical form: `wayfarer clip
+    /// polygon 1` and a zero byte, then per set
     /// its ring count and per ring its position count (u64) and positions
     /// (latitude and longitude, i32 in 1e-7 degrees), all little-endian.
     pub fn hash(&self) -> [u8; 32] {

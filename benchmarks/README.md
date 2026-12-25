@@ -61,6 +61,34 @@ overlap, length and time ratios, road-type shares, snapping).
 `valhalla/bench.sh <region>` runs all of it into one report; see
 `valhalla/README.md`.
 
+## Across a border
+
+`cross-border/run.py <wayfarer> <first.osm.pbf> <second.osm.pbf>` compiles two
+countries' extracts into one package and routes across their border: with
+Geofabrik's Małopolskie and Slovakia, clipped to `cross-border/tatras.geojson`,
+from Zakopane to Starý Smokovec. It checks that both orders give the same
+bytes, that neither extract alone has the route, that the clipped package's
+car route is the one on both extracts whole, and that a compile leaves nothing
+behind; then it prints each compile's time, peak memory and scratch size.
+`.github/workflows/cross-border.yml` runs it every Monday and on pull requests
+that change the cut and merge. `--clip`, `--from`, `--to` and `--car-km` take
+another border.
+
+On a GitHub-hosted runner (4 cores), 2026-12-25, with that day's extracts
+(Małopolskie 205 MB, Slovakia 351 MB); the memory in brackets leaves out
+mapped files, which the system can drop:
+
+| Compile | Time | Peak memory | Peak scratch | Package | Nodes |
+|---|---|---|---|---|---|
+| both, clipped | 6.9 s | 452 MiB (112 MiB) | 15 MiB | 15 MiB | 68,610 |
+| both, clipped, other order | 6.6 s | 451 MiB (105 MiB) | 15 MiB | 15 MiB | 68,610 |
+| Małopolskie alone, clipped | 2.5 s | 286 MiB (76 MiB) | 6 MiB | 6 MiB | 26,535 |
+| Slovakia alone, clipped | 4.4 s | 448 MiB (97 MiB) | 10 MiB | 10 MiB | 45,073 |
+| both, whole | 41.0 s | 1,351 MiB (1,319 MiB) | 551 MiB | 551 MiB | 2,625,906 |
+
+The scratch directory never held more than the package's own size. The car's
+route is 59.7 km and 57 minutes, the walk 40.5 km.
+
 ## Large matrices
 
 `matrix/matrix.sh` times origin-destination matrices on Małopolskie as a GIS

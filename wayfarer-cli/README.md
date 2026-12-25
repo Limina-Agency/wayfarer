@@ -20,7 +20,7 @@ wayfarer route routing.mrt --from 43.7397,7.4275 --to 43.7290,7.4160 --geojson >
 ## `wayfarer compile`
 
 ```sh
-wayfarer compile <input.osm.pbf> -o <routing.mrt> [--country CC] [--time-zone ZONE]
+wayfarer compile <input.osm.pbf>... -o <routing.mrt> [--clip AREA] [--country CC] [--time-zone ZONE]
                  [--graph-id ID] [--scratch-dir DIR] [--low-memory] [--threads N]
                  [--profiles P,...] [--stored-potentials WHICH,...]
                  [--stored-turn-metrics P,...]
@@ -33,13 +33,16 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
 `formatVersion`, `costingModelVersion`, `graphId`, `country`, `nodeCount`,
 `edgeCount` and the build `report`).
 
+- Several inputs compile into one package, for an area across their borders;
+  see [Across a border, or part of an extract](#across-a-border-or-part-of-an-extract).
+- `--clip AREA`: compile only the roads inside the polygons of a GeoJSON file.
 - `--country CC`: the ISO country code recorded in the package.
 - `--time-zone ZONE`: the package's time zone, the local time its
   conditional restrictions are evaluated in: an IANA zone (`Europe/Warsaw`)
   or a POSIX TZ rule (default: the country's zone when it has one rule,
   else UTC).
-- `--graph-id ID`: the package's graph id (default: the input's file name
-  without `.osm.pbf`).
+- `--graph-id ID`: the package's graph id (default: the first input's file
+  name without `.osm.pbf`).
 - `--scratch-dir DIR`: where scratch files go. The compile works in a fresh
   directory inside `DIR` and removes it when it ends (default: the output's
   directory).
@@ -120,8 +123,58 @@ JSON (`CompileResult`: the package's path, `byteLen`, `datasetHash`,
    "profiles": ["wheeled", "on_foot"]}
   ```
 
-  Only `input` and `output` are required; `memory` is `"standard"` (default)
+  Only `input` and `output` are required. `additionalInputs` lists more
+  extracts and `clip` names the GeoJSON file. `memory` is `"standard"` (default)
   or `"low"`. `schema/compile-request.json` in the repository describes it.
+
+### Across a border, or part of an extract
+
+A trip through the Tatras crosses from Poland into Slovakia, which are two
+extracts. Compile both, cut to the area you need:
+
+```sh
+curl -LO https://download.geofabrik.de/europe/poland/malopolskie-latest.osm.pbf
+curl -LO https://download.geofabrik.de/europe/slovakia-latest.osm.pbf
+wayfarer compile malopolskie-latest.osm.pbf slovakia-latest.osm.pbf \
+  --clip tatras.geojson --country PL -o tatras.mrt
+wayfarer route tatras.mrt --from 49.2945,19.9515 --to 49.1393,20.2214 --geojson
+```
+
+`tatras.geojson` is a polygon drawn in a GIS or on geojson.io, in WGS 84
+(`benchmarks/cross-border/tatras.geojson` in the repository is one). Its
+geometries can be polygons with holes and multipolygons, in a feature or a
+feature collection; where features overlap, the area is what any of them
+covers.
+
+- **At the edge of the area.** A road with any node inside is kept whole, so
+  it can reach past the edge. A road or ferry that crosses the area without a
+  node inside is left out. Draw the polygon a little larger than the area you
+  route in.
+- **Where extracts overlap**, a road both hold is taken from the newest
+  extract, by the date in its header, so the order they are given in doesn't
+  matter. When an extract has no
+  date, the order given decides. Extracts more than a day apart get a
+  warning: roads that changed in between may not join. Download them on the
+  same day.
+- **One country and time zone.** `--country` and `--time-zone` apply to the
+  whole package. A speed limit tagged only as `urban` or `rural`, without a
+  country, gets that country's value on both sides of the border; the result
+  says so.
+- **What the package records.** The polygon's hash is part of the package's
+  dataset hash. It doesn't depend on where a ring starts, which way it runs
+  or the order of the features. `wayfarer info` prints it as
+  `region.boundaryHash`.
+- **What an extract must be.** Sorted (as Geofabrik's and osmium's are) and
+  without locations on ways. An extract with no roads in the area is a
+  warning, and an error when none has any. `--container` takes neither
+  several inputs nor `--clip`.
+
+The warnings are printed on stderr and listed in the result's
+`inputWarnings`. The cut files go to the scratch directory and are removed
+once read. Małopolskie and Slovakia (556 MB) cut to the Tatras took 7 s,
+452 MiB of memory (112 MiB of it not the mapped extracts) and 15 MiB of scratch
+on a 4-core machine; both whole took 41 s, 1.3 GiB and 551 MiB
+(`benchmarks/README.md`).
 
 A package already at the output path is replaced only by a complete one.
 Ctrl-C (or SIGTERM) cancels: the compile removes its scratch and partial files
@@ -535,7 +588,7 @@ The child writes one JSON object per line on stdout; every event carries
 | `event` | Fields | When |
 |---|---|---|
 | `ingest` | `stage` (the ingest pass: `ingest_pass1_index`, `ingest_pass2_ways`, `ingest_pass2_relations`), `batchesRead`, `objectsRead`, `message`, `fraction` (of the pass, or `null`), `percent` | While reading the extract |
-| `graph_progress` | `stage` (`finalize_graph`, `build_package`, `cch_order`, `write_package`), `rowsWritten`, `message`, `fraction` (of the stage, or `null`), `percent` | While building the graph and the package |
+| `graph_progress` | `stage` (`finalize_graph`, `build_package`, `cch_order`, `write_package`), `rowsWritten`, `message`, `fraction` (of the stage, or `null`), `percent` | While building the graph and the package; with `clip` or `additionalInputs`, first with the stage `prepare_input`, before the ingest |
 | `complete` | `graphNodeCount`, `directedEdgeCount`, `packageBytes`, `packageDatasetHash`, `packageContentHash` | Last, on success (exit status 0) |
 | `error` | `message` | Last, on failure (exit status 1, or 130 when cancelled) |
 

@@ -93,10 +93,12 @@ can't do.
 - **Coordinate systems.** Inputs and outputs are WGS 84 (EPSG:4326). The
   Python helpers reproject GeoDataFrames for you; elsewhere, reproject
   before and after.
-- **Extent.** A region or a country compiles into one package. Larger areas
-  compile as a bundle of packages, but routing across a bundle is still an
-  experimental Rust prototype, so a cross-border or continental study isn't
-  supported yet.
+- **Extent.** A region or a country compiles into one package, and so does an
+  area across a border: give `wayfarer compile` the extracts of both sides and
+  `--clip` with the study area's polygon. The package then has one country,
+  whose default speed limits apply on both sides. Larger areas compile as a
+  bundle of packages, but routing across a bundle is still an experimental
+  Rust prototype, so a continental study isn't supported yet.
 - **Data quality is OpenStreetMap's.** Missing roads, wrong one-ways and
   unconnected pieces show up in results. The network export's
   diagnostics layers list them, so you can check an area before trusting a
