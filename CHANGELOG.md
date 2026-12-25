@@ -9,6 +9,16 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Matrices on a large package no longer build a metric they gain nothing
+  from.** With enough destination-only roads (a car park, a private street)
+  around its points, a matrix customized CCH potentials from its own costs
+  and threw them away afterwards: 4 s and 1.2 GiB on Poland. The stored
+  potentials bound those roads as well, so now only costs below them, such as
+  discounts, make it build one. What a request changes is also compared with
+  the potentials once, not again for every cell. On Poland's package, 4
+  cores, a 100 x 100 matrix across Warsaw takes 4.3 s instead of 8.2, the
+  next one 2.7 s instead of 5.8, at a peak of 2.6 GiB instead of 4.0. Answers
+  are the same.
 - **A bundle's first routes wait less for the disk**
   (`experimental-regions`). A cold route found its containers one after
   another and waited for the disk at every step. Once its overlay is done,

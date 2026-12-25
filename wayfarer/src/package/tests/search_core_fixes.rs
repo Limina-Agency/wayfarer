@@ -604,6 +604,55 @@ fn lowered_costs_become_gates_or_scale_the_bounds_by_the_least_ratio() {
     assert!((scaled.factor - plain.factor * least).abs() <= 1e-6 * plain.factor);
 }
 
+/// The destination-only edges a strict pass unblocks gate the strict column,
+/// but the potentials' metric has them at their cost: they do not weaken the
+/// bounds, so a matrix customizes no metric for them. A discount does.
+#[test]
+fn unblocked_pockets_are_not_below_the_potentials_metric() {
+    use super::search::OverridesBelow;
+
+    let dir = tempdir().unwrap();
+    let graph = grid_with_private_ring();
+    let reader = persist(&graph, &dir.path().join("grid.mrt"));
+    let package = &reader.package;
+    let view = package.view();
+    let profile = MobilityProfile::Wheeled;
+    let handle = package.request_column(profile, &Default::default(), false);
+    let column = handle.column(&view);
+    let pockets = package.destination_pockets(profile);
+    let private =
+        (0..view.edge_count as u32).filter(|edge| pockets.pocket_of(&view, *edge).is_some());
+    let mut overrides = rustc_hash::FxHashMap::default();
+    let unblocked = package.unblock_destination_pockets(
+        &Default::default(),
+        profile,
+        private,
+        &mut overrides,
+        &mut Default::default(),
+    );
+    assert!(!unblocked.is_empty());
+    let none = rustc_hash::FxHashMap::default();
+    let bounds = super::search::analysis::override_bounds(view, column, &overrides, &none);
+    assert!(!bounds.gates.is_empty());
+    assert_eq!(
+        OverridesBelow::of_column(view, &column, &overrides),
+        Some(None)
+    );
+
+    let plain = (0..view.edge_count as u32)
+        .find(|edge| !unblocked.contains_key(edge) && column.cost(*edge).is_finite())
+        .expect("a public edge");
+    overrides.insert(plain, column.cost(plain) * 0.5);
+    let below = OverridesBelow::of_column(view, &column, &overrides).expect("potentials");
+    assert!(below.is_some());
+    // Compared ahead or by the plan itself, the bounds are the same.
+    for has_gates in [true, false] {
+        let own = search::potential_plan(view, &column, &overrides, has_gates).expect("plan");
+        let ahead = search::potential_plan_below(view, &column, below, has_gates).expect("plan");
+        assert_eq!(own.factor, ahead.factor);
+    }
+}
+
 fn resolve(view: &SearchGraph<'_>, edge_id: u64) -> u32 {
     super::search::analysis::resolve_edge_id(*view, edge_id).expect("compact edge")
 }
