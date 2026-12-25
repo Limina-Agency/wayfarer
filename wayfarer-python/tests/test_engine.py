@@ -60,6 +60,31 @@ def test_compile_request_takes_the_cli_json(tmp_path: Path) -> None:
     assert out.exists()
 
 
+def test_compile_clips_and_joins_extracts(tmp_path: Path, compiled: dict) -> None:
+    def clip(name: str, west: float, east: float) -> Path:
+        path = tmp_path / name
+        ring = [[west, 43.7], [east, 43.7], [east, 43.8], [west, 43.8], [west, 43.7]]
+        path.write_text(json.dumps({"type": "Polygon", "coordinates": [ring]}))
+        return path
+
+    part = wayfarer.compile(
+        MONACO_PBF, tmp_path / "part.mrt", clip=clip("part.geojson", 7.42, 7.43)
+    )
+    assert 0 < part["nodeCount"] < compiled["nodeCount"]
+    # The fixture and a copy of it join to the fixture.
+    copy = tmp_path / "copy.osm.pbf"
+    copy.write_bytes(MONACO_PBF.read_bytes())
+    both = wayfarer.compile(
+        [MONACO_PBF, copy], tmp_path / "both.mrt", country="MC", graph_id="monaco"
+    )
+    assert both["contentHash"] == compiled["contentHash"]
+    assert any("MC" in warning for warning in both["inputWarnings"])
+    with pytest.raises(ValueError, match="at least one"):
+        wayfarer.compile([], tmp_path / "none.mrt")
+    with pytest.raises(errors.InvalidRequestError, match="clip polygon"):
+        wayfarer.compile(MONACO_PBF, tmp_path / "bad.mrt", clip=tmp_path / "missing.geojson")
+
+
 def test_compile_errors(tmp_path: Path) -> None:
     with pytest.raises(errors.CompileError) as raised:
         wayfarer.compile(tmp_path / "missing.osm.pbf", tmp_path / "out.mrt")

@@ -1086,9 +1086,10 @@ def compile_request(
 
 
 def compile(
-    pbf: StrPath,
+    pbf: StrPath | Sequence[StrPath],
     output: StrPath,
     *,
+    clip: StrPath | None = None,
     country: str | None = None,
     graph_id: str | None = None,
     threads: int | None = None,
@@ -1108,6 +1109,13 @@ def compile(
     ``output``, in this process, and returns the result (path, size, dataset
     hash, versions, counts, build report).
 
+    ``pbf`` can be several extracts, for an area across their borders: the
+    newest is used where they overlap, and the package has one country and
+    time zone. ``clip`` is a GeoJSON file of polygons (EPSG:4326): only the
+    roads with a node inside are compiled, each whole. What to know about
+    the extracts, such as dates far apart, is in the result's
+    ``inputWarnings``, if anything.
+
     The keywords are the ``CompileRequest`` fields: ``country`` (ISO code,
     also picks the time zone), ``graph_id`` (default: the file name),
     ``threads`` (default: all cores), ``memory`` (``"standard"`` or
@@ -1124,9 +1132,15 @@ def compile(
     exception it raises cancels the compile. ``timeout`` and ``cancel`` stop
     it, as does Ctrl-C; a stopped compile leaves nothing behind.
     """
+    inputs = [pbf] if isinstance(pbf, (str, os.PathLike)) else list(pbf)
+    if not inputs:
+        raise ValueError("compile needs at least one extract")
+    additional = [os.fspath(path) for path in inputs[1:]]
     request = _without_none(
         {
-            "input": os.fspath(pbf),
+            "input": os.fspath(inputs[0]),
+            "additionalInputs": additional or None,
+            "clip": os.fspath(clip) if clip is not None else None,
             "output": os.fspath(output),
             "country": country,
             "graphId": graph_id,
