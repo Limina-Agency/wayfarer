@@ -11,8 +11,8 @@ use wayfarer::{
     MobilityProfile, RouteEdgeAvoidanceRange, RouteEdgeCostMultiplierRange, RouteEdgeRange,
     RouteEndpointOptions, RouteError, RouteGuidanceQualityFlag, RouteIsochroneContour,
     RouteIsochroneMetric, RouteIsochroneRequest, RouteManeuverKind, RouteMatrixCellStatus,
-    RouteMatrixRequest, RouteOverlayGeometryKind, RouteRequest, RouteShapeQualityFlag, RouteStatus,
-    RoutingEngine,
+    RouteMatrixRequest, RouteOverlayGeometryKind, RouteRequest, RouteResult, RouteShapeQualityFlag,
+    RouteStatus, RoutingEngine,
 };
 use wayfarer::{RoutingPackage, RoutingPackageError};
 use wayfarer_compiler::package_build::PackageBuildOptions;
@@ -5720,6 +5720,270 @@ fn conditional_restrictions_follow_the_departure_in_the_packages_local_time() {
     matrix.departure_at_ms = Some(wednesday_utc_ms(6, 30));
     let closed = warsaw.matrix(matrix).cells[0].distance_m.unwrap();
     assert!(closed > open + 50.0, "open {open} m, closed {closed} m");
+}
+
+#[test]
+fn a_request_can_set_its_own_utc_offset() {
+    let graph = rush_hour_closure_graph();
+    let warsaw = engine_in_time_zone(&graph, Some(CENTRAL_EUROPE));
+    let at = |hour, minute, offset_s| {
+        let mut request = rush_hour_request(Some(wednesday_utc_ms(hour, minute)));
+        request.options.utc_offset_s = offset_s;
+        request
+    };
+    // 06:30 UTC is 07:30 in the package's zone, 08:30 at UTC+2 and 06:30 in
+    // UTC; 08:30 UTC is 09:30, 10:30 and 08:30.
+    assert!(!took_direct_way(&warsaw, at(6, 30, None)));
+    assert!(!took_direct_way(&warsaw, at(6, 30, Some(7_200))));
+    assert!(took_direct_way(&warsaw, at(6, 30, Some(0))));
+    assert!(took_direct_way(&warsaw, at(8, 30, None)));
+    assert!(!took_direct_way(&warsaw, at(8, 30, Some(0))));
+    // 13:00 UTC is 08:00 at UTC-5.
+    assert!(!took_direct_way(&warsaw, at(13, 0, Some(-18_000))));
+    // Without a time it changes nothing.
+    let mut timeless = rush_hour_request(None);
+    timeless.options.utc_offset_s = Some(7_200);
+    assert!(took_direct_way(&warsaw, timeless));
+    // More than a day is refused, on matrices too.
+    let error = warsaw.route(at(6, 30, Some(86_401))).unwrap_err().error;
+    assert!(
+        matches!(error, RouteError::InvalidRequest { reason } if reason.contains("utcOffsetS")),
+        "{error:?}"
+    );
+
+    let mut matrix = RouteMatrixRequest::new(
+        vec![(52.0, 21.00002).into()],
+        vec![(52.0, 21.00198).into()],
+        MobilityProfile::Wheeled,
+    );
+    matrix.options.max_correlation_distance_m = 20;
+    matrix.departure_at_ms = Some(wednesday_utc_ms(6, 30));
+    let closed = warsaw.matrix(matrix.clone()).cells[0].distance_m.unwrap();
+    matrix.options.utc_offset_s = Some(0);
+    let open = warsaw.matrix(matrix.clone()).cells[0].distance_m.unwrap();
+    assert!(closed > open + 50.0, "open {open} m, closed {closed} m");
+    matrix.options.utc_offset_s = Some(-90_000);
+    assert_eq!(
+        warsaw.matrix(matrix).cells[0].status,
+        RouteMatrixCellStatus::Failed
+    );
+}
+
+#[test]
+fn the_network_reads_conditional_tags_in_the_packages_local_time() {
+    let graph = rush_hour_closure_graph();
+    let warsaw = engine_in_time_zone(&graph, Some(CENTRAL_EUROPE));
+    // Closed edges at a time: the closed way's two directions, or none.
+    let closed_at = |hour, minute| {
+        let request = wayfarer::network::NetworkExportRequest::new()
+            .with_profile(MobilityProfile::Wheeled)
+            .with_costing(
+                wayfarer::RouteCostingOptions::default()
+                    .with_conditional_restriction_eval_at_ms(wednesday_utc_ms(hour, minute)),
+            );
+        warsaw
+            .network_edges(&request)
+            .unwrap()
+            .filter(|edge| !edge.profiles[0].access)
+            .count()
+    };
+    assert_eq!(closed_at(6, 30), 2);
+    assert_eq!(closed_at(8, 30), 0);
+}
+
+/// Out along the closed way, back, and out again: three legs of one trip.
+fn shuttle_request() -> RouteRequest {
+    let (west, east) = (GeoPoint::new(52.0, 21.00002), GeoPoint::new(52.0, 21.00198));
+    let mut request = RouteRequest::through([west, east, west, east], MobilityProfile::Wheeled);
+    request.options.max_correlation_distance_m = 20;
+    request
+}
+
+/// Which legs of `route` took the direct way.
+fn direct_ways(route: &RouteResult) -> Vec<bool> {
+    route
+        .segments
+        .iter()
+        .map(|segment| segment.distance_m() < 180.0)
+        .collect()
+}
+
+#[test]
+fn each_leg_can_leave_at_its_own_time() {
+    let graph = rush_hour_closure_graph();
+    let warsaw = engine_in_time_zone(&graph, Some(CENTRAL_EUROPE));
+    // 05:30 UTC is 06:30 in Warsaw, before the closure.
+    let (open, closed, after) = (
+        wednesday_utc_ms(5, 30),
+        wednesday_utc_ms(6, 30),
+        wednesday_utc_ms(9, 0),
+    );
+    let request = shuttle_request().with_departure_at_ms(open);
+    let whole = warsaw.route(request.clone()).unwrap();
+    assert_eq!(direct_ways(&whole), [true, true, true]);
+    assert!(whole.leg_times.is_empty());
+
+    // The second leg waits until the closure holds, the third until after it.
+    let route = warsaw
+        .route(
+            request
+                .clone()
+                .with_leg_departures_at_ms([None, Some(closed), Some(after)]),
+        )
+        .unwrap();
+    assert_eq!(direct_ways(&route), [true, false, true]);
+    let departures = route
+        .leg_times
+        .iter()
+        .map(|times| times.departure_at_ms)
+        .collect::<Vec<_>>();
+    assert_eq!(departures, [open, closed, after]);
+    for (times, segment) in route.leg_times.iter().zip(&route.segments) {
+        let travel_ms = times.arrival_at_ms - times.departure_at_ms;
+        assert_eq!(travel_ms, (segment.duration_s() * 1000.0).ceil() as i64);
+    }
+    // The waits are not travel time.
+    let travel_s = route
+        .segments
+        .iter()
+        .map(|leg| leg.duration_s())
+        .sum::<f64>();
+    assert_eq!(route.duration_s, travel_s);
+
+    // Without a time of its own a leg leaves when the one before arrives, as
+    // does one whose time has passed by then. Leaving 5 s before 07:00
+    // local, the first leg is still open and the ones after it are not.
+    let late = wednesday_utc_ms(6, 0) - 5_000;
+    for second in [None, Some(open)] {
+        let route = warsaw
+            .route(
+                request
+                    .clone()
+                    .with_leg_departures_at_ms([Some(late), second, None]),
+            )
+            .unwrap();
+        assert_eq!(direct_ways(&route), [true, false, false]);
+        assert_eq!(route.leg_times[0].departure_at_ms, late);
+        for pair in route.leg_times.windows(2) {
+            assert_eq!(pair[1].departure_at_ms, pair[0].arrival_at_ms);
+        }
+    }
+
+    // A direct leg takes its time too.
+    let mut walked = shuttle_request()
+        .with_departure_at_ms(late)
+        .with_leg_departures_at_ms([None, None, None]);
+    walked.legs = vec![
+        wayfarer::RouteLegMode::Direct,
+        wayfarer::RouteLegMode::Routed,
+        wayfarer::RouteLegMode::Direct,
+    ];
+    let route = warsaw.route(walked).unwrap();
+    assert!(route.segments[1].distance_m() > 180.0);
+    assert_eq!(route.leg_times.len(), 3);
+    assert_eq!(
+        route.leg_times[1].departure_at_ms,
+        route.leg_times[0].arrival_at_ms
+    );
+}
+
+#[test]
+fn leg_departures_are_checked() {
+    let graph = rush_hour_closure_graph();
+    let warsaw = engine_in_time_zone(&graph, Some(CENTRAL_EUROPE));
+    let refused = |request: RouteRequest, what: &str| {
+        let error = warsaw.route(request).unwrap_err().error;
+        assert!(
+            matches!(error, RouteError::InvalidRequest { reason } if reason.contains(what)),
+            "{error:?}"
+        );
+    };
+    let at = Some(wednesday_utc_ms(5, 30));
+    refused(
+        shuttle_request().with_leg_departures_at_ms([at, None]),
+        "leg departure count",
+    );
+    refused(
+        shuttle_request().with_leg_departures_at_ms([None, at, at]),
+        "departureAtMs",
+    );
+    let mut both = shuttle_request().with_leg_departures_at_ms([at, None, None]);
+    both.options.costing.conditional_restriction_eval_at_ms = at;
+    refused(both, "give one");
+}
+
+#[test]
+fn overlays_hold_on_the_legs_that_leave_in_their_window() {
+    let graph = rush_hour_closure_graph();
+    let engine = engine_in_time_zone(&graph, None);
+    let closure = |from, to| {
+        let mut closure = wayfarer::RouteOverlay::new(
+            RouteOverlayGeometryKind::Line,
+            vec![GeoPoint::new(52.0, 21.0009), GeoPoint::new(52.0, 21.0011)],
+            wayfarer::RouteOverlayPolicy::Warning,
+            10,
+        );
+        closure.valid_from_ms = Some(from);
+        closure.valid_to_ms = Some(to);
+        closure
+    };
+    let hour = |hour| wednesday_utc_ms(hour, 0);
+    let mut blocked = closure(hour(11), hour(12));
+    blocked.policy = wayfarer::RouteOverlayPolicy::NoGo;
+    let mut request = shuttle_request()
+        .with_leg_departures_at_ms([Some(hour(10)), Some(hour(11)), Some(hour(12))])
+        .with_overlay(blocked)
+        // Holds on the first and last legs, and ends during the last.
+        .with_overlay(closure(hour(9), hour(12) + 1_000))
+        // Holds on none.
+        .with_overlay(closure(hour(14), hour(15)));
+    let route = engine.route(request.clone()).unwrap();
+    assert_eq!(direct_ways(&route), [true, false, true]);
+    let warned = |leg: usize| {
+        route.segments[leg].as_routed().unwrap().legs[0]
+            .edges
+            .iter()
+            .any(|edge| edge.has_warning_overlay)
+    };
+    assert!(warned(0) && !warned(1) && warned(2));
+    // The warning covers the closed way on two legs; the closure is kept off.
+    assert_eq!(route.overlay_uses.len(), 1);
+    assert_eq!(route.overlay_uses[0].overlay_index, 1);
+    assert_eq!(route.overlay_uses[0].route_edge_count, 2);
+    let windows = route.overlay_windows.as_ref().unwrap();
+    assert_eq!(windows.evaluated_at_ms, hour(10));
+    assert_eq!(windows.inactive_overlay_items, ["overlay[2]"]);
+    assert_eq!(windows.ending_within_route, ["overlay[1]"]);
+    let diagnostics = &route.overlay_diagnostics;
+    assert_eq!(diagnostics.no_go_overlay_count, 1);
+    assert_eq!(diagnostics.hazard_warning_overlay_count, 1);
+    assert_eq!(diagnostics.ignored_overlay_count, 1);
+    assert_eq!(diagnostics.projected_geometry_count, 2);
+
+    // One time for every leg gives what the request without the list does.
+    request.departure_at_ms = Some(hour(10));
+    request.leg_departures_at_ms = vec![None; 3];
+    let chained = engine.route(request.clone()).unwrap();
+    request.leg_departures_at_ms = Vec::new();
+    let whole = engine.route(request).unwrap();
+    let legs = |route: &RouteResult| {
+        route
+            .segments
+            .iter()
+            .filter_map(|segment| segment.as_routed())
+            .map(|leg| {
+                (
+                    leg.edge_ids.clone(),
+                    leg.cost,
+                    leg.duration_s,
+                    leg.legs.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(legs(&chained), legs(&whole));
+    assert_eq!(chained.overlay_uses, whole.overlay_uses);
+    assert_eq!(chained.overlay_diagnostics, whole.overlay_diagnostics);
 }
 
 #[test]

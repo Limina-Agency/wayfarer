@@ -9,6 +9,24 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Added: a departure per leg.** A route request's `legDeparturesAtMs` has
+  one entry per leg, a UTC time or `null` for "leaves when the leg before
+  arrives", and each leg's overlay windows, conditional restrictions and
+  traffic speeds are evaluated at its own departure instead of the trip's.
+  The result then has `legTimes`, each leg's departure and arrival.
+  `wayfarer route --via-depart-at`, `route_points(leg_departures=)` in
+  Python. Requests without it are answered as before. See
+  `docs/time-of-day.md`.
+- **Added: a request's own UTC offset.** `options.utcOffsetS` reads
+  conditional restrictions and traffic speeds' time bands at that offset
+  instead of in the package's time zone, for packages that span two zones,
+  on every request with `options`. `--utc-offset` on the command line, where
+  a `--depart-at` without an offset is read in it too.
+  `BoundTrafficSpeeds::active_rules_in` lists the rules that hold at an
+  offset.
+- **Fixed: the network export read conditional restrictions in UTC** when
+  its costing set `conditionalRestrictionEvalAtMs`, not in the package's
+  local time as routes do.
 - **A bundle's first routes wait less for the disk**
   (`experimental-regions`). A cold route found its containers one after
   another and waited for the disk at every step. Once its overlay is done,

@@ -60,6 +60,7 @@ from . import (
     TrafficSpeedsLike,
     WayfarerError,
     _traffic_document,
+    _utc_offset_s,
 )
 
 if TYPE_CHECKING:
@@ -200,14 +201,17 @@ def _check_errors(errors: str) -> None:
 
 
 def _timing(
-    engine: Engine, depart_at: DepartAt | None, traffic_speeds: TrafficSpeedsLike | None
+    engine: Engine,
+    depart_at: DepartAt | None,
+    traffic_speeds: TrafficSpeedsLike | None,
+    options: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """A request's ``departureAtMs`` and ``trafficSpeeds``, where given. A
     file of traffic speeds is read once for the whole batch, and the engine
     binds the document to the package once."""
     fields: dict[str, Any] = {}
     if depart_at is not None:
-        fields["departureAtMs"] = engine.departure_ms(depart_at)
+        fields["departureAtMs"] = engine.departure_ms(depart_at, _utc_offset_s(options))
     if traffic_speeds is not None:
         fields["trafficSpeeds"] = _traffic_document(traffic_speeds)
     return fields
@@ -274,7 +278,7 @@ def isochrones(
             "polygons": dict(polygons or {}),
             "overlays": list(overlays) if overlays is not None else None,
             "options": dict(options) if options is not None else None,
-            **_timing(engine, depart_at, traffic_speeds),
+            **_timing(engine, depart_at, traffic_speeds, options),
         }
     )
 
@@ -383,7 +387,7 @@ def matrix(
         {
             "overlays": list(overlays) if overlays is not None else None,
             "options": dict(options) if options is not None else None,
-            **_timing(engine, depart_at, traffic_speeds),
+            **_timing(engine, depart_at, traffic_speeds, options),
         }
     )
     target_step = min(max(len(targets), 1), MAX_MATRIX_CELLS)
@@ -462,7 +466,7 @@ def nearest(
         {
             "overlays": list(overlays) if overlays is not None else None,
             "options": dict(options) if options is not None else None,
-            **_timing(engine, depart_at, traffic_speeds),
+            **_timing(engine, depart_at, traffic_speeds, options),
         }
     )
 
@@ -555,7 +559,7 @@ def routes(
         {
             "overlays": list(overlays) if overlays is not None else None,
             "options": dict(options) if options is not None else None,
-            **_timing(engine, depart_at, traffic_speeds),
+            **_timing(engine, depart_at, traffic_speeds, options),
         }
     )
 

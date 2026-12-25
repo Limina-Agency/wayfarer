@@ -408,8 +408,11 @@ with a space and seconds) is local time in the package's time zone, and
 `…Z` or `…+01:00` an instant. Each command notes on stderr which rules hold
 at the departure. Both flags override the `trafficSpeeds` and
 `departureAtMs` of a `--request`. A document with time bands needs a
-departure time. The format, the semantics and the limits (one evaluation
-time per request, no live feed) are in
+departure time. `--utc-offset +02:00` replaces the package's time zone, for a
+package that spans two, and `wayfarer route` takes `--via-depart-at TIME` (or
+`arrival`) for each waypoint, so that each leg is evaluated when it leaves.
+The format, the semantics and the limits (one evaluation time per leg, no
+live feed) are in
 [`docs/time-of-day.md`](../docs/time-of-day.md).
 
 ## Travel-time rasters: `wayfarer raster`

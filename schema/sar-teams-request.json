@@ -1301,6 +1301,14 @@
             }
           ]
         },
+        "utcOffsetS": {
+          "description": "The local time of the request, as its offset east of UTC in seconds\n(7200 for UTC+2, at most a day either way): conditional restrictions\nand traffic speeds' time bands are read in it instead of the\npackage's time zone. A package has one time zone, so a request in\nthe other zone of an extract that spans two sets its offset here. It\nholds for the whole request, daylight saving included. Without a\ntime to evaluate at it changes nothing.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
         "warningEdgeIds": {
           "type": "array",
           "default": [],

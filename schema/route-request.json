@@ -32,6 +32,17 @@
       },
       "uniqueItems": true
     },
+    "legDeparturesAtMs": {
+      "description": "When each leg leaves (UTC ms), one per pair of consecutive\nlocations: overlay windows, conditional restrictions and traffic\nspeeds are then evaluated for each leg at its own departure instead\nof once for the request. A leg leaves at its time, or when the\nprevious leg arrives if that is later; `None` (JSON `null`) leaves on\narrival, and for the first leg at `departure_at_ms`. The first leg\nneeds one of the two, and `conditional_restriction_eval_at_ms` can't\nbe set too. The result has each leg's times (`leg_times`). Empty:\nevery leg is evaluated at `departure_at_ms`.",
+      "type": "array",
+      "items": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "int64"
+      }
+    },
     "legDynamicOverlays": {
       "description": "Dynamic overlays (split edges, connectors) for one routed leg only,\nkeyed by leg index, so a leg's connectors are not exposed to the\nothers' endpoints.",
       "type": "object",
@@ -148,7 +159,7 @@
       "$ref": "#/$defs/MobilityProfile"
     },
     "trafficSpeeds": {
-      "description": "Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by\nroad class, area, edge or OSM way, in weekly time bands of the\npackage's local time, evaluated once at the request's evaluation time\n(`departure_at_ms`). Absent: the profile's own speeds.",
+      "description": "Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by\nroad class, area, edge or OSM way, in weekly time bands of the\npackage's local time, evaluated once at the request's evaluation time\n(`departure_at_ms`), or at each leg's with `leg_departures_at_ms`.\nAbsent: the profile's own speeds.",
       "anyOf": [
         {
           "$ref": "#/$defs/TrafficSpeeds"
@@ -1255,6 +1266,14 @@
               "type": "null"
             }
           ]
+        },
+        "utcOffsetS": {
+          "description": "The local time of the request, as its offset east of UTC in seconds\n(7200 for UTC+2, at most a day either way): conditional restrictions\nand traffic speeds' time bands are read in it instead of the\npackage's time zone. A package has one time zone, so a request in\nthe other zone of an extract that spans two sets its offset here. It\nholds for the whole request, daylight saving included. Without a\ntime to evaluate at it changes nothing.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
         },
         "warningEdgeIds": {
           "type": "array",

@@ -197,9 +197,9 @@ pub use traffic::{
 pub use transitions::{GATE_ON_FOOT_S, GATE_VEHICLE_S};
 pub use trip::{
     RouteAlternatives, RouteExplanation, RouteExplanationKind, RouteExplanationSeverity,
-    RouteLegMode, RouteLocation, RouteLocationMatch, RouteOverlay, RouteOverlayPolicy,
-    RouteOverlaySource, RouteOverlayUse, RouteOverlayWindows, RouteRequest, RouteResult,
-    RouteSegment, RouteSegmentShape, RouteSummaryDiagnostics,
+    RouteLegMode, RouteLegTime, RouteLocation, RouteLocationMatch, RouteOverlay,
+    RouteOverlayPolicy, RouteOverlaySource, RouteOverlayUse, RouteOverlayWindows, RouteRequest,
+    RouteResult, RouteSegment, RouteSegmentShape, RouteSummaryDiagnostics,
     WAYPOINT_CONTINUITY_HEADING_TOLERANCE_DEG,
 };
 pub use types::{
