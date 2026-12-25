@@ -117,6 +117,10 @@ pub struct PackageBuildOptions {
     /// nodes outside the container are stubs owned by the neighbour, and its
     /// portal edges are stored (`docs/design/format-3.md`, section 6).
     pub container: Option<ContainerOptions>,
+    /// The hash of the clip polygon the input was cut to
+    /// ([`wayfarer_package::clip::ClipPolygon::hash`]), recorded in the
+    /// region info (format 3 only). `None`: not clipped.
+    pub clip_hash: Option<[u8; 32]>,
 }
 
 impl Default for PackageBuildOptions {
@@ -132,6 +136,7 @@ impl Default for PackageBuildOptions {
             attribute_groups: AttributeGroups::NONE,
             terrain: None,
             container: None,
+            clip_hash: None,
         }
     }
 }
@@ -1920,7 +1925,7 @@ fn build_package_from(
     };
     if implied_ids {
         // A stand-alone package is a bundle of one: its region info holds
-        // only the nodes' extent (no clip polygon is recorded yet).
+        // only the nodes' extent and the clip polygon's hash.
         let extent = (0..node_count)
             .map(|node| (to_e7(node_lat(node)), to_e7(node_lng(node))))
             .fold(None, |extent: Option<[i32; 4]>, (lat, lng)| {
@@ -1930,10 +1935,11 @@ fn build_package_from(
                 })
             })
             .unwrap_or_default();
-        writer.put(
-            Section::RegionInfo,
-            RegionInfo::stand_alone(extent).to_bytes().to_vec(),
-        );
+        let mut region = RegionInfo::stand_alone(extent);
+        if let Some(hash) = options.clip_hash {
+            region = region.clipped_to(hash);
+        }
+        writer.put(Section::RegionInfo, region.to_bytes().to_vec());
     }
     writer.put(Section::NodeLatE7, node_lat_e7);
     writer.put(Section::NodeLngE7, node_lng_e7);

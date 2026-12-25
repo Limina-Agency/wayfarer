@@ -13,6 +13,8 @@
 //!   regions: the container cut (a banded minimum cut around a
 //!   [`boundary`], or a frozen one) and the virtual seam that cuts a
 //!   package along its own dissection.
+//! - [`clip`]: the polygon a package is cut to, in one canonical form with
+//!   one hash.
 //!
 //! A package is one memory-mappable file holding the road network of an
 //! OpenStreetMap extract, with per-profile edge costs, turn restrictions and
@@ -78,6 +80,7 @@ pub mod cch;
 pub mod cch_order;
 pub mod cch_push;
 pub mod cell_directory;
+pub mod clip;
 #[doc(hidden)]
 pub mod codec;
 pub mod components;

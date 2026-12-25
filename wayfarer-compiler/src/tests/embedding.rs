@@ -30,7 +30,7 @@ fn fixture(dir: &std::path::Path, threads: Option<usize>) -> CompileRequest {
 
 /// Every file and directory under `dir`, relative to it with `/` between
 /// components on every platform, sorted.
-fn tree(dir: &std::path::Path) -> Vec<String> {
+pub(super) fn tree(dir: &std::path::Path) -> Vec<String> {
     fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -52,7 +52,7 @@ fn tree(dir: &std::path::Path) -> Vec<String> {
     out
 }
 
-fn compile_collecting(
+pub(super) fn compile_collecting(
     request: &CompileRequest,
     should_cancel: impl Fn() -> bool + Sync,
 ) -> (Result<CompileResult, CompileError>, Vec<CompileProgress>) {
@@ -93,9 +93,11 @@ fn progress_runs_through_every_stage_in_order_and_ends_complete() {
             seen.push(report.stage);
         }
     }
-    assert_eq!(seen, CompileStage::ALL);
+    // One whole extract needs no preparation.
+    assert_eq!(CompileStage::ALL[0], CompileStage::PrepareInput);
+    assert_eq!(seen, CompileStage::ALL[1..]);
     // Every stage reaches its end.
-    for stage in CompileStage::ALL {
+    for stage in seen {
         assert!(
             reports
                 .iter()
@@ -420,7 +422,7 @@ fn the_compile_runs_on_a_pool_of_the_callers_size_with_the_same_bytes() {
     assert!(packages.windows(2).all(|pair| pair[0] == pair[1]));
 }
 
-fn monaco_request(dir: &std::path::Path) -> CompileRequest {
+pub(super) fn monaco_request(dir: &std::path::Path) -> CompileRequest {
     let pbf = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
     CompileRequest::new(pbf, dir.join("out").join("routing.mrt"))
         .country("MC")

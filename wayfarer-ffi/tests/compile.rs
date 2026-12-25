@@ -1,6 +1,6 @@
 //! Compiling through the C ABI (the `compiler` feature): a job compiles the
 //! Monaco fixture to the same bytes as the CLI, a cancelled job leaves
-//! nothing behind, and a compile replaces a package that is open.
+//! nothing behind, extracts are cut and joined, and a compile replaces a package that is open.
 #![cfg(feature = "compiler")]
 
 use std::ffi::{CStr, CString, c_char};
@@ -149,6 +149,44 @@ fn compile(request: &CString) -> Value {
     unsafe { wayfarer_compile_free(job) };
     assert_eq!(status, WAYFARER_OK, "{result}");
     result
+}
+
+/// A request with `additionalInputs` and `clip` compiles the extracts cut to
+/// the polygon and leaves only the package behind.
+#[test]
+fn a_job_clips_and_joins_extracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let area = dir.path().join("area.geojson");
+    std::fs::write(
+        &area,
+        r#"{"type": "Polygon", "coordinates": [[[7.41, 43.72], [7.425, 43.72], [7.425, 43.74], [7.41, 43.74], [7.41, 43.72]]]}"#,
+    )
+    .unwrap();
+    let copy = dir.path().join("copy.osm.pbf");
+    let monaco = concat!(env!("CARGO_MANIFEST_DIR"), "/../fixtures/monaco.osm.pbf");
+    std::fs::copy(monaco, &copy).unwrap();
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir(&out_dir).unwrap();
+    let output = out_dir.join("part.mrt");
+    let mut request: Value = serde_json::from_str(request(&output).to_str().unwrap()).unwrap();
+    request["additionalInputs"] = serde_json::json!([copy]);
+    request["clip"] = serde_json::json!(area);
+    let result = compile(&CString::new(request.to_string()).unwrap());
+    let nodes = result["nodeCount"].as_u64().unwrap();
+    assert!((1..3184).contains(&nodes), "{nodes} nodes");
+    // Two extracts and a country: the result says what follows from it.
+    let warnings = result["inputWarnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("MC")),
+        "{warnings:?}"
+    );
+    let names: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["part.mrt"]);
 }
 
 /// Recompiling onto the path of an open package works on every platform
