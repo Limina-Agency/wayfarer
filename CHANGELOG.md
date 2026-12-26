@@ -9,6 +9,17 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **`wayfarer compile-bundle` stores what a bundle's first routes measured.**
+  It ends with what `Bundle::store_landmarks` (cars and walkers) and
+  `Bundle::store_portals` write, `manifest.landmarks-*.bin` and
+  `manifest.portals.bin` beside the manifest. Before, a host had to call them
+  itself, or the first route of every process measured the landmarks again.
+  On Poland's 216 containers (4 cores) that takes 1.4 s and 14 MB more, and
+  the first car route after a trusted open takes 54 to 58 ms instead of 390
+  to 406, the first walk 117 to 162 instead of 639 to 687. From a cold page
+  cache the first car route takes 130 to 140 ms instead of 504 to 520. Copy
+  the files along with the packages: a bundle without them, or with another
+  bundle's, routes the same but measures again.
 - **A bundle's first routes wait less for the disk**
   (`experimental-regions`). A cold route found its containers one after
   another and waited for the disk at every step. Once its overlay is done,

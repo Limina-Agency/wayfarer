@@ -195,7 +195,10 @@ machine's), and writes
 and each compile as JSON. The packages are compiled into a staging directory
 in `DIR` and moved into place, then the manifest, only once every container
 compiled: a bundle already in `DIR` stays whole when the compile fails or is
-interrupted.
+interrupted. Last it stores, beside the manifest, the landmarks of cars and
+walkers (`manifest.landmarks-*.bin`) and the containers' portals
+(`manifest.portals.bin`), which the bundle's first routes would measure
+otherwise; keep them with the bundle when you copy it.
 
 `wayfarer bundle <region.mrt>... -o manifest.json` writes a bundle's manifest:
 each region's path (relative to the manifest), region id, dataset and content
