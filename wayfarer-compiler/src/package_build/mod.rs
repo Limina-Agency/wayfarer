@@ -3345,7 +3345,7 @@ mod tests {
                 ]
             );
             let leg = request.leg_record(edge).unwrap();
-            assert_eq!(leg.shared_info.osm_way_id, info.osm_way_id);
+            assert_eq!(leg.osm_way_id, info.osm_way_id);
             for (node, expected) in [
                 (view.edge_source(edge as usize), &record.source),
                 (view.edge_target[edge as usize], &record.target),

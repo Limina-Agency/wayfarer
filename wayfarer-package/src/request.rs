@@ -1182,12 +1182,16 @@ impl StringsAndClasses {
     }
 }
 
-/// Attribute classes decoded for leg records, by class id.
+/// What leg records share across calls: the attribute classes decoded so far,
+/// and the last record's target.
 #[derive(Default)]
 pub struct LegClassCache {
-    classes: FxHashMap<u32, SharedEdgeInfo>,
+    /// By class and legal reason, which edges of a class can differ in.
+    classes: FxHashMap<(u32, u8), Arc<SharedEdgeInfo>>,
     /// Scratch for a record's shape.
     shape: Vec<GeoPoint>,
+    /// The last record's target: the next edge of a path starts there.
+    target: Option<(u32, RoadNode)>,
 }
 
 impl LegClassCache {
@@ -1841,14 +1845,7 @@ impl RequestView<'_> {
         let (source, target) = (g.edge_source(index), g.edge_target[index]);
         let shared_edge_info_id = self.shared_info_id(shared);
         let mut info = SharedEdgeInfo {
-            shared_edge_info_id,
-            osm_way_id: g.si_way.get(shared),
             legal_reason: g.legal_reason(shared).0,
-            geometry: candidate
-                .geometry
-                .iter()
-                .map(|point| (point.lat, point.lng))
-                .collect(),
             ..Default::default()
         };
         self.fill_attributes(shared, &mut info)?;
@@ -1878,7 +1875,9 @@ impl RequestView<'_> {
             source_index: source,
             target_index: target,
             raw_edge_index: index,
-            shared_info: info,
+            shared_info: Arc::new(info),
+            osm_way_id: g.si_way.get(shared),
+            geometry: candidate.geometry,
             elevation: g.edge_elevation(index),
         };
         let opposing = self
@@ -1932,7 +1931,7 @@ impl RequestView<'_> {
     }
 
     /// The road graph's edge record of `edge` as a route leg reads it: the
-    /// edge's own fields, its nodes, and the full shared info with its
+    /// edge's own fields, its nodes, and the full shared info and its
     /// polyline. Fields no leg, costing or guidance code reads keep their
     /// defaults.
     pub fn leg_record(&self, edge: u32) -> Option<GraphViewEdge> {
@@ -1955,14 +1954,15 @@ impl RequestView<'_> {
         let (source, target) = (g.edge_source(index), g.edge_target[index]);
         let reversed = g.edge_flags[index] & EDGE_FLAG_SHAPE_REVERSED != 0;
         let class = *self.shared_attr_class.get(shared)?;
-        let mut info = match classes.classes.entry(class) {
-            Entry::Occupied(decoded) => decoded.get().clone(),
-            Entry::Vacant(place) => place.insert(self.leg_shared_info(shared)?).clone(),
+        let legal_reason = g.legal_reason(shared).0;
+        let info = match classes.classes.entry((class, legal_reason)) {
+            Entry::Occupied(decoded) => Arc::clone(decoded.get()),
+            Entry::Vacant(place) => {
+                let mut info = self.leg_shared_info(shared)?;
+                info.legal_reason = legal_reason;
+                Arc::clone(place.insert(Arc::new(info)))
+            }
         };
-        let shared_edge_info_id = self.shared_info_id(shared);
-        info.shared_edge_info_id = shared_edge_info_id;
-        info.osm_way_id = g.si_way.get(shared);
-        info.legal_reason = g.legal_reason(shared).0;
         // The shared shape in its stored direction.
         let (shape_from, shape_to) = if reversed {
             (target, source)
@@ -1970,12 +1970,12 @@ impl RequestView<'_> {
             (source, target)
         };
         g.shared_shape(shared as u32, shape_from, shape_to, &mut classes.shape);
-        info.geometry = classes
-            .shape
-            .iter()
-            .map(|point| (point.lat, point.lng))
-            .collect();
         let node = |node: u32| {
+            if let Some((last, record)) = &classes.target
+                && *last == node
+            {
+                return record.clone();
+            }
             let (lat, lng) = g.node_lat_lng(node);
             RoadNode {
                 id: self.node_id(node),
@@ -1987,6 +1987,8 @@ impl RequestView<'_> {
                 ..Default::default()
             }
         };
+        let (source_node, target_node) = (node(source), node(target));
+        classes.target = Some((target, target_node.clone()));
         let heading = |value: u16| (value != NO_HEADING).then_some(value);
         let opposing = match self.leg_opposing_edge.binary_search(&edge) {
             Ok(at) => Some(self.leg_opposing_value[at]).filter(|value| *value != NONE_U32),
@@ -2002,7 +2004,7 @@ impl RequestView<'_> {
         Some(GraphViewEdge {
             edge: RoadEdge {
                 edge_id: g.edge_id(index),
-                shared_edge_info_id,
+                shared_edge_info_id: self.shared_info_id(shared),
                 distance_m: g.edge_length[index],
                 mobility_mode_mask,
                 traversal_direction: if reversed {
@@ -2019,12 +2021,14 @@ impl RequestView<'_> {
                 end_minor_approach: crate::format::junction::minor_approach(g.junction(index)),
                 ..Default::default()
             },
-            source: node(source),
-            target: node(target),
+            source: source_node,
+            target: target_node,
             source_index: source,
             target_index: target,
             raw_edge_index: index,
             shared_info: info,
+            osm_way_id: g.si_way.get(shared),
+            geometry: classes.shape.clone(),
             elevation: g.edge_elevation(index),
         })
     }

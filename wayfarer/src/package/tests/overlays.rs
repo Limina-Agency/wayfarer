@@ -1454,11 +1454,13 @@ fn leg_records_match_road_graph_records() {
                 .to_view_edge();
             // Packages store no road hierarchy tier (nothing routes on it).
             expected.edge.hierarchy_tier = None;
-            expected.shared_info.hierarchy_tier = None;
+            std::sync::Arc::make_mut(&mut expected.shared_info).hierarchy_tier = None;
             let actual = view.leg_record(edge).unwrap();
             let context = format!("{name} edge {}", expected.edge.edge_id);
             // Every field legs, costing and guidance read.
             assert_eq!(actual.shared_info, expected.shared_info, "{context}");
+            assert_eq!(actual.osm_way_id, expected.osm_way_id, "{context}");
+            assert_eq!(actual.geometry, expected.geometry, "{context}");
             assert_eq!(actual.raw_edge_index, edge as usize, "{context}");
             let (a, e) = (&actual.edge, &expected.edge);
             assert_eq!(

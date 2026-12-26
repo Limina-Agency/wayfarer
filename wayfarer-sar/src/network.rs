@@ -38,10 +38,7 @@ impl<'a> Network<'a> {
 
     pub(crate) fn edge(&self, key: u64) -> Option<NetworkEdge> {
         let record = self.engine.route_graph_view().edge_by_id(key)?;
-        let geometry = wayfarer_package::directed_geometry(
-            &record.shared_info,
-            record.edge.traversal_direction,
-        );
+        let geometry = record.directed_geometry();
         Some(NetworkEdge {
             length_m: f64::from(record.edge.distance_m).max(0.0),
             geometry,
