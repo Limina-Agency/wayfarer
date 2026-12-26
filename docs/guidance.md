@@ -63,6 +63,49 @@ nothing named ("Arrive at destination").
 `RouteNavigationInput::from_route` and `from_leg` fill
 `shapeSegmentSpeedLimitsKph` (left out when no edge has a limit), and each
 progress reports the active edge's `speedLimitKph`.
+`durationToNextManeuverSeconds` is the route's expected time to the next
+maneuver, beside `distanceToNextManeuverMeters`.
+
+### Voice prompts
+
+A progress has a `voicePrompt` when there is something to say with that
+sample. Its distance from the maneuver follows the speed, so a driver on a
+motorway and one in a town hear it the same time ahead:
+
+| `stage` | Seconds ahead | At 50 km/h | At 120 km/h | On foot (5 km/h) | Say |
+|---|---|---|---|---|---|
+| `early` | 75 | 1,040 m | 2,500 m | 104 m | the distance, then the instruction |
+| `near` | 20 | 280 m | 670 m | left out | the distance, then the instruction |
+| `now` | 5 | 70 m | 170 m | 20 m | the instruction |
+
+```json
+"voicePrompt": { "stage": "near", "maneuverIndex": 4, "distanceMeters": 277.4, "thenManeuverIndex": 5 }
+```
+
+- `maneuverIndex` is the maneuver to speak of, in the input's `maneuvers`.
+  `thenManeuverIndex` is the one after it, when it follows within 8 seconds:
+  "Turn right, then turn left". The engine gives no text for the distance:
+  its unit and rounding are the host's.
+- The speed is the sample's `speedMetersPerSecond`; without one (or with a
+  negative one, a receiver's "unknown") it is the route's expected speed at
+  that place.
+- Each prompt is given once, as long as each progress is passed back as
+  `previous`: `lastVoicePrompt` carries it. It is given again when the
+  position goes back more than 50 m behind the place where it was given.
+- An `early` or `near` prompt is left out when the next stage would follow it
+  within 8 seconds, as on foot above and when a short leg starts late.
+- The start and a road that only changes its name (`route.continue`) have no
+  prompts. There are none while the sample is off the route.
+- `approaching_maneuver`, the status, starts at 80 m
+  (`approachingManeuverDistanceMeters`), or at the `now` distance when the
+  sample has a speed and that is farther: above 58 km/h.
+
+The progress options' `voicePrompts` change all of it: `earlySeconds`,
+`nearSeconds` and `nowSeconds` (0 leaves a stage out; with `nowSeconds` 0 the
+status starts at its fixed distance), `gapSeconds` (the 8 seconds),
+`minNowDistanceMeters` (20) and `maxEarlyDistanceMeters` (3,000). To speak
+earlier on foot, for instance, pass
+`{"voicePrompts": {"nowSeconds": 10, "minNowDistanceMeters": 15}}`.
 
 ## Lane markings on the approach
 

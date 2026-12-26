@@ -183,7 +183,12 @@
     "distanceRemainingMeters",
     "distanceToNextManeuverMeters",
     "durationRemainingSeconds",
+    "durationToNextManeuverSeconds",
     "effectiveOffRouteThresholdMeters",
+    "lastVoicePrompt",
+    "lastVoicePrompt.maneuverIndex",
+    "lastVoicePrompt.routeFraction",
+    "lastVoicePrompt.stage",
     "lowAccuracy",
     "nextManeuverIndex",
     "offRouteCandidate",
@@ -232,6 +237,10 @@
     "snappedPosition.lng",
     "status",
     "upcomingManeuverIndices",
+    "voicePrompt",
+    "voicePrompt.distanceMeters",
+    "voicePrompt.maneuverIndex",
+    "voicePrompt.stage",
     "warnings"
   ],
   "navigation route": [

@@ -9,6 +9,18 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Added: voice prompts timed by speed.** Navigation progress has a
+  `voicePrompt` when a prompt is due: `early`, `near` or `now`, 75, 20 and 5
+  seconds before the maneuver at the sample's speed (the route's expected
+  speed without one), each once, with the maneuver after it when that follows
+  at once. `lastVoicePrompt` carries what was given from progress to
+  progress, `durationToNextManeuverSeconds` is new, and the options'
+  `voicePrompts` change the times. See `docs/guidance.md`.
+- **Changed: the status `approaching_maneuver` follows the sample's speed.**
+  It starts 5 seconds before the maneuver when that is farther than
+  `approachingManeuverDistanceMeters` (80 m by default, so above 58 km/h);
+  samples without a speed keep the fixed distance.
+  `voicePrompts.nowSeconds: 0` keeps the fixed distance.
 - **A bundle's first routes wait less for the disk**
   (`experimental-regions`). A cold route found its containers one after
   another and waited for the disk at every step. Once its overlay is done,
