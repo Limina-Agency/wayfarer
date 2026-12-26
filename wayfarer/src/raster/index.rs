@@ -572,8 +572,8 @@ impl<'v, 'g> Cutter<'v, 'g> {
     /// The pieces of one edge's stretches, on the road `shared`.
     fn cut(&mut self, shared: u32, stretches: &[Stretch], frame: &Frame, out: &mut Vec<Piece>) {
         let edge = stretches[0].edge as usize;
-        let reversed = self.g.edge_flags[edge] & EDGE_FLAG_SHAPE_REVERSED != 0;
-        let (source, target) = (self.g.edge_source(edge), self.g.edge_target[edge]);
+        let reversed = self.g.edge_flags(edge) & EDGE_FLAG_SHAPE_REVERSED != 0;
+        let (source, target) = self.g.edge_ends(edge);
         let (from, to) = if reversed {
             (target, source)
         } else {

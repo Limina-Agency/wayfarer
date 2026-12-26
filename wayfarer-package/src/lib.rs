@@ -82,6 +82,7 @@ pub mod cell_directory;
 pub mod codec;
 pub mod components;
 pub mod container_map;
+pub mod edges;
 pub mod elevation;
 pub mod format;
 mod keyed_file;

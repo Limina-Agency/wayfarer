@@ -50,6 +50,13 @@ impl Transitions {
         self.gate_s
     }
 
+    /// Whether leaving an edge with these `EDGE_FLAG_*` bits costs nothing
+    /// more ([`Self::cost`] is 0 onto every edge).
+    #[inline]
+    pub(crate) fn free_after(&self, flags: u8) -> bool {
+        self.sar.is_none() && flags & EDGE_FLAG_BARRIER_AT_TARGET == 0
+    }
+
     /// The cost added moving from compact edge `previous` onto `next`
     /// (infinite: a barrier closes the transition).
     #[inline]
@@ -58,7 +65,7 @@ impl Transitions {
             return barrier_cost(g, previous, next, self.profile_bit, self.gate_s);
         };
         let mut cost = sar.entry_cost(g, previous, next);
-        if g.edge_flags[previous as usize] & EDGE_FLAG_BARRIER_AT_TARGET != 0 {
+        if g.edge_flags(previous as usize) & EDGE_FLAG_BARRIER_AT_TARGET != 0 {
             cost += self.sar_barrier_cost(g, previous, next);
         }
         cost
@@ -67,7 +74,7 @@ impl Transitions {
     /// The cost of the barrier at the node between `previous` and `next`,
     /// when the transition passes it, to a SAR request.
     fn sar_barrier_cost(&self, g: &Sections<'_>, previous: u32, next: u32) -> f64 {
-        let node = g.edge_target[previous as usize];
+        let node = g.edge_target(previous as usize);
         let Some((class, access)) = g.barrier_at(node) else {
             return 0.0;
         };

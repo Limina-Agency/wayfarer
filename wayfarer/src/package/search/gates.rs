@@ -78,7 +78,7 @@ pub(crate) fn discount_gates(
         .map(|(edge, cost)| DiscountGate {
             edge: *edge,
             source: graph.edge_source(*edge as usize),
-            target: graph.edge_target[*edge as usize],
+            target: graph.edge_target(*edge as usize),
             cost: f64::from(*cost),
             ratio: match f64::from(column.cost(*edge)) {
                 base if base.is_finite() && base > 0.0 => f64::from(*cost) / base,

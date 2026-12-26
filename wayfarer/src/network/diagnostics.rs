@@ -224,7 +224,7 @@ fn reach(g: &SearchGraph<'_>, usable: &EdgeBits, seeds: &[u32], forward: bool) -
         let node = node as usize;
         if forward {
             for edge in g.first_out[node]..g.first_out[node + 1] {
-                let next = g.edge_target[edge as usize];
+                let next = g.edge_target(edge as usize);
                 if usable.get(edge as usize) && !std::mem::replace(&mut seen[next as usize], true) {
                     queue.push(next);
                 }
@@ -259,7 +259,7 @@ fn connectivity(
     let usable = EdgeBits::new(g.edge_count, |edge| costing.usable(slot, edge as u32));
     let (component, count) = wayfarer_package::components::strongly_connected_components(
         g.first_out,
-        g.edge_target,
+        g.edge_targets(),
         |edge| usable.get(edge),
     );
     // Internal edges and nodes per component.
@@ -269,7 +269,7 @@ fn connectivity(
         for edge in g.first_out[node] as usize..g.first_out[node + 1] as usize {
             if usable.get(edge) {
                 usable_edge_count += 1;
-                if component[g.edge_target[edge] as usize] == component[node] {
+                if component[g.edge_target(edge) as usize] == component[node] {
                     edges[component[node] as usize] += 1;
                 }
             }
@@ -330,14 +330,14 @@ fn connectivity(
             if !usable.get(edge as usize) {
                 continue;
             }
-            let target = g.edge_target[edge as usize] as usize;
+            let target = g.edge_target(edge as usize) as usize;
             let own = (component[target] == component[node])
                 .then(|| rank[component[node] as usize])
                 .filter(|rank| *rank != u32::MAX);
             if let Some(id) = own {
                 let summary = &mut summaries[id as usize];
                 let index = edge as usize;
-                let twin = g.edge_twin[index];
+                let twin = g.edge_twin(index);
                 // Each stretch once: a twin inside the component counts at
                 // the smaller index.
                 let twin_inside = twin != wayfarer_package::format::NO_TWIN
@@ -454,7 +454,7 @@ impl RestrictionReader<'_, '_> {
     fn line(&mut self, edge: u32) -> Vec<GeoPoint> {
         let g = self.costing.view;
         g.edge_shape(edge, &mut self.shape);
-        if g.edge_flags[edge as usize] & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED != 0 {
+        if g.edge_flags(edge as usize) & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED != 0 {
             self.shape.reverse();
         }
         self.shape.clone()
@@ -513,7 +513,7 @@ fn restrictions(costing: &NetworkCosting<'_>, inside: Option<&[u32]>) -> Vec<Net
     while start < rows {
         let from = g.simple_from[start];
         let end = start + g.simple_from[start..].partition_point(|edge| *edge == from);
-        let via = g.edge_target[from as usize];
+        let via = g.edge_target(from as usize);
         // Profiles left no way on at the junction by these rows.
         let trapped = (0..slots)
             .filter(|slot| {
@@ -701,7 +701,7 @@ fn restrictions(costing: &NetworkCosting<'_>, inside: Option<&[u32]>) -> Vec<Net
             .iter()
             .copied()
             .find(|edge| {
-                g.edge_flags[*edge as usize] & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED
+                g.edge_flags(*edge as usize) & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED
                     == 0
             })
             .unwrap_or(edges[0]);

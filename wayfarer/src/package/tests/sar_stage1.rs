@@ -314,7 +314,7 @@ fn exact_node_distances(
                 continue;
             }
             let next = if reversed {
-                g.edge_target[edge as usize]
+                g.edge_target(edge as usize)
             } else {
                 g.edge_source(edge as usize)
             };

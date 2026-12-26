@@ -143,8 +143,9 @@ stores a CCH node order instead of landmark distances: Monaco's package is
 nodes by that order and implies the ids: Monaco's package was 680,704 B
 and Małopolskie's 170 MiB. Format-3 packages now also store the CCH search
 arcs for driving and walking by default (`--stored-potentials`), a cell
-directory and the time zone: Monaco's package is 797,376 B
-(`fixtures/monaco-info.json`) and Małopolskie's 204 MiB, or 34 MiB less on
+directory and the time zone, and pack the edges' fields
+(`docs/design/packed-edges.md`): Monaco's package is 690,752 B
+(`fixtures/monaco-info.json`) and Małopolskie's 173 MiB, or 44 MiB less on
 Małopolskie with `--stored-potentials none`.
 
 At Monaco's size both profiles keep the node store in RAM and the peak is

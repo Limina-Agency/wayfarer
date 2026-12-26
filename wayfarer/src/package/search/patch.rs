@@ -400,7 +400,7 @@ impl<'o> PatchGraph<'o> {
             return graph.edge_source(edge as usize);
         }
         if fraction >= 1.0 - FRACTION_EPSILON {
-            return graph.edge_target[edge as usize];
+            return graph.edge_target(edge as usize);
         }
         let key = (edge, fraction_key(fraction));
         if let Some(node) = self.points.get(&key) {
@@ -513,7 +513,7 @@ impl<'o> PatchGraph<'o> {
                         .map(|(fraction, node)| (fraction.max(from), node, true))
                 }
                 None if split => None,
-                None => Some((1.0, graph.edge_target[*edge as usize], false)),
+                None => Some((1.0, graph.edge_target(*edge as usize), false)),
             };
             let Some((to_fraction, node, fragment)) = next else {
                 continue;
@@ -877,7 +877,7 @@ impl<'g> Bounds<'g> {
             .unwrap_or_else(|| f64::from(self.column.cost(edge)));
         match self.side {
             Side::Forward => (
-                self.graph.edge_target[edge as usize],
+                self.graph.edge_target(edge as usize),
                 cost * (1.0 - fraction),
             ),
             Side::Backward => (self.graph.edge_source(edge as usize), cost * fraction),
@@ -904,7 +904,7 @@ impl<'g> Bounds<'g> {
             .iter()
             .map(|edge| match self.side {
                 Side::Forward => g.edge_source(*edge as usize),
-                Side::Backward => g.edge_target[*edge as usize],
+                Side::Backward => g.edge_target(*edge as usize),
             })
             .collect::<Vec<_>>();
         finals.sort_unstable();
@@ -945,7 +945,7 @@ impl<'g> Bounds<'g> {
             let node = match (gate, self.side) {
                 (Gate::Real(node), _) => *node,
                 (Gate::Edge(edge), Side::Forward) => g.edge_source(*edge as usize),
-                (Gate::Edge(edge), Side::Backward) => g.edge_target[*edge as usize],
+                (Gate::Edge(edge), Side::Backward) => g.edge_target(*edge as usize),
                 (Gate::Endpoint(_), _) => continue,
             };
             match gate {
@@ -1604,7 +1604,7 @@ impl PatchRun<'_, '_, '_, '_, '_> {
             let edge = id as usize;
             ArcInfo {
                 tail: g.edge_source(edge),
-                head: g.edge_target[edge],
+                head: g.edge_target(edge),
                 edge: id,
                 enters: true,
                 traversed: true,
@@ -2419,7 +2419,7 @@ impl PatchRun<'_, '_, '_, '_, '_> {
             {
                 return true;
             }
-            if self.g.edge_flags[next.edge as usize] & EDGE_FLAG_COMPLEX_RESTRICTION_TO == 0 {
+            if self.g.edge_flags(next.edge as usize) & EDGE_FLAG_COMPLEX_RESTRICTION_TO == 0 {
                 continue;
             }
             for prefix in self

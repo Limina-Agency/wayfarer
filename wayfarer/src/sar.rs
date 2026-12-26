@@ -748,7 +748,7 @@ impl SarTransitions {
         let Some(entry_s) = self.wrong_way_entry_s else {
             return 0.0;
         };
-        let wrong = |edge: u32| g.edge_access.sar(edge as usize) & ACCESS_WRONG_WAY != 0;
+        let wrong = |edge: u32| g.edge_access(edge as usize).sar() & ACCESS_WRONG_WAY != 0;
         if wrong(next) && !wrong(previous) {
             entry_s
         } else {
@@ -1353,8 +1353,8 @@ fn physical_uses(
         };
         let info = &piece.record.shared_info;
         let (access, sar_bits) = (
-            graph.edge_access.profiles(edge as usize),
-            graph.edge_access.sar(edge as usize),
+            graph.edge_access(edge as usize).profiles(),
+            graph.edge_access(edge as usize).sar(),
         );
         let shared = graph.edge_shared_info[edge as usize] as usize;
         let facts = SarEdgeFacts::from_cost_classes(
@@ -1371,11 +1371,11 @@ fn physical_uses(
         {
             if let Some(entry) = transitions.wrong_way_entry_s
                 && sar_bits & ACCESS_WRONG_WAY != 0
-                && graph.edge_access.sar(from as usize) & ACCESS_WRONG_WAY == 0
+                && graph.edge_access(from as usize).sar() & ACCESS_WRONG_WAY == 0
             {
                 entry_s = entry;
             }
-            let node = graph.edge_target[from as usize];
+            let node = graph.edge_target(from as usize);
             if transitions.barriers.is_some()
                 && let Some(class) = graph.barrier(node)
                 && crate::costing::turns::barrier_applies(graph, node, from, edge)

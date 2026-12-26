@@ -1232,7 +1232,7 @@ pub fn partition(
     }
     let view = file.view();
     let first_out = view.first_out;
-    let graph = NodeGraph::new(first_out, view.edge_target);
+    let graph = NodeGraph::new(first_out, view.edge_targets());
     let tree = file.cell_tree();
     let edges = |node: u32| u64::from(first_out[node as usize + 1] - first_out[node as usize]);
     let position = |node: u32| view.node_e7(node);
@@ -1255,7 +1255,7 @@ pub fn partition(
     report.cut_pairs = cut_pairs;
     let mut seen = FxHashSet::default();
     for edge in 0..view.edge_count {
-        let (source, target) = (view.edge_source(edge), view.edge_target[edge]);
+        let (source, target) = view.edge_ends(edge);
         if label[source as usize] == label[target as usize]
             || !seen.insert((source.min(target), source.max(target)))
         {
@@ -1366,7 +1366,7 @@ pub fn map_seam(
     for edge in 0..view.edge_count {
         let ends = [
             label[view.edge_source(edge) as usize],
-            label[view.edge_target[edge] as usize],
+            label[view.edge_target(edge) as usize],
         ];
         if (ends[0] == container) != (ends[1] == container) {
             neighbour_labels.push(if ends[0] == container {
@@ -1502,7 +1502,7 @@ fn synthetic_owners(view: &crate::format::Sections<'_>, label: Vec<u32>) -> Vec<
     let neighbours = |node: u32, out: &mut Vec<u32>| {
         out.clear();
         let edges = view.first_out[node as usize]..view.first_out[node as usize + 1];
-        out.extend(edges.map(|edge| view.edge_target[edge as usize]));
+        out.extend(edges.map(|edge| view.edge_target(edge as usize)));
         out.extend(view.in_edges(node as usize).map(|(_, source)| source));
         out.retain(|next| *next != node);
         out.sort_unstable();

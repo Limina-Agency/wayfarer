@@ -289,7 +289,7 @@ impl PackageGraphView {
             shared_of(previous.raw_edge_index),
             shared_of(edge.raw_edge_index),
         );
-        let usable = |raw: usize| view.edge_access.profiles(raw) & bit != 0;
+        let usable = |raw: usize| view.edge_access(raw).profiles() & bit != 0;
         let branches = (view.first_out[node]..view.first_out[node + 1])
             .map(|raw| raw as usize)
             .filter(|raw| *raw != edge.raw_edge_index && shared_of(*raw) != previous_shared)

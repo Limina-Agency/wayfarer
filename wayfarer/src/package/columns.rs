@@ -60,6 +60,7 @@ use crate::costing::{CostingPolicy, EdgeCostDecision, EdgeCostInputs, JunctionDe
 use crate::query_pool::{Builds, build_shared};
 use crate::types::{MobilityProfile, RouteCostingOptions, RouteOptions};
 use wayfarer_costing::slopes::{WALKING_PROFILES, WalkingCosts};
+use wayfarer_package::edges::EdgeDurations;
 use wayfarer_package::format::{ColumnPieceKinds, PieceKind, PieceKinds};
 use wayfarer_package::sar::{LegalValue, SarEdgeRelaxations, SarPathClass, SarPathRelaxation};
 
@@ -97,7 +98,7 @@ impl<T> Copy for Paged<'_, T> {}
 #[derive(Clone, Copy)]
 pub(crate) struct CostColumn<'c> {
     pub cost: &'c [f32],
-    pub duration: &'c [f32],
+    pub duration: EdgeDurations<'c>,
     /// Edges this column cannot use although `cost` and `duration` give
     /// them values, one bit per edge (a stored column read with some edges
     /// masked, see [`DerivedValues::Masked`]).
@@ -153,7 +154,7 @@ impl<'c> CostColumn<'c> {
         let stored = stored_column(view, stored);
         self.paged.is_none()
             && std::ptr::eq(self.cost, stored.cost)
-            && std::ptr::eq(self.duration, stored.duration)
+            && self.duration.same(&stored.duration)
     }
 
     /// The column with the stored values of the edges it blocks.
@@ -185,7 +186,7 @@ impl<'c> CostColumn<'c> {
         if self.is_blocked(edge) {
             return f32::INFINITY;
         }
-        self.duration[edge as usize]
+        self.duration.get(edge as usize)
     }
 
     /// The [`Self::cost`] and [`Self::duration`] of `edge`.
@@ -201,7 +202,26 @@ impl<'c> CostColumn<'c> {
         if self.is_blocked(edge) {
             return (f32::INFINITY, f32::INFINITY);
         }
-        (self.cost[edge as usize], self.duration[edge as usize])
+        (self.cost[edge as usize], self.duration.get(edge as usize))
+    }
+
+    /// Whether a look at `edge`'s cost alone shows that the column can't use
+    /// it.
+    #[inline]
+    pub(crate) fn is_closed(&self, edge: u32) -> bool {
+        self.paged.is_none() && self.cost[edge as usize] == f32::INFINITY
+    }
+
+    /// Reads the memory [`Self::values`] will for `edge`, but for the parts
+    /// [`wayfarer_package::format::Sections::touch_edge`] and a read of its length do.
+    #[inline]
+    pub(crate) fn touch(&self, edge: u32) -> u32 {
+        if self.paged.is_some() {
+            return self.values(edge).0.to_bits();
+        }
+        self.cost[edge as usize].to_bits()
+            ^ self.duration.touch(edge as usize)
+            ^ u32::from(self.is_blocked(edge))
     }
 
     /// This column with `overrides` replacing its durations.
@@ -448,7 +468,7 @@ impl ColumnMarks {
             .flat_map(|edge| {
                 [
                     view.edge_source(*edge as usize),
-                    view.edge_target[*edge as usize],
+                    view.edge_target(*edge as usize),
                 ]
             })
             .collect::<Vec<_>>();
@@ -462,7 +482,7 @@ impl ColumnMarks {
             let node = node as usize;
             let out = (view.first_out[node]..view.first_out[node + 1])
                 .filter(|edge| cost.cost(*edge).is_finite())
-                .map(|edge| view.edge_target[edge as usize]);
+                .map(|edge| view.edge_target(edge as usize));
             let into = view
                 .in_edges(node)
                 .filter(|(edge, _)| cost.cost(*edge).is_finite())
@@ -526,8 +546,8 @@ impl ColumnHandle {
 fn stored_column<'a>(view: &SearchGraph<'a>, column: usize) -> CostColumn<'a> {
     let range = column * view.edge_count..(column + 1) * view.edge_count;
     CostColumn {
-        cost: &view.edge_cost[range.clone()],
-        duration: &view.edge_duration[range],
+        cost: &view.edge_cost[range],
+        duration: view.edge_durations(column),
         blocked: None,
         paged: None,
         duration_overrides: None,
@@ -540,8 +560,10 @@ fn stored_column<'a>(view: &SearchGraph<'a>, column: usize) -> CostColumn<'a> {
 impl DerivedColumn {
     /// The column as the searches read it.
     fn column<'a>(&'a self, view: &'a SearchGraph<'a>) -> CostColumn<'a> {
-        let (cost, duration, blocked, paged): (&[f32], &[f32], _, _) = match &self.values {
-            DerivedValues::Owned { cost, duration } => (cost, duration, None, None),
+        let (cost, duration, blocked, paged): (&[f32], _, _, _) = match &self.values {
+            DerivedValues::Owned { cost, duration } => {
+                (cost, EdgeDurations::Wide(duration), None, None)
+            }
             DerivedValues::Masked { column, blocked } => {
                 let stored = stored_column(view, *column);
                 let blocked = Paged {
@@ -552,7 +574,7 @@ impl DerivedColumn {
             }
             DerivedValues::Paged(pages) => (
                 &[],
-                &[],
+                EdgeDurations::Wide(&[]),
                 None,
                 Some(Paged {
                     pages: &**pages,
@@ -869,16 +891,18 @@ impl RoutingPackage {
         .flatten()
         .map(|column| {
             let range = column * view.edge_count..(column + 1) * view.edge_count;
-            let differs = |stored: &[f32], derived: &[f32]| {
-                stored
-                    .iter()
-                    .zip(derived)
-                    .filter(|(a, b)| a.to_bits() != b.to_bits())
-                    .count()
-            };
+            let durations = view.edge_durations(column);
             let (cost, duration) = derived.owned_values();
-            differs(&view.edge_cost[range.clone()], cost)
-                + differs(&view.edge_duration[range], duration)
+            let differs = |edge: usize, stored: f32, derived: &[f32]| {
+                usize::from(stored.to_bits() != derived[edge].to_bits())
+            };
+            view.edge_cost[range]
+                .iter()
+                .enumerate()
+                .map(|(edge, stored)| {
+                    differs(edge, *stored, cost) + differs(edge, durations.get(edge), duration)
+                })
+                .sum()
         });
         Some(DerivedColumnProbe {
             build_ms: derived.build_ms,
@@ -1263,7 +1287,7 @@ pub(super) fn derive_column_from(
                 }
                 let span = f64::from(view.edge_length[edge]).max(chord_m(
                     view.xyz(view.edge_source(edge)),
-                    view.xyz(view.edge_target[edge]),
+                    view.xyz(view.edge_target(edge)),
                 ));
                 if span > 0.0 {
                     stats.cost_per_m = stats.cost_per_m.min(cost / span);

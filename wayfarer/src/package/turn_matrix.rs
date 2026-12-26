@@ -141,7 +141,7 @@ impl Unpacking<'_> {
                 let (from, to) = if upward { (x, y) } else { (y, x) };
                 let (from, to) = (m.node[from as usize], m.node[to as usize]);
                 let (e, f) = (m.states.edge(from), m.states.edge(to));
-                let turns = g.edge_source(f as usize) == g.edge_target[e as usize]
+                let turns = g.edge_source(f as usize) == g.edge_target(e as usize)
                     && m.states.next(from, f) == to
                     && weigh(from, f) <= weight;
                 least.push(if turns {
@@ -940,7 +940,7 @@ fn source_seeds(
             );
             continue;
         }
-        let node = g.edge_target[point.edge as usize] as usize;
+        let node = g.edge_target(point.edge as usize) as usize;
         for f in g.first_out[node]..g.first_out[node + 1] {
             // Exactly as the cell search charges it, with no restriction.
             let first = turn_sums(g, q, point.edge, f).keeping(0);
@@ -981,7 +981,7 @@ fn source_seeds(
     let entered = Ancestors::of(m, entries.iter().flat_map(|(u, _)| m.ranks(*u)));
     for _ in 0..POCKET_ROUNDS {
         while let Some(e) = search.pop() {
-            let node = g.edge_target[e as usize] as usize;
+            let node = g.edge_target(e as usize) as usize;
             for f in g.first_out[node]..g.first_out[node + 1] {
                 if !in_own(q, &own, f) || g.simple_restricted(e, f, q.profile_bit) {
                     continue;
@@ -1104,7 +1104,7 @@ fn target_seeds(
     // Turns out of the pockets: (from, onto).
     let exits = pocket_edges(q, &own)
         .flat_map(|p| {
-            let node = g.edge_target[p as usize] as usize;
+            let node = g.edge_target(p as usize) as usize;
             (g.first_out[node]..g.first_out[node + 1]).map(move |v| (p, v))
         })
         .filter(|(p, v)| {
@@ -1368,7 +1368,7 @@ pub(crate) fn turn_matrix(
             targets[t].iter().any(|d| {
                 d.edge == o.edge
                     || (untraversed(o)
-                        && g.edge_source(d.edge as usize) == g.edge_target[o.edge as usize])
+                        && g.edge_source(d.edge as usize) == g.edge_target(o.edge as usize))
             })
         })
     };
@@ -1758,7 +1758,7 @@ fn complex_rows<'a>(
     profile_bit: u16,
     f: u32,
 ) -> impl Iterator<Item = &'a [u32]> + 'a {
-    let flagged = g.edge_flags[f as usize] & EDGE_FLAG_COMPLEX_RESTRICTION_TO != 0;
+    let flagged = g.edge_flags(f as usize) & EDGE_FLAG_COMPLEX_RESTRICTION_TO != 0;
     let start = if flagged {
         g.complex_to.partition_point(|to| *to < f)
     } else {

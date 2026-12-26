@@ -995,12 +995,12 @@ impl RoutingEngine {
             let mut keep = |edge: u32| {
                 let index = edge as usize;
                 if !road_classes.is_empty()
-                    && !road_type_from_rank(graph.road_rank[index])
+                    && !road_type_from_rank(graph.edge_road_rank(index))
                         .is_some_and(|road_type| road_classes.contains(&road_type))
                 {
                     return false;
                 }
-                let reversed = graph.edge_flags[index] & EDGE_FLAG_SHAPE_REVERSED != 0;
+                let reversed = graph.edge_flags(index) & EDGE_FLAG_SHAPE_REVERSED != 0;
                 match rule.direction {
                     TrafficDirection::Both => {}
                     TrafficDirection::Forward if reversed => return false,

@@ -379,7 +379,7 @@ impl<F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Search<'_, '_, F, B> {
                     &side.g,
                     kinds,
                     |edge| side.cost(edge).is_finite(),
-                    [side.g.edge_source(edge), side.g.edge_target[edge]],
+                    [side.g.edge_source(edge), side.g.edge_target(edge)],
                 )
                 .into_iter()
                 .map(|node| (end.region as u16, node)),
@@ -407,7 +407,7 @@ pub(super) fn piece_nodes(
         queue.extend(
             (g.first_out[node]..g.first_out[node + 1])
                 .filter(|edge| usable(*edge))
-                .map(|edge| g.edge_target[edge as usize]),
+                .map(|edge| g.edge_target(edge as usize)),
         );
         queue.extend(
             g.in_edges(node)
@@ -605,7 +605,7 @@ impl<'s, F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'s, '_, '_, F, 
         let region = usize::from(label.region);
         let side = &q.sides[region];
         let g = side.g;
-        let node = g.edge_target[label.edge as usize];
+        let node = g.edge_target(label.edge as usize);
         let last_traversed = label.traversed.then_some(label.edge);
         for next in g.first_out[node as usize]..g.first_out[node as usize + 1] {
             self.counters.visited += 1;
@@ -628,7 +628,7 @@ impl<'s, F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'s, '_, '_, F, 
             }
             let cost = label.cost + edge_cost + turn;
             let state = side.automata.forward_next(&g, label.state, next);
-            if let Some(kind) = self.walk_kind(region, g.edge_target[next as usize])
+            if let Some(kind) = self.walk_kind(region, g.edge_target(next as usize))
                 && self.walk_forward(region, entry.label, next, cost, state, kind)
             {
                 continue;
@@ -776,7 +776,7 @@ impl<'s, F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'s, '_, '_, F, 
             let RegionEdge { region, edge } = edges[index];
             let side = &self.q.sides[usize::from(region)];
             let g = side.g;
-            if g.edge_flags[edge as usize] & EDGE_FLAG_COMPLEX_RESTRICTION_TO == 0 {
+            if g.edge_flags(edge as usize) & EDGE_FLAG_COMPLEX_RESTRICTION_TO == 0 {
                 return false;
             }
             let start = g.complex_to.partition_point(|to| *to < edge);
@@ -825,7 +825,7 @@ impl<'s, F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'s, '_, '_, F, 
             edge,
         };
         let g = q.sides[region].g;
-        let (region, edge, state) = if !g.is_stub(g.edge_target[edge as usize]) {
+        let (region, edge, state) = if !g.is_stub(g.edge_target(edge as usize)) {
             (region, edge, state)
         } else {
             let Some((into, copy)) = q.bundle.cross(region, edge) else {
@@ -872,7 +872,7 @@ impl<'s, F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'s, '_, '_, F, 
             return;
         }
         let at = usize::from(region);
-        let target = self.q.sides[at].g.edge_target[edge as usize];
+        let target = self.q.sides[at].g.edge_target(edge as usize);
         let potential = (self.q.forward)(at, target);
         if potential.is_infinite() {
             return;
@@ -1076,7 +1076,7 @@ impl<'s, F: Fn(usize, u32) -> f64, B: Fn(usize, u32) -> f64> Run<'s, '_, '_, F, 
         }
         let (mut edge, mut cost, mut state, mut path) = (first, cost, state, path);
         loop {
-            let at_end = !self.is_kind(region, g.edge_target[edge as usize], PieceKind::Chain);
+            let at_end = !self.is_kind(region, g.edge_target(edge as usize), PieceKind::Chain);
             if !at_end {
                 // A dead end: the way back is the U-turn above.
                 let Some(next) = self.continuation(region, edge) else {

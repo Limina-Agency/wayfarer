@@ -274,7 +274,13 @@ fn derived_default_columns_equal_stored_columns() {
         let (stored, derived) = (stored.column(&view), derived.column(&view));
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(stored.cost), bits(derived.cost), "{profile:?}");
-        assert_eq!(bits(stored.duration), bits(derived.duration), "{profile:?}");
+        for edge in 0..view.edge_count {
+            assert_eq!(
+                stored.duration.get(edge).to_bits(),
+                derived.duration.get(edge).to_bits(),
+                "{profile:?} edge {edge}"
+            );
+        }
         // Same costs, same factor.
         assert_eq!(stored.heuristic_cost_per_m, derived.heuristic_cost_per_m);
     }

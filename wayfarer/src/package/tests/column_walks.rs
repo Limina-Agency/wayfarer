@@ -479,7 +479,7 @@ fn assert_pushing_matches(
             .install(|| {
                 customize_pushing(arcs, &levels, |v, add| {
                     for e in view.first_out[v as usize]..view.first_out[v as usize + 1] {
-                        add(view.edge_target[e as usize], cost[e as usize]);
+                        add(view.edge_target(e as usize), cost[e as usize]);
                     }
                 })
             })
@@ -1145,7 +1145,7 @@ fn via_alternatives_are_valid_routes_within_the_policy() {
                         .collect::<Vec<_>>();
                     for pair in edges.windows(2) {
                         assert_eq!(
-                            view.edge_target[pair[0] as usize],
+                            view.edge_target(pair[0] as usize),
                             view.edge_source(pair[1] as usize),
                             "{context}: not connected"
                         );
@@ -1424,7 +1424,7 @@ fn turn_floors_are_shares_of_every_turn() {
         // the turns onto and off it.
         for middle in 0..view.edge_count as u32 {
             let source = view.edge_source(middle as usize);
-            let target = view.edge_target[middle as usize];
+            let target = view.edge_target(middle as usize);
             for (before, _) in view.in_edges(source as usize) {
                 for after in out(target) {
                     let turns = turn_cost(&view, before, middle) + turn_cost(&view, middle, after);

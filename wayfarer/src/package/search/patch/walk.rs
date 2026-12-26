@@ -58,7 +58,7 @@ impl<'g> PatchWalk<'g> {
                 let node = node as usize;
                 let out = (g.first_out[node]..g.first_out[node + 1])
                     .filter(|edge| usable(*edge))
-                    .map(|edge| g.edge_target[edge as usize]);
+                    .map(|edge| g.edge_target(edge as usize));
                 let into = g
                     .in_edges(node)
                     .filter(|(edge, _)| usable(*edge))
@@ -201,14 +201,14 @@ impl PatchRun<'_, '_, '_, '_, '_> {
                 );
             }
         }
-        if !self.is_kind(g.edge_target[first as usize], PieceKind::Chain) {
+        if !self.is_kind(g.edge_target(first as usize), PieceKind::Chain) {
             return WalkEnd::Done;
         }
         let (mut edge, mut cost, mut duration_s, mut distance_m, mut state) =
             (first, cost, duration_s, distance_m, state);
         let mut walked = 0;
         let end = loop {
-            let at_end = !self.is_kind(g.edge_target[edge as usize], PieceKind::Chain);
+            let at_end = !self.is_kind(g.edge_target(edge as usize), PieceKind::Chain);
             let next = if at_end {
                 None
             } else {
@@ -235,7 +235,7 @@ impl PatchRun<'_, '_, '_, '_, '_> {
             if next.is_none() && !at_end {
                 break WalkEnd::Done;
             }
-            let bound = potential(g.edge_target[edge as usize]);
+            let bound = potential(g.edge_target(edge as usize));
             if bound.is_finite() {
                 self.push_label(
                     Label {

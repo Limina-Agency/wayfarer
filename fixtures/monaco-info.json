@@ -1,6 +1,6 @@
 {
   "attributeGroups": [],
-  "byteLen": 827008,
+  "byteLen": 690752,
   "cellDirectory": {
     "levels": [
       {
@@ -19,10 +19,10 @@
       }
     ]
   },
-  "contentHash": "ca7becdb24e261c8b84186cf5abc1b57d17c767dd2515be52b02b8b434568eb7",
+  "contentHash": "0a6ec1654de7a14e5f038e72e15e0495f26a574987599477083f9dfb2bc028c6",
   "costingModelVersion": 1,
   "countryCode": "MC",
-  "datasetHash": "c41785145411a30aa59c31145021eea17d71bffa815396d5b7c28ee81a0e4f3d",
+  "datasetHash": "9d16725d65afc71112151349aff8750ba6fedfa617b3bf22db60ed2a30dcbf79",
   "edgeCount": 8550,
   "formatVersion": 3,
   "graphId": "monaco",

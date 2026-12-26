@@ -382,7 +382,7 @@ fn unmatched_portals(files: &[PackageFile]) -> Vec<UnmatchedPortal> {
             let other = views.get(neighbour);
             let (source, target) = (
                 view.edge_source(edge.edge as usize),
-                view.edge_target[edge.edge as usize],
+                view.edge_target(edge.edge as usize),
             );
             found.push(UnmatchedPortal {
                 container: at,

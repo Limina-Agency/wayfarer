@@ -901,6 +901,7 @@ class PackageBuildReport(TypedDict, total=False):
     modeMaskExceptionCount: Required[int]
     nodeCount: Required[int]
     nodeInexactCount: Required[int]
+    packedEdges: Required[bool]
     requestByteLen: Required[int]
     requestMs: Required[int]
     requestOpposingExceptionCount: Required[int]

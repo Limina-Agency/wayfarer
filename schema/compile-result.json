@@ -431,6 +431,11 @@
           "default": 0,
           "minimum": 0
         },
+        "packedEdges": {
+          "description": "Whether the edges' fields are packed (`docs/design/packed-edges.md`):\nyes, unless they have too many classes or the request says otherwise.",
+          "type": "boolean",
+          "default": false
+        },
         "requestByteLen": {
           "description": "Bytes of the request sections (`request.rs`).",
           "type": "integer",
@@ -575,6 +580,7 @@
         "skippedRestrictionCount",
         "skippedSimpleMissingToEdge",
         "byteLen",
+        "packedEdges",
         "heuristicCostPerM",
         "shapePointCount",
         "shapeInexactCount",

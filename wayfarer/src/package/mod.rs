@@ -888,7 +888,7 @@ impl<'g> SearchGraph<'g> {
             .get(self.edge_shared_info[edge] as usize)
             .map_or(usize::MAX, |class| *class as usize);
         let reversed =
-            self.edge_flags[edge] & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED != 0;
+            self.edge_flags(edge) & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED != 0;
         table
             .per_class
             .get(class)
@@ -965,7 +965,7 @@ impl RoutingPackage {
         let g = self.view();
         let bit = g.profile_bit(profile);
         let start = if outgoing {
-            g.edge_target[edge as usize]
+            g.edge_target(edge as usize)
         } else {
             g.edge_source(edge as usize)
         };
@@ -984,7 +984,7 @@ impl RoutingPackage {
                 g.in_edges(node).map(|(edge, _)| edge).collect()
             };
             for candidate in candidates {
-                if g.edge_access.profiles(candidate as usize) & bit == 0
+                if g.edge_access(candidate as usize).profiles() & bit == 0
                     || seen_edges.contains(&candidate)
                 {
                     continue;
@@ -994,7 +994,7 @@ impl RoutingPackage {
                     return Some(seen_edges.len());
                 }
                 let next = if outgoing {
-                    g.edge_target[candidate as usize]
+                    g.edge_target(candidate as usize)
                 } else {
                     g.edge_source(candidate as usize)
                 };
