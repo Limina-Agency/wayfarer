@@ -988,10 +988,23 @@
       }
     },
     "RouteLegMode": {
-      "type": "string",
-      "enum": [
-        "routed",
-        "direct"
+      "description": "How a leg is travelled.",
+      "oneOf": [
+        {
+          "description": "Over the road network.",
+          "type": "string",
+          "const": "routed"
+        },
+        {
+          "description": "In a straight line over open ground, whatever lies there.",
+          "type": "string",
+          "const": "direct"
+        },
+        {
+          "description": "Whichever of the two costs less, or the straight line when the network\nhas no route. The line costs what an off-network stretch does\n(`RouteOptions::off_network`): with a cost factor of 2, a walker goes\nstraight when the roads cost more than twice the time across. A factor\nof 1 compares with the time itself. It is never longer than twice the\noff-network radius, and crosses no motorway and no active `no_go`\noverlay. Water, rail and buildings are not known, so it may cross a\nriver: pass known water as `no_go` polygons. A request with an\nautomatic leg has off-network legs on, with the profile's defaults\nwhen it sets none. `RouteResult::leg_choices` says what was chosen.",
+          "type": "string",
+          "const": "auto"
+        }
       ]
     },
     "RouteLocation": {

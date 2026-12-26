@@ -920,12 +920,17 @@ pub(crate) fn request_access(
             .sar
             .as_ref()
             .and_then(crate::sar::RouteSarOptions::costed_off_network_max_leg_m)
-            .map(|max_leg_m| RouteOffNetworkOptions {
-                max_radius_m: Some(max_leg_m),
-                cost_factor: Some(SAR_OFF_NETWORK_COST_FACTOR),
-                ..RouteOffNetworkOptions::default()
-            })
+            .map(sar_access)
     })
+}
+
+/// A SAR `off_network` reach of `max_leg_m` as access legs.
+pub(crate) fn sar_access(max_leg_m: f64) -> RouteOffNetworkOptions {
+    RouteOffNetworkOptions {
+        max_radius_m: Some(max_leg_m),
+        cost_factor: Some(SAR_OFF_NETWORK_COST_FACTOR),
+        ..RouteOffNetworkOptions::default()
+    }
 }
 
 /// Whether a profile may leave or join the road anywhere on `edge`: never

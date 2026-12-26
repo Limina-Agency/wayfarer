@@ -473,7 +473,7 @@ fn validate_workflow(request: &RouteWorkflowRequest) -> Result<(), RouteWorkflow
         let leg_count = request.route.locations.len().saturating_sub(1);
         for leg_index in mobility.leg_dynamic_overlays.keys() {
             if *leg_index >= leg_count
-                || request.route.leg_mode(*leg_index) != wayfarer::RouteLegMode::Routed
+                || request.route.leg_mode(*leg_index) == wayfarer::RouteLegMode::Direct
             {
                 return Err(RouteWorkflowError::InvalidRequest(
                     "mobility leg dynamic overlay",

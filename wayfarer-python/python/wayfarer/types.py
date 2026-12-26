@@ -192,7 +192,10 @@ __all__ = [
     "RouteLane",
     "RouteLaneIndication",
     "RouteLeg",
+    "RouteLegChoice",
+    "RouteLegChoiceReason",
     "RouteLegMode",
+    "RouteLegTotals",
     "RouteLocation",
     "RouteLocationMatch",
     "RouteManeuver",
@@ -1789,7 +1792,7 @@ class RouteEndpointOptions(TypedDict, total=False):
     requireLevelMatch: NotRequired[bool]
 
 
-RouteLegMode = Literal["routed", "direct"]
+RouteLegMode = Literal["routed", "direct", "auto"]
 
 
 class RouteLocation(TypedDict, total=False):
@@ -2119,6 +2122,27 @@ class RouteLeg(TypedDict, total=False):
     shapeSegments: Required[list["RouteShapeSegment"]]
 
 
+class RouteLegChoice(TypedDict, total=False):
+    """What one automatic leg ([`RouteLegMode::Auto`]) chose, and what it chose
+    between.
+    """
+    direct: Required["RouteLegTotals"]
+    legIndex: Required[int]
+    mode: Required["RouteLegMode"]
+    reason: Required["RouteLegChoiceReason"]
+    routed: NotRequired[Union["RouteLegTotals", None]]
+
+
+RouteLegChoiceReason = Literal["cheaper", "no_route", "direct_too_long", "direct_crosses_barrier", "direct_crosses_no_go", "direct_not_priced"]
+
+
+class RouteLegTotals(TypedDict, total=False):
+    """One way to travel an automatic leg."""
+    cost: Required[float]
+    distanceM: Required[float]
+    durationS: Required[float]
+
+
 class RouteLocationMatch(TypedDict, total=False):
     """Correlation evidence for a stop from both adjacent routed legs."""
     incoming: Required[Union["CorrelatedLocation", None]]
@@ -2382,6 +2406,7 @@ class RouteWorkflowResult(TypedDict, total=False):
     geojson: NotRequired[Union["GeoJsonLineString", None]]
     geometry: Required[list["GeoPoint"]]
     include: NotRequired[Union[list["RouteResultPart"], None]]
+    legChoices: NotRequired[list["RouteLegChoice"]]
     locationMatches: Required[list["RouteLocationMatch"]]
     maneuvers: Required[list["RouteManeuver"]]
     mobilityProvenance: Required[Union["RouteWorkflowMobilityProvenance", None]]

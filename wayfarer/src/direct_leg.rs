@@ -83,9 +83,24 @@ pub(crate) fn direct_route_leg_in(
     profile: MobilityProfile,
     phrasebook: &Phrasebook,
 ) -> DirectRouteLeg {
+    direct_route_leg_at(
+        origin,
+        destination,
+        profile_off_road_speed_mps(profile),
+        phrasebook,
+    )
+}
+
+/// [`direct_route_leg_in`] at `pace_mps` in place of the profile's own pace.
+pub(crate) fn direct_route_leg_at(
+    origin: GeoPoint,
+    destination: GeoPoint,
+    pace_mps: f64,
+    phrasebook: &Phrasebook,
+) -> DirectRouteLeg {
     let geometry = densify_geodesic(origin, destination, DIRECT_LEG_VERTEX_SPACING_M);
     let distance_m = polyline_length_m(&geometry);
-    let duration_s = distance_m / profile_off_road_speed_mps(profile);
+    let duration_s = distance_m / pace_mps;
     let maneuver = direct_leg_maneuver(phrasebook, &geometry, distance_m, duration_s);
     DirectRouteLeg {
         geometry,
@@ -134,7 +149,7 @@ pub fn densify_geodesic(a: GeoPoint, b: GeoPoint, spacing_m: f64) -> Vec<GeoPoin
 
 /// Point at `fraction` along the great circle from `a` to `b`, by spherical
 /// linear interpolation of the two unit vectors.
-fn interpolate_geodesic(a: GeoPoint, b: GeoPoint, fraction: f64) -> GeoPoint {
+pub(crate) fn interpolate_geodesic(a: GeoPoint, b: GeoPoint, fraction: f64) -> GeoPoint {
     let lat1 = a.lat.to_radians();
     let lng1 = a.lng.to_radians();
     let lat2 = b.lat.to_radians();

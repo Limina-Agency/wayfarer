@@ -11,7 +11,10 @@ export type GeometryFormat = "points" | "polyline6" | "geojson";
 export type RouteResultPart = "segments" | "legs" | "edgeAttributions" | "costBreakdown" | "shapeSegments" | "recosts";
 export type RouteDynamicVirtualEdgeKind = "endpoint" | "road_entry" | "road_to_road_bypass" | "cross_country";
 export type RouteDynamicEndpointKind = "origin" | "destination";
-export type RouteLegMode = "routed" | "direct";
+/**
+ * How a leg is travelled.
+ */
+export type RouteLegMode = "routed" | "direct" | "auto";
 export type CorrelationRoadClassPreference =
   "motorway" | "primary" | "secondary" | "tertiary" | "residential" | "track" | "path" | "other";
 export type PreferredRoadSide = "left" | "right" | "either";
@@ -177,6 +180,11 @@ export type RouteExplanationKind =
       dominant_cost_driver: RouteCostDriverKind;
     };
 export type RouteExplanationSeverity = "info" | "cost" | "warning";
+/**
+ * Why an automatic leg is travelled the way it is.
+ */
+export type RouteLegChoiceReason =
+  "cheaper" | "no_route" | "direct_too_long" | "direct_crosses_barrier" | "direct_crosses_no_go" | "direct_not_priced";
 export type CorrelationSide = "left" | "right" | "on_edge" | "unknown";
 /**
  * One SAR relaxation, by its request name.
@@ -1469,6 +1477,10 @@ export interface RouteWorkflowResult {
    */
   include?: RouteResultPart[] | null;
   /**
+   * What each automatic leg (`RouteLegMode::Auto`) chose, in leg order.
+   */
+  legChoices?: RouteLegChoice[];
+  /**
    * How each of the request's locations snapped onto the road network,
    * from the leg arriving at it and the leg leaving it.
    */
@@ -1968,6 +1980,44 @@ export interface RouteExplanation {
   kind: RouteExplanationKind;
   severity: RouteExplanationSeverity;
   value: number | null;
+}
+/**
+ * What one automatic leg ([`RouteLegMode::Auto`]) chose, and what it chose
+ * between.
+ */
+export interface RouteLegChoice {
+  /**
+   * The straight line. Its cost is its time times the off-network cost
+   * factor (and the largest `slow_go` multiplier of the areas it
+   * crosses), which is what the choice compares; a direct leg's own cost
+   * in the result stays its duration.
+   */
+  direct: RouteLegTotals;
+  /**
+   * The leg, as an index into `segments`.
+   */
+  legIndex: number;
+  /**
+   * How the leg is travelled: `routed` or `direct`, never `auto`.
+   */
+  mode: RouteLegMode;
+  reason: RouteLegChoiceReason;
+  /**
+   * The way over the road network, with its off-network stretches. Absent
+   * when there is none.
+   */
+  routed?: RouteLegTotals | null;
+}
+/**
+ * One way to travel an automatic leg.
+ */
+export interface RouteLegTotals {
+  /**
+   * The cost the choice compares.
+   */
+  cost: number;
+  distanceM: number;
+  durationS: number;
 }
 /**
  * Correlation evidence for a stop from both adjacent routed legs.

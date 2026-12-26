@@ -50,7 +50,7 @@ pub(super) fn validate_request(request: &RouteRequest) -> Result<(), RouteFailur
     }
     let leg_count = request.locations.len() - 1;
     for (leg_index, overlay) in &request.leg_dynamic_overlays {
-        if *leg_index >= leg_count || request.leg_mode(*leg_index) != RouteLegMode::Routed {
+        if *leg_index >= leg_count || request.leg_mode(*leg_index) == RouteLegMode::Direct {
             return Err(invalid("leg dynamic overlay"));
         }
         validate_dynamic_overlay(overlay)?;
