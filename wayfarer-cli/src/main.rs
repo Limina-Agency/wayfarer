@@ -498,6 +498,27 @@ mod tests {
                 .threads(2)
         );
 
+        let Command::Compile(args) = parse(&[
+            "compile",
+            "poland.osm.pbf",
+            "slovakia.osm.pbf",
+            "--clip",
+            "tatras.geojson",
+            "-o",
+            "routing.mrt",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("not compile");
+        };
+        assert_eq!(
+            args.request_from_flags().unwrap().unwrap(),
+            wayfarer_compiler::CompileRequest::new("poland.osm.pbf", "routing.mrt")
+                .additional_inputs(["slovakia.osm.pbf"])
+                .clip("tatras.geojson")
+        );
+
         assert!(parse(&["compile", "--request", "request.json"]).is_ok());
         assert!(
             parse(&[
@@ -513,6 +534,7 @@ mod tests {
         // paths need an output.
         assert!(parse(&["compile", "--request", "r.json", "--country", "PL"]).is_err());
         assert!(parse(&["compile", "a.osm.pbf", "-o", "b.mrt", "--request", "r.json"]).is_err());
+        assert!(parse(&["compile", "--request", "r.json", "--clip", "a.geojson"]).is_err());
         assert!(parse(&["compile", "--protocol", "a.osm.pbf", "-o", "b.mrt"]).is_err());
         assert!(parse(&["compile", "a.osm.pbf"]).is_err());
         assert!(parse(&["compile", "a.osm.pbf", "-o", "b.mrt", "--threads", "0"]).is_err());

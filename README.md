@@ -182,6 +182,17 @@ target/release/wayfarer info routing.mrt
 the local time conditional restrictions are evaluated in; `--time-zone`
 names another (an IANA zone such as `Europe/Warsaw`, or a POSIX TZ rule).
 
+Several extracts compile into one package, for an area across a border, and
+`--clip` keeps only the roads inside a GeoJSON polygon:
+
+```sh
+target/release/wayfarer compile malopolskie-latest.osm.pbf slovakia-latest.osm.pbf \
+  --clip benchmarks/cross-border/tatras.geojson --country PL -o tatras.mrt
+```
+
+The [command line's README](wayfarer-cli/README.md#across-a-border-or-part-of-an-extract)
+says what happens at the polygon's edge and where the extracts overlap.
+
 By default a package stores the CCH search arcs of `wheeled` and `on_foot`, so
 the first drive and walk don't build them. `--stored-potentials` picks what is
 stored: `none`, or a comma-separated set of `topology`, `all` and profile

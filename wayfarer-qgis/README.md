@@ -42,7 +42,7 @@ QGIS 3.28 or later. Tested on QGIS 3.34 (Linux).
 
 | Group | Tool | What it gives |
 |---|---|---|
-| Routing packages | Compile routing package from OSM extract | A `routing.mrt` from an `.osm.pbf`, with progress and Cancel |
+| Routing packages | Compile routing package from OSM extract | A `routing.mrt` from an `.osm.pbf`, with progress and Cancel. *More extracts* joins others to it, for an area across a border, and *Clip to polygons* keeps only the roads inside a polygon layer |
 | | Compile routing package from road layers | The same from line layers you edited in QGIS (an extract saved to a GeoPackage, QuickOSM, your own roads with a `highway` field) |
 | | Routing package information | Graph id, dataset hash (cite it in a study), counts, quality notes; optional full verification |
 | Routing | Route through points (one layer) | One route through a layer's points in order, or one per group (vehicle, team, day) |
@@ -222,7 +222,8 @@ languages (`guidanceLanguages` in `wayfarer_versions`), English otherwise.
 - **Large matrices** are pairwise searches: 200 × 200 on Małopolskie took
   about 8 s on a 4-core cloud machine. Hundreds of thousands of cells work
   (the tool splits them into requests of 250,000) but take minutes.
-- **Extent:** one package per region or country. A continent compiles as a
+- **Extent:** one package per region or country, or for an area across a
+  border, compiled from the extracts of both sides. A continent compiles as a
   bundle, but routing across a bundle is not in the C library yet.
 - **Edge geometry:** the C library reports matrix cells, nearest hits and
   likely SAR routes as edge ids, so their lines are drawn with one extra

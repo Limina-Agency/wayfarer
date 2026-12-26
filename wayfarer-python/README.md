@@ -119,11 +119,14 @@ Results are dicts with the engine's camelCase keys. `wayfarer.types` has every
 request and result as a `TypedDict` (generated from `schema/`), and the package
 ships type stubs (`py.typed`), so editors and mypy check requests.
 
-`wayfarer.compile(pbf, output, *, country, graph_id, threads, memory,
+`wayfarer.compile(pbf, output, *, clip, country, graph_id, threads, memory,
 profiles, stored_potentials, stored_turn_metrics, attribute_groups, time_zone, terrain,
 scratch_dir, progress, timeout, cancel)` compiles in the calling process, with
 the GIL released; the package is the same bytes the `wayfarer compile` command
-writes. `wayfarer.compile_request(dict)` takes the CLI's `--request` JSON.
+writes. `pbf` can be a list of extracts, for an area across their borders, and
+`clip` a GeoJSON file of polygons in EPSG:4326
+(`area.to_crs(4326).to_file("area.geojson")`) to compile only the roads
+inside. `wayfarer.compile_request(dict)` takes the CLI's `--request` JSON.
 `wayfarer.verify(path)` checks a package and returns a trust token for
 `Engine(path, trust_token=...)`. `wayfarer.compile_terrain(...)` compiles a
 terrain file (see [Travel-time rasters and terrain](#travel-time-rasters-and-terrain)).

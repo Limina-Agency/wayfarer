@@ -633,6 +633,8 @@ cells anchored at 0°, 0°), so neighbouring regions tile exactly.
   size, open time. Publish the numbers like the Małopolskie ones.
 - **Clip polygon and multi-extract input (P1).** Compile a polygon of a larger
   extract, or several extracts into one package (cross-border regions).
+  Done in 0.9: `clip` and `additionalInputs`, checked weekly on Polish and
+  Slovak extracts (`benchmarks/cross-border/`).
 - **Regions, portals and streamed cells.** See 6.7 and lane `REG`.
 - **Incremental updates (P2).** Per region once bundles exist (REG-6);
   before that, OSM change files applied to a package, or
@@ -917,7 +919,7 @@ decision.
 | API-6 | Unified overlay model (5.2) | P0 | API-5, PERF-2 |
 | API-7 | Profile base + parameters; costing options folded in; one time object (5.2) | P0 | API-1 |
 | API-8 | Lean results with `include`; diagnostics under one unstable key (5.3). First slice in 0.4 (#71: `include` on routes) | P1 | API-1 |
-| API-9 | Compiler options: baked profiles, landmark count, clip polygon (5.7). Stored profiles and `#[non_exhaustive]` requests in 0.4 (#76); clip polygon open | P1 | — |
+| API-9 | Compiler options: baked profiles, landmark count, clip polygon (5.7). Stored profiles and `#[non_exhaustive]` requests in 0.4 (#76); clip polygon with FEAT-D2 | P1 | — |
 | API-10 | Migration guide 0.1 → current, kept up to date per breaking release | P0 | — |
 | API-11 | Final API review: every public item read once more (at 0.80) | P0 | all above |
 
@@ -1021,8 +1023,8 @@ Format 4 freezes the layouts X14 writes.
 | Id | Item | Pri | Depends on |
 |---|---|---|---|
 | FEAT-D1 | Country-scale measurement (Poland), numbers published (measured 2026-11-19, see REG-1). **Done**: Poland and Germany measured on 0.3 (2.2) | P1 | — |
-| FEAT-D2 | Clip polygon compile from a larger extract (M); canonical polygon hash shared with REG-3 | P1 | API-9 |
-| FEAT-D3 | Multi-extract compile (cross-border regions in one package) (M) | P1 | — |
+| FEAT-D2 | Clip polygon compile from a larger extract (M); canonical polygon hash shared with REG-3. **Done in 0.9**: `clip` | P1 | API-9 |
+| FEAT-D3 | Multi-extract compile (cross-border regions in one package) (M). **Done in 0.9**: `additionalInputs` | P1 | — |
 
 FEAT-D1 to D3 are option A of 6.7 and feed lane `REG`.
 

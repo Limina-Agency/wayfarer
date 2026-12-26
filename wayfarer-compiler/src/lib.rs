@@ -76,6 +76,7 @@ use wayfarer_road_graph::{
 mod api;
 mod compile_job;
 mod job;
+mod prepare_input;
 mod profiling;
 mod route_memberships;
 mod time_zones;
@@ -89,6 +90,7 @@ pub use compile_job::CompileJob;
 pub use wayfarer_package::{AttributeGroups, CancelToken, MobilityProfile};
 
 use job::{Job, ProgressFn};
+use prepare_input::InputPreparation;
 use profiling::Phase;
 use route_memberships::CollectedRouteMemberships;
 use way_tags::{WayAttributePool, WayAttributes, WayTags};
@@ -140,6 +142,10 @@ struct RoadGraphCompileResult {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CompileStage {
+    /// Only with a clip polygon or several extracts: the roads of each
+    /// extract, cut to the polygon and merged into the one input the other
+    /// stages read.
+    PrepareInput,
     /// The ingest's first pass: road ways and their relations (turn
     /// restrictions, road routes), from the way and relation blobs.
     CollectRoads,
@@ -159,8 +165,10 @@ pub enum CompileStage {
 }
 
 impl CompileStage {
-    /// Every stage, in the order they run.
-    pub const ALL: [Self; 6] = [
+    /// Every stage, in the order they run. A compile of one whole extract has
+    /// no [`PrepareInput`](Self::PrepareInput).
+    pub const ALL: [Self; 7] = [
+        Self::PrepareInput,
         Self::CollectRoads,
         Self::IndexNodes,
         Self::FinalizeGraph,
@@ -171,6 +179,7 @@ impl CompileStage {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::PrepareInput => "prepare_input",
             Self::CollectRoads => "collect_roads",
             Self::IndexNodes => "index_nodes",
             Self::FinalizeGraph => "finalize_graph",
@@ -184,6 +193,8 @@ impl CompileStage {
     /// estimates; only `overall` depends on them).
     fn weight(self) -> f64 {
         match self {
+            // Not in every compile: `Job` gives it a share when it runs.
+            Self::PrepareInput => 0.0,
             Self::CollectRoads => 0.20,
             Self::IndexNodes => 0.20,
             Self::FinalizeGraph => 0.25,
@@ -195,6 +206,9 @@ impl CompileStage {
 
     /// The share of the whole compile done when `fraction` of this stage is
     /// (0 when unknown), 0 to 1; never decreasing over a compile's reports.
+    /// This is for a compile without [`PrepareInput`](Self::PrepareInput),
+    /// which has no share here: with it, [`CompileProgress::overall`] counts
+    /// that stage too.
     pub fn overall(self, fraction: Option<f64>) -> f64 {
         let before = Self::ALL
             .iter()
@@ -217,6 +231,9 @@ impl CompileStage {
 /// A whole compile, resolved from a [`CompileRequest`].
 #[derive(Debug, Clone)]
 pub(crate) struct RouteArchiveCompileRequest {
+    /// What to cut and merge into the input first, in place of
+    /// `graph.input_pbf_path`.
+    pub preparation: Option<InputPreparation>,
     pub graph: RoadGraphCompileRequest,
     /// Where the routing package (`routing.mrt`) is written. It is written
     /// to a temp file of the compile's own beside it and renamed into place
@@ -244,6 +261,8 @@ pub(crate) struct RouteArchiveCompileResult {
     pub edge_count: u64,
     pub report: PackageBuildReport,
     pub graph_manifest: RoadGraphPackageManifest,
+    /// As [`CompileResult::input_warnings`].
+    pub input_warnings: Vec<String>,
 }
 
 /// Compiles the complete routing product: one routing package written
@@ -257,7 +276,7 @@ pub(crate) fn compile_route_archive(
 ) -> Result<RouteArchiveCompileResult, CompileError> {
     let profile = request.graph.build_profile;
     let mut compile = |workers: usize| {
-        let job = Job::new(should_cancel, on_progress);
+        let job = Job::new(should_cancel, on_progress).preparing(request.preparation.is_some());
         compile_with_job(request, workers, &job)
     };
     let result = match request.threads {
@@ -305,7 +324,24 @@ fn compile_with_job(
     job: &Job<'_>,
 ) -> Result<RouteArchiveCompileResult, CompileError> {
     job.check()?;
-    let compiled = compile_road_graph_from_pbf(&request.graph, workers, job)?;
+    let mut input_warnings = Vec::new();
+    let compiled = match &request.preparation {
+        None => compile_road_graph_from_pbf(&request.graph, workers, job)?,
+        Some(preparation) => {
+            let phase = Phase::start("prepare_input");
+            let prepared = preparation.run(&request.graph.temp_dir, job)?;
+            drop(phase);
+            input_warnings = prepared.warnings;
+            let graph = RoadGraphCompileRequest {
+                input_pbf_path: prepared.path,
+                ..request.graph.clone()
+            };
+            let compiled = compile_road_graph_from_pbf(&graph, workers, job)?;
+            // Read for the last time: its space is free for the package.
+            let _ = std::fs::remove_file(&graph.input_pbf_path);
+            compiled
+        }
+    };
     let mut road_graph = compiled.road_graph;
     let quality = compiled.road_graph_quality;
     let largest_component_ratio = if road_graph.node_count() == 0 {
@@ -387,6 +423,7 @@ fn compile_with_job(
         edge_count: package.edge_count,
         report,
         graph_manifest,
+        input_warnings,
     };
     let phase = Phase::start("scratch_cleanup");
     if request.graph.temp_dir.exists() {
@@ -2800,6 +2837,7 @@ mod tests {
     ];
 
     mod embedding;
+    mod prepare_input;
 
     #[test]
     fn only_restrictions_ban_every_other_turn_for_vehicles_only() {
@@ -4165,6 +4203,7 @@ mod tests {
     fn package_in_segment_order(pbf: &Path, dir: &Path, order: SegmentOrder) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let request = RouteArchiveCompileRequest {
+            preparation: None,
             graph: RoadGraphCompileRequest {
                 input_pbf_path: pbf.to_path_buf(),
                 temp_dir: dir.join("scratch"),
