@@ -247,6 +247,14 @@ Every keyword form (`route_points`, `matrix_points`, `nearest_points`,
 # with Z or an offset, or an int of UTC milliseconds is an instant.
 engine.departure_ms("2026-12-08T08:00")        # -> UTC ms for "Tuesday 08:00 local"
 
+# Waiting at a stop: one time per leg, None to go on when the leg before arrives.
+trip = engine.route_points([a, b, c], depart_at="2026-12-08T08:00",
+                           leg_departures=[None, "2026-12-08T11:00"])
+trip["legTimes"]                               # each leg's departureAtMs, arrivalAtMs
+
+# Local time at the request's own offset (seconds), for a package that spans two zones.
+engine.route_points(points, depart_at="2026-12-08T08:00", options={"utcOffsetS": 7200})
+
 # Traffic speeds: a document (schema/traffic-speeds.json), or a JSON or CSV
 # file of one (docs/time-of-day.md, "CSV form").
 speeds = wayfarer.read_traffic_speeds("peak.csv")

@@ -93,6 +93,13 @@
       },
       "uniqueItems": true
     },
+    "legTimes": {
+      "description": "When each leg leaves and arrives, for a request with\n`leg_departures_at_ms`; empty otherwise. The route's `duration_s` is\ntravel alone: a wait at a waypoint is the gap between one leg's\narrival and the next one's departure.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RouteLegTime"
+      }
+    },
     "locationMatches": {
       "description": "How each of the request's locations snapped onto the road network,\nfrom the leg arriving at it and the leg leaving it.",
       "type": "array",
@@ -2687,6 +2694,25 @@
         "direct"
       ]
     },
+    "RouteLegTime": {
+      "description": "When one leg of a route leaves and arrives (UTC ms).",
+      "type": "object",
+      "properties": {
+        "arrivalAtMs": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "departureAtMs": {
+          "description": "The leg's own departure, or the previous leg's arrival when that is\nlater or the leg has none. The leg is evaluated at this time (within\nseconds of it after a direct leg, which is timed to the location\nitself before the next leg has snapped).",
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "departureAtMs",
+        "arrivalAtMs"
+      ]
+    },
     "RouteLocationMatch": {
       "description": "Correlation evidence for a stop from both adjacent routed legs.\n\nKeeping both sides avoids the old direct-to-routed gap where a waypoint was\nconsidered unsnapped merely because its incoming leg was direct, even though\nits outgoing routed leg successfully correlated it.",
       "type": "object",
@@ -3303,19 +3329,19 @@
           }
         },
         "evaluatedAtMs": {
-          "description": "The time the windows were evaluated at (UTC ms).",
+          "description": "The time the windows were evaluated at (UTC ms): with\n`leg_departures_at_ms`, the first leg's.",
           "type": "integer",
           "format": "int64"
         },
         "inactiveOverlayItems": {
-          "description": "Overlays outside their window, by label: not applied.",
+          "description": "Overlays outside their window (on every leg), by label: not applied.",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
         "overlayWindowEndsWithinRoute": {
-          "description": "Applied overlays whose window ends before the estimated arrival\n(evaluation time plus the route's duration). The search is static: it\ndoes not see an item expire en route.",
+          "description": "Applied overlays whose window ends before the estimated arrival\n(evaluation time plus the route's duration, or the arrival of a leg\nthey apply to). The search is static: it does not see an item expire\nen route.",
           "type": "boolean"
         }
       },

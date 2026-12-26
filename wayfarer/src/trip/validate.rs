@@ -5,14 +5,16 @@ use super::{
     MAX_ROUTE_LOCATION_HINTS, MAX_ROUTE_LOCATIONS, MAX_ROUTE_OVERLAY_POINTS,
     MAX_ROUTE_OVERLAY_SPEED_KPH, MAX_ROUTE_OVERLAYS, MAX_ROUTE_PROJECTION_DISTANCE_M,
     MAX_ROUTE_PROVENANCE_VALUES, MAX_ROUTE_STRING_BYTES, MAX_ROUTE_TOTAL_STRING_BYTES,
-    RouteLegMode, RouteLocation, RouteOverlay, RouteOverlayPolicy, RouteRequest, apply_overlays,
-    invalid, too_large, window_evaluation_time,
+    OverlayProjections, RouteLegMode, RouteLocation, RouteOverlay, RouteOverlayPolicy,
+    RouteRequest, invalid, too_large, window_evaluation_time,
 };
 use crate::{
     GeoPoint, MobilityProfile, RouteDynamicOverlay, RouteEdgeCostMultiplierRange, RouteEdgeRange,
-    RouteError, RouteFailure, RouteOptions, RouteOverlayDiagnostics, RouteOverlayGeometryKind,
-    RoutingEngine,
+    RouteError, RouteFailure, RouteOptions, RouteOverlayGeometryKind, RoutingEngine,
 };
+
+/// The largest `RouteOptions::utc_offset_s`, either way: a day.
+const MAX_UTC_OFFSET_S: u32 = 86_400;
 
 pub(super) fn validate_request(request: &RouteRequest) -> Result<(), RouteFailure> {
     if request.locations.len() < 2 {
@@ -23,6 +25,26 @@ pub(super) fn validate_request(request: &RouteRequest) -> Result<(), RouteFailur
     }
     if !request.legs.is_empty() && request.legs.len() != request.locations.len() - 1 {
         return Err(invalid("leg count must equal location count minus one"));
+    }
+    if !request.leg_departures_at_ms.is_empty() {
+        if request.leg_departures_at_ms.len() != request.locations.len() - 1 {
+            return Err(invalid(
+                "leg departure count must equal location count minus one",
+            ));
+        }
+        if request
+            .options
+            .costing
+            .conditional_restriction_eval_at_ms
+            .is_some()
+        {
+            return Err(invalid(
+                "legDeparturesAtMs and conditionalRestrictionEvalAtMs; give one",
+            ));
+        }
+        if request.departure_at_ms.is_none() && request.leg_departures_at_ms[0].is_none() {
+            return Err(invalid("leg departures need departureAtMs"));
+        }
     }
     if request.locations.iter().any(|location| {
         !location.point.lat.is_finite()
@@ -162,14 +184,7 @@ pub(crate) fn apply_query_overlays(
     let evaluation_at_ms = crate::time::resolve_evaluation_time(engine, departure_at_ms, options);
     if !overlays.is_empty() {
         let evaluated_at_ms = window_evaluation_time(overlays, evaluation_at_ms)?;
-        apply_overlays(
-            engine,
-            overlays,
-            profile,
-            evaluated_at_ms,
-            options,
-            &mut RouteOverlayDiagnostics::default(),
-        );
+        OverlayProjections::new(engine, overlays, profile).apply(evaluated_at_ms, options);
         validate_query_options(options)?;
     }
     crate::traffic::apply_traffic_speeds(engine, traffic, profile, options)
@@ -190,6 +205,12 @@ pub(super) fn validate_options(options: &RouteOptions) -> Result<(), RouteFailur
     }
     if options.alternatives.requested_alternative_count > 3 {
         return Err(too_large("alternatives"));
+    }
+    if options
+        .utc_offset_s
+        .is_some_and(|offset_s| offset_s.unsigned_abs() > MAX_UTC_OFFSET_S)
+    {
+        return Err(invalid("utcOffsetS is more than a day"));
     }
     let costing_values = [
         options.costing.avoid_tracks,

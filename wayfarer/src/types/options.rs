@@ -113,6 +113,15 @@ pub struct RouteOptions {
     /// are the same in every language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// The local time of the request, as its offset east of UTC in seconds
+    /// (7200 for UTC+2, at most a day either way): conditional restrictions
+    /// and traffic speeds' time bands are read in it instead of the
+    /// package's time zone. A package has one time zone, so a request in
+    /// the other zone of an extract that spans two sets its offset here. It
+    /// holds for the whole request, daylight saving included. Without a
+    /// time to evaluate at it changes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utc_offset_s: Option<i32>,
 }
 
 wayfarer_package::with_setters!(RouteOptions {
@@ -137,6 +146,7 @@ wayfarer_package::with_setters!(RouteOptions {
     with_dynamic_overlay(dynamic_overlay: Some(RouteDynamicOverlay)),
     with_cancellation(cancellation: RouteCancellation),
     with_language(language: Some(impl Into<String>)),
+    with_utc_offset_s(utc_offset_s: Some(i32)),
 });
 
 impl Default for RouteOptions {
@@ -163,6 +173,7 @@ impl Default for RouteOptions {
             dynamic_overlay: None,
             cancellation: RouteCancellation::default(),
             language: None,
+            utc_offset_s: None,
         }
     }
 }

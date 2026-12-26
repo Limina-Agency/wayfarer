@@ -671,7 +671,22 @@ impl BoundTrafficSpeeds {
     /// The indexes of the rules that hold at `utc_ms` (in the package's
     /// local time) for `profile`.
     pub fn active_rules(&self, utc_ms: Option<i64>, profile: MobilityProfile) -> Vec<usize> {
-        let local = utc_ms.map(|utc_ms| self.local_weekday_minute(utc_ms));
+        self.active_rules_in(utc_ms, None, profile)
+    }
+
+    /// [`Self::active_rules`] in the local time `utc_offset_s` seconds east
+    /// of UTC, as a request with that `RouteOptions::utc_offset_s` reads
+    /// them; `None`: the package's.
+    pub fn active_rules_in(
+        &self,
+        utc_ms: Option<i64>,
+        utc_offset_s: Option<i32>,
+        profile: MobilityProfile,
+    ) -> Vec<usize> {
+        let local = utc_ms.map(|utc_ms| {
+            let offset_s = utc_offset_s.unwrap_or_else(|| self.time_zone.utc_offset_s(utc_ms));
+            local_weekday_minute(utc_ms.saturating_add(i64::from(offset_s) * 1000))
+        });
         self.rules
             .iter()
             .enumerate()
@@ -682,11 +697,6 @@ impl BoundTrafficSpeeds {
             })
             .map(|(index, _)| index)
             .collect()
-    }
-
-    fn local_weekday_minute(&self, utc_ms: i64) -> (u32, u32) {
-        let offset_ms = i64::from(self.time_zone.utc_offset_s(utc_ms)) * 1000;
-        local_weekday_minute(utc_ms.saturating_add(offset_ms))
     }
 
     /// The speeds (km/h) the rules set at the options' evaluation time for
@@ -704,7 +714,7 @@ impl BoundTrafficSpeeds {
                 reason: "traffic speeds with time bands need departureAtMs",
             });
         }
-        let active = self.active_rules(at, profile);
+        let active = self.active_rules_in(at, options.utc_offset_s, profile);
         let mut by_edge = FxHashMap::<u32, RuleSpeed>::default();
         for index in active {
             let rule = &self.rules[index];
@@ -787,7 +797,10 @@ impl TrafficSpeedsRef {
 
     /// The bound document on `engine`'s package: this one when bound to it,
     /// else bound now. A document bound to another package is refused.
-    fn bind(&self, engine: &RoutingEngine) -> Result<Arc<BoundTrafficSpeeds>, RouteError> {
+    pub(crate) fn bind(
+        &self,
+        engine: &RoutingEngine,
+    ) -> Result<Arc<BoundTrafficSpeeds>, RouteError> {
         match &self.0 {
             Source::Bound(bound) => {
                 if bound.package_hash != engine.package().content_hash() {

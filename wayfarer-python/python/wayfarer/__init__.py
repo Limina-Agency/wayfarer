@@ -169,6 +169,11 @@ def _without_none(values: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in values.items() if value is not None}
 
 
+def _utc_offset_s(options: Mapping[str, Any] | None) -> int | None:
+    """The request's own offset from UTC (``options["utcOffsetS"]``)."""
+    return None if options is None else options.get("utcOffsetS")
+
+
 class Engine(_NativeEngine):
     """An open routing package and the engine over it.
 
@@ -215,6 +220,7 @@ class Engine(_NativeEngine):
         options: Mapping[str, Any] | None = None,
         departure_at_ms: int | None = None,
         depart_at: DepartAt | None = None,
+        leg_departures: Sequence[DepartAt | None] | None = None,
         traffic_speeds: TrafficSpeedsLike | None = None,
         timeout: float | None = None,
         cancel: CancelToken | None = None,
@@ -229,6 +235,10 @@ class Engine(_NativeEngine):
         ``options`` is the request's ``options`` object. ``depart_at`` is when
         the trip leaves (see :meth:`departure_ms`) and ``traffic_speeds`` a
         traffic speeds document or file (see :func:`read_traffic_speeds`).
+        ``leg_departures`` has a time per leg (one fewer than the points):
+        each leg is then evaluated when it leaves, at its time or on the
+        previous leg's arrival if that is later or it is ``None``, and the
+        result has ``legTimes``.
         """
         request: dict[str, Any] = {
             "locations": [{"point": point(p)} for p in points],
@@ -251,6 +261,11 @@ class Engine(_NativeEngine):
             )
         )
         self._timing(request, depart_at, traffic_speeds)
+        if leg_departures is not None:
+            offset = _utc_offset_s(request.get("options"))
+            request["legDeparturesAtMs"] = [
+                None if at is None else self.departure_ms(at, offset) for at in leg_departures
+            ]
         request.update(extra)
         return self.route(request, timeout=timeout, cancel=cancel)
 
@@ -459,7 +474,7 @@ class Engine(_NativeEngine):
     # CSV file of one); the engine binds a document to the package once and
     # reuses it for the requests that carry it.
 
-    def departure_ms(self, when: DepartAt) -> int:
+    def departure_ms(self, when: DepartAt, utc_offset_s: int | None = None) -> int:
         """``when`` as a request's ``departureAtMs`` (UTC milliseconds).
 
         Takes UTC milliseconds (an ``int``, as they are), a timezone-aware
@@ -467,7 +482,9 @@ class Engine(_NativeEngine):
         the package's time zone, daylight saving included: "Tuesday 08:00
         local"), or ISO 8601 text, read the same way (``"2026-12-08T08:00"``
         is local, ``"2026-12-08T07:00Z"`` and ``"...+01:00"`` are instants),
-        as ``wayfarer route --depart-at`` reads it.
+        as ``wayfarer route --depart-at`` reads it. With ``utc_offset_s``
+        (a request's ``options["utcOffsetS"]``, seconds east of UTC) local
+        time is at that offset instead of in the package's zone.
         """
         if isinstance(when, bool):
             raise InvalidRequestError("depart_at: expected a time, not a bool", "invalid_argument")
@@ -489,6 +506,8 @@ class Engine(_NativeEngine):
             if when.tzinfo is not None and when.utcoffset() is not None:
                 return int(round(when.timestamp() * 1000))
             local_ms = (when - _EPOCH) // _dt.timedelta(milliseconds=1)
+            if utc_offset_s is not None:
+                return int(local_ms) - utc_offset_s * 1000
             return self.utc_ms_from_local_ms(int(local_ms))
         raise InvalidRequestError(
             f"depart_at: expected an int, datetime or ISO 8601 text, not {type(when).__name__}",
@@ -518,7 +537,9 @@ class Engine(_NativeEngine):
                 raise InvalidRequestError(
                     "give depart_at or departure_at_ms, not both", "invalid_argument"
                 )
-            request["departureAtMs"] = self.departure_ms(depart_at)
+            request["departureAtMs"] = self.departure_ms(
+                depart_at, _utc_offset_s(request.get("options"))
+            )
         if traffic_speeds is not None:
             request["trafficSpeeds"] = _traffic_document(traffic_speeds)
 
