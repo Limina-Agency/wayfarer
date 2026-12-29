@@ -734,7 +734,8 @@ fn navigation_progress_follows_a_prepared_route() {
 
     // The next sample continues from the previous progress.
     let request = serde_json::json!({
-        "sample": {"position": {"lat": 52.0, "lng": 21.0012}, "sampledAtMs": 6000},
+        "sample": {"position": {"lat": 52.0, "lng": 21.0012}, "sampledAtMs": 6000,
+                   "speedMetersPerSecond": 10.0},
         "previous": first,
         "options": {"arrivalThresholdMeters": 5.0},
     });
@@ -745,6 +746,11 @@ fn navigation_progress_follows_a_prepared_route() {
         second["distanceRemainingMeters"].as_f64().unwrap()
             < first["distanceRemainingMeters"].as_f64().unwrap()
     );
+    // The last prompt before the end was due with the first sample, and is
+    // given once.
+    assert_eq!(first["voicePrompt"]["stage"], "now", "{first}");
+    assert!(second.get("voicePrompt").is_none(), "{second}");
+    assert_eq!(second["lastVoicePrompt"], first["lastVoicePrompt"]);
 
     let (status, error) = progress(prepared, r#"{"position": {}}"#);
     assert_eq!(status, WAYFARER_INVALID_ARGUMENT, "{error}");

@@ -169,10 +169,11 @@ pub use map_matching::{
     RejectedTraceSample,
 };
 pub use navigation::{
-    NavigationPositionSample, PreparedNavigationRoute, RouteNavigationInput,
+    NavigationPositionSample, PreparedNavigationRoute, RouteLastVoicePrompt, RouteNavigationInput,
     RouteNavigationProgress, RouteNavigationProgressOptions, RouteNavigationSnapCandidate,
     RouteNavigationSnapCandidateReason, RouteNavigationSnapCandidateStatus,
-    RouteNavigationSnapDiagnostics, RouteNavigationStatus, evaluate_route_navigation_progress,
+    RouteNavigationSnapDiagnostics, RouteNavigationStatus, RouteVoicePrompt,
+    RouteVoicePromptOptions, RouteVoicePromptStage, evaluate_route_navigation_progress,
 };
 pub use optimize_trip::{
     OptimizeTripRequest, OptimizeTripResult, TripEnd, TripLeg, TripMetric, TripStart,
