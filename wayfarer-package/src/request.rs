@@ -417,9 +417,9 @@ pub fn derived_opposing(
 ) -> Option<u32> {
     opposing_by_rule(
         first_out,
-        edge_target,
+        |edge| edge_target[edge],
         edge_shared_info,
-        edge_flags,
+        |edge| edge_flags[edge],
         edge,
         edge_source[edge as usize],
     )
@@ -429,9 +429,9 @@ pub fn derived_opposing(
 fn package_opposing(g: &Sections<'_>, edge: u32) -> Option<u32> {
     opposing_by_rule(
         g.first_out,
-        g.edge_target,
+        |edge| g.edge_target(edge),
         g.edge_shared_info,
-        g.edge_flags,
+        |edge| g.edge_flags(edge),
         edge,
         g.edge_source(edge as usize),
     )
@@ -440,21 +440,21 @@ fn package_opposing(g: &Sections<'_>, edge: u32) -> Option<u32> {
 /// [`derived_opposing`] of `edge`, which leaves `source`.
 fn opposing_by_rule(
     first_out: &[u32],
-    edge_target: &[u32],
+    edge_target: impl Fn(usize) -> u32,
     edge_shared_info: &[u32],
-    edge_flags: &[u8],
+    edge_flags: impl Fn(usize) -> u8,
     edge: u32,
     source: u32,
 ) -> Option<u32> {
     let index = edge as usize;
-    let target = edge_target[index];
-    let reversed = edge_flags[index] & EDGE_FLAG_SHAPE_REVERSED;
+    let target = edge_target(index);
+    let reversed = edge_flags(index) & EDGE_FLAG_SHAPE_REVERSED;
     (first_out[target as usize]..first_out[target as usize + 1]).find(|candidate| {
         let at = *candidate as usize;
         *candidate != edge
-            && edge_target[at] == source
+            && edge_target(at) == source
             && edge_shared_info[at] == edge_shared_info[index]
-            && edge_flags[at] & EDGE_FLAG_SHAPE_REVERSED != reversed
+            && edge_flags(at) & EDGE_FLAG_SHAPE_REVERSED != reversed
     })
 }
 
@@ -1598,7 +1598,7 @@ impl RequestView<'_> {
     }
 
     pub fn edge_target(&self, edge: u32) -> u32 {
-        self.graph.edge_target[edge as usize]
+        self.graph.edge_target(edge as usize)
     }
 
     pub fn edge_source(&self, edge: u32) -> u32 {
@@ -1730,7 +1730,7 @@ impl RequestView<'_> {
             }
             // The shared info's every directed edge: those over it at its
             // end nodes.
-            let (a, b) = (g.edge_source(entry as usize), g.edge_target[entry as usize]);
+            let (a, b) = g.edge_ends(entry as usize);
             let ends = if a == b { &[a][..] } else { &[a, b][..] };
             for node in ends {
                 let node = *node as usize;
@@ -1766,7 +1766,7 @@ impl RequestView<'_> {
         let mut selected = Vec::new(); // (edge id, edge, shape slot)
         for entry in entries {
             let shared = g.edge_shared_info[entry as usize];
-            let (a, b) = (g.edge_source(entry as usize), g.edge_target[entry as usize]);
+            let (a, b) = g.edge_ends(entry as usize);
             let ends = if a == b { &[a][..] } else { &[a, b][..] };
             group.clear();
             for node in ends {
@@ -1777,12 +1777,12 @@ impl RequestView<'_> {
                 );
             }
             g.edge_shape(entry, &mut shape);
-            if g.edge_flags[entry as usize] & EDGE_FLAG_SHAPE_REVERSED != 0 {
+            if g.edge_flags(entry as usize) & EDGE_FLAG_SHAPE_REVERSED != 0 {
                 shape.reverse();
             }
             let mut slot = None;
             for edge in &group {
-                let reversed = g.edge_flags[*edge as usize] & EDGE_FLAG_SHAPE_REVERSED != 0;
+                let reversed = g.edge_flags(*edge as usize) & EDGE_FLAG_SHAPE_REVERSED != 0;
                 let hit = shape.windows(2).any(|window| {
                     if reversed {
                         envelope.selects(window[1], window[0])
@@ -1808,7 +1808,7 @@ impl RequestView<'_> {
         let mut candidates = Vec::with_capacity(selected.len());
         for (edge_id, edge, slot) in selected {
             let mut geometry = shapes[slot].clone();
-            if g.edge_flags[edge as usize] & EDGE_FLAG_SHAPE_REVERSED != 0 {
+            if g.edge_flags(edge as usize) & EDGE_FLAG_SHAPE_REVERSED != 0 {
                 geometry.reverse();
             }
             let shared = g.edge_shared_info[edge as usize] as usize;
@@ -1838,7 +1838,7 @@ impl RequestView<'_> {
         let edge = candidate.edge;
         let index = edge as usize;
         let shared = g.edge_shared_info[index] as usize;
-        let (source, target) = (g.edge_source(index), g.edge_target[index]);
+        let (source, target) = g.edge_ends(index);
         let shared_edge_info_id = self.shared_info_id(shared);
         let mut info = SharedEdgeInfo {
             shared_edge_info_id,
@@ -1952,8 +1952,8 @@ impl RequestView<'_> {
             return None;
         }
         let shared = g.edge_shared_info[index] as usize;
-        let (source, target) = (g.edge_source(index), g.edge_target[index]);
-        let reversed = g.edge_flags[index] & EDGE_FLAG_SHAPE_REVERSED != 0;
+        let (source, target) = g.edge_ends(index);
+        let reversed = g.edge_flags(index) & EDGE_FLAG_SHAPE_REVERSED != 0;
         let class = *self.shared_attr_class.get(shared)?;
         let mut info = match classes.classes.entry(class) {
             Entry::Occupied(decoded) => decoded.get().clone(),
@@ -1992,9 +1992,9 @@ impl RequestView<'_> {
             Ok(at) => Some(self.leg_opposing_value[at]).filter(|value| *value != NONE_U32),
             Err(_) => package_opposing(g, edge),
         };
-        let inferred = g.edge_inferred_speed[index];
+        let inferred = g.edge_inferred_speed(index);
         let mobility_mode_mask = pair_value(self.mode_mask_exceptions, edge)
-            .unwrap_or_else(|| rebuilt_mode_mask(g.profiles, g.edge_access.profiles(index)));
+            .unwrap_or_else(|| rebuilt_mode_mask(g.profiles, g.edge_access(index).profiles()));
         let hierarchy_tier = match pair_value(self.tier_exceptions, edge) {
             Some(code) => tier_from_code(code),
             None => info.hierarchy_tier,
@@ -2191,7 +2191,7 @@ impl<'g> ReachCounter<'g> {
             return None;
         }
         let start = if outgoing {
-            g.edge_target[edge]
+            g.edge_target(edge)
         } else {
             g.edge_source(edge)
         };
@@ -2248,7 +2248,7 @@ impl<'g> ReachCounter<'g> {
                     break 'search self.edges.len();
                 }
                 let next = if outgoing {
-                    g.edge_target[candidate as usize]
+                    g.edge_target(candidate as usize)
                 } else {
                     g.edge_source(candidate as usize)
                 };
@@ -2271,11 +2271,11 @@ fn edge_accessible(
     bit: u16,
     sar: Option<&crate::sar::SarEdgeRelaxations>,
 ) -> bool {
-    g.edge_access.profiles(edge as usize) & bit != 0
+    g.edge_access(edge as usize).profiles() & bit != 0
         || sar.is_some_and(|sar| {
             let shared = g.edge_shared_info[edge as usize] as usize;
             sar.factor(crate::sar::SarEdgeFacts::from_cost_classes(
-                g.edge_access.sar(edge as usize),
+                g.edge_access(edge as usize).sar(),
                 g.legal_reason(shared),
                 g.si_cost_classes[g.cost_tuple(shared)],
             ))

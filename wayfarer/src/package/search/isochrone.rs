@@ -311,7 +311,7 @@ impl Expansion<'_, '_> {
                 }
             } else {
                 let from = self.departure(edge);
-                let node = self.g.edge_target[edge as usize] as usize;
+                let node = self.g.edge_target(edge as usize) as usize;
                 for next in self.g.first_out[node]..self.g.first_out[node + 1] {
                     if self.visit() {
                         return true;
@@ -406,6 +406,9 @@ impl Expansion<'_, '_> {
         penalty: f64,
         origin: u16,
     ) {
+        if self.q.cost_overrides.is_empty() && self.q.column.is_closed(edge) {
+            return;
+        }
         let (edge_cost, edge_duration) = self.edge_values(edge);
         if !edge_cost.is_finite() {
             return;
@@ -417,10 +420,12 @@ impl Expansion<'_, '_> {
         };
         // A SAR restriction penalty is paid at the junction, like the turn.
         let angle = first.0.turn(&*self.g, next);
-        let turn = self
-            .g
-            .transition_cost(previous, next, first.0.cost(&*self.g, next, angle))
-            + penalty;
+        let turn = self.g.transition_cost_from(
+            &first.0,
+            previous,
+            next,
+            first.0.cost(&*self.g, next, angle),
+        ) + penalty;
         if !turn.is_finite() {
             return;
         }
@@ -700,19 +705,16 @@ fn read_run(
     for id in &*ids {
         let edge = *id as usize;
         read ^= g.edge_shared_info[edge]
-            ^ g.edge_twin[edge]
+            ^ g.touch_edge(edge)
             ^ g.edge_length[edge].to_bits()
             ^ u32::from(g.heading_start[edge])
-            ^ u32::from(g.edge_flags[edge])
-            ^ u32::from(g.road_rank[edge])
-            ^ u32::from(g.edge_junction[edge])
-            ^ q.column.values(*id).1.to_bits();
+            ^ q.column.touch(*id);
     }
     for id in &mut *ids {
         *id = if reverse {
             g.edge_source(*id as usize)
         } else {
-            g.edge_target[*id as usize]
+            g.edge_target(*id as usize)
         };
     }
     // The first edge out of each node: the others are beside it, and so are
@@ -722,13 +724,11 @@ fn read_run(
     }
     for id in &mut *ids {
         let edge = *id as usize;
-        read ^= q.column.values(*id).0.to_bits()
+        read ^= q.column.touch(*id)
             ^ g.edge_shared_info[edge]
-            ^ g.edge_target[edge]
+            ^ g.touch_edge(edge)
             ^ g.edge_length[edge].to_bits()
-            ^ u32::from(g.heading_start[edge])
-            ^ u32::from(g.edge_flags[edge])
-            ^ u32::from(g.road_rank[edge]);
+            ^ u32::from(g.heading_start[edge]);
         *id = slots.get(*id);
     }
     for id in ids {

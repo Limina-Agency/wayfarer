@@ -230,7 +230,7 @@ pub(super) fn assert_consistent(
             continue;
         }
         let cost = cost + f64::from(floors[edge]);
-        let (mut from, mut to) = (g.edge_source(edge), g.edge_target[edge]);
+        let (mut from, mut to) = (g.edge_source(edge), g.edge_target(edge));
         if reversed {
             std::mem::swap(&mut from, &mut to);
         }
@@ -340,7 +340,7 @@ fn discount_gate_bounds_are_consistent() {
                 gates.push(DiscountGate {
                     edge,
                     source: g.edge_source(edge as usize),
-                    target: g.edge_target[edge as usize],
+                    target: g.edge_target(edge as usize),
                     cost,
                     ratio: if base.is_finite() { cost / base } else { 0.0 },
                 });

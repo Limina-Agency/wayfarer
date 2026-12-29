@@ -51,26 +51,26 @@ pub fn cost_inputs(
     let shared = g.edge_shared_info[index] as usize;
     let tuple = g.cost_tuple(shared);
     let speed = |value: f32| (!value.is_nan()).then_some(value);
-    let inferred = g.edge_inferred_speed[index];
+    let inferred = g.edge_inferred_speed(index);
     EdgeCostInputs {
         edge_id: g.edge_id(index),
         distance_m: g.edge_length[index],
         // Only `mask & profile_mask != 0` is ever tested, which the stored
         // access bit records exactly.
-        mobility_mode_mask: if g.edge_access.profiles(index) & profile_bit != 0 {
+        mobility_mode_mask: if g.edge_access(index).profiles() & profile_bit != 0 {
             profile_mask
         } else {
             0
         },
         inferred_speed_kph: (inferred != 0).then(|| inferred - 1),
-        road_type: road_type_from_rank(g.road_rank[index]).unwrap_or(RoadType::Other),
+        road_type: road_type_from_rank(g.edge_road_rank(index)).unwrap_or(RoadType::Other),
         flags: EdgeCostFlags(g.si_cost_flags[tuple]),
         classes: EdgeCostClasses::unpack(g.si_cost_classes[tuple]),
         maxspeed_kph: speed(g.si_speeds[tuple * 3]),
         free_flow_speed_kph: speed(g.si_speeds[tuple * 3 + 1]),
         constrained_speed_kph: speed(g.si_speeds[tuple * 3 + 2]),
         conditional_restrictions: &[],
-        sar_access: g.edge_access.sar(index) & SAR_ACCESS_BITS,
+        sar_access: g.edge_access(index).sar() & SAR_ACCESS_BITS,
         legal_reason: g.legal_reason(shared).0,
         profile_attrs,
         elevation: None,

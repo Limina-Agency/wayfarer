@@ -723,7 +723,7 @@ fn cch_graph<'g>(g: &Sections<'g>) -> CchGraph<'g> {
     wayfarer_package::cch::use_small_batches();
     CchGraph {
         first_out: g.first_out,
-        edge_target: g.edge_target,
+        edge_target: g.edge_targets(),
         lone_in_edge: g.lone_in_edge,
         lone_in_present: g.lone_in_present,
     }
@@ -798,7 +798,7 @@ impl CchTopology {
             ..Default::default()
         };
         let started = crate::clock::Stopwatch::start();
-        let graph = wayfarer_package::cch_order::NodeGraph::new(g.first_out, g.edge_target);
+        let graph = wayfarer_package::cch_order::NodeGraph::new(g.first_out, g.edge_targets());
         let rank = g.cch_ranks()?;
         if rank.len() != g.node_count || !is_permutation(&rank) {
             return None;
@@ -905,7 +905,7 @@ impl CchTopology {
         let mut edge_arc = vec![NO_NODE; g.edge_count];
         for u in 0..n {
             for e in g.first_out[u]..g.first_out[u + 1] {
-                let v = g.edge_target[e as usize] as usize;
+                let v = g.edge_target(e as usize) as usize;
                 if v == u {
                     continue;
                 }
@@ -2168,7 +2168,7 @@ pub(crate) fn via_singles(
         .flat_map_iter(|ru| {
             let u = metric.node(ru as u32);
             (g.first_out[u as usize]..g.first_out[u as usize + 1]).filter_map(move |e| {
-                let w = g.edge_target[e as usize];
+                let w = g.edge_target(e as usize);
                 let c = costs.cost(e);
                 if w == u || !c.is_finite() || excluded.contains(&e) {
                     return None;
@@ -2280,7 +2280,7 @@ pub(crate) fn via_candidates_reference(
         .filter_map(|ru| {
             let u = metric.node(ru as u32);
             (g.first_out[u as usize]..g.first_out[u as usize + 1]).find_map(|e| {
-                let w = g.edge_target[e as usize];
+                let w = g.edge_target(e as usize);
                 let c = turn_cost::add_floor(costs[e as usize], floors[e as usize]);
                 if w == u || !c.is_finite() || !inside(w) {
                     return None;
@@ -2348,7 +2348,7 @@ pub(crate) fn via_candidates_reference(
             let u = metric.node(ru as u32);
             let (from, to) = (&from, &to);
             (g.first_out[u as usize]..g.first_out[u as usize + 1]).filter_map(move |e| {
-                let w = g.edge_target[e as usize];
+                let w = g.edge_target(e as usize);
                 let c = costs[e as usize];
                 if w == u || !c.is_finite() || excluded.contains(&e) {
                     return None;
@@ -2455,7 +2455,7 @@ pub(crate) fn exactness_mismatches(g: &Sections<'_>, potentials: &CchPotentials)
         for u in 0..n {
             for e in g.first_out[u]..g.first_out[u + 1] {
                 let c = cost[e as usize];
-                let v = g.edge_target[e as usize] as usize;
+                let v = g.edge_target(e as usize) as usize;
                 if c.is_finite() && v != u {
                     forward[u].push((v as u32, c));
                     reverse[v].push((u as u32, c));

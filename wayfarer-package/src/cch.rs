@@ -29,6 +29,8 @@ use std::sync::{Mutex, PoisonError};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+use crate::edges::EdgeTargets;
+
 /// No node (a root's parent, an edge without an arc).
 pub const NO_NODE: u32 = u32::MAX;
 /// Marks an edge's arc as lower → higher rank in
@@ -40,7 +42,7 @@ pub const UP_BIT: u32 = 1 << 31;
 pub struct CchGraph<'a> {
     /// CSR offsets of each node's out-edges (`node_count + 1`).
     pub first_out: &'a [u32],
-    pub edge_target: &'a [u32],
+    pub edge_target: EdgeTargets<'a>,
     /// The edges without a twin, by (target, edge) (see
     /// `Section::LoneInEdge`), and `[node / 64]` bits at their targets: with
     /// the out-edges' twins, every node's in-edges.
@@ -371,9 +373,9 @@ pub fn arcs_cover_edges(g: &CchGraph<'_>, first_up: &[u64], up_head: &[u32]) -> 
     (0..n.div_ceil(CHECK_NODES)).into_par_iter().all(|chunk| {
         let start = chunk * CHECK_NODES;
         (start..(start + CHECK_NODES).min(n)).all(|u| {
-            let edges = g.first_out[u] as usize..g.first_out[u + 1] as usize;
-            g.edge_target[edges].iter().all(|v| {
-                let v = *v as usize;
+            let mut edges = g.first_out[u] as usize..g.first_out[u + 1] as usize;
+            edges.all(|edge| {
+                let v = g.edge_target.get(edge) as usize;
                 if v == u {
                     return true;
                 }
@@ -901,7 +903,7 @@ fn eliminate_in_rank_order(
 ) -> Option<(Vec<u32>, Vec<u32>, Vec<u32>)> {
     let n = g.node_count();
     let ends = |u: usize, e: u32| {
-        let v = g.edge_target[e as usize] as usize;
+        let v = g.edge_target.get(e as usize) as usize;
         (v != u).then(|| {
             let (ru, rv) = (rank[u], rank[v]);
             if ru < rv { (ru, rv) } else { (rv, ru) }
@@ -1009,7 +1011,7 @@ impl RankAdjacency {
                 .lone_in_present
                 .get(u / 64)
                 .is_some_and(|bits| bits & (1 << (u % 64)) != 0);
-            let target = |edge: &u32| g.edge_target[*edge as usize] as usize;
+            let target = |edge: &u32| g.edge_target.get(*edge as usize) as usize;
             let (start, end) = if present {
                 (
                     g.lone_in_edge.partition_point(|edge| target(edge) < u),
@@ -1022,7 +1024,7 @@ impl RankAdjacency {
         };
         let neighbours = |x: usize| {
             let u = node[x] as usize;
-            let out = (g.first_out[u]..g.first_out[u + 1]).map(|e| g.edge_target[e as usize]);
+            let out = (g.first_out[u]..g.first_out[u + 1]).map(|e| g.edge_target.get(e as usize));
             let into = lone_in(u).map(|edge| g.edge_source(edge as usize));
             out.chain(into)
                 .filter(move |v| *v as usize != u)
@@ -1541,7 +1543,7 @@ impl CustomizationArrays {
         }
         let (order, up_head) = (&topology.order, &*topology.up_head);
         let ends = |u: usize, e: u32| {
-            let v = g.edge_target[e as usize] as usize;
+            let v = g.edge_target.get(e as usize) as usize;
             (v != u).then(|| {
                 let (ru, rv) = (order.rank(u as u32), order.rank(v as u32));
                 if ru < rv { (ru, rv) } else { (rv, ru) }

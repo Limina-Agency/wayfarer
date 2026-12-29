@@ -276,7 +276,7 @@ impl Corridor<'_, '_, '_> {
             .map(|(_, node)| node);
         path.iter()
             .filter(|(region, _)| *region == at)
-            .map(|(_, row)| g.edge_target[entering[*row] as usize])
+            .map(|(_, row)| g.edge_target(entering[*row] as usize))
             .chain(source)
             .map(|start| self.walk(at, start, potential, ahead))
             .reduce(|walked, more| walked + more)
@@ -320,7 +320,7 @@ impl Corridor<'_, '_, '_> {
                 if let Some(last) = last {
                     std::hint::black_box(g.turn_cost(last, edge));
                 }
-                let target = g.edge_target[edge as usize];
+                let target = g.edge_target(edge as usize);
                 if g.is_stub(target) {
                     continue;
                 }
@@ -332,7 +332,7 @@ impl Corridor<'_, '_, '_> {
             let Some((through, edge)) = best.filter(|(through, _)| through.is_finite()) else {
                 return walked;
             };
-            let target = g.edge_target[edge as usize];
+            let target = g.edge_target(edge as usize);
             ask(ahead, target);
             std::hint::black_box((
                 g.portal_ref_of_edge(edge as usize),

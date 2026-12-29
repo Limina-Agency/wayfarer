@@ -939,7 +939,7 @@ impl RoutingEngine {
             let wanted = listed.osm_way_ids.iter().copied().collect::<FxHashSet<_>>();
             let mut by_way = FxHashMap::<i64, Vec<u64>>::default();
             let graph = view.routing_package().view();
-            for edge in 0..graph.edge_target.len() {
+            for edge in 0..graph.edge_count {
                 let way = graph.si_way.get(graph.edge_shared_info[edge] as usize);
                 if wanted.contains(&way) {
                     by_way.entry(way).or_default().push(graph.edge_id(edge));

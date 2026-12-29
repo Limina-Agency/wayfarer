@@ -340,8 +340,8 @@ fn a_shape_reader_reads_what_the_package_does_in_any_order() {
     let sections = file.view();
     let mut roads: Vec<(u32, u32, u32)> = (0..file.counts().edge_count)
         .map(|edge| {
-            let (source, target) = (sections.edge_source(edge), sections.edge_target[edge]);
-            let flags = sections.edge_flags[edge];
+            let (source, target) = (sections.edge_source(edge), sections.edge_target(edge));
+            let flags = sections.edge_flags(edge);
             let shared = sections.edge_shared_info[edge];
             if flags & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED != 0 {
                 (shared, target, source)

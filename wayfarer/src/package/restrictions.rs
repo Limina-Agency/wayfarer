@@ -291,11 +291,11 @@ impl ComplexAutomata {
     }
 
     /// The forward state after traversing `edge` from `state`.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn forward_next(&self, graph: &SearchGraph<'_>, state: u32, edge: u32) -> u32 {
         if state == ROOT
             && (self.restriction_count == 0
-                || graph.edge_flags[edge as usize] & EDGE_FLAG_COMPLEX_RESTRICTION_FIRST == 0)
+                || graph.edge_flags(edge as usize) & EDGE_FLAG_COMPLEX_RESTRICTION_FIRST == 0)
         {
             return ROOT;
         }
@@ -335,7 +335,7 @@ impl ComplexAutomata {
     ) -> (u32, u32) {
         if state == ROOT
             && (self.restriction_count == 0
-                || graph.edge_flags[edge as usize] & EDGE_FLAG_COMPLEX_RESTRICTION_TO == 0)
+                || graph.edge_flags(edge as usize) & EDGE_FLAG_COMPLEX_RESTRICTION_TO == 0)
         {
             return (ROOT, 0);
         }
@@ -354,7 +354,7 @@ impl ComplexAutomata {
     ) -> Option<u32> {
         if state == ROOT
             && (self.restriction_count == 0
-                || graph.edge_flags[edge as usize] & EDGE_FLAG_COMPLEX_RESTRICTION_TO == 0)
+                || graph.edge_flags(edge as usize) & EDGE_FLAG_COMPLEX_RESTRICTION_TO == 0)
         {
             return Some(ROOT);
         }

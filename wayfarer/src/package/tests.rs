@@ -401,9 +401,9 @@ fn package_round_trips_and_rejects_outdated_or_corrupt_bytes() {
     ));
     // An out-of-range edge target must be caught by validation, not by a
     // panic during search; verification also reports the section.
-    let (offset, _) = graph.file().section_range(Section::EdgeTarget);
+    let (offset, _) = graph.file().section_range(Section::EdgeBlocks);
     let mut corrupt = bytes.to_vec();
-    corrupt[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    corrupt[offset..offset + 4].copy_from_slice(&(u32::MAX / 2).to_le_bytes());
     assert!(matches!(
         RoutingPackage::from_bytes(&corrupt),
         Err(RoutingPackageError::Invalid(_))
@@ -1510,7 +1510,7 @@ fn walked_pockets_are_the_destination_only_components() {
         let bit = view.profile_bit(profile);
         let holds = |edge: u32| {
             let tuple = view.cost_tuple(view.edge_shared_info[edge as usize] as usize);
-            view.edge_access.profiles(edge as usize) & bit != 0
+            view.edge_access(edge as usize).profiles() & bit != 0
                 && EdgeCostFlags(view.si_cost_flags[tuple]).has(EdgeCostFlags::DESTINATION_ONLY)
         };
         let mut parent = (0..view.node_count as u32).collect::<Vec<_>>();
@@ -1525,7 +1525,7 @@ fn walked_pockets_are_the_destination_only_components() {
             .collect::<Vec<_>>();
         for edge in &held {
             let a = find(&mut parent, view.edge_source(*edge as usize));
-            let b = find(&mut parent, view.edge_target[*edge as usize]);
+            let b = find(&mut parent, view.edge_target(*edge as usize));
             parent[a.max(b) as usize] = a.min(b);
         }
         let mut components = std::collections::BTreeMap::<u32, Vec<u32>>::new();

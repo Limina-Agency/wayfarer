@@ -453,8 +453,11 @@ impl<'g> NetworkCosting<'g> {
         }
         let (cost, duration) = match source.stored {
             Some(column) => {
-                let at = column * view.edge_count + edge as usize;
-                (view.edge_cost[at], view.edge_duration[at])
+                let edge = edge as usize;
+                (
+                    view.edge_cost[column * view.edge_count + edge],
+                    view.edge_durations(column).get(edge),
+                )
             }
             None => {
                 let policy = CostingPolicy::new(source.profile, &self.options);

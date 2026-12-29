@@ -21,7 +21,7 @@ pub(super) struct Network<'g> {
 
 impl Network<'_> {
     fn accessible(&self, edge: u32) -> bool {
-        self.g.edge_access.profiles(edge as usize) & self.profile_bit != 0
+        self.g.edge_access(edge as usize).profiles() & self.profile_bit != 0
     }
 
     pub(super) fn length_m(&self, edge: u32) -> f64 {
@@ -39,16 +39,16 @@ impl Network<'_> {
     fn is_u_turn(&self, previous: u32, next: u32) -> bool {
         let (previous, next) = (previous as usize, next as usize);
         self.g.edge_shared_info[previous] == self.g.edge_shared_info[next]
-            && (self.g.edge_flags[previous] ^ self.g.edge_flags[next]) & EDGE_FLAG_SHAPE_REVERSED
+            && (self.g.edge_flags(previous) ^ self.g.edge_flags(next)) & EDGE_FLAG_SHAPE_REVERSED
                 != 0
     }
 
     /// The accessible edge running back along `edge`'s road segment.
     fn opposing(&self, edge: u32) -> Option<u32> {
         let g = self.g;
-        let (source, target) = (g.edge_source(edge as usize), g.edge_target[edge as usize]);
+        let (source, target) = g.edge_ends(edge as usize);
         (g.first_out[target as usize]..g.first_out[target as usize + 1]).find(|other| {
-            g.edge_target[*other as usize] == source
+            g.edge_target(*other as usize) == source
                 && self.is_u_turn(edge, *other)
                 && self.accessible(*other)
         })
@@ -227,7 +227,7 @@ impl RouteSearch {
             if self.best.get(&(label.edge, label.state)) != Some(&entry.label) {
                 continue;
             }
-            let node = g.edge_target[label.edge as usize];
+            let node = g.edge_target(label.edge as usize);
             let u_turn = |next: u32| {
                 if network.is_u_turn(label.edge, next) {
                     params.u_turn_m

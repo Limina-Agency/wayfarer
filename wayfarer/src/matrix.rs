@@ -2106,7 +2106,7 @@ impl CellReach {
         };
         let starts = sources
             .iter()
-            .map(|points| ends(points, &|edge| graph.edge_target[edge]))
+            .map(|points| ends(points, &|edge| graph.edge_target(edge)))
             .collect::<Vec<_>>();
         let finishes = targets
             .iter()
@@ -2256,7 +2256,7 @@ const DENSITY_EDGES: usize = 1_024;
 /// About how many directed edges there are per square metre around `edge`:
 /// the nearest [`DENSITY_EDGES`] over the circle they fill.
 fn edges_per_m2(graph: SearchGraph<'_>, edge: u32) -> f64 {
-    let start = graph.edge_target[edge as usize];
+    let start = graph.edge_target(edge as usize);
     let mut seen = FxHashSet::from_iter([start]);
     let mut nodes = std::collections::VecDeque::from([start]);
     let (mut edges, mut radius_m) = (0usize, 0.0f64);
@@ -2267,7 +2267,7 @@ fn edges_per_m2(graph: SearchGraph<'_>, edge: u32) -> f64 {
         if edges >= DENSITY_EDGES {
             break;
         }
-        for next in out.map(|edge| graph.edge_target[edge as usize]) {
+        for next in out.map(|edge| graph.edge_target(edge as usize)) {
             if seen.insert(next) {
                 nodes.push_back(next);
             }
@@ -2358,7 +2358,7 @@ fn search_effort_us(
         let step = points.len().div_ceil(EFFORT_SAMPLES).max(1);
         (points.iter().step_by(step))
             .filter_map(|points| points.first())
-            .map(|point| graph.xyz(graph.edge_target[point.edge as usize]))
+            .map(|point| graph.xyz(graph.edge_target(point.edge as usize)))
             .collect::<Vec<_>>()
     };
     let (from, to) = (some(sources), some(targets));
@@ -2723,7 +2723,7 @@ fn reached_edges(
     cancellation: &RouteCancellation,
 ) -> Option<FxHashSet<u32>> {
     connected_edges(source_edges, usable, cancellation, |edge| {
-        let node = graph.edge_target[edge as usize] as usize;
+        let node = graph.edge_target(edge as usize) as usize;
         graph.first_out[node]..graph.first_out[node + 1]
     })
 }

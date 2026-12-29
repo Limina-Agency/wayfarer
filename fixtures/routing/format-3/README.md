@@ -4,7 +4,8 @@
 bidirectional road at latitude 52°, longitude 21°–21.002°, no real-world data)
 in package format 3, the format 0.6 first writes: a tagged section table,
 implied ids numbered by CCH rank, `PackageParams` and the lattice request
-grid. `wayfarer/tests/package_formats.rs` checks that the engine keeps opening
+grid. Its edges have an array per field, as every package of 0.8 and before,
+not packed (`docs/design/packed-edges.md`). `wayfarer/tests/package_formats.rs` checks that the engine keeps opening
 and routing it.
 
 It was built with

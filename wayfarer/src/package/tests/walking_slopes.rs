@@ -93,7 +93,15 @@ fn walking_columns_add_slopes_to_the_stored_ones() {
     let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     // Heights are sampled after the columns are costed: they are the same.
     assert_eq!(bits(view.edge_cost), bits(flat_view.edge_cost));
-    assert_eq!(bits(view.edge_duration), bits(flat_view.edge_duration));
+    for column in 0..hilly.file().counts().column_count {
+        let (sloped, flat) = (
+            view.edge_durations(column),
+            flat_view.edge_durations(column),
+        );
+        assert!(
+            (0..view.edge_count).all(|edge| sloped.get(edge).to_bits() == flat.get(edge).to_bits())
+        );
+    }
     assert!(matches!(
         hilly.request_column(MobilityProfile::Wheeled, &Default::default(), true),
         columns::ColumnHandle::Stored { .. }

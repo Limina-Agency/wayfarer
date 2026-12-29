@@ -105,7 +105,7 @@ impl RegionBounds {
         let metric = |region: u8| {
             let restricted = (0..g.edge_count)
                 .map(|edge| {
-                    if seam.inside(edge as u32, g.edge_target[edge], region) {
+                    if seam.inside(edge as u32, g.edge_target(edge), region) {
                         costs.cost(edge as u32)
                     } else {
                         f32::INFINITY
@@ -119,7 +119,7 @@ impl RegionBounds {
         // Usable portal edges, between and within regions' portal nodes.
         let mut portal_arcs = Vec::new();
         for edge in 0..g.edge_count as u32 {
-            let target = g.edge_target[edge as usize];
+            let target = g.edge_target(edge as usize);
             if seam.is_portal(edge, target) && costs.cost(edge).is_finite() {
                 // As in the regions' metrics.
                 let cost = add_floor(costs.cost(edge), turn_floor(g, edge));

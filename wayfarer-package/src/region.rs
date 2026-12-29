@@ -93,7 +93,7 @@ pub(crate) fn seam_with_positions(
     }
     for edge in 0..view.edge_count {
         let source = owner[view.edge_source(edge) as usize];
-        let target = owner[view.edge_target[edge] as usize];
+        let target = owner[view.edge_target(edge) as usize];
         let (stub, entering) = match (source, target) {
             (Some(stub), None) => (stub, true),
             (None, Some(stub)) => (stub, false),
@@ -378,7 +378,7 @@ pub fn container_seam(
             _ => report.band_count += 1,
         }
     }
-    let graph = crate::cch_order::NodeGraph::new(view.first_out, view.edge_target);
+    let graph = crate::cch_order::NodeGraph::new(view.first_out, view.edge_targets());
     // Both rules work from the side of the smaller region id: the band
     // nodes it reaches are its own, the others (pieces of the band that
     // reach neither side included) the other side's.
@@ -396,7 +396,7 @@ pub fn container_seam(
                 for edge in edges {
                     let (a, b) = (
                         view.edge_source(edge as usize),
-                        view.edge_target[edge as usize],
+                        view.edge_target(edge as usize),
                     );
                     cut_pairs.insert((a.min(b), a.max(b)));
                 }
@@ -967,7 +967,7 @@ pub fn search_arcs_of(
     }
     let graph = CchGraph {
         first_out: view.first_out,
-        edge_target: view.edge_target,
+        edge_target: view.edge_targets(),
         lone_in_edge: view.lone_in_edge,
         lone_in_present: view.lone_in_present,
     };
