@@ -998,25 +998,39 @@ impl RoutingEngine {
             Some((PotentialBase::Metric(_), _)) | None => false,
         } || cost_overrides.len()
             > unblocked.len() + view.edge_count / REQUEST_METRIC_OVERRIDE_SHARE;
+        let overrides_below =
+            || crate::package::search::OverridesBelow::of_column(view, &column, &cost_overrides);
+        // The unblocked pockets of a strict pass gate edges a stored metric
+        // has at their cost already: its bounds stay as good, and customizing
+        // one for the request (4 s on Poland) gains nothing.
+        let bounds_kept = || {
+            matches!(column.potential, Some((PotentialBase::Stored(_), _)))
+                && overrides_below() == Some(None)
+        };
         let forced = crate::debug::request_metric();
         #[cfg(test)]
         let forced = test_mode::request_metric().or(forced);
         let request_metric = (overlay.is_none()
             && turn.is_none()
             && forced.unwrap_or_else(|| {
-                bounds.wants_request_metric(searches)
+                (bounds.wants_request_metric(searches) && !bounds_kept())
                     || (far_from_potentials
                         && effort_us(searches)
                             > view.edge_count as f64 * REQUEST_METRIC_US_PER_EDGE)
             }))
         .then(|| crate::package::search::request_metric(view, query_cost))
         .flatten();
+        // Compared once for all the cells, not in each one's search.
+        let overrides_below = (request_metric.is_none() && turn.is_none() && overlay.is_none())
+            .then(overrides_below)
+            .flatten();
         let query = AnalysisQuery {
             column,
             profile_bit: view.profile_bit(request.profile),
             max_visited_edge_count: request.options.max_visited_edge_count,
             cancellation: &request.options.cancellation,
             cost_overrides,
+            overrides_below,
             gates: bounds.gates.clone(),
             restriction_penalty: crate::sar::restriction_penalty(&request.options),
             request_metric,

@@ -417,6 +417,7 @@ pub(crate) fn with_plain_query<T, E: From<SeamError>>(
         origin_edges: &origin_edges,
         destination_edges: &destination_edges,
         cost_overrides: &overrides,
+        overrides_below: None,
         max_visited_edge_count: None,
         cancellation: &cancellation,
         gates: &limits.gates,

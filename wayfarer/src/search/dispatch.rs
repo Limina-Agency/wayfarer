@@ -224,6 +224,7 @@ impl Search<'_> {
             origin_edges: &origin_edges,
             destination_edges: &destination_edges,
             cost_overrides: &cost_overrides,
+            overrides_below: None,
             max_visited_edge_count: options.max_visited_edge_count,
             cancellation: &options.cancellation,
             gates: &bounds.gates,

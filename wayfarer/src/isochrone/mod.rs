@@ -738,6 +738,7 @@ impl RoutingEngine {
             max_visited_edge_count: budget,
             cancellation: &request.options.cancellation,
             cost_overrides,
+            overrides_below: None,
             // A one-to-all expansion has no goal to direct it towards.
             gates: Vec::new(),
             restriction_penalty: crate::sar::restriction_penalty(&request.options),

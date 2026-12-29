@@ -155,8 +155,24 @@ pub(crate) fn potential_plan<'g>(
     cost_overrides: &FxHashMap<u32, f32>,
     has_gates: bool,
 ) -> Option<PotentialPlan<'g>> {
-    /// Safety margin on override ratios against rounding in f32 weights.
-    const MARGIN: f64 = 1.0 - 1e-6;
+    let base = plan_base(g, column)?;
+    let below = OverridesBelow::of(&g, &base, cost_overrides);
+    planned(base, below, has_gates)
+}
+
+/// [`potential_plan`] with the overrides already compared: for the many
+/// searches of a matrix, which share them.
+pub(crate) fn potential_plan_below<'g>(
+    g: SearchGraph<'g>,
+    column: &CostColumn<'_>,
+    below: Option<OverridesBelow>,
+    has_gates: bool,
+) -> Option<PotentialPlan<'g>> {
+    planned(plan_base(g, column)?, below, has_gates)
+}
+
+/// The metric that bounds `column`, and how it scales to the column.
+fn plan_base<'g>(g: SearchGraph<'g>, column: &CostColumn<'_>) -> Option<(PlanMetric<'g>, f64)> {
     let potentials = g.cch?;
     let (base, factor) = column.potential?;
     let metric = match base {
@@ -179,32 +195,84 @@ pub(crate) fn potential_plan<'g>(
     } else {
         factor
     };
-    let base_costs = metric.costs(&g);
-    let (mut below, mut opened, mut ratio) = (false, false, 1.0f64);
-    for (edge, cost) in cost_overrides {
-        if !cost.is_finite() {
-            continue;
-        }
-        let base = factor * f64::from(base_costs.cost(*edge));
-        if !base.is_finite() {
-            below = true;
-            opened = true;
-        } else if f64::from(*cost) < base {
-            below = true;
-            if base > 0.0 {
-                ratio = ratio.min(f64::from(*cost) / base);
+    Some((metric, factor))
+}
+
+/// How far a query's overrides go below the scaled metric that bounds its
+/// column (see [`potential_plan`]). An edge the request makes cheaper than its
+/// column need not be below: the metric has a strict pass's unblocked
+/// destination-only edges at their cost already.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct OverridesBelow {
+    /// An override opens an edge the metric cannot use.
+    opened: bool,
+    /// The least override over the scaled metric's cost.
+    ratio: f64,
+}
+
+impl OverridesBelow {
+    /// `None` when no override is below the metric.
+    fn of(
+        g: &SearchGraph<'_>,
+        (metric, factor): &(PlanMetric<'_>, f64),
+        cost_overrides: &FxHashMap<u32, f32>,
+    ) -> Option<Self> {
+        let base_costs = metric.costs(g);
+        let mut found = None;
+        for (edge, cost) in cost_overrides {
+            if !cost.is_finite() {
+                continue;
+            }
+            let base = factor * f64::from(base_costs.cost(*edge));
+            if !base.is_finite() {
+                found
+                    .get_or_insert(Self {
+                        opened: false,
+                        ratio: 1.0,
+                    })
+                    .opened = true;
+            } else if f64::from(*cost) < base {
+                let below = found.get_or_insert(Self {
+                    opened: false,
+                    ratio: 1.0,
+                });
+                if base > 0.0 {
+                    below.ratio = below.ratio.min(f64::from(*cost) / base);
+                }
             }
         }
+        found
     }
-    let (factor, gated, floor) = if !below {
-        (factor, false, 0.0)
-    } else if has_gates {
-        let floor = if opened { 0.0 } else { ratio.min(1.0) * MARGIN };
-        (factor, true, floor)
-    } else if !opened && ratio > 0.0 {
-        (factor * ratio * MARGIN, false, 0.0)
-    } else {
-        return None;
+
+    /// The overrides of a query on `column` below the metric that bounds it:
+    /// `Some(None)` when there are none, `None` when no metric bounds it.
+    pub(crate) fn of_column(
+        g: SearchGraph<'_>,
+        column: &CostColumn<'_>,
+        cost_overrides: &FxHashMap<u32, f32>,
+    ) -> Option<Option<Self>> {
+        let base = plan_base(g, column)?;
+        Some(Self::of(&g, &base, cost_overrides))
+    }
+}
+
+fn planned<'g>(
+    (metric, factor): (PlanMetric<'g>, f64),
+    below: Option<OverridesBelow>,
+    has_gates: bool,
+) -> Option<PotentialPlan<'g>> {
+    /// Safety margin on override ratios against rounding in f32 weights.
+    const MARGIN: f64 = 1.0 - 1e-6;
+    let (factor, gated, floor) = match below {
+        None => (factor, false, 0.0),
+        Some(OverridesBelow { opened, ratio }) if has_gates => {
+            let floor = if opened { 0.0 } else { ratio.min(1.0) * MARGIN };
+            (factor, true, floor)
+        }
+        Some(OverridesBelow { opened, ratio }) if !opened && ratio > 0.0 => {
+            (factor * ratio * MARGIN, false, 0.0)
+        }
+        Some(_) => return None,
     };
     Some(PotentialPlan {
         metric,
@@ -235,10 +303,10 @@ pub(crate) fn request_plan<'g>(
 /// rounding in f32 weights. `None` without CCH potentials.
 ///
 /// It bounds every path of the query exactly, at the price of one
-/// customization (about 0.1-0.3 s on a region): worth it where the
-/// overrides would otherwise gate the potentials with more gate nodes than
-/// `cch::EXACT_GATE_NODES`, or drop them to a scaled fallback, over many
-/// searches (a matrix).
+/// customization (0.3 s on Malopolskie's 2.6 M edges, 4 s and 1.2 GB on Poland's
+/// 27 M): worth it where the overrides would otherwise gate the potentials with
+/// more gate nodes than `cch::EXACT_GATE_NODES`, or drop them to a scaled
+/// fallback, over many searches (a matrix).
 pub(crate) fn request_metric(
     g: SearchGraph<'_>,
     edge_cost: impl Fn(u32) -> f32,
@@ -845,6 +913,9 @@ pub(crate) struct SearchQuery<'q> {
     /// Exact per-request edge costs (blocked = infinity) for edges touched by
     /// request options; everything else uses the precomputed column.
     pub cost_overrides: &'q FxHashMap<u32, f32>,
+    /// The overrides compared with the potentials' metric ahead
+    /// ([`OverridesBelow::of_column`]), where many searches share them.
+    pub overrides_below: Option<Option<OverridesBelow>>,
     pub max_visited_edge_count: Option<usize>,
     /// Stops the search like the budget; the request reports `Cancelled`.
     pub cancellation: &'q crate::RouteCancellation,
@@ -1687,7 +1758,10 @@ impl<'q> Run<'_, '_, 'q> {
     fn potentials<'g>(g: SearchGraph<'g>, q: &SearchQuery<'_>) -> Option<PotentialPlan<'g>> {
         match q.request_metric {
             Some(metric) => request_plan(g, metric),
-            None => potential_plan(g, &q.column, q.cost_overrides, !q.gates.is_empty()),
+            None => match q.overrides_below {
+                Some(below) => potential_plan_below(g, &q.column, below, !q.gates.is_empty()),
+                None => potential_plan(g, &q.column, q.cost_overrides, !q.gates.is_empty()),
+            },
         }
     }
 
