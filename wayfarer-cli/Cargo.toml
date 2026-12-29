@@ -43,7 +43,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 wayfarer-compiler = { workspace = true }
-wayfarer = { workspace = true, features = ["terrain"] }
+# `experimental-regions`: `compile-bundle` stores a bundle's landmarks.
+wayfarer = { workspace = true, features = ["terrain", "experimental-regions"] }
 wayfarer-package = { workspace = true }
 wayfarer-sar = { workspace = true }
 wayfarer-service = { workspace = true }
