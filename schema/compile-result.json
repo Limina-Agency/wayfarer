@@ -48,6 +48,13 @@
     "graphId": {
       "type": "string"
     },
+    "inputWarnings": {
+      "description": "What to know about the extracts of a compile with a clip polygon or\nseveral extracts, in English: dates more than a day apart, an extract\nwithout a date or without roads in the polygon, or speed limits read\nas another country's. Empty (and left out of the JSON) otherwise.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "nodeCount": {
       "description": "Nodes and directed edges in the package.",
       "type": "integer",

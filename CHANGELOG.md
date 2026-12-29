@@ -9,6 +9,21 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Compile several extracts into one package, cut to a polygon** (FEAT-D2,
+  FEAT-D3). `wayfarer compile malopolskie.osm.pbf slovakia.osm.pbf --clip
+  tatras.geojson -o tatras.mrt` makes one package for an area across a
+  border; either option works without the other. A road with a node inside the
+  polygon is kept whole, and one that crosses without a node inside is left
+  out. Where extracts overlap the newest is used, so their order doesn't
+  matter. The package has one country and time zone and records the polygon's
+  hash. In requests: `additionalInputs` and `clip`; in Python,
+  `wayfarer.compile([a, b], out, clip=...)`; in QGIS, two new inputs of the
+  compile tool. Results list `inputWarnings`, for example about extracts of
+  different dates. Requests without the options compile as before, to the
+  same bytes.
+  - Rust: `CompileStage` has a new first stage, `PrepareInput`
+    (`prepare_input`), reported only by such compiles; an exhaustive `match`
+    needs an arm for it.
 - **A bundle's first routes wait less for the disk**
   (`experimental-regions`). A cold route found its containers one after
   another and waited for the disk at every step. Once its overlay is done,

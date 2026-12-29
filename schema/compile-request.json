@@ -4,6 +4,13 @@
   "description": "What to compile, where to, and how. The JSON form (camelCase, unknown\nfields rejected) is what the `wayfarer compile --request` command and the\nC ABI take:\n\n```json\n{\"input\": \"monaco.osm.pbf\", \"output\": \"routing.mrt\", \"country\": \"MC\",\n \"timeZone\": \"Europe/Monaco\", \"memory\": \"low\", \"threads\": 2,\n \"profiles\": [\"wheeled\", \"on_foot\", \"legged\"]}\n```\n\nOnly `input` and `output` are required. In Rust, start from\n[`CompileRequest::new`] and set the options with its builder methods (or\nthe public fields): the struct is `#[non_exhaustive]`, so options added\nlater don't break callers.",
   "type": "object",
   "properties": {
+    "additionalInputs": {
+      "description": "More extracts to compile into the same package, for an area that\ncrosses their borders (`[\"slovakia.osm.pbf\"]` with Poland as\n`input`). They may overlap: a road several extracts hold is there\nonce, from the newest of them by the date in their headers, or from\nthe first one given when one has no date. Dates more than a day apart\nare warned of ([`CompileResult::input_warnings`]). Extracts of one\ndate give the same package in any order, but for the default\n`graph_id`. The package has one country and one time zone, whichever\nextract a road is from. Every extract must be sorted by type and id,\nas Geofabrik's and osmium's are. Not for a container.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "apiVersion": {
       "description": "The wire version the request is written for; any other value fails with `unsupported_api_version`.",
       "type": "integer",
@@ -12,6 +19,13 @@
     "attributeGroups": {
       "description": "The optional attribute groups the package stores for bicycle, truck\nand lane-level features: a set of `\"bicycle\"` (cycle networks and\nlanes, shoulders, sidepath and dismount), `\"truck\"` (`maxlength`,\n`hgv`, hazmat), `\"road_flags\"` (HOV, indoor, cash-only tolls),\n`\"lane_connectivity\"` (`type=connectivity` relations), or `\"all\"`.\nNo profile reads them yet. All four add about 0.27 % to a package\n(0.6 MB on Małopolskie, nearly all of it the bicycle group); the\npackage lists the groups it stores. Default: none, which stores no\nattribute record field beyond revision 1.\n\n`\"elevation\"` (not part of `\"all\"`) stores climb, descent and grades\nper road segment, sampled from the [`terrain`](#structfield.terrain)\nfile, which it needs: about 6 bytes a segment (7.7 MB, 3.3 % on\nMałopolskie).",
       "$ref": "#/$defs/AttributeGroups"
+    },
+    "clip": {
+      "description": "A GeoJSON file (a geometry, feature or feature collection of polygons\nand multipolygons, `[lng, lat]`): compile only the roads inside it. A\nroad or ferry with a node inside is kept whole, however far it runs\noutside; one that only crosses the area, with no node inside, is left\nout. The package records the polygon's hash (`boundaryHash` in\n`wayfarer info`), which doesn't depend on where a ring starts or\nwhich way it runs. Not for a container.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "container": {
       "description": "Compile the input as one container of a bundle: the input is the\ncontainer clipped with a halo around it, and the nodes beyond the\ncontainer's border are written as stubs of its neighbour, with the\nportal edges between them. See [`ContainerSpec`].",

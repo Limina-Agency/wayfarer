@@ -38,8 +38,15 @@ pub(crate) type ProgressFn<'a> = dyn FnMut(&Report) + Send + 'a;
 pub(crate) struct Job<'a> {
     should_cancel: &'a (dyn Fn() -> bool + Sync),
     cancelled: AtomicBool,
+    /// Whether [`CompileStage::PrepareInput`] runs before the other stages
+    /// and so has a share of the whole.
+    prepares: bool,
     reporter: Mutex<Reporter<'a>>,
 }
+
+/// The share of a compile that prepares its input which
+/// [`CompileStage::PrepareInput`] takes (a rough estimate).
+const PREPARE_SHARE: f64 = 0.4;
 
 struct Reporter<'a> {
     on_progress: &'a mut ProgressFn<'a>,
@@ -55,11 +62,29 @@ impl<'a> Job<'a> {
         Self {
             should_cancel,
             cancelled: AtomicBool::new(false),
+            prepares: false,
             reporter: Mutex::new(Reporter {
                 on_progress,
                 stage: None,
                 fraction: 0.0,
             }),
+        }
+    }
+
+    /// This job, starting with [`CompileStage::PrepareInput`] if `prepares`.
+    pub(crate) fn preparing(mut self, prepares: bool) -> Self {
+        self.prepares = prepares;
+        self
+    }
+
+    /// The share of the whole compile done when `fraction` of `stage` is.
+    fn overall(&self, stage: CompileStage, fraction: Option<f64>) -> f64 {
+        if !self.prepares {
+            stage.overall(fraction)
+        } else if stage == CompileStage::PrepareInput {
+            PREPARE_SHARE * fraction.unwrap_or(0.0)
+        } else {
+            PREPARE_SHARE + (1.0 - PREPARE_SHARE) * stage.overall(fraction)
         }
     }
 
@@ -132,7 +157,7 @@ impl<'a> Job<'a> {
         let report = Report {
             stage,
             fraction,
-            overall: stage.overall(fraction),
+            overall: self.overall(stage, fraction),
             message,
             rows_written,
             ingest,

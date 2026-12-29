@@ -53,6 +53,11 @@
       "description": "The stages of a compile, in the order they run. The serialized names\n(`as_str`) are stable ids an app can key its own text on.",
       "oneOf": [
         {
+          "description": "Only with a clip polygon or several extracts: the roads of each\nextract, cut to the polygon and merged into the one input the other\nstages read.",
+          "type": "string",
+          "const": "prepare_input"
+        },
+        {
           "description": "The ingest's first pass: road ways and their relations (turn\nrestrictions, road routes), from the way and relation blobs.",
           "type": "string",
           "const": "collect_roads"

@@ -783,7 +783,7 @@ class RouteAreaIsochroneResult(TypedDict, total=False):
     warnings: Required[list["Warning"]]
 
 
-CompileStage = Literal["collect_roads", "index_nodes", "finalize_graph", "build_package", "cch_order", "write_package"]
+CompileStage = Literal["prepare_input", "collect_roads", "index_nodes", "finalize_graph", "build_package", "cch_order", "write_package"]
 
 
 class CompileProgress(TypedDict, total=False):
@@ -839,8 +839,10 @@ class CompileRequest(TypedDict, total=False):
     fields rejected) is what the `wayfarer compile --request` command and the
     C ABI take:
     """
+    additionalInputs: NotRequired[list[str]]
     apiVersion: NotRequired[Literal[1]]
     attributeGroups: NotRequired["AttributeGroups"]
+    clip: NotRequired[Union[str, None]]
     container: NotRequired[Union["ContainerSpec", None]]
     country: NotRequired[Union[str, None]]
     graphId: NotRequired[Union[str, None]]
@@ -933,6 +935,7 @@ class CompileResult(TypedDict, total=False):
     edgeCount: Required[int]
     formatVersion: Required[int]
     graphId: Required[str]
+    inputWarnings: NotRequired[list[str]]
     nodeCount: Required[int]
     package: Required[str]
     report: Required["PackageBuildReport"]

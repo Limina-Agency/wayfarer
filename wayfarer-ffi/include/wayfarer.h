@@ -447,8 +447,10 @@ int32_t wayfarer_criticality(const WayfarerPackage *package,
 typedef struct WayfarerCompileJob WayfarerCompileJob;
 
 /* Starts compiling a CompileRequest: {"input": "<extract.osm.pbf>",
- * "output": "<routing.mrt>", "scratchDir" (optional; a fresh subdirectory is
- * made and removed), "graphId" (default: from the input's name), "country"
+ * "output": "<routing.mrt>", "additionalInputs" (more extracts for the same
+ * package; the newest wins where they overlap), "clip" (a GeoJSON file of
+ * polygons: only the roads with a node inside, kept whole), "scratchDir"
+ * (optional; a fresh subdirectory is made and removed), "graphId" (default: from the input's name), "country"
  * (ISO code), "memory": "standard" | "low" (memory use and speed, never the
  * package's bytes), "threads", "profiles" (the profiles whose costs are
  * stored, default ["wheeled", "on_foot"]; see schema/compile-request.json)}.
@@ -462,7 +464,8 @@ int32_t wayfarer_compile_start(const char *request_json,
                                        WayfarerCompileJob **job,
                                        char **out_json);
 
-/* The latest progress: {"stage": "collect_roads" | "index_nodes" |
+/* The latest progress: {"stage": "prepare_input" (only with "clip" or
+ * "additionalInputs") | "collect_roads" | "index_nodes" |
  * "finalize_graph" | "build_package" | "cch_order" | "write_package",
  * "stageFraction" (0 to 1, when known), "overall" (0 to 1), "message"}. */
 int32_t wayfarer_compile_progress(const WayfarerCompileJob *job,
@@ -474,6 +477,7 @@ int32_t wayfarer_compile_is_finished(const WayfarerCompileJob *job);
 /* Waits for the job to end. On success `*out_json` is the CompileResult
  * ({"package", "byteLen", "datasetHash", "contentHash", "formatVersion",
  * "costingModelVersion", "graphId", "country", "nodeCount", "edgeCount",
+ * "inputWarnings" (texts, when a clip or several extracts gave any),
  * "report"}); otherwise an error with WAYFARER_CANCELLED,
  * WAYFARER_INVALID_ARGUMENT or WAYFARER_COMPILE_ERROR.
  * Calling it again returns the same outcome. */

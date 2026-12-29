@@ -47,6 +47,15 @@ package when a profile is first used. A stored column adds about 8 bytes an
 edge and is customized when the package opens. The same set gives the same
 bytes, whatever its order.
 
+`additionalInputs` lists more extracts to compile into the same package (an
+area across their borders), and `clip` a GeoJSON file whose polygons the roads
+are cut to. Each extract is cut to its roads with a node inside, whole, and
+the cuts are merged, an object that several hold taken from the newest. The
+rest of the compile runs on that one file, so the package is the one an
+extract of just those roads would give, with the polygon's hash recorded. The
+[`wayfarer-cli` README](../wayfarer-cli/README.md#across-a-border-or-part-of-an-extract)
+has the rules and an example.
+
 `CompileRequest` is `#[non_exhaustive]`: build it with `CompileRequest::new`
 and its builder methods (`.country("MC")`, `.threads(2)`,
 `.profiles([MobilityProfile::Wheeled])`, ...) or set its public fields, so
@@ -75,7 +84,8 @@ The compiler is made to run as a background job inside an app (on iOS no
 worker process can be started):
 
 - **Progress.** `on_progress` gets a `CompileProgress` per step, the ingest's
-  included: a stage (`CompileStage`: `collect_roads`, `index_nodes`,
+  included: a stage (`CompileStage`: `prepare_input`
+  when the request has a clip or several extracts, then `collect_roads`, `index_nodes`,
   `finalize_graph`, `build_package`, `cch_order`, `write_package`, in that
   order), the stage's `stage_fraction` where its size is known (blobs read,
   build steps, bytes written), an `overall` share of the compile and an
@@ -122,7 +132,8 @@ worker process can be started):
   thread count.
 - **Result.** `CompileResult` gives the package's path, byte length, dataset
   hash, format and costing-model versions, graph id, country, node and edge
-  counts and the package build report (`PackageBuildReport`); the road
+  counts and the package build report (`PackageBuildReport`), with `input_warnings` (JSON
+  `inputWarnings`) about the extracts of a clipped or joined compile; the road
   graph's own manifest (`graph_manifest`) is there in Rust but not in the
   JSON.
 

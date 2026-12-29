@@ -552,9 +552,9 @@ one.
 | 0 | 16 | region id (assigned by the bundle) | zero |
 | 16 | 16 | bundle id | zero |
 | 32 | 16 | extent of the owned nodes: min lat, min lng, max lat, max lng (E7, i32) | the nodes' bounding box |
-| 48 | 32 | boundary hash: FEAT-D2's canonical polygon hash of the region's boundary | the clip polygon's hash, or zero |
+| 48 | 32 | boundary hash: FEAT-D2's canonical polygon hash of the region's boundary | the clip polygon's hash, or zero without one |
 | 80 | 4 | halo width in metres | zero |
-| 84 | 4 | cut rule: 0 none, 1 polygon, 2 banded min cut, 3 dissection cell, 4 container map | 0 |
+| 84 | 4 | cut rule: 0 none, 1 polygon, 2 banded min cut, 3 dissection cell, 4 container map | 1 with a clip polygon, else 0 |
 | 88 | 4 | cut parameter (band width in metres, cell level, or index in the container map) | zero |
 | 92 | 4 | flags: bit 0 the package holds foreign-owned stub nodes (`NodeOwner` present) | zero |
 
@@ -572,6 +572,20 @@ without nodes), and flag bit 0 without a section 258 (`NodeOwner`) in the
 table or the reverse. A flag bit it doesn't know needs a newer build
 (`TooNew`). `wayfarer info` prints the region. Małopolskie's extent is
 49.1502309° to 50.5541784° N, 19.0589264° to 21.4403995° E.
+
+*As built (0.9): clipped compiles.* A compile with a clip polygon writes cut
+rule 1 and the polygon's canonical hash (`wayfarer_package::clip`), so its
+dataset hash differs from the same roads' without one. Positions are rounded
+to 1e-7 degrees as `(lat, lng)`; a ring is open, has no repeated position and
+starts at its smallest one, in the direction that sorts first; rings are
+sorted. The rings of one GeoJSON geometry are read by the even-odd rule.
+Separate geometries may overlap, so those whose boxes meet go in different
+sets, and the area is what any set covers. The hash is BLAKE3 over `wayfarer
+clip polygon 1` and a zero byte, then per set its ring count and per ring its
+position count (u64) and positions (i32), all little-endian. The cut uses the
+same rounded rings, so one hash always cuts the same nodes. The cut rule: a
+way with any node inside is the region's, whole; a way that crosses without a
+node inside isn't. The clip's own geometry isn't stored.
 
 ### 5.6 `NodeSourceId` (ids 140, 141, mandatory, REQUIRED, IDENTITY)
 

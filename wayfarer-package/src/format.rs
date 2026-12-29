@@ -2034,7 +2034,9 @@ pub const MAX_SOURCE_NODE_ID: i64 = ((NO_SOURCE_NODE_HIGH as i64) << 32) - 1;
 pub mod cut_rule {
     /// A stand-alone package, or no rule.
     pub const NONE: u32 = 0;
-    /// Cut along a boundary polygon.
+    /// Cut along a boundary polygon: the package holds the roads with a node
+    /// inside it, whole. A stand-alone package compiled with a clip polygon
+    /// ([`crate::clip::ClipPolygon`]) has this rule and no neighbours.
     pub const POLYGON: u32 = 1;
     /// A minimum cut within a band ([`super::RegionInfo::cut_param`] is the
     /// band width in metres).
@@ -2049,8 +2051,9 @@ pub mod cut_rule {
 
 /// [`Section::RegionInfo`]: where the package sits in a bundle of regions
 /// (`docs/design/format-3.md`, section 5.5). A stand-alone package is a
-/// bundle of one: zero ids, hash, halo, rule and flags, and the extent of its
-/// nodes.
+/// bundle of one: zero ids, halo and flags, the extent of its nodes and, when
+/// it was compiled with a clip polygon, that polygon's hash and
+/// [`cut_rule::POLYGON`] (zero otherwise).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RegionInfo {
     /// Assigned by the bundle; zero for a stand-alone package.
@@ -2059,8 +2062,8 @@ pub struct RegionInfo {
     /// The owned nodes' bounding box in E7: min lat, min lng, max lat, max
     /// lng. All zero for a package without nodes.
     pub extent_e7: [i32; 4],
-    /// FEAT-D2's canonical polygon hash of the region's boundary (the clip
-    /// polygon's for a stand-alone package), or zero.
+    /// The hash of the region's boundary (for a stand-alone package the clip
+    /// polygon's, [`crate::clip::ClipPolygon::hash`]), or zero.
     pub boundary_hash: [u8; 32],
     pub halo_m: u32,
     /// One of [`cut_rule`], or a later rule.
@@ -2078,6 +2081,16 @@ impl RegionInfo {
         Self {
             extent_e7,
             ..Self::default()
+        }
+    }
+
+    /// This region cut to the clip polygon with `hash`
+    /// ([`crate::clip::ClipPolygon::hash`]).
+    pub fn clipped_to(self, hash: [u8; 32]) -> Self {
+        Self {
+            boundary_hash: hash,
+            cut_rule: cut_rule::POLYGON,
+            ..self
         }
     }
 
