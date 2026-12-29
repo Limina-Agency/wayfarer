@@ -275,6 +275,7 @@ pub(super) fn assemble_result(
         overlay_uses: Vec::new(),
         overlay_windows: None,
         leg_times: Vec::new(),
+        leg_choices: Vec::new(),
         qualified_access,
         sar,
         elevation,

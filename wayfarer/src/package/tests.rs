@@ -24,6 +24,7 @@ use crate::{GeoPoint, LegRequest, LegResult, RoutingEngine};
 
 mod access_legs;
 mod area_isochrone;
+mod auto_legs;
 mod column_walks;
 mod concurrency;
 mod derived_columns;

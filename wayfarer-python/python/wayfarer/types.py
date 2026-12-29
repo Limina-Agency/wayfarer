@@ -193,8 +193,11 @@ __all__ = [
     "RouteLaneIndication",
     "RouteLastVoicePrompt",
     "RouteLeg",
+    "RouteLegChoice",
+    "RouteLegChoiceReason",
     "RouteLegMode",
     "RouteLegTime",
+    "RouteLegTotals",
     "RouteLocation",
     "RouteLocationMatch",
     "RouteManeuver",
@@ -1836,7 +1839,7 @@ class RouteEndpointOptions(TypedDict, total=False):
     requireLevelMatch: NotRequired[bool]
 
 
-RouteLegMode = Literal["routed", "direct"]
+RouteLegMode = Literal["routed", "direct", "auto"]
 
 
 class RouteLocation(TypedDict, total=False):
@@ -2167,10 +2170,31 @@ class RouteLeg(TypedDict, total=False):
     shapeSegments: Required[list["RouteShapeSegment"]]
 
 
+class RouteLegChoice(TypedDict, total=False):
+    """What one automatic leg ([`RouteLegMode::Auto`]) chose, and what it chose
+    between.
+    """
+    direct: Required["RouteLegTotals"]
+    legIndex: Required[int]
+    mode: Required["RouteLegMode"]
+    reason: Required["RouteLegChoiceReason"]
+    routed: NotRequired[Union["RouteLegTotals", None]]
+
+
+RouteLegChoiceReason = Literal["cheaper", "no_route", "direct_too_long", "direct_crosses_barrier", "direct_crosses_no_go", "direct_not_priced"]
+
+
 class RouteLegTime(TypedDict, total=False):
     """When one leg of a route leaves and arrives (UTC ms)."""
     arrivalAtMs: Required[int]
     departureAtMs: Required[int]
+
+
+class RouteLegTotals(TypedDict, total=False):
+    """One way to travel an automatic leg."""
+    cost: Required[float]
+    distanceM: Required[float]
+    durationS: Required[float]
 
 
 class RouteLocationMatch(TypedDict, total=False):
@@ -2436,6 +2460,7 @@ class RouteWorkflowResult(TypedDict, total=False):
     geojson: NotRequired[Union["GeoJsonLineString", None]]
     geometry: Required[list["GeoPoint"]]
     include: NotRequired[Union[list["RouteResultPart"], None]]
+    legChoices: NotRequired[list["RouteLegChoice"]]
     legTimes: NotRequired[list["RouteLegTime"]]
     locationMatches: Required[list["RouteLocationMatch"]]
     maneuvers: Required[list["RouteManeuver"]]

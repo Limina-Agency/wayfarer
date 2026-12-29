@@ -6,7 +6,7 @@ use super::*;
 
 /// The centres of some of the large grid's blocks, 100 m from their four
 /// roads.
-fn block_points() -> Vec<GeoPoint> {
+pub(super) fn block_points() -> Vec<GeoPoint> {
     vec![
         GeoPoint::new(0.0009, 0.0009),
         GeoPoint::new(0.0045, 0.0063),
@@ -885,7 +885,7 @@ fn costed_sar_off_network_legs_are_in_the_totals() {
 /// A street 111 m north of the point across a road at ~55 m, and one 222 m
 /// south on the point's own side, joined 555 m to the east past the end of
 /// the road between. `between` edits the road between.
-fn barrier_graph(between: impl Fn(&mut RoutableWay)) -> RoadGraph {
+pub(super) fn barrier_graph(between: impl Fn(&mut RoutableWay)) -> RoadGraph {
     let (both, residential) = (DirectionalAccess::Both, RoadType::Residential);
     let mut road = way(
         1,

@@ -1,8 +1,8 @@
 //! Routes through two or more locations: [`RoutingEngine::route`].
 //!
 //! A request lists its locations, how each leg between them is travelled
-//! (on the road network, or as a straight line for off-network stretches)
-//! and the overlays (closures, slow-go areas, hazards, discounts, openings)
+//! (on the road network, as a straight line for off-network stretches, or
+//! whichever of the two costs less) and the overlays (closures, slow-go areas, hazards, discounts, openings)
 //! that apply to it, as geometry or as package edges. Each routed leg is one
 //! search ([`RoutingEngine::route_leg`]); a waypoint is snapped once, so the
 //! leg leaving it starts where the previous leg arrived, facing on. The legs
@@ -31,9 +31,12 @@ use crate::{
 };
 
 mod assemble;
+mod auto_leg;
 mod validate;
 
 use assemble::{assemble_result, encode_geometry};
+use auto_leg::AutoLegs;
+pub use auto_leg::{RouteLegChoice, RouteLegChoiceReason, RouteLegTotals};
 pub(crate) use validate::{
     apply_query_overlays, invalid_point, validate_query_options, validate_query_overlays,
 };
@@ -80,13 +83,27 @@ impl RouteLocation {
     }
 }
 
+/// How a leg is travelled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RouteLegMode {
+    /// Over the road network.
     #[default]
     Routed,
+    /// In a straight line over open ground, whatever lies there.
     Direct,
+    /// Whichever of the two costs less, or the straight line when the network
+    /// has no route. The line costs what an off-network stretch does
+    /// (`RouteOptions::off_network`): with a cost factor of 2, a walker goes
+    /// straight when the roads cost more than twice the time across. A factor
+    /// of 1 compares with the time itself. It is never longer than twice the
+    /// off-network radius, and crosses no motorway and no active `no_go`
+    /// overlay. Water, rail and buildings are not known, so it may cross a
+    /// river: pass known water as `no_go` polygons. A request with an
+    /// automatic leg has off-network legs on, with the profile's defaults
+    /// when it sets none. `RouteResult::leg_choices` says what was chosen.
+    Auto,
 }
 
 /// What an overlay does to the edges it covers.
@@ -222,6 +239,18 @@ impl RouteOverlay {
     pub fn active_at(&self, time_ms: i64) -> bool {
         self.valid_from_ms.is_none_or(|from| from <= time_ms)
             && self.valid_to_ms.is_none_or(|to| time_ms < to)
+    }
+
+    /// Whether the overlay applies to `profile` and, with `evaluated_at_ms`,
+    /// is active at that time.
+    fn applies(&self, profile: MobilityProfile, evaluated_at_ms: Option<i64>) -> bool {
+        (self.profiles.is_empty() || self.profiles.contains(&profile))
+            && evaluated_at_ms.is_none_or(|time| self.active_at(time))
+    }
+
+    /// A `slow_go` overlay's cost multiplier.
+    fn slow_go_multiplier(&self) -> f64 {
+        self.cost_multiplier.unwrap_or(2.0)
     }
 
     fn has_window(&self) -> bool {
@@ -453,6 +482,9 @@ pub struct RouteResult {
     /// arrival and the next one's departure.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leg_times: Vec<RouteLegTime>,
+    /// What each automatic leg (`RouteLegMode::Auto`) chose, in leg order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leg_choices: Vec<RouteLegChoice>,
     /// Qualified legal access along every routed leg, in route order (see
     /// `LegResult::qualified_access`).
     pub qualified_access: Vec<RouteQualifiedAccess>,
@@ -694,6 +726,10 @@ pub(crate) fn route(
         options.alternatives.requested_alternative_count = 0;
     }
 
+    let auto_legs = legs
+        .contains(&RouteLegMode::Auto)
+        .then(|| AutoLegs::new(engine, profile, &mut options));
+
     // Overlay windows, conditional tags and traffic speeds are evaluated at
     // one time for the whole request, or at each leg's own departure.
     let mut clock = if leg_departures_at_ms.is_empty() {
@@ -731,6 +767,7 @@ pub(crate) fn route(
         traffic_speeds = Some(bound.into());
     }
 
+    let mut leg_choices = Vec::new();
     let mut segments = Vec::<Option<RouteSegment>>::with_capacity(legs.len());
     for (segment_index, leg) in legs.iter().copied().enumerate() {
         if leg == RouteLegMode::Direct {
@@ -794,12 +831,45 @@ pub(crate) fn route(
         let route = match continued {
             Some(route) => Ok(route),
             None => engine.route_leg(request),
-        }
-        .map_err(|failure| on_leg(failure, segment_index))?;
+        };
+        let (segment, duration_s) =
+            match auto_legs.as_ref().filter(|_| leg == RouteLegMode::Auto) {
+                Some(auto_legs) => {
+                    let [origin, destination] =
+                        [segment_index, segment_index + 1].map(|index| locations[index].point);
+                    let direct = auto_legs.direct(origin, destination, phrasebook);
+                    // The overlays active when this leg leaves, as its search had.
+                    let active_at_ms = clock.as_ref().map(LegClock::departure_at_ms);
+                    let active = overlays
+                        .iter()
+                        .filter(|overlay| {
+                            overlay.applies(profile, active_at_ms.or(evaluated_at_ms))
+                        })
+                        .collect::<Vec<_>>();
+                    auto_legs
+                        .choose(segment_index, &direct, route, &active)
+                        .map(|(segment, choice)| {
+                            let duration_s = segment
+                                .as_ref()
+                                .map_or(choice.direct.duration_s, RouteSegment::duration_s);
+                            leg_choices.push(choice);
+                            (segment, duration_s)
+                        })
+                }
+                None => route.map(|route| {
+                    let duration_s = route.duration_s;
+                    (Some(RouteSegment::Routed(Box::new(route))), duration_s)
+                }),
+            }
+            .map_err(|failure| on_leg(failure, segment_index))?;
         if let Some(clock) = &mut clock {
-            clock.arrive(route.duration_s);
+            clock.arrive(duration_s);
+            if segment.is_none() {
+                // A straight line takes no road an overlay covers.
+                applied[segment_index].clear();
+            }
         }
-        segments.push(Some(RouteSegment::Routed(Box::new(route))));
+        segments.push(segment);
     }
 
     for index in 0..segments.len() {
@@ -816,12 +886,14 @@ pub(crate) fn route(
             .and_then(Option::as_ref)
             .and_then(|segment| segment.geometry().first().copied())
             .unwrap_or(locations[index + 1].point);
-        segments[index] = Some(RouteSegment::Direct(Box::new(direct_route_leg_in(
-            origin,
-            destination,
-            profile,
-            phrasebook,
-        ))));
+        let direct = match auto_legs
+            .as_ref()
+            .filter(|_| legs[index] == RouteLegMode::Auto)
+        {
+            Some(auto_legs) => auto_legs.direct(origin, destination, phrasebook),
+            None => direct_route_leg_in(origin, destination, profile, phrasebook),
+        };
+        segments[index] = Some(RouteSegment::Direct(Box::new(direct)));
     }
     let segments = segments.into_iter().flatten().collect::<Vec<_>>();
     // Each leg's times from the legs as built.
@@ -840,6 +912,7 @@ pub(crate) fn route(
         alternatives_requested,
         phrasebook,
     )?;
+    result.leg_choices = leg_choices;
     result.leg_times = leg_times;
     result.overlay_uses = overlay_uses(&applied, &projections, &result.segments);
     result.overlay_windows = match (evaluated_at_ms, result.leg_times.as_slice()) {
@@ -1075,10 +1148,7 @@ impl<'a> OverlayProjections<'a> {
             .overlays
             .iter()
             .enumerate()
-            .filter(|(_, overlay)| {
-                overlay.profiles.is_empty() || overlay.profiles.contains(&self.profile)
-            })
-            .filter(|(_, overlay)| evaluated_at_ms.is_none_or(|time| overlay.active_at(time)))
+            .filter(|(_, overlay)| overlay.applies(self.profile, evaluated_at_ms))
             .filter(|(index, _)| !self.get(*index).edge_ids.is_empty())
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
@@ -1193,7 +1263,7 @@ fn apply_projected(
                 );
             }
             RouteOverlayPolicy::SlowGo => {
-                let multiplier = definition.cost_multiplier.unwrap_or(2.0);
+                let multiplier = definition.slow_go_multiplier();
                 for edge_id in &overlay.edge_ids {
                     options
                         .edge_cost_multipliers
