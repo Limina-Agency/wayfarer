@@ -125,7 +125,7 @@ fn check_cut(router: &SeamRouter) {
     let mut portals = 0;
     for node in 0..view.node_count as u32 {
         for edge in view.first_out[node as usize]..view.first_out[node as usize + 1] {
-            let target = view.edge_target[edge as usize];
+            let target = view.edge_target(edge as usize);
             if router.region_of_node(node) != router.region_of_node(target) {
                 portals += 1;
                 assert!(
@@ -180,7 +180,7 @@ fn check_potential(router: &SeamRouter, profile: MobilityProfile, targets: &[u32
                     // The metrics count the turn floors.
                     let cost = f64::from(prepared.query.column.cost(edge))
                         + f64::from(floors[edge as usize]);
-                    let head = seam.get(g.edge_target[edge as usize]);
+                    let head = seam.get(g.edge_target(edge as usize));
                     if cost.is_finite() && head.is_finite() {
                         assert!(
                             bound <= cost + head + 1e-9 * bound.abs().max(1.0),

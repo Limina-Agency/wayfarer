@@ -939,7 +939,7 @@ impl RoutingEngine {
             let wanted = listed.osm_way_ids.iter().copied().collect::<FxHashSet<_>>();
             let mut by_way = FxHashMap::<i64, Vec<u64>>::default();
             let graph = view.routing_package().view();
-            for edge in 0..graph.edge_target.len() {
+            for edge in 0..graph.edge_count {
                 let way = graph.si_way.get(graph.edge_shared_info[edge] as usize);
                 if wanted.contains(&way) {
                     by_way.entry(way).or_default().push(graph.edge_id(edge));
@@ -995,10 +995,10 @@ impl RoutingEngine {
                 }) else {
                     continue;
                 };
-                let key = if info.osm_way_id > 0 {
-                    (feature, info.osm_way_id, 0)
+                let key = if record.osm_way_id > 0 {
+                    (feature, record.osm_way_id, 0)
                 } else {
-                    (feature, 0, info.shared_edge_info_id)
+                    (feature, 0, record.edge.shared_edge_info_id)
                 };
                 found.entry(key).or_default().push(record.edge.edge_id);
             }
@@ -1186,13 +1186,8 @@ impl RoutingEngine {
                 impact.name = info.name.as_deref().map(str::to_string);
             }
             // Both directions share one stored shape.
-            if geometry && shared.insert(info.shared_edge_info_id) {
-                lines.push(
-                    info.geometry
-                        .iter()
-                        .map(|(lat, lng)| GeoPoint::new(*lat, *lng))
-                        .collect::<Vec<_>>(),
-                );
+            if geometry && shared.insert(record.edge.shared_edge_info_id) {
+                lines.push(record.geometry.clone());
             }
         }
         impact.geometry = join_lines(lines);

@@ -13,7 +13,9 @@ use wayfarer_package::{AttributeGroups, CancelToken, MobilityProfile};
 use wayfarer_road_graph::RoadGraphPackageManifest;
 
 use crate::job::{self, Report};
+use crate::prepare_input::InputPreparation;
 use wayfarer_package::boundary::Boundary;
+use wayfarer_package::clip::ClipPolygon;
 use wayfarer_package::container_map::ContainerMap;
 
 use crate::{
@@ -43,6 +45,27 @@ use crate::{
 pub struct CompileRequest {
     /// The OpenStreetMap extract (`.osm.pbf`).
     pub input: PathBuf,
+    /// More extracts to compile into the same package, for an area that
+    /// crosses their borders (`["slovakia.osm.pbf"]` with Poland as
+    /// `input`). They may overlap: a road several extracts hold is there
+    /// once, from the newest of them by the date in their headers, or from
+    /// the first one given when one has no date. Dates more than a day apart
+    /// are warned of ([`CompileResult::input_warnings`]). Extracts of one
+    /// date give the same package in any order, but for the default
+    /// `graph_id`. The package has one country and one time zone, whichever
+    /// extract a road is from. Every extract must be sorted by type and id,
+    /// as Geofabrik's and osmium's are. Not for a container.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_inputs: Vec<PathBuf>,
+    /// A GeoJSON file (a geometry, feature or feature collection of polygons
+    /// and multipolygons, `[lng, lat]`): compile only the roads inside it. A
+    /// road or ferry with a node inside is kept whole, however far it runs
+    /// outside; one that only crosses the area, with no node inside, is left
+    /// out. The package records the polygon's hash (`boundaryHash` in
+    /// `wayfarer info`), which doesn't depend on where a ring starts or
+    /// which way it runs. Not for a container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<PathBuf>,
     /// Where the package (`routing.mrt`) is written. It is written to a temp
     /// file of the compile's own beside it (`<output>.<process>-<n>.tmp`)
     /// and renamed into place at the very end, so a package
@@ -155,6 +178,12 @@ pub struct CompileRequest {
     #[doc(hidden)]
     #[serde(skip)]
     pub package_format: PackageFormat,
+    /// Pack the edges' fields (`docs/design/packed-edges.md`), the default.
+    /// Without it a package is about a quarter larger and routes the same,
+    /// and engines of 0.8 open it; it is not part of the JSON request.
+    #[doc(hidden)]
+    #[serde(skip, default = "packed_by_default")]
+    pub packed_edges: bool,
     /// Test support (feature `road-graph-snapshot`): also writes the road
     /// graph the package is built from to this snapshot file, for the
     /// reference oracle of parity harnesses (`REFERENCE_ROAD_GRAPH`).
@@ -163,11 +192,17 @@ pub struct CompileRequest {
     pub road_graph_snapshot: Option<PathBuf>,
 }
 
+fn packed_by_default() -> bool {
+    true
+}
+
 impl CompileRequest {
     /// A request with every option at its default.
     pub fn new(input: impl Into<PathBuf>, output: impl Into<PathBuf>) -> Self {
         Self {
             input: input.into(),
+            additional_inputs: Vec::new(),
+            clip: None,
             output: output.into(),
             scratch_dir: None,
             graph_id: None,
@@ -181,9 +216,25 @@ impl CompileRequest {
             attribute_groups: AttributeGroups::NONE,
             terrain: None,
             container: None,
+            packed_edges: true,
             package_format: PackageFormat::V3,
             road_graph_snapshot: None,
         }
+    }
+
+    /// See [`CompileRequest::additional_inputs`](#structfield.additional_inputs).
+    pub fn additional_inputs<P: Into<PathBuf>>(
+        mut self,
+        inputs: impl IntoIterator<Item = P>,
+    ) -> Self {
+        self.additional_inputs = inputs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// See [`CompileRequest::clip`](#structfield.clip).
+    pub fn clip(mut self, path: impl Into<PathBuf>) -> Self {
+        self.clip = Some(path.into());
+        self
     }
 
     /// See [`CompileRequest::scratch_dir`](#structfield.scratch_dir).
@@ -281,6 +332,7 @@ impl CompileRequest {
             options.profiles = profiles;
         }
         options.package_format = self.package_format;
+        options.packed_edges = self.packed_edges;
         options.stored_potentials = self.stored_potentials.clone();
         options.stored_turn_metrics = self.stored_turn_metrics.clone();
         options.time_zone = self
@@ -328,6 +380,32 @@ impl CompileRequest {
             }))
     }
 
+    /// The extracts, `input` first.
+    fn inputs(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.input).chain(&self.additional_inputs)
+    }
+
+    /// Whether the compile starts with [`CompileStage::PrepareInput`].
+    pub(crate) fn prepares_input(&self) -> bool {
+        self.clip.is_some() || !self.additional_inputs.is_empty()
+    }
+
+    /// The clip polygon, read, so that a bad one fails the request before
+    /// the compile starts.
+    fn read_clip(&self) -> Result<Option<std::sync::Arc<ClipPolygon>>, CompileError> {
+        let Some(path) = &self.clip else {
+            return Ok(None);
+        };
+        let invalid = |error: String| {
+            CompileError::InvalidRequest(format!("the clip polygon {}: {error}", path.display()))
+        };
+        let text = std::fs::read_to_string(path).map_err(|error| invalid(error.to_string()))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|error| invalid(format!("it is not JSON: {error}")))?;
+        let clip = ClipPolygon::from_geojson(&value).map_err(invalid)?;
+        Ok(Some(std::sync::Arc::new(clip)))
+    }
+
     /// The graph id the package records: the request's, or one from the input
     /// file's name.
     pub(crate) fn resolved_graph_id(&self) -> String {
@@ -344,17 +422,41 @@ impl CompileRequest {
 
     fn validate(&self) -> Result<(), CompileError> {
         let invalid = |message: &str| Err(CompileError::InvalidRequest(message.into()));
-        if self.input.as_os_str().is_empty() {
+        if self.inputs().any(|input| input.as_os_str().is_empty()) {
             return invalid("the input path is empty");
+        }
+        if self
+            .clip
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return invalid("the clip polygon's path is empty");
         }
         if self.output.file_name().is_none() {
             return invalid("the output path names no file");
         }
-        if same_file(&self.input, &self.output) {
+        if self.inputs().any(|input| same_file(input, &self.output)) {
             return invalid("the output path is the input path");
         }
+        if self
+            .clip
+            .as_ref()
+            .is_some_and(|path| same_file(path, &self.output))
+        {
+            return invalid("the output path is the clip polygon's path");
+        }
+        let inputs: Vec<&PathBuf> = self.inputs().collect();
+        for (at, input) in inputs.iter().enumerate() {
+            if inputs[..at].iter().any(|other| same_file(input, other)) {
+                return Err(CompileError::InvalidRequest(format!(
+                    "the extract {} is given twice",
+                    input.display()
+                )));
+            }
+        }
         if let Some(snapshot) = &self.road_graph_snapshot
-            && (same_file(snapshot, &self.input) || same_file(snapshot, &self.output))
+            && (self.inputs().any(|input| same_file(snapshot, input))
+                || same_file(snapshot, &self.output))
         {
             return invalid("the road graph snapshot path is the input or the output path");
         }
@@ -387,6 +489,9 @@ impl CompileRequest {
         }
         if self.container.is_some() && self.package_format != PackageFormat::V3 {
             return invalid("a container compile writes format 3");
+        }
+        if self.container.is_some() && self.prepares_input() {
+            return invalid("a container compiles from one extract, without a clip polygon");
         }
         if !self.stored_turn_metrics.is_empty() {
             if self.container.is_some() {
@@ -672,13 +777,27 @@ pub struct CompileProgress {
 }
 
 impl CompileProgress {
-    /// The report before the compile's first.
+    /// The report before the compile's first, for a compile of one whole
+    /// extract.
     pub fn starting() -> Self {
         Self {
             stage: CompileStage::CollectRoads,
             stage_fraction: None,
             overall: 0.0,
             message: None,
+        }
+    }
+
+    /// The report before the first of `request`'s compile.
+    pub(crate) fn before(request: &CompileRequest) -> Self {
+        let stage = if request.prepares_input() {
+            CompileStage::PrepareInput
+        } else {
+            CompileStage::CollectRoads
+        };
+        Self {
+            stage,
+            ..Self::starting()
         }
     }
 
@@ -721,6 +840,12 @@ pub struct CompileResult {
     /// Nodes and directed edges in the package.
     pub node_count: u64,
     pub edge_count: u64,
+    /// What to know about the extracts of a compile with a clip polygon or
+    /// several extracts, in English: dates more than a day apart, an extract
+    /// without a date or without roads in the polygon, or speed limits read
+    /// as another country's. Empty (and left out of the JSON) otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_warnings: Vec<String>,
     /// What the package build stored (restrictions, shapes, pieces, ...)
     /// and its timings.
     pub report: PackageBuildReport,
@@ -793,7 +918,8 @@ impl From<CompileError> for String {
     }
 }
 
-/// Compiles `request.input` into a routing package at `request.output`.
+/// Compiles `request.input` (and its `additional_inputs`, cut to its `clip`
+/// polygon) into a routing package at `request.output`.
 ///
 /// Made to run inside an app's process, on a background thread:
 ///
@@ -856,7 +982,14 @@ fn compile_resolved(
     on_report: &mut (dyn FnMut(&Report) + Send),
 ) -> Result<CompileResult, CompileError> {
     request.validate()?;
-    let package_options = request.package_build_options_with(map)?;
+    let mut package_options = request.package_build_options_with(map)?;
+    let clip = request.read_clip()?;
+    package_options.clip_hash = clip.as_ref().map(|clip| clip.hash());
+    let preparation = request.prepares_input().then(|| InputPreparation {
+        inputs: request.inputs().cloned().collect(),
+        clip,
+        country: request.country.clone(),
+    });
     let graph_id = request.resolved_graph_id();
     let scratch_root = match &request.scratch_dir {
         Some(dir) => dir.clone(),
@@ -874,6 +1007,7 @@ fn compile_resolved(
     }
     let scratch = fresh_scratch_dir(&scratch_root, &request.output);
     let internal = RouteArchiveCompileRequest {
+        preparation,
         graph: RoadGraphCompileRequest {
             input_pbf_path: request.input.clone(),
             temp_dir: scratch,
@@ -907,6 +1041,7 @@ fn compile_resolved(
         time_zone: request.resolved_time_zone()?.map(|(name, _)| name),
         node_count: written.node_count,
         edge_count: written.edge_count,
+        input_warnings: written.input_warnings,
         report: written.report,
         graph_manifest: written.graph_manifest,
     })

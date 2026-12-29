@@ -402,13 +402,20 @@ impl<'g> NetworkCosting<'g> {
         plain.conditional_restriction_eval_at_ms = None;
         plain.conditional_restriction_utc_offset_s = 0;
         let defaults = plain == RouteCostingOptions::default().normalized();
-        let timed = costing
-            .conditional_restriction_eval_at_ms
-            .is_some()
-            .then(|| RouteOptions {
-                costing: costing.normalized(),
+        let timed = costing.conditional_restriction_eval_at_ms.map(|at| {
+            // Conditional tags are read in the package's local time, as
+            // a route reads them.
+            let offset_s = package
+                .file()
+                .time_zone()
+                .map_or(0, |time_zone| time_zone.utc_offset_s(at));
+            RouteOptions {
+                costing: costing
+                    .normalized()
+                    .with_conditional_restriction_utc_offset_s(offset_s),
                 ..RouteOptions::default()
-            });
+            }
+        });
         let sources = profiles
             .iter()
             .map(|profile| ProfileSource {
@@ -453,8 +460,11 @@ impl<'g> NetworkCosting<'g> {
         }
         let (cost, duration) = match source.stored {
             Some(column) => {
-                let at = column * view.edge_count + edge as usize;
-                (view.edge_cost[at], view.edge_duration[at])
+                let edge = edge as usize;
+                (
+                    view.edge_cost[column * view.edge_count + edge],
+                    view.edge_durations(column).get(edge),
+                )
             }
             None => {
                 let policy = CostingPolicy::new(source.profile, &self.options);
@@ -599,7 +609,7 @@ impl NetworkEdges<'_> {
             edge_id: record.edge.edge_id,
             opposing_edge_id: record.edge.opposing_edge_id,
             shared_edge_info_id: record.edge.shared_edge_info_id,
-            osm_way_id: (info.osm_way_id != 0).then_some(info.osm_way_id),
+            osm_way_id: (record.osm_way_id != 0).then_some(record.osm_way_id),
             from_osm_node_id: view.osm_node_id(record.source_index),
             to_osm_node_id: view.osm_node_id(record.target_index),
             road_class: info.road_type,
@@ -626,7 +636,7 @@ impl NetworkEdges<'_> {
             elevation,
             conditional_restrictions,
             profiles,
-            geometry: wayfarer_package::directed_geometry(info, direction),
+            geometry: record.directed_geometry(),
         })
     }
 }

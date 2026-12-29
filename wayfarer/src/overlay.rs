@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::graph_view::{GraphViewEdge, PackageGraphView};
 use crate::types::{GeoPoint, RouteEdgeRange};
 use serde::Serialize;
-use wayfarer_package::directed_geometry;
 
 /// Counters describing what the overlay pass did to a route, surfaced on the
 /// computed route's diagnostics. Populated by whoever applies the projections.
@@ -159,7 +158,7 @@ fn project_line_edges(
     for segment in points.windows(2) {
         let (min, max) = expanded_bounds(segment[0], segment[1], projection_distance_m);
         for record in access.candidate_edges_in_envelope(min.lat, min.lng, max.lat, max.lng) {
-            let geometry = directed_geometry(&record.shared_info, record.edge.traversal_direction);
+            let geometry = record.directed_geometry();
             if geometry.windows(2).any(|road_segment| {
                 segment_distance_m(segment[0], segment[1], road_segment[0], road_segment[1])
                     <= f64::from(projection_distance_m)
@@ -199,7 +198,7 @@ fn project_polygon_edges(access: &PackageGraphView, polygon: &[GeoPoint]) -> Pro
     let mut inside_edge_count = 0;
     let mut intersecting_edge_count = 0;
     for record in access.candidate_edges_in_envelope(min.lat, min.lng, max.lat, max.lng) {
-        let geometry = directed_geometry(&record.shared_info, record.edge.traversal_direction);
+        let geometry = record.directed_geometry();
         let fully_inside = geometry
             .iter()
             .all(|point| point_in_polygon(*point, polygon));
@@ -236,12 +235,40 @@ fn project_polygon_edges(access: &PackageGraphView, polygon: &[GeoPoint]) -> Pro
     }
 }
 
+/// Whether `line` meets a geometry: enters or touches a polygon, or comes
+/// within `distance_m` of a point or line, as roads are projected onto it.
+pub(crate) fn line_meets_geometry(
+    line: &[GeoPoint],
+    geometry_kind: RouteOverlayGeometryKind,
+    points: &[GeoPoint],
+    distance_m: u32,
+) -> bool {
+    let near = |a: GeoPoint, b: GeoPoint| {
+        line.windows(2)
+            .any(|piece| segment_distance_m(piece[0], piece[1], a, b) <= f64::from(distance_m))
+    };
+    match geometry_kind {
+        RouteOverlayGeometryKind::Point => points.iter().any(|point| near(*point, *point)),
+        RouteOverlayGeometryKind::Line => points.windows(2).any(|side| near(side[0], side[1])),
+        RouteOverlayGeometryKind::Polygon => {
+            line.iter().any(|point| point_in_polygon(*point, points))
+                || points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .any(|(a, b)| {
+                        line.windows(2)
+                            .any(|piece| segments_intersect(piece[0], piece[1], *a, *b))
+                    })
+        }
+    }
+}
+
 fn projected_range_for_line_segment(
     record: GraphViewEdge,
     start: GeoPoint,
     end: GeoPoint,
 ) -> Option<RouteEdgeRange> {
-    let geometry = directed_geometry(&record.shared_info, record.edge.traversal_direction);
+    let geometry = record.directed_geometry();
     let start_fraction = fraction_along_geometry(start, &geometry)?;
     let end_fraction = fraction_along_geometry(end, &geometry)?;
     let range_start = start_fraction.min(end_fraction).clamp(0.0, 1.0);

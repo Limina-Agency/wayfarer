@@ -16,6 +16,8 @@ the same thing to both:
   distance, which the engine still wants at least 1).
 """
 
+import json
+
 from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
@@ -170,6 +172,19 @@ def geometry_parts_wgs84(geometry, transform):
             if polygon and len(polygon[0]) >= 4:
                 parts.append(("polygon", polygon[0], len(polygon) - 1))
     return parts
+
+
+def polygons_geojson(features, transform):
+    """The features' polygons, holes included, as a GeoJSON feature
+    collection in WGS 84."""
+    out = []
+    for feature in features:
+        geometry = QgsGeometry(feature.geometry())
+        if geometry.isEmpty() or geometry.type() != QgsWkbTypes.PolygonGeometry:
+            continue
+        geometry.transform(transform)
+        out.append({"type": "Feature", "properties": {}, "geometry": json.loads(geometry.asJson())})
+    return {"type": "FeatureCollection", "features": out}
 
 
 def _field_value(feature, names):

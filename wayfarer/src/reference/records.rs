@@ -289,8 +289,7 @@ impl<'a> Records<'a> {
         );
         // A U-turn on one segment does not pass the barrier.
         if barrier_cost == 0.0
-            || previous.record.shared_info.shared_edge_info_id
-                == next.record.shared_info.shared_edge_info_id
+            || previous.record.edge.shared_edge_info_id == next.record.edge.shared_edge_info_id
         {
             return cost;
         }
@@ -318,12 +317,8 @@ impl<'a> Records<'a> {
                 .iter()
                 .any(|(other, other_way)| *other != shared && way != 0 && *other_way == way)
         };
-        let ends_edge = |edge: &Edge| {
-            ends(
-                edge.record.shared_info.shared_edge_info_id,
-                edge.record.shared_info.osm_way_id,
-            )
-        };
+        let ends_edge =
+            |edge: &Edge| ends(edge.record.edge.shared_edge_info_id, edge.record.osm_way_id);
         if ends_edge(previous)
             || ends_edge(next)
             || incident.iter().all(|(shared, way)| !ends(*shared, *way))

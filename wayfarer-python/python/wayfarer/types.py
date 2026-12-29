@@ -191,8 +191,13 @@ __all__ = [
     "RouteIsochroneResult",
     "RouteLane",
     "RouteLaneIndication",
+    "RouteLastVoicePrompt",
     "RouteLeg",
+    "RouteLegChoice",
+    "RouteLegChoiceReason",
     "RouteLegMode",
+    "RouteLegTime",
+    "RouteLegTotals",
     "RouteLocation",
     "RouteLocationMatch",
     "RouteManeuver",
@@ -255,6 +260,9 @@ __all__ = [
     "RouteTarget",
     "RouteTargetVariant0",
     "RouteTargetVariant1",
+    "RouteVoicePrompt",
+    "RouteVoicePromptOptions",
+    "RouteVoicePromptStage",
     "RouteWorkflowMobilityInput",
     "RouteWorkflowMobilityProvenance",
     "RouteWorkflowOverlayProvenance",
@@ -535,6 +543,7 @@ class RouteOptions(TypedDict, total=False):
     offNetwork: NotRequired[Union["RouteOffNetworkOptions", None]]
     openedEdgeIds: NotRequired[list[int]]
     sar: NotRequired[Union["RouteSarOptions", None]]
+    utcOffsetS: NotRequired[Union[int, None]]
     warningEdgeIds: NotRequired[list[int]]
     warningEdgeRanges: NotRequired[list["RouteEdgeRange"]]
 
@@ -783,7 +792,7 @@ class RouteAreaIsochroneResult(TypedDict, total=False):
     warnings: Required[list["Warning"]]
 
 
-CompileStage = Literal["collect_roads", "index_nodes", "finalize_graph", "build_package", "cch_order", "write_package"]
+CompileStage = Literal["prepare_input", "collect_roads", "index_nodes", "finalize_graph", "build_package", "cch_order", "write_package"]
 
 
 class CompileProgress(TypedDict, total=False):
@@ -839,8 +848,10 @@ class CompileRequest(TypedDict, total=False):
     fields rejected) is what the `wayfarer compile --request` command and the
     C ABI take:
     """
+    additionalInputs: NotRequired[list[str]]
     apiVersion: NotRequired[Literal[1]]
     attributeGroups: NotRequired["AttributeGroups"]
+    clip: NotRequired[Union[str, None]]
     container: NotRequired[Union["ContainerSpec", None]]
     country: NotRequired[Union[str, None]]
     graphId: NotRequired[Union[str, None]]
@@ -901,6 +912,7 @@ class PackageBuildReport(TypedDict, total=False):
     modeMaskExceptionCount: Required[int]
     nodeCount: Required[int]
     nodeInexactCount: Required[int]
+    packedEdges: Required[bool]
     requestByteLen: Required[int]
     requestMs: Required[int]
     requestOpposingExceptionCount: Required[int]
@@ -933,6 +945,7 @@ class CompileResult(TypedDict, total=False):
     edgeCount: Required[int]
     formatVersion: Required[int]
     graphId: Required[str]
+    inputWarnings: NotRequired[list[str]]
     nodeCount: Required[int]
     package: Required[str]
     report: Required["PackageBuildReport"]
@@ -1529,12 +1542,35 @@ class RouteNavigationInput(TypedDict, total=False):
     shapeSegments: NotRequired[list["RouteShapeSegment"]]
 
 
+class RouteVoicePromptOptions(TypedDict, total=False):
+    """When voice prompts are due. Each stage's distance to the maneuver is the
+    speed times its seconds: the sample's own speed, or without one the
+    route's expected speed there. A stage of 0 seconds is left out.
+    """
+    earlySeconds: NotRequired[float]
+    gapSeconds: NotRequired[float]
+    maxEarlyDistanceMeters: NotRequired[float]
+    minNowDistanceMeters: NotRequired[float]
+    nearSeconds: NotRequired[float]
+    nowSeconds: NotRequired[float]
+
+
 class RouteNavigationProgressOptions(TypedDict, total=False):
     approachingManeuverDistanceMeters: NotRequired[float]
     arrivalThresholdMeters: NotRequired[float]
     offRouteSustainMs: NotRequired[int]
     offRouteSustainSamples: NotRequired[int]
     offRouteThresholdMeters: NotRequired[float]
+    voicePrompts: NotRequired["RouteVoicePromptOptions"]
+
+
+class RouteLastVoicePrompt(TypedDict, total=False):
+    """The last prompt given on a route and where, which each progress takes
+    from the one before so that no prompt is given twice.
+    """
+    maneuverIndex: Required[int]
+    routeFraction: Required[float]
+    stage: Required["RouteVoicePromptStage"]
 
 
 class RouteNavigationSnapCandidate(TypedDict, total=False):
@@ -1569,6 +1605,17 @@ class RouteNavigationSnapDiagnostics(TypedDict, total=False):
 RouteNavigationStatus = Literal["on_route", "approaching_maneuver", "off_route_candidate", "off_route", "arrived"]
 
 
+class RouteVoicePrompt(TypedDict, total=False):
+    """A prompt to speak with this sample."""
+    distanceMeters: Required[float]
+    maneuverIndex: Required[int]
+    stage: Required["RouteVoicePromptStage"]
+    thenManeuverIndex: NotRequired[Union[int, None]]
+
+
+RouteVoicePromptStage = Literal["early", "near", "now"]
+
+
 class RouteNavigationProgress(TypedDict, total=False):
     activeDynamicOverlay: NotRequired[Union["RouteShapeDynamicOverlay", None]]
     activeEdgeId: NotRequired[Union[int, None]]
@@ -1582,7 +1629,9 @@ class RouteNavigationProgress(TypedDict, total=False):
     distanceRemainingMeters: Required[float]
     distanceToNextManeuverMeters: NotRequired[Union[float, None]]
     durationRemainingSeconds: Required[float]
+    durationToNextManeuverSeconds: NotRequired[Union[float, None]]
     effectiveOffRouteThresholdMeters: Required[float]
+    lastVoicePrompt: NotRequired[Union["RouteLastVoicePrompt", None]]
     lowAccuracy: Required[bool]
     nextManeuverIndex: NotRequired[Union[int, None]]
     offRouteCandidate: Required[bool]
@@ -1598,6 +1647,7 @@ class RouteNavigationProgress(TypedDict, total=False):
     speedLimitKph: NotRequired[Union[float, None]]
     status: Required["RouteNavigationStatus"]
     upcomingManeuverIndices: Required[list[int]]
+    voicePrompt: NotRequired[Union["RouteVoicePrompt", None]]
     warnings: Required[list["Warning"]]
 
 
@@ -1789,7 +1839,7 @@ class RouteEndpointOptions(TypedDict, total=False):
     requireLevelMatch: NotRequired[bool]
 
 
-RouteLegMode = Literal["routed", "direct"]
+RouteLegMode = Literal["routed", "direct", "auto"]
 
 
 class RouteLocation(TypedDict, total=False):
@@ -1844,6 +1894,7 @@ class RouteWorkflowRequest(TypedDict, total=False):
     departureAtMs: NotRequired[Union[int, None]]
     geometryFormat: NotRequired["GeometryFormat"]
     include: NotRequired[Union[list["RouteResultPart"], None]]
+    legDeparturesAtMs: NotRequired[list[Union[int, None]]]
     legDynamicOverlays: NotRequired[dict[str, "RouteDynamicOverlay"]]
     legs: NotRequired[list["RouteLegMode"]]
     locations: Required[list["RouteLocation"]]
@@ -2119,6 +2170,33 @@ class RouteLeg(TypedDict, total=False):
     shapeSegments: Required[list["RouteShapeSegment"]]
 
 
+class RouteLegChoice(TypedDict, total=False):
+    """What one automatic leg ([`RouteLegMode::Auto`]) chose, and what it chose
+    between.
+    """
+    direct: Required["RouteLegTotals"]
+    legIndex: Required[int]
+    mode: Required["RouteLegMode"]
+    reason: Required["RouteLegChoiceReason"]
+    routed: NotRequired[Union["RouteLegTotals", None]]
+
+
+RouteLegChoiceReason = Literal["cheaper", "no_route", "direct_too_long", "direct_crosses_barrier", "direct_crosses_no_go", "direct_not_priced"]
+
+
+class RouteLegTime(TypedDict, total=False):
+    """When one leg of a route leaves and arrives (UTC ms)."""
+    arrivalAtMs: Required[int]
+    departureAtMs: Required[int]
+
+
+class RouteLegTotals(TypedDict, total=False):
+    """One way to travel an automatic leg."""
+    cost: Required[float]
+    distanceM: Required[float]
+    durationS: Required[float]
+
+
 class RouteLocationMatch(TypedDict, total=False):
     """Correlation evidence for a stop from both adjacent routed legs."""
     incoming: Required[Union["CorrelatedLocation", None]]
@@ -2382,6 +2460,8 @@ class RouteWorkflowResult(TypedDict, total=False):
     geojson: NotRequired[Union["GeoJsonLineString", None]]
     geometry: Required[list["GeoPoint"]]
     include: NotRequired[Union[list["RouteResultPart"], None]]
+    legChoices: NotRequired[list["RouteLegChoice"]]
+    legTimes: NotRequired[list["RouteLegTime"]]
     locationMatches: Required[list["RouteLocationMatch"]]
     maneuvers: Required[list["RouteManeuver"]]
     mobilityProvenance: Required[Union["RouteWorkflowMobilityProvenance", None]]

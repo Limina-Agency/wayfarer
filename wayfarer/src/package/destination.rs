@@ -97,7 +97,7 @@ impl DestinationPockets {
     /// Whether `edge` is destination-only and the profile may use it.
     fn holds(&self, graph: &SearchGraph<'_>, edge: u32) -> bool {
         let index = edge as usize;
-        graph.edge_access.profiles(index) & self.bit != 0 && {
+        graph.edge_access(index).profiles() & self.bit != 0 && {
             let tuple = graph.cost_tuple(graph.edge_shared_info[index] as usize);
             EdgeCostFlags(graph.si_cost_flags[tuple]).has(EdgeCostFlags::DESTINATION_ONLY)
         }
@@ -142,7 +142,7 @@ impl DestinationPockets {
         let mut seen = FxHashSet::default();
         let mut stack = vec![
             graph.edge_source(edge as usize),
-            graph.edge_target[edge as usize],
+            graph.edge_target(edge as usize),
         ];
         let mut edges = Vec::new();
         while let Some(node) = stack.pop() {
@@ -153,7 +153,7 @@ impl DestinationPockets {
             for out in graph.first_out[node]..graph.first_out[node + 1] {
                 if self.holds(graph, out) {
                     edges.push(out);
-                    stack.push(graph.edge_target[out as usize]);
+                    stack.push(graph.edge_target(out as usize));
                 }
             }
             for (into, source) in graph.in_edges(node) {

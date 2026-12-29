@@ -2,21 +2,25 @@
 
 import json
 import os
+import tempfile
 import time
 
 from qgis.core import (
+    QgsProcessing,
     QgsProcessingException,
     QgsProcessingOutputString,
     QgsProcessingParameterBoolean,
     QgsProcessingParameterDefinition,
     QgsProcessingParameterEnum,
+    QgsProcessingParameterFeatureSource,
     QgsProcessingParameterFile,
     QgsProcessingParameterFileDestination,
+    QgsProcessingParameterMultipleLayers,
     QgsProcessingParameterNumber,
     QgsProcessingParameterString,
 )
 
-from .. import engine, native
+from .. import engine, geo, native
 from .base import WayfarerAlgorithm, tr
 
 # Profiles a package can store a cost column for, and the attribute group
@@ -45,6 +49,10 @@ class CompilePackage(WayfarerAlgorithm):
         "and 0.5 GiB of memory; a country the size of Poland a few minutes and "
         "about 5 GiB. The low-memory setting trades speed for memory and never "
         "changes the package.\n\n"
+        "An area layer keeps only the roads inside its polygons: a road with a "
+        "node inside is kept whole. More extracts join the first one into one "
+        "package, for an area across a border; where they overlap the newest is "
+        "used, so download them on the same day.\n\n"
         "Stored profiles each get a cost column; other profiles still route, "
         "derived on first use. Bicycle and truck add the attribute groups they "
         "need. A terrain file (.wtr, from 'wayfarer terrain compile') adds "
@@ -52,6 +60,8 @@ class CompilePackage(WayfarerAlgorithm):
     )
 
     INPUT = "INPUT"
+    MORE_INPUTS = "MORE_INPUTS"
+    CLIP = "CLIP"
     OUTPUT = "OUTPUT"
     PROFILES = "PROFILES"
     COUNTRY = "COUNTRY"
@@ -72,6 +82,22 @@ class CompilePackage(WayfarerAlgorithm):
                 fileFilter=self.tr("OSM PBF extracts (*.osm.pbf *.pbf);;All files (*.*)"),
             )
         )
+        self.addParameter(
+            QgsProcessingParameterMultipleLayers(
+                self.MORE_INPUTS,
+                self.tr("More extracts to join, across a border (optional)"),
+                layerType=QgsProcessing.TypeFile,
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFeatureSource(
+                self.CLIP,
+                self.tr("Area to keep (polygons, optional)"),
+                [QgsProcessing.TypeVectorPolygon],
+                optional=True,
+            )
+        )
         add_compile_parameters(self)
 
     def processAlgorithm(self, parameters, context, feedback):
@@ -82,8 +108,20 @@ class CompilePackage(WayfarerAlgorithm):
             output += ".mrt"
         request = {"input": source, "output": output}
         request.update(compile_options(self, parameters, context))
-        feedback.pushInfo(self.tr("Compiling {} to {}").format(source, output))
-        report = run_compile(self, lib, request, feedback)
+        more = [path for path in self.parameterAsFileList(parameters, self.MORE_INPUTS, context) if path]
+        if more:
+            request["additionalInputs"] = more
+        area = self.parameterAsSource(parameters, self.CLIP, context)
+        feedback.pushInfo(self.tr("Compiling {} to {}").format(", ".join([source] + more), output))
+        with tempfile.TemporaryDirectory(prefix="wayfarer-") as folder:
+            if area is not None:
+                transform = geo.to_wgs84_transform(area.sourceCrs(), context)
+                request["clip"] = os.path.join(folder, "area.geojson")
+                with open(request["clip"], "w", encoding="utf-8") as file:
+                    json.dump(geo.polygons_geojson(area.getFeatures(), transform), file)
+            report = run_compile(self, lib, request, feedback)
+        for warning in report.get("inputWarnings") or []:
+            feedback.pushWarning(warning)
         if self.parameterAsBool(parameters, self.MAKE_DEFAULT, context):
             engine.set_setting("packagePath", output)
         return {self.OUTPUT: output, self.REPORT: json.dumps(report)}

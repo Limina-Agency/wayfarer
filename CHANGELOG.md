@@ -9,6 +9,121 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Compile several extracts into one package, cut to a polygon** (FEAT-D2,
+  FEAT-D3). `wayfarer compile malopolskie.osm.pbf slovakia.osm.pbf --clip
+  tatras.geojson -o tatras.mrt` makes one package for an area across a
+  border; either option works without the other. A road with a node inside the
+  polygon is kept whole, and one that crosses without a node inside is left
+  out. Where extracts overlap the newest is used, so their order doesn't
+  matter. The package has one country and time zone and records the polygon's
+  hash. In requests: `additionalInputs` and `clip`; in Python,
+  `wayfarer.compile([a, b], out, clip=...)`; in QGIS, two new inputs of the
+  compile tool. Results list `inputWarnings`, for example about extracts of
+  different dates. Requests without the options compile as before, to the
+  same bytes.
+  - Rust: `CompileStage` has a new first stage, `PrepareInput`
+    (`prepare_input`), reported only by such compiles; an exhaustive `match`
+    needs an arm for it.
+- **Packages are a fifth smaller, and need this version to open.** What
+  searches read of an edge (target, twin, access, flags, road rank, junction
+  byte, inferred speed, durations) is packed ten edges to a cache line: 6.4
+  bytes an edge and small tables instead of 23
+  (`docs/design/packed-edges.md`). Poland is 1.96 GB instead of 2.41,
+  Małopolskie 181 MB instead of 224. A cold drive of 322 km on average on
+  Poland needs 11.2 MiB of the file instead of 13.7 (70 MiB read instead of
+  92 with the system's read-ahead). Warm requests and compiles take as long
+  as before; routes and costs are the same.
+  - Engines of 0.8 and before refuse a new package as too new
+    (`RoutingPackageError::TooNew`). This version opens theirs as before.
+  - A package's dataset hash changes when it is compiled again, so overlay
+    sets bound to the old one don't match the new one.
+  - In `wayfarer-package`, `Sections` has accessors (`edge_target(edge)`,
+    `edge_twin`, `edge_flags`, `edge_road_rank`, `edge_inferred_speed`,
+    `edge_access`, `edge_durations(column)`) in place of the arrays of those
+    names. The compile report has `packedEdges`.
+- **Matrices on a large package no longer build a metric they gain nothing
+  from.** With enough destination-only roads (a car park, a private street)
+  around its points, a matrix customized CCH potentials from its own costs
+  and threw them away afterwards: 4 s and 1.2 GiB on Poland. The stored
+  potentials bound those roads as well, so now only costs below them, such as
+  discounts, make it build one. What a request changes is also compared with
+  the potentials once, not again for every cell. On Poland's package, 4
+  cores, a 100 x 100 matrix across Warsaw takes 4.3 s instead of 8.2, the
+  next one 2.7 s instead of 5.8, at a peak of 2.6 GiB instead of 4.0. Answers
+  are the same.
+- **`wayfarer compile-bundle` stores what a bundle's first routes measured.**
+  It ends with what `Bundle::store_landmarks` (cars and walkers) and
+  `Bundle::store_portals` write, `manifest.landmarks-*.bin` and
+  `manifest.portals.bin` beside the manifest. Before, a host had to call them
+  itself, or the first route of every process measured the landmarks again.
+  On Poland's 216 containers (4 cores) that takes 1.4 s and 14 MB more, and
+  the first car route after a trusted open takes 54 to 58 ms instead of 390
+  to 406, the first walk 117 to 162 instead of 639 to 687. From a cold page
+  cache the first car route takes 130 to 140 ms instead of 504 to 520. Copy
+  the files along with the packages: a bundle without them, or with another
+  bundle's, routes the same but measures again.
+- **Faster: leg building.** A leg's edge records share the attributes of
+  their class instead of copying them, and are read straight into the leg.
+  On the Małopolskie corpus drives, building a leg takes 11 % fewer
+  instructions and the whole request 7 % fewer (walks: 8 % and 2 %); in
+  time, 13 % and 8 % less.
+  Responses are the same bytes.
+- **Changed (Rust): `wayfarer_package::GraphViewEdge`.** `shared_info` is an
+  `Arc<SharedEdgeInfo>` that edges of a class share: its
+  `shared_edge_info_id`, `osm_way_id` and `geometry` are left at their
+  defaults. The edge's own are `edge.shared_edge_info_id`, the new
+  `osm_way_id` and `geometry` (as `GeoPoint`s in the stored direction), and
+  `directed_geometry()` gives the polyline in the direction of travel. In
+  `wayfarer::internals`, `PackageGraphView::edge_records_for_path` is gone.
+- **Added: voice prompts timed by speed.** Navigation progress has a
+  `voicePrompt` when a prompt is due: `early`, `near` or `now`, 75, 20 and 5
+  seconds before the maneuver at the sample's speed (the route's expected
+  speed without one), each once, with the maneuver after it when that follows
+  at once. `lastVoicePrompt` carries what was given from progress to
+  progress, `durationToNextManeuverSeconds` is new, and the options'
+  `voicePrompts` change the times. See `docs/guidance.md`.
+- **Changed: the status `approaching_maneuver` follows the sample's speed.**
+  It starts 5 seconds before the maneuver when that is farther than
+  `approachingManeuverDistanceMeters` (80 m by default, so above 58 km/h);
+  samples without a speed keep the fixed distance.
+  `voicePrompts.nowSeconds: 0` keeps the fixed distance.
+- **Added: a departure per leg.** A route request's `legDeparturesAtMs` has
+  one entry per leg, a UTC time or `null` for "leaves when the leg before
+  arrives", and each leg's overlay windows, conditional restrictions and
+  traffic speeds are evaluated at its own departure instead of the trip's.
+  The result then has `legTimes`, each leg's departure and arrival.
+  `wayfarer route --via-depart-at`, `route_points(leg_departures=)` in
+  Python. Requests without it are answered as before. See
+  `docs/time-of-day.md`.
+- **Added: a request's own UTC offset.** `options.utcOffsetS` reads
+  conditional restrictions and traffic speeds' time bands at that offset
+  instead of in the package's time zone, for packages that span two zones,
+  on every request with `options`. `--utc-offset` on the command line, where
+  a `--depart-at` without an offset is read in it too.
+  `BoundTrafficSpeeds::active_rules_in` lists the rules that hold at an
+  offset.
+- **Fixed: the network export read conditional restrictions in UTC** when
+  its costing set `conditionalRestrictionEvalAtMs`, not in the package's
+  local time as routes do.
+- **Fixed: which of two equal routes is given** no longer depends on rounding.
+  A destination at a crossroads snaps to every edge there, at distances that
+  differ in their last bits, and those bits could decide between a route that
+  ends on one edge and the same route with a zero-length step onto the next.
+  The route with fewer edges is given now, whatever bounds the search. Costs
+  are the same.
+- **Added: automatic legs** (FEAT-X1b, `docs/design/off-road.md` section 9). A
+  route's `legs` take `"auto"` (`RouteLegMode::Auto`): the engine takes the
+  roads or a straight line, whichever costs less, and the straight line where
+  there is no route. The line costs what an off-network stretch does, so with
+  the defaults a walker goes straight when the roads cost more than twice the
+  time across; `offNetwork.costFactor` 1 compares with the time itself. It is
+  at most twice `offNetwork.maxRadiusM` long and crosses no motorway and no
+  active `no_go` overlay. The engine doesn't know water, rail or buildings, so
+  the line may cross a river. A request with an automatic leg has `offNetwork`
+  on, with the profile's defaults if it sets none. New in the result:
+  `legChoices`, with what each automatic leg chose, why, and what both ways
+  take. Requests without `"auto"` give the same results. For Rust callers
+  `RouteLegMode` has a new variant and `RouteResult` a new field.
 - **A bundle's first routes wait less for the disk**
   (`experimental-regions`). A cold route found its containers one after
   another and waited for the disk at every step. Once its overlay is done,

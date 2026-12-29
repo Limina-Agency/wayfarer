@@ -11,7 +11,6 @@ use crate::types::{
     GeoPoint, RouteIsochroneBucket, RouteIsochroneMetric, RouteIsochroneRequest,
     RouteIsochroneResult,
 };
-use wayfarer_package::directed_geometry;
 
 #[derive(Clone, Copy)]
 struct IsochroneLabel {
@@ -778,7 +777,7 @@ pub(super) fn isochrone_result(
 
 /// The point at `fraction` of the edge's length along its directed geometry.
 fn point_at_fraction(record: &GraphViewEdge, fraction: f64) -> Option<GeoPoint> {
-    let geometry = directed_geometry(&record.shared_info, record.edge.traversal_direction);
+    let geometry = record.directed_geometry();
     if geometry.len() < 2 {
         return None;
     }

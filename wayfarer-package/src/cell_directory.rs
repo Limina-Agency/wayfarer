@@ -21,6 +21,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::cch_order::{CellTreeEntry, NO_PARENT};
+use crate::edges::{EdgeBlock, PackedEdges};
 use crate::format::Section;
 
 /// The bytes of one [`CellEntry`].
@@ -366,6 +367,9 @@ pub enum CellExtent {
     Node(usize),
     /// `unit` bytes per edge.
     Edge(usize),
+    /// The [`crate::edges::EdgeBlock`]s that hold the entry's edges, those
+    /// at its ends with other entries' edges in them.
+    EdgeBlocks,
     /// A column-major f32 column per cost column: each column's edges.
     EdgeColumns,
     /// `unit` bytes per shared info.
@@ -382,7 +386,7 @@ pub enum CellExtent {
 /// per-node, per-edge and per-shared-info section, the shape bytes and the
 /// stored CCH arcs. A section the package leaves empty adds nothing.
 /// Sparse lists, bitmaps and pools are covered by their section hashes only.
-pub const HASHED_SECTIONS: [(Section, CellExtent); 26] = [
+pub const HASHED_SECTIONS: [(Section, CellExtent); 27] = [
     (Section::NodeFirstOut, CellExtent::Node(4)),
     (Section::NodeLatE7, CellExtent::Node(4)),
     (Section::NodeLngE7, CellExtent::Node(4)),
@@ -407,6 +411,7 @@ pub const HASHED_SECTIONS: [(Section, CellExtent); 26] = [
     (Section::NodeSourceIdLow, CellExtent::Node(4)),
     (Section::NodeSourceIdHigh, CellExtent::Node(2)),
     (Section::SharedInfoCostTuple32, CellExtent::Shared(4)),
+    (Section::EdgeBlocks, CellExtent::EdgeBlocks),
     (Section::CchFirstUp, CellExtent::Node(8)),
     (Section::CchUpHead, CellExtent::Arc),
 ];
@@ -509,6 +514,7 @@ pub fn build<'r, E>(
             CellExtent::Node(unit) | CellExtent::Edge(unit) | CellExtent::Shared(unit) => {
                 vec![(0, unit as u64)]
             }
+            CellExtent::EdgeBlocks => vec![(0, size_of::<EdgeBlock>() as u64)],
             CellExtent::Shape => vec![(0, 1)],
             CellExtent::Arc => vec![(0, 4)],
             CellExtent::EdgeColumns => {
@@ -533,6 +539,11 @@ pub fn build<'r, E>(
                 let ids = match extent {
                     CellExtent::Node(_) => ranges.nodes.clone(),
                     CellExtent::Edge(_) | CellExtent::EdgeColumns => ranges.edges.clone(),
+                    CellExtent::EdgeBlocks => {
+                        let edges = ranges.edges.start as usize..ranges.edges.end as usize;
+                        let blocks = PackedEdges::blocks_of(edges);
+                        blocks.start as u64..blocks.end as u64
+                    }
                     CellExtent::Shared(_) => ranges.shared.clone(),
                     CellExtent::Shape => ranges.shape.clone(),
                     CellExtent::Arc | CellExtent::ArcColumns => {

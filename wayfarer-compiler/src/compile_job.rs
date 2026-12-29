@@ -42,7 +42,7 @@ impl CompileJob {
     /// stops the compile; [`CompileJob::wait`] then returns
     /// [`CompileError::Cancelled`].
     pub fn start(request: CompileRequest, cancel: CancelToken) -> CompileJob {
-        let progress = Arc::new(Mutex::new(CompileProgress::starting()));
+        let progress = Arc::new(Mutex::new(CompileProgress::before(&request)));
         let shared = Arc::clone(&progress);
         let token = cancel.clone();
         let spawned = std::thread::Builder::new()

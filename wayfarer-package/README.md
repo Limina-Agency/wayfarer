@@ -63,6 +63,7 @@ compactly or derived from others, so read them through the accessors:
 | Route refs | `si_route_refs.get(shared)` | Offsets per attribute class into `SharedInfoRouteRefPool`. |
 | Shapes | `Sections::shared_shape`, `Sections::edge_shape` | `ShapeStart` (`u32`, format 2) or `ShapeStart64` (`u64`, format 3) holds every `SHAPE_START_STRIDE`th (16th) offset (`ByteOffsets`); the shapes between are skipped (`skip_shape`). |
 | Node unit vectors | `Sections::xyz` | Fixed point (`NodeXyzFixed`), within `FIXED_XYZ_MARGIN_M` of the exact vector. |
+| Edge targets, twins, access, flags, road rank, junction byte, inferred speed, durations | `Sections::edge_target`, `edge_twin`, `edge_access`, `edge_flags`, `edge_road_rank`, `junction`, `edge_inferred_speed`, `edge_durations(column)` | Packed since the version after 0.8 (`EdgeBlocks` and the class tables, `docs/design/packed-edges.md`); an array per field in format 2 and older format-3 packages. |
 | In-edges, edge sources, end headings | `Sections::in_edges`, `Sections::edge_source`, `Sections::heading_end` | Derived from each edge's twin (`EdgeTwin`, the reverse edge of the same shared info) and the edges without one (`LoneInEdge`, `LoneHeadingEnd`). |
 
 ## Status

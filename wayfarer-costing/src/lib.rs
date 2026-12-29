@@ -514,7 +514,11 @@ impl<'a> CostModel<'a> {
             &previous.shared_info,
             &next.edge,
             &next.shared_info,
-            &|| same_signed_corridor(&previous.shared_info, &next.shared_info),
+            &|| {
+                // A record's way is its own, not its shared info's.
+                (previous.osm_way_id != 0 && previous.osm_way_id == next.osm_way_id)
+                    || same_signed_corridor(&previous.shared_info, &next.shared_info)
+            },
         )
     }
 

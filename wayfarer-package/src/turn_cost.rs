@@ -106,7 +106,7 @@ impl TurnGraph for Sections<'_> {
 
     #[inline]
     fn edge_target(&self, edge: u32) -> u32 {
-        self.edge_target[edge as usize]
+        self.edge_target(edge as usize)
     }
 
     #[inline]
@@ -116,7 +116,7 @@ impl TurnGraph for Sections<'_> {
 
     #[inline]
     fn flags(&self, edge: u32) -> u8 {
-        self.edge_flags[edge as usize]
+        self.edge_flags(edge as usize)
     }
 
     #[inline]
@@ -131,7 +131,7 @@ impl TurnGraph for Sections<'_> {
 
     #[inline]
     fn road_rank(&self, edge: u32) -> u8 {
-        self.road_rank[edge as usize]
+        self.edge_road_rank(edge as usize)
     }
 
     fn same_corridor(&self, left: u32, right: u32) -> bool {
@@ -205,8 +205,14 @@ impl TurnFrom {
         }
     }
 
-    /// The turn onto `next`.
+    /// The edge's `EDGE_FLAG_*` bits.
     #[inline]
+    pub fn flags(&self) -> u8 {
+        self.flags
+    }
+
+    /// The turn onto `next`.
+    #[inline(always)]
     pub fn turn(&self, g: &impl TurnGraph, next: u32) -> Turn {
         if self.shared_info == g.shared_info(next) {
             let reversed = (self.flags ^ g.flags(next)) & EDGE_FLAG_SHAPE_REVERSED;
@@ -387,7 +393,7 @@ fn entry_floors(g: &impl TurnGraph, node: u32, before: &mut Vec<u32>) -> Vec<(u3
 pub fn turn_floor(g: &Sections<'_>, edge: u32) -> f32 {
     let mut before = Vec::new();
     let edge_index = edge as usize;
-    let (source, target) = (g.edge_source(edge_index), g.edge_target[edge_index]);
+    let (source, target) = (g.edge_source(edge_index), g.edge_target(edge_index));
     let (mut beta, mut alpha) = (0.0, 0.0);
     if g.is_complete(source as usize) {
         g.edges_into(source as usize, &mut before);

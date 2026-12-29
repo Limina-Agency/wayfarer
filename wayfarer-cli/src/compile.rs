@@ -32,7 +32,7 @@ pub(crate) const CANCELLED_STATUS: i32 = 130;
 /// status 130.
 ///
 /// Instead of paths and flags, `--request` takes the compile as JSON
-/// ({"input", "output", "scratchDir", "graphId", "country", "timeZone", "memory":
+/// ({"input", "additionalInputs", "clip", "output", "scratchDir", "graphId", "country", "timeZone", "memory":
 /// "standard"|"low", "threads", "profiles", "storedPotentials", "storedTurnMetrics", "container"}), the same
 /// JSON the C ABI takes.
 /// With `--protocol` the command speaks the host protocol (version 1): JSON
@@ -40,13 +40,15 @@ pub(crate) const CANCELLED_STATUS: i32 = 130;
 /// process; see the wayfarer-cli README.
 #[derive(Debug, Args)]
 pub(crate) struct CompileArgs {
-    /// The OpenStreetMap extract.
+    /// The OpenStreetMap extract, or several to compile into one package
+    /// (for an area across their borders). Where they overlap the newest is
+    /// used; the package has one country and time zone.
     #[arg(
         value_name = "input.osm.pbf",
         required_unless_present = "request",
         conflicts_with = "request"
     )]
-    input: Option<PathBuf>,
+    inputs: Vec<PathBuf>,
     /// Where to write the package (replaced only by a complete one).
     #[arg(
         short,
@@ -56,6 +58,11 @@ pub(crate) struct CompileArgs {
         conflicts_with = "request"
     )]
     output: Option<PathBuf>,
+    /// Compile only the roads inside the polygons of a GeoJSON file. A road
+    /// with a node inside is kept whole; one that crosses the area without a
+    /// node inside is left out.
+    #[arg(long, value_name = "area.geojson", conflicts_with = "request")]
+    clip: Option<PathBuf>,
     /// The ISO country code recorded in the package.
     #[arg(long, value_name = "CC", conflicts_with = "request")]
     country: Option<String>,
@@ -144,6 +151,10 @@ pub(crate) struct CompileArgs {
         conflicts_with = "request"
     )]
     package_format: Option<PackageFormat>,
+    /// Keep an array per edge field instead of packing them, for engines of
+    /// 0.8: the package is about a quarter larger.
+    #[arg(long, hide = true, conflicts_with = "request")]
+    unpacked_edges: bool,
     /// Compile one container of a bundle, as the JSON in FILE says (the
     /// request's "container"): {"map": "map.json", "container": N, "haloM"}
     /// for a container of a map from `wayfarer partition`, or
@@ -157,7 +168,7 @@ pub(crate) struct CompileArgs {
     #[arg(long, value_name = "FILE")]
     request: Option<PathBuf>,
     /// Speak the host protocol: JSON events on stdout (needs --request).
-    #[arg(long, requires = "request", conflicts_with_all = ["input", "output"])]
+    #[arg(long, requires = "request", conflicts_with_all = ["inputs", "output"])]
     protocol: bool,
     /// Host protocol: the parent holds stdin open; EOF cancels the compile.
     #[arg(long, requires = "protocol")]
@@ -167,8 +178,10 @@ pub(crate) struct CompileArgs {
 impl CompileArgs {
     /// The request the paths and flags describe (`None` with `--request`).
     pub(crate) fn request_from_flags(&self) -> Option<Result<CompileRequest, String>> {
-        let (input, output) = (self.input.clone()?, self.output.clone()?);
-        let mut request = CompileRequest::new(input, output);
+        let (input, additional) = self.inputs.split_first()?;
+        let mut request = CompileRequest::new(input, self.output.clone()?);
+        request.additional_inputs = additional.to_vec();
+        request.clip = self.clip.clone();
         request.scratch_dir = self.scratch_dir.clone();
         request.graph_id = self.graph_id.clone();
         request.country = self.country.clone();
@@ -185,6 +198,7 @@ impl CompileArgs {
         request.attribute_groups = self.attributes.unwrap_or_default();
         request.terrain = self.terrain.clone();
         request.package_format = self.package_format.unwrap_or_default();
+        request.packed_edges = !self.unpacked_edges;
         if let Some(path) = &self.container {
             let spec = std::fs::read_to_string(path)
                 .map_err(|error| format!("{}: {error}", path.display()))
@@ -279,6 +293,9 @@ pub(crate) fn run(args: CompileArgs) -> Result<(), Failure> {
             // quality reasons, `wayfarer info`).
             for reason in result.graph_manifest.quality.input_report.reasons() {
                 eprintln!("warning: {reason}");
+            }
+            for warning in &result.input_warnings {
+                eprintln!("warning: {warning}");
             }
             crate::query::print_result(&result, &warnings)
         }

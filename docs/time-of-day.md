@@ -147,8 +147,8 @@ and `TrafficSpeeds::from_json`; the JSON Schema is
 
 ## The departure time
 
-A request is evaluated at **one time**: `departureAtMs` (UTC milliseconds),
-or `options.costing.conditionalRestrictionEvalAtMs` when that is set. Overlay
+A request is evaluated at **one time** (a route can have one per leg, below):
+`departureAtMs` (UTC milliseconds), or `options.costing.conditionalRestrictionEvalAtMs` when that is set. Overlay
 windows, conditional restrictions (`no @ (Mo-Fr 07:00-09:00)`) and traffic
 speeds all follow it. A document with time bands and a request without a time
 is refused (`invalid_request`): the engine never reads the clock, so a host
@@ -160,6 +160,62 @@ On the command line, `--depart-at` takes ISO 8601: `2026-12-08T08:00` (or
 `RoutingEngine::utc_ms_from_local_ms` converts a local wall-clock time to
 UTC; a local time that a daylight saving switch skips is read in standard
 time, and one that happens twice is the earlier.
+
+### Another local time
+
+A package has one time zone. For a trip in the other zone of an extract that
+spans two, the request sets its own: `options.utcOffsetS`, the offset east of
+UTC in seconds (7200 for UTC+2, at most a day either way). Conditional
+restrictions and time bands are then read at that offset instead of in the
+package's zone, for the whole request, and daylight saving time is the
+host's to include. It works on every request with `options`. On the command
+line it is `--utc-offset +02:00`, and a `--depart-at` without an offset is
+read in it too. It moves no instant: `departureAtMs` and overlay windows
+stay UTC.
+
+### A departure per leg
+
+A route with stops can wait at them. `legDeparturesAtMs` has one entry per
+leg, a UTC time or `null`, and each leg's overlay windows, conditional
+restrictions and traffic speeds are evaluated when that leg leaves:
+
+```json
+{
+  "locations": [
+    { "point": { "lat": 50.0614, "lng": 19.9366 } },
+    { "point": { "lat": 50.0470, "lng": 19.9450 } },
+    { "point": { "lat": 50.0790, "lng": 19.9100 } }
+  ],
+  "profile": "wheeled",
+  "departureAtMs": 1796713200000,
+  "legDeparturesAtMs": [null, 1796724000000]
+}
+```
+
+- A leg leaves at its time, or when the leg before it arrives if that is
+  later. `null` leaves on arrival; for the first leg it is `departureAtMs`,
+  and a time there takes `departureAtMs`'s place. `[null, null]` is a trip
+  without stops whose legs each meet the conditions of their own departure.
+- The result's `legTimes` has each leg's `departureAtMs` and `arrivalAtMs`.
+  The route's `durationS` stays travel time alone; a wait is the gap between
+  two entries.
+- The list has one entry per leg, the first leg needs a time, and
+  `conditionalRestrictionEvalAtMs` can't be set with it (`invalid_request`).
+- Inside a leg the time stands still, as in a request without the list.
+- A direct leg (`"legs": ["direct", …]`) counts with its own travel time.
+  The leg after it is evaluated within seconds of the time reported: the
+  direct leg is timed to the stop itself before the next leg has snapped.
+
+On the command line, `--via-depart-at` gives the time the trip leaves each
+`--via` (or each stop between the first and last of `--stops`), or
+`arrival`:
+
+```sh
+wayfarer route malopolskie.mrt --from 50.0614,19.9366 --via 50.0470,19.9450 \
+    --to 50.0790,19.9100 --depart-at 2026-12-08T08:00 --via-depart-at 2026-12-08T11:00
+```
+
+From Python it is `route_points(..., leg_departures=[None, "2026-12-08T11:00"])`.
 
 From Python, every keyword form and the `wayfarer.geo` helpers take
 `depart_at` (a naive `datetime` or ISO text is local time in the package's
@@ -216,8 +272,8 @@ itself.
 
 ## Limits
 
-- **One evaluation time per request.** A trip keeps the speeds of its
-  departure for its whole length; a 90-minute drive that starts at 09:00
+- **One evaluation time per request, or per leg.** A leg keeps the speeds of
+  its departure for its whole length; a 90-minute drive that starts at 09:00
   never meets the 09:30 change. Evaluating speeds, restrictions and overlay
   windows along the route (time-dependent routing, `FEAT-W1`) and arrive-by
   (`FEAT-W2`) are the follow-ups.

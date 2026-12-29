@@ -8,7 +8,8 @@ use std::sync::Arc;
 use chrono::{DateTime, NaiveDateTime};
 use clap::Args;
 use wayfarer::{
-    BoundTrafficSpeeds, MobilityProfile, RoutingEngine, TrafficSpeeds, TrafficSpeedsRef,
+    BoundTrafficSpeeds, MobilityProfile, RouteOptions, RoutingEngine, TrafficSpeeds,
+    TrafficSpeedsRef,
 };
 
 use crate::Failure;
@@ -29,6 +30,13 @@ pub(crate) struct TrafficArgs {
     /// `departureAtMs`.
     #[arg(long, value_name = "TIME", value_parser = parse_depart_at)]
     pub(crate) depart_at: Option<DepartAt>,
+    /// The local time to use instead of the package's time zone, as an
+    /// offset from UTC (`+02:00`, `-05:00`, `Z`): for the other time zone
+    /// of a package that spans two. `--depart-at` without an offset, time
+    /// bands and conditional restrictions are read in it. Overrides a
+    /// request's `options.utcOffsetS`.
+    #[arg(long, value_name = "OFFSET", value_parser = parse_utc_offset, allow_hyphen_values = true)]
+    pub(crate) utc_offset: Option<i32>,
 }
 
 /// A `--depart-at` time: an instant, or a wall-clock time in the package's
@@ -37,6 +45,53 @@ pub(crate) struct TrafficArgs {
 pub(crate) enum DepartAt {
     Utc(i64),
     Local(i64),
+}
+
+impl DepartAt {
+    /// The time in UTC: a wall-clock time is in the local time
+    /// `utc_offset_s` from UTC, or in the package's zone without one.
+    pub(crate) fn utc_ms(self, engine: &RoutingEngine, utc_offset_s: Option<i32>) -> i64 {
+        match (self, utc_offset_s) {
+            (Self::Utc(ms), _) => ms,
+            (Self::Local(local_ms), Some(offset_s)) => {
+                local_ms.saturating_sub(i64::from(offset_s) * 1000)
+            }
+            (Self::Local(local_ms), None) => engine.utc_ms_from_local_ms(local_ms),
+        }
+    }
+}
+
+/// An offset from UTC in seconds: `Z` or `±HH:MM` (`±HH` and `±HHMM` too).
+fn parse_utc_offset(text: &str) -> Result<i32, String> {
+    let error = || format!("`{text}` is not an offset from UTC (+02:00, -05:30 or Z)");
+    if matches!(text, "Z" | "z") {
+        return Ok(0);
+    }
+    let (sign, digits) = match text.split_at_checked(1) {
+        Some(("+", digits)) => (1, digits),
+        Some(("-", digits)) => (-1, digits),
+        _ => return Err(error()),
+    };
+    let (hours, minutes) = match digits.split_once(':') {
+        Some((hours, minutes)) if minutes.len() == 2 => (hours, minutes),
+        None if digits.len() == 4 && digits.is_ascii() => digits.split_at(2),
+        None => (digits, "00"),
+        _ => return Err(error()),
+    };
+    if hours.len() != 2
+        || !hours
+            .bytes()
+            .chain(minutes.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return Err(error());
+    }
+    let hours = hours.parse::<i32>().map_err(|_| error())?;
+    let minutes = minutes.parse::<i32>().map_err(|_| error())?;
+    if hours > 23 || minutes > 59 {
+        return Err(error());
+    }
+    Ok(sign * (hours * 3_600 + minutes * 60))
 }
 
 /// ISO 8601 with `T` or a space, minutes or seconds (with a fraction), and
@@ -82,7 +137,8 @@ pub(crate) fn parse_depart_at(text: &str) -> Result<DepartAt, String> {
 /// What the flags resolved to on one package.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Traffic {
-    departure_at_ms: Option<i64>,
+    depart_at: Option<DepartAt>,
+    utc_offset_s: Option<i32>,
     speeds: Option<Arc<BoundTrafficSpeeds>>,
     /// Whether the active rules were noted already (a batch notes once).
     noted: std::cell::Cell<bool>,
@@ -90,12 +146,8 @@ pub(crate) struct Traffic {
 
 impl TrafficArgs {
     /// Reads and binds `--speeds` (reporting unresolved selectors on
-    /// stderr) and converts `--depart-at` to UTC in the package's zone.
+    /// stderr).
     pub(crate) fn resolve(&self, engine: &RoutingEngine) -> Result<Traffic, Failure> {
-        let departure_at_ms = self.depart_at.map(|at| match at {
-            DepartAt::Utc(ms) => ms,
-            DepartAt::Local(local_ms) => engine.utc_ms_from_local_ms(local_ms),
-        });
         let speeds = match &self.speeds {
             None => None,
             Some(path) => {
@@ -108,7 +160,8 @@ impl TrafficArgs {
             }
         };
         Ok(Traffic {
-            departure_at_ms,
+            depart_at: self.depart_at,
+            utc_offset_s: self.utc_offset,
             speeds,
             noted: std::cell::Cell::new(false),
         })
@@ -116,24 +169,29 @@ impl TrafficArgs {
 }
 
 impl Traffic {
-    /// Sets a request's departure and traffic speeds from the flags (a flag
-    /// overrides the request's own), and notes on stderr which rules hold
+    /// Sets a request's departure, UTC offset and traffic speeds from the
+    /// flags (a flag overrides the request's own), and notes on stderr which rules hold
     /// at the departure for `profile`.
     pub(crate) fn apply(
         &self,
+        engine: &RoutingEngine,
         profile: MobilityProfile,
+        options: &mut RouteOptions,
         departure_at_ms: &mut Option<i64>,
         traffic_speeds: &mut Option<TrafficSpeedsRef>,
     ) {
-        if let Some(at) = self.departure_at_ms {
-            *departure_at_ms = Some(at);
+        if self.utc_offset_s.is_some() {
+            options.utc_offset_s = self.utc_offset_s;
+        }
+        if let Some(at) = self.depart_at {
+            *departure_at_ms = Some(at.utc_ms(engine, options.utc_offset_s));
         }
         if let Some(bound) = &self.speeds {
             *traffic_speeds = Some(TrafficSpeedsRef::from(bound.clone()));
             if self.noted.replace(true) {
                 return;
             }
-            let active = bound.active_rules(*departure_at_ms, profile);
+            let active = bound.active_rules_in(*departure_at_ms, options.utc_offset_s, profile);
             let rules = bound.document().rules.len();
             let names = active
                 .iter()
@@ -249,6 +307,20 @@ fn sample<T: std::fmt::Display>(values: &[T]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utc_offsets_parse() {
+        assert_eq!(parse_utc_offset("+02:00"), Ok(7_200));
+        assert_eq!(parse_utc_offset("-05:30"), Ok(-19_800));
+        assert_eq!(parse_utc_offset("+0545"), Ok(20_700));
+        assert_eq!(parse_utc_offset("-03"), Ok(-10_800));
+        assert_eq!(parse_utc_offset("Z"), Ok(0));
+        for bad in [
+            "", "2", "02:00", "+2", "+2:00", "+24:00", "+02:60", "+02:0", "+-1:00", "+é1", "CET",
+        ] {
+            assert!(parse_utc_offset(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn departure_times_parse_as_local_or_zoned() {

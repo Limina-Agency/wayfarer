@@ -132,7 +132,7 @@ From `wayfarer-package/src/format.rs`:
 | 12 | 4 | table entry count | was the fixed section count |
 | 16 | 8 | table offset (64-aligned) | new; format 2's table always followed the header |
 | 24 | 48 | node, edge, shared info, simple restriction, complex restriction and column counts, u64 each | same counts, moved by 8 bytes |
-| 72 | 8 | layout flags: bit 0 node E7 positions derived from `NodeXyzFixed`; every other bit must be zero | an unknown bit now refuses the package (`TooNew`) instead of being ignored |
+| 72 | 8 | layout flags: bit 0 node E7 positions derived from `NodeXyzFixed`, bit 1 nodes numbered by rank (section 8), bit 2 packed edges (`packed-edges.md`); every other bit must be zero | an unknown bit now refuses the package (`TooNew`) instead of being ignored |
 | 80 | 8 | edge id base | same |
 | 88 | 136 | zero | the profile columns, heuristics and format 1's landmark count move out |
 | 224 | 32 | root checksum (the content hash, section 4) | was at 152 |
@@ -552,9 +552,9 @@ one.
 | 0 | 16 | region id (assigned by the bundle) | zero |
 | 16 | 16 | bundle id | zero |
 | 32 | 16 | extent of the owned nodes: min lat, min lng, max lat, max lng (E7, i32) | the nodes' bounding box |
-| 48 | 32 | boundary hash: FEAT-D2's canonical polygon hash of the region's boundary | the clip polygon's hash, or zero |
+| 48 | 32 | boundary hash: FEAT-D2's canonical polygon hash of the region's boundary | the clip polygon's hash, or zero without one |
 | 80 | 4 | halo width in metres | zero |
-| 84 | 4 | cut rule: 0 none, 1 polygon, 2 banded min cut, 3 dissection cell, 4 container map | 0 |
+| 84 | 4 | cut rule: 0 none, 1 polygon, 2 banded min cut, 3 dissection cell, 4 container map | 1 with a clip polygon, else 0 |
 | 88 | 4 | cut parameter (band width in metres, cell level, or index in the container map) | zero |
 | 92 | 4 | flags: bit 0 the package holds foreign-owned stub nodes (`NodeOwner` present) | zero |
 
@@ -572,6 +572,20 @@ without nodes), and flag bit 0 without a section 258 (`NodeOwner`) in the
 table or the reverse. A flag bit it doesn't know needs a newer build
 (`TooNew`). `wayfarer info` prints the region. Małopolskie's extent is
 49.1502309° to 50.5541784° N, 19.0589264° to 21.4403995° E.
+
+*As built (0.9): clipped compiles.* A compile with a clip polygon writes cut
+rule 1 and the polygon's canonical hash (`wayfarer_package::clip`), so its
+dataset hash differs from the same roads' without one. Positions are rounded
+to 1e-7 degrees as `(lat, lng)`; a ring is open, has no repeated position and
+starts at its smallest one, in the direction that sorts first; rings are
+sorted. The rings of one GeoJSON geometry are read by the even-odd rule.
+Separate geometries may overlap, so those whose boxes meet go in different
+sets, and the area is what any set covers. The hash is BLAKE3 over `wayfarer
+clip polygon 1` and a zero byte, then per set its ring count and per ring its
+position count (u64) and positions (i32), all little-endian. The cut uses the
+same rounded rings, so one hash always cuts the same nodes. The cut rule: a
+way with any node inside is the region's, whole; a way that crosses without a
+node inside isn't. The clip's own geometry isn't stored.
 
 ### 5.6 `NodeSourceId` (ids 140, 141, mandatory, REQUIRED, IDENTITY)
 
@@ -663,7 +677,7 @@ meets fewer of them (1,724,113 entries against 1,776,124).
 |---|---|---|
 | 0–93 | Format 2's slot numbers, for the sections that survive unchanged: `Metadata` 0, the graph, costs, restrictions, shapes, costing tuples, request sections, attribute classes, strings, junctions, barriers, `NodeXyzFixed`, piece bits, twins, lone in-edges | as today's checks |
 | retired | 6, 22, 24, 27, 28–31, 34, 47–49, 51, 52, 56, 58, 66, 70, 71, 73, 79–85, 93 | never reused |
-| 128–191 | Layout changes of the bump: 128 `ProfileSlots`, 129 `PackageParams`, 130 `EdgeAccess` (u16), 131 `SimpleMask` (u16), 132 `ComplexMask` (u16), 133 `BarrierAccess` (u32), 134 `NodeReachSaturated` (u16), 135 `ShapeStart` (u64), 136 `AttrClassStart` (u64), 137 `StringStart` (u64), 138 `GridBlocks`, 139 `GridBlockCellStart` (block-relative u32), 140/141 `NodeSourceId`, 142 `SharedInfoCostTuple` (u32) | mandatory |
+| 128–191 | Layout changes of the bump: 128 `ProfileSlots`, 129 `PackageParams`, 130 `EdgeAccess` (u16), 131 `SimpleMask` (u16), 132 `ComplexMask` (u16), 133 `BarrierAccess` (u32), 134 `NodeReachSaturated` (u16), 135 `ShapeStart` (u64), 136 `AttrClassStart` (u64), 137 `StringStart` (u64), 138 `GridBlocks`, 139 `GridBlockCellStart` (block-relative u32), 140/141 `NodeSourceId`, 142 `SharedInfoCostTuple` (u32); with layout flag bit 2, instead of `EdgeTarget`, `EdgeTwin`, `EdgeAccess`, `EdgeFlags`, `EdgeRoadRank`, `EdgeJunction`, `EdgeInferredSpeed` and `EdgeDuration`: 143 `EdgeBlocks`, 144 `EdgeFarTarget`, 145 `EdgeFarTwin`, 146 `EdgeClassFields`, 147 `EdgeClassPace`, 148 `EdgeExactDuration`, 149 `LoneInTarget` (`packed-edges.md`) | mandatory |
 | 256–319 | Regions: 256 `RegionInfo` (mandatory); 257 `RegionNeighbours`, 258 `NodeOwner`, 259 `PortalEdge`, 260 `PortalRef` (read, written by a virtual seam and a container compile), 264 `PortalBound` (param = columns and turn floor revision, written by a container compile); reserved: 261 `PortalClique` (param = column), 263 `ComponentPortal`; retired: 262, `PortalBound` without turn floors, skipped | optional |
 | 320–383 | Cells and stored potentials: 320 `CchCellTree` (written from format 3 on); 321 `CellDirectory` (written by default from 0.8, `docs/design/paged-package.md`); 322 `CchFirstUp`, 323 `CchUpHead`, 324 `CchMetric` (param = its columns, a bitmask; written by default through 0.8, `docs/design/stored-potentials.md`); 326 `CchSearchArcs` (param = its columns, a bitmask, turn floor revision and slope revision; written by default, sections 11 and 12 there); reserved: 325 `InEdgeIndex` (SC-4) | optional |
 | 512–639 | Feature content: 512 `SegmentElevation` (the `elevation` attribute group, section 6.1); reserved 517 `DirectionalDestinations` (G4b), 518 `ConditionalTurnRestrictions` (W4), 519 `SharedInfoLimits` (P2); 513–516 and 520 are terrain, kept out of format 3 (`format-4.md`) | optional |

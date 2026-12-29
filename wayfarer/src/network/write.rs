@@ -691,7 +691,7 @@ fn write_edge(
 /// The edge's line in its direction of travel, from the package.
 fn edge_line(view: &wayfarer_package::format::Sections<'_>, edge: u32, shape: &mut Vec<GeoPoint>) {
     view.edge_shape(edge, shape);
-    if view.edge_flags[edge as usize] & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED != 0 {
+    if view.edge_flags(edge as usize) & wayfarer_package::format::EDGE_FLAG_SHAPE_REVERSED != 0 {
         shape.reverse();
     }
 }
@@ -711,7 +711,7 @@ fn edge_facts(
 ) -> Option<EdgeFacts> {
     let record = request.leg_record(edge)?;
     Some(EdgeFacts {
-        osm_way_id: (record.shared_info.osm_way_id != 0).then_some(record.shared_info.osm_way_id),
+        osm_way_id: (record.osm_way_id != 0).then_some(record.osm_way_id),
         road_class: enum_name(record.shared_info.road_type),
         name: record.shared_info.name.as_deref().map(str::to_string),
         length_m: f64::from(record.edge.distance_m),

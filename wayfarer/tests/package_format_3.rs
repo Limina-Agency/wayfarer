@@ -20,14 +20,15 @@ use wayfarer_package::cch_order::{CELL_TREE_ENTRY_BYTES, CellTreeEntry, NO_PAREN
 use wayfarer_package::cell_directory::{
     CELL_ENTRY_BYTES, CELL_FLAG_SUBTREE, CELL_HASH_BYTES, CELL_LEVEL_NODES, CellEntry, NO_TREE_NODE,
 };
+use wayfarer_package::edges::BLOCK_EDGES;
 use wayfarer_package::format::{
-    HEADER_V3_LAYOUT_FLAGS, LAYOUT_NODES_BY_RANK, LEG_ATTRS_REVISION, NO_SLOT_COLUMN,
-    NO_SOURCE_NODE_HIGH, NODE_OWNER_SECTION_ID, PARAM_MUST_UNDERSTAND, PORTAL_EDGE_BYTES,
-    PORTAL_ENTERING, PORTAL_REF_BYTES, PORTAL_REF_NO_NODE, PROFILE_SLOT_BYTES, PackageFile,
-    PackageFormat, PackageParams, PackageValidation, PortalEdge, PortalRef, ProfileSlot,
-    REGION_HAS_NODE_OWNER, REGION_INFO_BYTES, REGION_NEIGHBOUR_BYTES, RegionInfo, RegionNeighbour,
-    RoutingPackageError, SECTION_IDENTITY, SECTION_REQUIRED, Section, ValidationMode, cut_rule,
-    param_key, profile_code, turn_floor_param,
+    HEADER_V3_LAYOUT_FLAGS, LAYOUT_NODES_BY_RANK, LAYOUT_PACKED_EDGES, LEG_ATTRS_REVISION,
+    NO_SLOT_COLUMN, NO_SOURCE_NODE_HIGH, NODE_OWNER_SECTION_ID, PARAM_MUST_UNDERSTAND,
+    PORTAL_EDGE_BYTES, PORTAL_ENTERING, PORTAL_REF_BYTES, PORTAL_REF_NO_NODE, PROFILE_SLOT_BYTES,
+    PackageFile, PackageFormat, PackageParams, PackageValidation, PortalEdge, PortalRef,
+    ProfileSlot, REGION_HAS_NODE_OWNER, REGION_INFO_BYTES, REGION_NEIGHBOUR_BYTES, RegionInfo,
+    RegionNeighbour, RoutingPackageError, SECTION_IDENTITY, SECTION_REQUIRED, Section,
+    ValidationMode, cut_rule, param_key, profile_code, turn_floor_param,
 };
 use wayfarer_package::raw::{RawPackage, RawSection, resign};
 use wayfarer_package::region;
@@ -150,7 +151,7 @@ impl Correspondence {
         let key = |view: &wayfarer_package::format::Sections<'_>, source: u32, edge: usize| {
             (
                 source,
-                view.edge_target[edge],
+                view.edge_target(edge),
                 view.edge_length[edge].to_bits(),
                 view.si_way.get(view.edge_shared_info[edge] as usize),
             )
@@ -678,17 +679,17 @@ fn the_table_must_be_sorted_without_repeats() {
 
 #[test]
 fn known_sections_keep_their_element_size_and_flags() {
-    let at = |raw: &RawPackage| raw.position(Section::EdgeTarget.id()).unwrap();
+    let at = |raw: &RawPackage| raw.position(Section::EdgeLength.id()).unwrap();
     let mut raw = format_3();
-    let edge_target = at(&raw);
-    raw.sections[edge_target].element_bytes = 8;
+    let edge_length = at(&raw);
+    raw.sections[edge_length].element_bytes = 8;
     assert!(open_error(&raw).contains("element size"));
     // Dropping IDENTITY would let two graphs share an identity hash.
     let mut raw = format_3();
-    raw.sections[edge_target].flags = SECTION_REQUIRED;
+    raw.sections[edge_length].flags = SECTION_REQUIRED;
     assert!(open_error(&raw).contains("flags"));
     let mut raw = format_3();
-    raw.sections[edge_target].flags |= 1 << 5;
+    raw.sections[edge_length].flags |= 1 << 5;
     assert!(open_error(&raw).contains("unknown flags"));
 }
 
@@ -720,7 +721,7 @@ fn an_unknown_required_section_needs_a_newer_build() {
 #[test]
 fn mandatory_sections_are_present_and_retired_ones_absent() {
     let mut raw = format_3();
-    let at = raw.position(Section::EdgeTwin.id()).unwrap();
+    let at = raw.position(Section::EdgeHeadingStart.id()).unwrap();
     raw.sections.remove(at);
     assert!(open_error(&raw).contains("missing"), "{}", open_error(&raw));
     // A retired id is never read again, nor reused.
@@ -978,7 +979,7 @@ fn format_3_numbers_its_profile_slots_and_widens_the_masks() {
         .collect::<Vec<_>>();
     for wide in [
         "ProfileSlots",
-        "EdgeAccess",
+        "EdgeClassFields",
         "SimpleMask16",
         "ComplexMask16",
         "BarrierAccess32",
@@ -1008,13 +1009,13 @@ fn format_3_numbers_its_profile_slots_and_widens_the_masks() {
     for edge in 0..b.edge_count {
         let twin = map.edge[edge] as usize;
         assert_eq!(
-            profiles(&v2, a.edge_access.profiles(twin)),
-            profiles(&v3, b.edge_access.profiles(edge)),
+            profiles(&v2, a.edge_access(twin).profiles()),
+            profiles(&v3, b.edge_access(edge).profiles()),
             "edge {edge}"
         );
         assert_eq!(
-            a.edge_access.sar(twin),
-            b.edge_access.sar(edge),
+            a.edge_access(twin).sar(),
+            b.edge_access(edge).sar(),
             "edge {edge}"
         );
     }
@@ -1156,9 +1157,9 @@ fn a_slot_of_an_unknown_profile_is_kept_and_matches_no_profile() {
         })
     });
     // Bicycles may use every edge.
-    let at = raw.position(Section::EdgeAccess.id()).unwrap();
-    for pair in raw.sections[at].bytes.as_chunks_mut::<2>().0 {
-        pair[0] |= 1 << 5;
+    let at = raw.position(Section::EdgeClassFields.id()).unwrap();
+    for fields in raw.sections[at].bytes.as_chunks_mut::<8>().0 {
+        fields[0] |= 1 << 5;
     }
     let bytes = raw.encode();
     let package = open(&bytes).unwrap();
@@ -1405,7 +1406,9 @@ fn attribute_groups_are_stored_and_listed_when_chosen() {
         // The bicycle and truck groups add those profiles' slots, and their
         // bits to every mask.
         Section::ProfileSlots,
-        Section::EdgeAccess,
+        Section::EdgeBlocks,
+        Section::EdgeClassFields,
+        Section::EdgeClassPace,
         Section::SimpleMask16,
         Section::ComplexMask16,
         Section::BarrierAccess32,
@@ -1937,7 +1940,7 @@ fn format_3_with_topology_potentials() -> RawPackage {
             let view = package.view();
             let graph = CchGraph {
                 first_out: view.first_out,
-                edge_target: view.edge_target,
+                edge_target: view.edge_targets(),
                 lone_in_edge: view.lone_in_edge,
                 lone_in_present: view.lone_in_present,
             };
@@ -2529,7 +2532,14 @@ fn a_fault_fails_the_cell_that_holds_it_and_no_other() {
             400u16.to_le_bytes().to_vec(),
             "headings",
         ),
-        (Section::EdgeJunction, "edge", edge, vec![0xff], "junction"),
+        // The edge's class, after its block's base, targets and twins.
+        (
+            Section::EdgeBlocks,
+            "edge",
+            edge / BLOCK_EDGES * 64 + 4 + 4 * BLOCK_EDGES + edge % BLOCK_EDGES * 2,
+            vec![0xff; 2],
+            "edge reference",
+        ),
         (
             Section::SharedInfoLegalReason,
             "shared",
@@ -2764,7 +2774,7 @@ fn elevation_is_stored_in_its_optional_section_when_chosen() {
     }
     assert!(checked > 100, "{checked}");
     // The twin of an edge reads the record reversed.
-    let twin = view.edge_twin[0] as usize;
+    let twin = view.edge_twin(0) as usize;
     assert_eq!(
         view.edge_elevation(twin).unwrap(),
         view.edge_elevation(0).unwrap().reversed()
@@ -5115,4 +5125,139 @@ fn stored_turn_metrics_are_checked() {
     let stats = package.prepare_turn_potentials(&[]).unwrap();
     assert_eq!(stats.metric_count, 0);
     assert!(stats.arc_count > 0);
+}
+
+/// Monaco with every field of an edge in an array of its own, as 0.8 wrote
+/// it: `packed_edges` off.
+fn monaco_with_edge_arrays() -> &'static [u8] {
+    static PACKAGE: OnceLock<Vec<u8>> = OnceLock::new();
+    PACKAGE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let pbf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/monaco.osm.pbf");
+        let output = dir.path().join("monaco-arrays.mrt");
+        let mut request = CompileRequest::new(&pbf, &output).country("MC");
+        request.packed_edges = false;
+        compile(&request, &CancelToken::new(), |_| {}).unwrap();
+        std::fs::read(&output).unwrap()
+    })
+}
+
+/// Packed edges (`docs/design/packed-edges.md`) hold what the arrays do, bit
+/// for bit, and route the same; packages with the arrays still open.
+#[test]
+fn packed_edges_hold_and_route_as_the_arrays_do() {
+    let [packed, arrays] = [monaco().1.as_slice(), monaco_with_edge_arrays()];
+    let flags = |bytes: &[u8]| {
+        u64::from_le_bytes(
+            bytes[HEADER_V3_LAYOUT_FLAGS..HEADER_V3_LAYOUT_FLAGS + 8]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    assert_ne!(flags(packed) & u64::from(LAYOUT_PACKED_EDGES), 0);
+    assert_eq!(flags(arrays) & u64::from(LAYOUT_PACKED_EDGES), 0);
+    assert!(packed.len() < arrays.len() * 9 / 10);
+
+    let [raw_packed, raw_arrays] = [packed, arrays].map(|bytes| RawPackage::parse(bytes).unwrap());
+    for section in [
+        Section::EdgeTarget,
+        Section::EdgeTwin,
+        Section::EdgeAccess,
+        Section::EdgeFlags,
+        Section::EdgeRoadRank,
+        Section::EdgeJunction,
+        Section::EdgeInferredSpeed,
+        Section::EdgeDuration,
+    ] {
+        assert!(raw_packed.position(section.id()).is_none(), "{section:?}");
+        assert!(raw_arrays.position(section.id()).is_some(), "{section:?}");
+    }
+
+    let files = [packed, arrays].map(|bytes| open(bytes).unwrap());
+    let [a, b] = [files[0].view(), files[1].view()];
+    assert_eq!((a.node_count, a.edge_count), (b.node_count, b.edge_count));
+    for edge in 0..a.edge_count {
+        let fields = |view: &wayfarer_package::format::Sections<'_>| {
+            (
+                view.edge_target(edge),
+                view.edge_twin(edge),
+                view.edge_access(edge).profiles(),
+                view.edge_access(edge).sar(),
+                view.edge_flags(edge),
+                view.edge_road_rank(edge),
+                view.junction(edge),
+                view.edge_inferred_speed(edge),
+                (view.edge_source(edge), view.edge_ends(edge)),
+                view.heading_end(edge),
+            )
+        };
+        assert_eq!(fields(&a), fields(&b), "edge {edge}");
+        for column in 0..2 {
+            assert_eq!(
+                a.edge_durations(column).get(edge).to_bits(),
+                b.edge_durations(column).get(edge).to_bits(),
+                "edge {edge} column {column}"
+            );
+        }
+    }
+
+    let engines = [packed, arrays].map(|bytes| {
+        RoutingEngine::from_package(Arc::new(RoutingPackage::from_bytes(bytes).unwrap()))
+    });
+    let points = points();
+    for profile in [MobilityProfile::Wheeled, MobilityProfile::OnFoot] {
+        for from in &points {
+            for to in &points {
+                let request = RouteRequest::new(*from, *to, profile);
+                let [a, b] = engines
+                    .each_ref()
+                    .map(|engine| without_timings(format!("{:?}", engine.route(request.clone()))));
+                assert_eq!(a, b, "{profile:?} {from:?} to {to:?}");
+            }
+        }
+    }
+}
+
+/// Damage to the packed sections is refused, as damage to the arrays is.
+#[test]
+fn packed_edges_are_checked() {
+    let with = |section: Section, edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut raw = format_3();
+        let at = raw.position(section.id()).unwrap();
+        edit(&mut raw.sections[at].bytes);
+        open_error(&raw)
+    };
+    let missing = |section: Section| {
+        let mut raw = format_3();
+        let at = raw.position(section.id()).unwrap();
+        raw.sections.remove(at);
+        open_error(&raw)
+    };
+    for section in [
+        Section::EdgeBlocks,
+        Section::EdgeClassFields,
+        Section::EdgeClassPace,
+        Section::LoneInTarget,
+    ] {
+        missing(section);
+        // One element short.
+        with(section, &|bytes| {
+            bytes.truncate(bytes.len() - section.element_bytes());
+        });
+    }
+    with(Section::EdgeBlocks, &|bytes| bytes[..4].fill(0x7f));
+    with(Section::EdgeClassFields, &|bytes| bytes[7] = 0xff);
+    with(Section::LoneInTarget, &|bytes| bytes[0] ^= 1);
+    with(Section::EdgeClassPace, &|bytes| {
+        bytes[..8].copy_from_slice(&(-1f64).to_le_bytes());
+    });
+
+    // The flag and the sections come together: neither layout reads as the
+    // other, nor as both.
+    let mut raw = format_3();
+    raw.header[HEADER_V3_LAYOUT_FLAGS] &= !(LAYOUT_PACKED_EDGES as u8);
+    open_error(&raw);
+    let mut raw = RawPackage::parse(monaco_with_edge_arrays()).unwrap();
+    raw.header[HEADER_V3_LAYOUT_FLAGS] |= LAYOUT_PACKED_EDGES as u8;
+    open_error(&raw);
 }

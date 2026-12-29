@@ -1,0 +1,66 @@
+name: Cross-border compile
+
+# Compiles real Polish and Slovak extracts into one package cut to the
+# Tatras and routes from Zakopane to Starý Smokovec on it, by car and on
+# foot (benchmarks/cross-border/run.py says what is checked). Each compile's
+# time, peak memory and scratch size go to the job summary.
+#
+# Runs every Monday, by hand, and on pull requests that change the step that
+# cuts and merges extracts. It downloads about 500 MB from Geofabrik
+# (Małopolskie and Slovakia, the day's extracts), so nothing else runs it;
+# a day's extracts are cached.
+
+on:
+  schedule:
+    - cron: "41 3 * * 1" # 03:41 UTC on Mondays, on the default branch
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/cross-border.yml
+      - benchmarks/cross-border/**
+      - wayfarer-compiler/src/prepare_input.rs
+      - wayfarer-package/src/clip.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cross-border-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tatras:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cross-border
+      - run: cargo build --release --locked -p wayfarer-cli
+      - name: Today's date, for the extracts' cache
+        run: echo "TODAY=$(date -u +%F)" >>"$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: extracts
+          key: geofabrik-tatras-${{ env.TODAY }}
+      - name: Download the extracts
+        run: |
+          mkdir -p extracts && cd extracts
+          for extract in poland/malopolskie slovakia; do
+            name="$(basename "$extract")-latest.osm.pbf"
+            [ -f "$name" ] && continue
+            for file in "$name" "$name.md5"; do
+              curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+                --output "$file.part" "https://download.geofabrik.de/europe/${extract}-latest.osm.pbf${file#"$name"}"
+              mv "$file.part" "$file"
+            done
+            # The .md5 names the dated file "latest" points to.
+            echo "$(cut -d' ' -f1 "$name.md5")  $name" | md5sum --check
+          done
+          ls -l
+      - name: Compile both and route across the border
+        run: |
+          python3 benchmarks/cross-border/run.py target/release/wayfarer \
+            extracts/malopolskie-latest.osm.pbf extracts/slovakia-latest.osm.pbf

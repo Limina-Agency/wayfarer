@@ -1004,7 +1004,7 @@ impl RoutingEngine {
             &rustc_hash::FxHashMap::default(),
             false,
         )?;
-        let source = graph.edge_target[primary_compact[0] as usize];
+        let source = graph.edge_target(primary_compact[0] as usize);
         let target = graph.edge_source(primary_compact[primary_compact.len() - 1] as usize);
         if source == target {
             return None;

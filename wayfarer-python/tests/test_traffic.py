@@ -103,6 +103,36 @@ def test_every_keyword_form_takes_the_time(engine: wayfarer.Engine) -> None:
         engine.route_points([CASINO, PORT], departure_at_ms=1, depart_at=2)
 
 
+def test_leg_departures_and_utc_offsets(engine: wayfarer.Engine) -> None:
+    speeds = wayfarer.parse_traffic_speeds(CSV)
+    stops = [CASINO, FONTVIEILLE, CASINO]
+    peak = engine.route_points(stops, depart_at="2026-12-08T08:00", traffic_speeds=speeds)
+    assert "legTimes" not in peak
+    waited = engine.route_points(
+        stops,
+        depart_at="2026-12-08T08:00",
+        leg_departures=[None, "2026-12-08T12:00"],
+        traffic_speeds=speeds,
+    )
+    first, second = waited["legTimes"]
+    assert first["departureAtMs"] == engine.departure_ms("2026-12-08T08:00")
+    assert second["departureAtMs"] == engine.departure_ms("2026-12-08T12:00")
+    assert first["arrivalAtMs"] < second["departureAtMs"]
+    assert waited["durationS"] < peak["durationS"]
+
+    # 08:00 at UTC-5 is 14:00 in Monaco: in the band only at that offset.
+    options = {"utcOffsetS": -18_000}
+    assert engine.departure_ms("2026-12-08T08:00", -18_000) == engine.departure_ms(
+        "2026-12-08T14:00"
+    )
+    elsewhere = engine.route_points(
+        stops, options=options, depart_at="2026-12-08T08:00", traffic_speeds=speeds
+    )
+    assert elsewhere["durationS"] == peak["durationS"]
+    noon = engine.route_points(stops, depart_at="2026-12-08T14:00", traffic_speeds=speeds)
+    assert noon["durationS"] < peak["durationS"]
+
+
 def test_time_bands_need_a_time(engine: wayfarer.Engine) -> None:
     with pytest.raises(errors.InvalidRequestError):
         engine.route_points(

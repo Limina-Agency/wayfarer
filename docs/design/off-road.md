@@ -336,6 +336,95 @@ access fix (#97) changes the Małopolskie package a little):
   optional in the analysis and are left out.
 - **Not on by default.** Open question 11 (walkers on by default with a small
   radius) was waiting for X2-lite, which is in.
-- **Follow-ups:** X1b (automatic leg mode: a direct leg when it is faster than
-  the routed leg with its stretches), the X6 default flip in the API window,
-  and terrain-aware pace (X3) on format 4.
+- **Follow-ups:** the X6 default flip in the API window, and terrain-aware
+  pace (X3) on format 4. Automatic legs (X1b) are section 9.
+
+## 9. Automatic legs (X1b)
+
+A leg's mode can be `auto`: the engine takes the road network or a straight
+line, whichever costs less.
+
+```json
+{ "locations": [...], "profile": "on_foot", "legs": ["auto"] }
+```
+
+### The choice compares costs
+
+The straight line costs what an access stretch of its length does:
+`costFactor · d / paceMps`. The other side is the routed leg's cost with both
+its stretches. So the choice is what one search would make over the network
+with one more arc, from the leg's start straight to its end, and a tie goes to
+the network.
+
+The roadmap's first wording was "a direct leg when it is faster". Comparing
+times sends nearly every short walk across the blocks, because a straight line
+at 1.2 m/s beats streets at 1.4 m/s as soon as they are a sixth longer.
+*Measured* on Małopolskie, 1,500 random pairs per row, 100 m to 1 km apart on
+foot and to 500 m by car, with the default radius, legs that go straight
+because it costs less:
+
+| Area | Profile | Cost factor 1 (time) | Default factor |
+|---|---|---|---|
+| Kraków | On foot | 96 % | 14 % |
+| Kraków | Wheeled | 49 % | 30 % |
+| Whole region | On foot | 92 % | 37 % |
+| Whole region | Wheeled | 55 % | 48 % |
+| Tatras | On foot | 74 % | 45 % |
+| Tatras | Wheeled | 18 % | 17 % |
+
+(In the Tatras another 24 % on foot and 77 % by car go straight because no road
+is in reach of one end.) With the default factor, the walks in Kraków that go
+straight would take 2.1 times as long by street (median). A host that wants
+"straight if it is faster" sets `costFactor` to 1, which a SAR `offNetwork`
+reach already does. An `auto` leg takes as long to answer as a routed one.
+
+### What turns on with it
+
+A request with an automatic leg has access legs on for all its legs. Otherwise
+the network's side would leave out the ground between the points and the roads.
+The request's own `offNetwork` is used if it has one, else its SAR reach
+(costed or not, at a factor of 1), else the profile's defaults.
+
+### When the engine may not go straight
+
+A `direct` leg is the operator's word and isn't checked. An automatic one is
+the engine's choice, so the line
+
+- is at most twice `maxRadiusM` long (1 km on foot and 500 m for vehicles by
+  default): as far as two stretches that meet;
+- doesn't cross a motorway or a trunk motorroad at ground level, by the rule
+  of section 3;
+- doesn't cross an active `no_go` overlay, even one with no road in it. An
+  overlay given as edges only, with no geometry, has no area to check;
+- isn't taken when a pricer prices the stretches, because it prices the way to
+  a road and not a whole leg.
+
+An active `slow_go` polygon the line crosses multiplies the cost of all of it.
+Warning overlays don't change the choice, and a direct leg doesn't report them.
+
+If the network has no route (`NoCandidate`, `Disconnected`, `BlockedCorridor`,
+`NoPath`), the leg is direct when the line is allowed; otherwise the search's
+error stands. A search that was cancelled or ran out of its budget fails the
+request, as for a routed leg.
+
+### Results
+
+`legChoices` has one entry per automatic leg: its index, the mode taken, the
+reason, and the distance, time and compared cost of both ways, so that a host
+can say "12 minutes straight across, 31 by road". The leg itself is the same as
+if the request had asked for that mode, except that the straight line goes at
+the request's `paceMps`. A direct leg's cost in the totals stays its duration.
+Alternatives come with a single automatic leg when it is routed.
+
+### Limits
+
+- **The line may cross a river.** Water, rail, fences and buildings aren't
+  known to the engine (X2), and the roads are a long way round exactly where
+  one of them is in the way, so the choice leans towards such lines. With the
+  defaults a walker in Kraków goes straight between the Vistula's banks below
+  Wawel, 348 m, because the way over the bridge is 922 m. Until X2, a host that knows
+  the water passes it as `no_go` polygons, and one that doesn't shows a direct
+  leg as a line to check, not as a way that is there.
+- The routed side's own stretches still ignore overlays, as every access
+  stretch does.
+- Matrices and trip optimisation have no leg modes.

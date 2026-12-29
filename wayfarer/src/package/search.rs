@@ -155,8 +155,24 @@ pub(crate) fn potential_plan<'g>(
     cost_overrides: &FxHashMap<u32, f32>,
     has_gates: bool,
 ) -> Option<PotentialPlan<'g>> {
-    /// Safety margin on override ratios against rounding in f32 weights.
-    const MARGIN: f64 = 1.0 - 1e-6;
+    let base = plan_base(g, column)?;
+    let below = OverridesBelow::of(&g, &base, cost_overrides);
+    planned(base, below, has_gates)
+}
+
+/// [`potential_plan`] with the overrides already compared: for the many
+/// searches of a matrix, which share them.
+pub(crate) fn potential_plan_below<'g>(
+    g: SearchGraph<'g>,
+    column: &CostColumn<'_>,
+    below: Option<OverridesBelow>,
+    has_gates: bool,
+) -> Option<PotentialPlan<'g>> {
+    planned(plan_base(g, column)?, below, has_gates)
+}
+
+/// The metric that bounds `column`, and how it scales to the column.
+fn plan_base<'g>(g: SearchGraph<'g>, column: &CostColumn<'_>) -> Option<(PlanMetric<'g>, f64)> {
     let potentials = g.cch?;
     let (base, factor) = column.potential?;
     let metric = match base {
@@ -179,32 +195,84 @@ pub(crate) fn potential_plan<'g>(
     } else {
         factor
     };
-    let base_costs = metric.costs(&g);
-    let (mut below, mut opened, mut ratio) = (false, false, 1.0f64);
-    for (edge, cost) in cost_overrides {
-        if !cost.is_finite() {
-            continue;
-        }
-        let base = factor * f64::from(base_costs.cost(*edge));
-        if !base.is_finite() {
-            below = true;
-            opened = true;
-        } else if f64::from(*cost) < base {
-            below = true;
-            if base > 0.0 {
-                ratio = ratio.min(f64::from(*cost) / base);
+    Some((metric, factor))
+}
+
+/// How far a query's overrides go below the scaled metric that bounds its
+/// column (see [`potential_plan`]). An edge the request makes cheaper than its
+/// column need not be below: the metric has a strict pass's unblocked
+/// destination-only edges at their cost already.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct OverridesBelow {
+    /// An override opens an edge the metric cannot use.
+    opened: bool,
+    /// The least override over the scaled metric's cost.
+    ratio: f64,
+}
+
+impl OverridesBelow {
+    /// `None` when no override is below the metric.
+    fn of(
+        g: &SearchGraph<'_>,
+        (metric, factor): &(PlanMetric<'_>, f64),
+        cost_overrides: &FxHashMap<u32, f32>,
+    ) -> Option<Self> {
+        let base_costs = metric.costs(g);
+        let mut found = None;
+        for (edge, cost) in cost_overrides {
+            if !cost.is_finite() {
+                continue;
+            }
+            let base = factor * f64::from(base_costs.cost(*edge));
+            if !base.is_finite() {
+                found
+                    .get_or_insert(Self {
+                        opened: false,
+                        ratio: 1.0,
+                    })
+                    .opened = true;
+            } else if f64::from(*cost) < base {
+                let below = found.get_or_insert(Self {
+                    opened: false,
+                    ratio: 1.0,
+                });
+                if base > 0.0 {
+                    below.ratio = below.ratio.min(f64::from(*cost) / base);
+                }
             }
         }
+        found
     }
-    let (factor, gated, floor) = if !below {
-        (factor, false, 0.0)
-    } else if has_gates {
-        let floor = if opened { 0.0 } else { ratio.min(1.0) * MARGIN };
-        (factor, true, floor)
-    } else if !opened && ratio > 0.0 {
-        (factor * ratio * MARGIN, false, 0.0)
-    } else {
-        return None;
+
+    /// The overrides of a query on `column` below the metric that bounds it:
+    /// `Some(None)` when there are none, `None` when no metric bounds it.
+    pub(crate) fn of_column(
+        g: SearchGraph<'_>,
+        column: &CostColumn<'_>,
+        cost_overrides: &FxHashMap<u32, f32>,
+    ) -> Option<Option<Self>> {
+        let base = plan_base(g, column)?;
+        Some(Self::of(&g, &base, cost_overrides))
+    }
+}
+
+fn planned<'g>(
+    (metric, factor): (PlanMetric<'g>, f64),
+    below: Option<OverridesBelow>,
+    has_gates: bool,
+) -> Option<PotentialPlan<'g>> {
+    /// Safety margin on override ratios against rounding in f32 weights.
+    const MARGIN: f64 = 1.0 - 1e-6;
+    let (factor, gated, floor) = match below {
+        None => (factor, false, 0.0),
+        Some(OverridesBelow { opened, ratio }) if has_gates => {
+            let floor = if opened { 0.0 } else { ratio.min(1.0) * MARGIN };
+            (factor, true, floor)
+        }
+        Some(OverridesBelow { opened, ratio }) if !opened && ratio > 0.0 => {
+            (factor * ratio * MARGIN, false, 0.0)
+        }
+        Some(_) => return None,
     };
     Some(PotentialPlan {
         metric,
@@ -235,10 +303,10 @@ pub(crate) fn request_plan<'g>(
 /// rounding in f32 weights. `None` without CCH potentials.
 ///
 /// It bounds every path of the query exactly, at the price of one
-/// customization (about 0.1-0.3 s on a region): worth it where the
-/// overrides would otherwise gate the potentials with more gate nodes than
-/// `cch::EXACT_GATE_NODES`, or drop them to a scaled fallback, over many
-/// searches (a matrix).
+/// customization (0.3 s on Malopolskie's 2.6 M edges, 4 s and 1.2 GB on Poland's
+/// 27 M): worth it where the overrides would otherwise gate the potentials with
+/// more gate nodes than `cch::EXACT_GATE_NODES`, or drop them to a scaled
+/// fallback, over many searches (a matrix).
 pub(crate) fn request_metric(
     g: SearchGraph<'_>,
     edge_cost: impl Fn(u32) -> f32,
@@ -360,10 +428,10 @@ pub(crate) fn chain_continuation(
     is_tree: impl Fn(u32) -> bool,
     usable: impl Fn(u32) -> bool,
 ) -> Option<u32> {
-    let (back, node) = (g.edge_source(edge as usize), g.edge_target[edge as usize]);
+    let (back, node) = g.edge_ends(edge as usize);
     let mut found = None;
     for next in g.first_out[node as usize]..g.first_out[node as usize + 1] {
-        let target = g.edge_target[next as usize];
+        let target = g.edge_target(next as usize);
         if target == back || is_tree(target) || !usable(next) {
             continue;
         }
@@ -384,7 +452,7 @@ pub(crate) fn chain_predecessor(
     is_tree: impl Fn(u32) -> bool,
     usable: impl Fn(u32) -> bool,
 ) -> Option<u32> {
-    let (node, ahead) = (g.edge_source(edge as usize), g.edge_target[edge as usize]);
+    let (node, ahead) = g.edge_ends(edge as usize);
     let mut found = None;
     for (previous, source) in g.in_edges(node as usize) {
         if source == ahead || is_tree(source) || !usable(previous) {
@@ -406,9 +474,9 @@ pub(crate) fn opposing_edge(
     edge: u32,
     usable: impl Fn(u32) -> bool,
 ) -> Option<u32> {
-    let (source, node) = (g.edge_source(edge as usize), g.edge_target[edge as usize]);
+    let (source, node) = g.edge_ends(edge as usize);
     (g.first_out[node as usize]..g.first_out[node as usize + 1])
-        .find(|next| g.edge_target[*next as usize] == source && usable(*next))
+        .find(|next| g.edge_target(*next as usize) == source && usable(*next))
 }
 
 const NO_LABEL: u32 = u32::MAX;
@@ -446,11 +514,16 @@ pub(crate) const APPROACH_COST_PER_M: f64 = 3.0 / 1.4;
 /// field (Valhalla starts on the nearest road).
 pub(crate) const APPROACH_WINDOW_M: f64 = 30.0;
 pub(crate) const FAR_APPROACH_FACTOR: f64 = 10.0;
+/// What snap distances are compared to. Edges that meet at a node all snap to
+/// it, but the distance computed along each differs in its last bits; charged
+/// for, those bits would order equal routes before the tie-breaks (see
+/// [`tie_window`]) see them.
+pub(crate) const APPROACH_STEP_M: f64 = 1e-6;
 
 /// The approach cost of a candidate `extra_m` farther than its endpoint's
 /// nearest candidate.
 pub(crate) fn approach_cost_of(extra_m: f64) -> f64 {
-    let extra_m = extra_m.max(0.0);
+    let extra_m = (extra_m.max(0.0) / APPROACH_STEP_M).round() * APPROACH_STEP_M;
     let near = extra_m.min(APPROACH_WINDOW_M);
     (near + (extra_m - near) * FAR_APPROACH_FACTOR) * APPROACH_COST_PER_M
 }
@@ -845,6 +918,9 @@ pub(crate) struct SearchQuery<'q> {
     /// Exact per-request edge costs (blocked = infinity) for edges touched by
     /// request options; everything else uses the precomputed column.
     pub cost_overrides: &'q FxHashMap<u32, f32>,
+    /// The overrides compared with the potentials' metric ahead
+    /// ([`OverridesBelow::of_column`]), where many searches share them.
+    pub overrides_below: Option<Option<OverridesBelow>>,
     pub max_visited_edge_count: Option<usize>,
     /// Stops the search like the budget; the request reports `Cancelled`.
     pub cancellation: &'q crate::RouteCancellation,
@@ -1138,7 +1214,7 @@ impl<'q> Run<'_, '_, 'q> {
 
         self.counters.origin_heuristic = origins
             .iter()
-            .map(|edge| heuristic(g.edge_target[*edge as usize]))
+            .map(|edge| heuristic(g.edge_target(*edge as usize)))
             .fold(f64::INFINITY, f64::min);
         for (origin_index, (origin, edge)) in self.q.origins.iter().zip(origins).enumerate() {
             let cost = f64::from(self.edge_cost(*edge));
@@ -1147,7 +1223,7 @@ impl<'q> Run<'_, '_, 'q> {
             }
             let remaining = (1.0 - origin.fraction_along_edge).clamp(0.0, 1.0);
             let start = cost * remaining + self.origin_approach[origin_index];
-            let target = g.edge_target[*edge as usize];
+            let target = g.edge_target(*edge as usize);
             self.push_seed(
                 *edge,
                 start,
@@ -1171,7 +1247,7 @@ impl<'q> Run<'_, '_, 'q> {
                 continue;
             }
             self.counters.settled_edge_count += 1;
-            let node = g.edge_target[label.edge as usize];
+            let node = g.edge_target(label.edge as usize);
             let last_traversed = label.traversed.then_some(label.edge);
 
             for (index, destination) in destinations.iter().enumerate() {
@@ -1249,7 +1325,7 @@ impl<'q> Run<'_, '_, 'q> {
                     continue;
                 }
                 let cost = label.cost + edge_cost + turn + penalty;
-                let target = g.edge_target[next as usize];
+                let target = g.edge_target(next as usize);
                 let state = self.automata.forward_next(&g, label.state, next);
                 self.push(
                     next,
@@ -1687,7 +1763,10 @@ impl<'q> Run<'_, '_, 'q> {
     fn potentials<'g>(g: SearchGraph<'g>, q: &SearchQuery<'_>) -> Option<PotentialPlan<'g>> {
         match q.request_metric {
             Some(metric) => request_plan(g, metric),
-            None => potential_plan(g, &q.column, q.cost_overrides, !q.gates.is_empty()),
+            None => match q.overrides_below {
+                Some(below) => potential_plan_below(g, &q.column, below, !q.gates.is_empty()),
+                None => potential_plan(g, &q.column, q.cost_overrides, !q.gates.is_empty()),
+            },
         }
     }
 
@@ -1728,7 +1807,7 @@ impl<'q> Run<'_, '_, 'q> {
         let target_nodes = destinations.iter().map(|d| d.source).collect::<Vec<_>>();
         let origin_nodes = origins
             .iter()
-            .map(|edge| g.edge_target[*edge as usize])
+            .map(|edge| g.edge_target(*edge as usize))
             .collect::<Vec<_>>();
         // CCH potentials where they apply, else the straight-line bound. A
         // candidate's node counts at what it adds to a path there: the rest
@@ -1829,7 +1908,7 @@ impl<'q> Run<'_, '_, 'q> {
                     let remaining = (1.0 - origin.fraction_along_edge).clamp(0.0, 1.0);
                     let offset = cost * remaining + self.origin_approach[index];
                     cost.is_finite()
-                        .then_some((g.edge_target[*edge as usize], offset))
+                        .then_some((g.edge_target(*edge as usize), offset))
                 })
                 .collect::<Vec<_>>();
             let forward = plan.potential_with_offsets(
@@ -1863,7 +1942,7 @@ impl<'q> Run<'_, '_, 'q> {
         // edge (see `package::turn_cch`).
         let forward_h = |key: u32| match &turn {
             Some((forward, ..)) => {
-                let geometric = geometric_to(g.edge_target[key as usize]);
+                let geometric = geometric_to(g.edge_target(key as usize));
                 forward.get(key).max(0.0).max(geometric)
             }
             None => {
@@ -1933,14 +2012,14 @@ impl<'q> Run<'_, '_, 'q> {
                 return forward_h(if turn_mode {
                     edge
                 } else {
-                    g.edge_target[edge as usize]
+                    g.edge_target(edge as usize)
                 });
             }
             let (to_target, from_source) = if turn_mode {
                 let (ahead, behind) = bounds(edge);
                 (ahead, behind + query_cost(edge))
             } else {
-                bounds(g.edge_target[edge as usize])
+                bounds(g.edge_target(edge as usize))
             };
             if to_target.is_infinite() {
                 return f64::INFINITY;
@@ -2074,7 +2153,7 @@ impl<'q> Run<'_, '_, 'q> {
                 }
                 self.counters.settled_edge_count += 1;
                 forward_settled += 1;
-                let node = g.edge_target[label.edge as usize];
+                let node = g.edge_target(label.edge as usize);
                 let last_traversed = label.traversed.then_some(label.edge);
                 for next in g.first_out[node as usize]..g.first_out[node as usize + 1] {
                     if !self.count_visit() {
@@ -2111,7 +2190,7 @@ impl<'q> Run<'_, '_, 'q> {
                     }
                     let cost = label.cost + edge_cost + turn + penalty;
                     let state = self.automata.forward_next(&g, label.state, next);
-                    if let Some(kind) = self.walk_kind(g.edge_target[next as usize]) {
+                    if let Some(kind) = self.walk_kind(g.edge_target(next as usize)) {
                         match self.walk_forward(
                             entry.label,
                             next,
@@ -2275,7 +2354,7 @@ impl<'q> Run<'_, '_, 'q> {
         let mut queue = Vec::new();
         let edges = self.q.origin_edges.iter().chain(self.q.destination_edges);
         for edge in edges {
-            for node in [g.edge_source(*edge as usize), g.edge_target[*edge as usize]] {
+            for node in [g.edge_source(*edge as usize), g.edge_target(*edge as usize)] {
                 if kinds.kind(node) == PieceKind::Other || !endpoint_nodes.insert(node) {
                     continue;
                 }
@@ -2284,7 +2363,7 @@ impl<'q> Run<'_, '_, 'q> {
                     let node = node as usize;
                     let out = (g.first_out[node]..g.first_out[node + 1])
                         .filter(|edge| usable(*edge))
-                        .map(|edge| g.edge_target[edge as usize]);
+                        .map(|edge| g.edge_target(edge as usize));
                     let into = g
                         .in_edges(node)
                         .filter(|(edge, _)| usable(*edge))
@@ -2431,7 +2510,7 @@ impl<'q> Run<'_, '_, 'q> {
         let (mut edge, mut cost, mut state, mut path_len, mut path_hash) =
             (first, cost, state, path_len, path_hash);
         loop {
-            let at_end = !self.is_chain(g.edge_target[edge as usize]);
+            let at_end = !self.is_chain(g.edge_target(edge as usize));
             let next = if at_end {
                 None
             } else {
@@ -2686,7 +2765,7 @@ impl<'q> Run<'_, '_, 'q> {
     #[inline]
     fn backward_restricted(&self, previous: u32, label: &BackwardLabel) -> Option<u32> {
         let g = &self.g;
-        if g.edge_flags[previous as usize] & EDGE_FLAG_SIMPLE_RESTRICTION_FROM != 0
+        if g.edge_flags(previous as usize) & EDGE_FLAG_SIMPLE_RESTRICTION_FROM != 0
             && self.simple_restricted(previous, label.edge)
         {
             return None;
@@ -2705,7 +2784,7 @@ impl<'q> Run<'_, '_, 'q> {
                 .map(|state| (state, 0.0));
         };
         let g = &self.g;
-        let simple = g.edge_flags[previous as usize] & EDGE_FLAG_SIMPLE_RESTRICTION_FROM != 0
+        let simple = g.edge_flags(previous as usize) & EDGE_FLAG_SIMPLE_RESTRICTION_FROM != 0
             && self.simple_restricted(previous, label.edge);
         let (state, complex) = self.automata.backward_step(g, label.state, previous);
         Some((state, penalty * f64::from(u32::from(simple) + complex)))
@@ -2859,7 +2938,7 @@ impl<'q> Run<'_, '_, 'q> {
     fn sequence_violates_complex(&self, edges: &[u32]) -> bool {
         let g = &self.g;
         edges.iter().enumerate().skip(1).any(|(index, edge)| {
-            if g.edge_flags[*edge as usize] & EDGE_FLAG_COMPLEX_RESTRICTION_TO == 0 {
+            if g.edge_flags(*edge as usize) & EDGE_FLAG_COMPLEX_RESTRICTION_TO == 0 {
                 return false;
             }
             let start = g.complex_to.partition_point(|to| *to < *edge);
@@ -3005,16 +3084,26 @@ impl SearchGraph<'_> {
     /// barrier closes the transition).
     #[inline]
     pub(crate) fn turn_cost(&self, previous: u32, next: u32) -> f64 {
-        self.transition_cost(previous, next, self.legacy_turn_cost(previous, next))
+        let from = TurnFrom::edge(&**self, previous);
+        let turn = from.cost(&**self, next, from.turn(&**self, next));
+        self.transition_cost_from(&from, previous, next, turn)
     }
 
     /// `turn` (the turn's own cost) with the request's transition costs from
-    /// `previous` onto `next` ([`Self::turn_cost`]).
+    /// `previous`, of which `from` was read, onto `next` ([`Self::turn_cost`]).
     #[inline]
-    pub(crate) fn transition_cost(&self, previous: u32, next: u32, turn: f64) -> f64 {
+    pub(crate) fn transition_cost_from(
+        &self,
+        from: &TurnFrom,
+        previous: u32,
+        next: u32,
+        turn: f64,
+    ) -> f64 {
         match &self.transitions {
-            None => turn,
-            Some(transitions) => turn + transitions.cost(self, previous, next),
+            Some(transitions) if !transitions.free_after(from.flags()) => {
+                turn + transitions.cost(self, previous, next)
+            }
+            _ => turn,
         }
     }
 
@@ -3095,7 +3184,7 @@ impl SearchGraph<'_> {
         to_edge: u32,
         profile_bit: u16,
     ) -> impl Iterator<Item = &[u32]> + '_ {
-        let rows = if self.edge_flags[to_edge as usize] & EDGE_FLAG_COMPLEX_RESTRICTION_TO != 0 {
+        let rows = if self.edge_flags(to_edge as usize) & EDGE_FLAG_COMPLEX_RESTRICTION_TO != 0 {
             let start = self.complex_to.partition_point(|edge| *edge < to_edge);
             start..self.complex_to.len()
         } else {

@@ -998,25 +998,39 @@ impl RoutingEngine {
             Some((PotentialBase::Metric(_), _)) | None => false,
         } || cost_overrides.len()
             > unblocked.len() + view.edge_count / REQUEST_METRIC_OVERRIDE_SHARE;
+        let overrides_below =
+            || crate::package::search::OverridesBelow::of_column(view, &column, &cost_overrides);
+        // The unblocked pockets of a strict pass gate edges a stored metric
+        // has at their cost already: its bounds stay as good, and customizing
+        // one for the request (4 s on Poland) gains nothing.
+        let bounds_kept = || {
+            matches!(column.potential, Some((PotentialBase::Stored(_), _)))
+                && overrides_below() == Some(None)
+        };
         let forced = crate::debug::request_metric();
         #[cfg(test)]
         let forced = test_mode::request_metric().or(forced);
         let request_metric = (overlay.is_none()
             && turn.is_none()
             && forced.unwrap_or_else(|| {
-                bounds.wants_request_metric(searches)
+                (bounds.wants_request_metric(searches) && !bounds_kept())
                     || (far_from_potentials
                         && effort_us(searches)
                             > view.edge_count as f64 * REQUEST_METRIC_US_PER_EDGE)
             }))
         .then(|| crate::package::search::request_metric(view, query_cost))
         .flatten();
+        // Compared once for all the cells, not in each one's search.
+        let overrides_below = (request_metric.is_none() && turn.is_none() && overlay.is_none())
+            .then(overrides_below)
+            .flatten();
         let query = AnalysisQuery {
             column,
             profile_bit: view.profile_bit(request.profile),
             max_visited_edge_count: request.options.max_visited_edge_count,
             cancellation: &request.options.cancellation,
             cost_overrides,
+            overrides_below,
             gates: bounds.gates.clone(),
             restriction_penalty: crate::sar::restriction_penalty(&request.options),
             request_metric,
@@ -2106,7 +2120,7 @@ impl CellReach {
         };
         let starts = sources
             .iter()
-            .map(|points| ends(points, &|edge| graph.edge_target[edge]))
+            .map(|points| ends(points, &|edge| graph.edge_target(edge)))
             .collect::<Vec<_>>();
         let finishes = targets
             .iter()
@@ -2256,7 +2270,7 @@ const DENSITY_EDGES: usize = 1_024;
 /// About how many directed edges there are per square metre around `edge`:
 /// the nearest [`DENSITY_EDGES`] over the circle they fill.
 fn edges_per_m2(graph: SearchGraph<'_>, edge: u32) -> f64 {
-    let start = graph.edge_target[edge as usize];
+    let start = graph.edge_target(edge as usize);
     let mut seen = FxHashSet::from_iter([start]);
     let mut nodes = std::collections::VecDeque::from([start]);
     let (mut edges, mut radius_m) = (0usize, 0.0f64);
@@ -2267,7 +2281,7 @@ fn edges_per_m2(graph: SearchGraph<'_>, edge: u32) -> f64 {
         if edges >= DENSITY_EDGES {
             break;
         }
-        for next in out.map(|edge| graph.edge_target[edge as usize]) {
+        for next in out.map(|edge| graph.edge_target(edge as usize)) {
             if seen.insert(next) {
                 nodes.push_back(next);
             }
@@ -2358,7 +2372,7 @@ fn search_effort_us(
         let step = points.len().div_ceil(EFFORT_SAMPLES).max(1);
         (points.iter().step_by(step))
             .filter_map(|points| points.first())
-            .map(|point| graph.xyz(graph.edge_target[point.edge as usize]))
+            .map(|point| graph.xyz(graph.edge_target(point.edge as usize)))
             .collect::<Vec<_>>()
     };
     let (from, to) = (some(sources), some(targets));
@@ -2723,7 +2737,7 @@ fn reached_edges(
     cancellation: &RouteCancellation,
 ) -> Option<FxHashSet<u32>> {
     connected_edges(source_edges, usable, cancellation, |edge| {
-        let node = graph.edge_target[edge as usize] as usize;
+        let node = graph.edge_target(edge as usize) as usize;
         graph.first_out[node]..graph.first_out[node + 1]
     })
 }

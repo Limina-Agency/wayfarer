@@ -262,12 +262,14 @@ mod tests {
                 source_index: 0,
                 target_index: 1,
                 raw_edge_index: 0,
-                shared_info: SharedEdgeInfo {
+                shared_info: std::sync::Arc::new(SharedEdgeInfo {
                     road_type: RoadType::Path,
                     highway: Some(highway.into()),
                     is_ferry,
                     ..Default::default()
-                },
+                }),
+                osm_way_id: 0,
+                geometry: Vec::new(),
                 elevation,
             })
         };

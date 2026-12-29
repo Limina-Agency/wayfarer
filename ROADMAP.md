@@ -633,6 +633,8 @@ cells anchored at 0°, 0°), so neighbouring regions tile exactly.
   size, open time. Publish the numbers like the Małopolskie ones.
 - **Clip polygon and multi-extract input (P1).** Compile a polygon of a larger
   extract, or several extracts into one package (cross-border regions).
+  Done in 0.9: `clip` and `additionalInputs`, checked weekly on Polish and
+  Slovak extracts (`benchmarks/cross-border/`).
 - **Regions, portals and streamed cells.** See 6.7 and lane `REG`.
 - **Incremental updates (P2).** Per region once bundles exist (REG-6);
   before that, OSM change files applied to a package, or
@@ -851,7 +853,7 @@ of **gates** at fixed versions says when breaking changes stop.
 | PERF-10 | Package size: landmark rows trimmed or optional; not larger than 0.1 | P1 | PERF-5 |
 | PERF-11 | p50/p95 budgets enforced in CI | P0 | PERF-5 |
 | PERF-12 | Moved to REG-1 and REG-2 | — | — |
-| PERF-13 | Faster leg building: a found path to geometry, maneuvers and attributes (profile first). **Done in 0.3** (#43) | P0 | — |
+| PERF-13 | Faster leg building: a found path to geometry, maneuvers and attributes (profile first). **Done in 0.3** (#43); lean leg records done after 0.8 (11 % fewer instructions building a drive's leg) | P0 | — |
 | PERF-14 | Alternatives p95 ≤ 60 ms on Małopolskie (74 ms on `main`). **Done in 0.3** (#38: 41 ms) | P1 | PERF-13 |
 | PERF-15 | 100x100 vehicle matrix ≤ 2 s (2.2 s on `main`); 1000x1000 measured. Faster in 0.3 (#39, #40) and on `main` (#79). Re-measured 2026-12-08 on random region points (4 threads): 100x100 by car 4.6 s (17.9 s of CPU); the 2 s target was Kraków points; 1000x1000 measured (6.1) | P1 | PERF-13 |
 | PERF-16 | Potentials memory (about 135 MB on Małopolskie) and open-to-first-route time (0.7 s): leaner topology and weights, columns customized lazily, or customized weights as an optional section (bigger package, faster open on mobile). **Open to first route done in 0.4** (#72); parallel customization on `main` (#86) | P1 | — |
@@ -917,7 +919,7 @@ decision.
 | API-6 | Unified overlay model (5.2) | P0 | API-5, PERF-2 |
 | API-7 | Profile base + parameters; costing options folded in; one time object (5.2) | P0 | API-1 |
 | API-8 | Lean results with `include`; diagnostics under one unstable key (5.3). First slice in 0.4 (#71: `include` on routes) | P1 | API-1 |
-| API-9 | Compiler options: baked profiles, landmark count, clip polygon (5.7). Stored profiles and `#[non_exhaustive]` requests in 0.4 (#76); clip polygon open | P1 | — |
+| API-9 | Compiler options: baked profiles, landmark count, clip polygon (5.7). Stored profiles and `#[non_exhaustive]` requests in 0.4 (#76); clip polygon with FEAT-D2 | P1 | — |
 | API-10 | Migration guide 0.1 → current, kept up to date per breaking release | P0 | — |
 | API-11 | Final API review: every public item read once more (at 0.80) | P0 | all above |
 
@@ -941,7 +943,7 @@ Sub-lanes run independently of each other.
 | Id | Item | Pri | Depends on |
 |---|---|---|---|
 | FEAT-X1 | Costed access legs (M): endpoint `offNetwork` option on the existing candidate seeds, a cost factor on top of time, access costs as potential offsets, the stretch counted in totals; walkers too; matrix and isochrone origins | P1 | approach offsets (QW-3), two-phase snapping (QW-2) |
-| FEAT-X1b | Automatic choice between a direct and a routed leg | P1 | FEAT-X1 |
+| FEAT-X1b | Automatic choice between a direct and a routed leg: leg mode `auto`, the cheaper of the routed leg with its access stretches and a straight line at the access price (`docs/design/off-road.md` section 9). **Done** | P1 | FEAT-X1 |
 | FEAT-X2a | X2-lite: access legs don't cross motorways and trunk motorroads, derived from package edges (no format change). **Done in 0.8** (#139) | P1 | FEAT-X1 |
 | FEAT-X2 | Access legs don't cross water, rail or fences, from a linear-features section in format 4 (M–L) | P1 | format 4 |
 | FEAT-X3a | Land cover: WorldCover with OSM on top (the terrain lane's E3), rasterized onto the global lattice, in format 4 (L) | P1 | format 4, REG-11 |
@@ -980,7 +982,7 @@ Format 4 freezes the layouts X14 writes.
 
 | Id | Item | Pri | Depends on |
 |---|---|---|---|
-| FEAT-W0 | One evaluation time in local time: `departure_at_ms` drives conditionals, package `timeZone` (POSIX rule) or a request offset, per-leg departure; parser fixes (`;` in parentheses, `AND`, `24:00`). Parser fixes done in 0.3 (#28). One time zone per package (`--time-zone`, defaulted from `--country`), `departure_at_ms` driving conditionals and no wall clock in the engine done after 0.7; a request offset for multi-zone extracts and per-leg departure remain | P0 | — |
+| FEAT-W0 | One evaluation time in local time: `departure_at_ms` drives conditionals, package `timeZone` (POSIX rule) or a request offset, per-leg departure; parser fixes (`;` in parentheses, `AND`, `24:00`). Parser fixes done in 0.3 (#28). One time zone per package (`--time-zone`, defaulted from `--country`), `departure_at_ms` driving conditionals and no wall clock in the engine done after 0.7. The request offset for multi-zone extracts (`options.utcOffsetS`) and per-leg departure (`legDeparturesAtMs`) done after 0.8 | P0 | — |
 | FEAT-W1 | Depart-at with restrictions and overlay windows evaluated along the route | P1 | FEAT-W0, API-7a |
 | FEAT-W2 | Arrive-by | P1 | FEAT-W1 |
 | FEAT-W3 | Bulk speed layer (engine-level derived column) for traffic and historical speeds. Per-request traffic speeds done after 0.7 (`docs/time-of-day.md`): rules by road class, area, edge or OSM way with weekly time bands, as speed overrides; a derived column for very large documents remains | P2 | API-6 |
@@ -1013,7 +1015,7 @@ Format 4 freezes the layouts X14 writes.
 | FEAT-G3 | Lanes from `turn:lanes`, read from the approach edge (a bug fix today). **Done in 0.3** (#42) | P0 | — |
 | FEAT-G4a | Exit numbers from `motorway_junction` nodes (no format change). On `main` (#87) | P1 | — |
 | FEAT-G4b | Directional, per-lane and symbol destinations | P1 | format 3 |
-| FEAT-G5a | Voice timing | P2 | — |
+| FEAT-G5a | Voice timing. Done after 0.8: prompts at speed-dependent distances in navigation progress (`docs/guidance.md`) | P2 | — |
 | FEAT-G5b | Units and rounding per locale | P2 | FEAT-G1 |
 
 **`FEAT-D` Data and scale**
@@ -1021,8 +1023,8 @@ Format 4 freezes the layouts X14 writes.
 | Id | Item | Pri | Depends on |
 |---|---|---|---|
 | FEAT-D1 | Country-scale measurement (Poland), numbers published (measured 2026-11-19, see REG-1). **Done**: Poland and Germany measured on 0.3 (2.2) | P1 | — |
-| FEAT-D2 | Clip polygon compile from a larger extract (M); canonical polygon hash shared with REG-3 | P1 | API-9 |
-| FEAT-D3 | Multi-extract compile (cross-border regions in one package) (M) | P1 | — |
+| FEAT-D2 | Clip polygon compile from a larger extract (M); canonical polygon hash shared with REG-3. **Done in 0.9**: `clip` | P1 | API-9 |
+| FEAT-D3 | Multi-extract compile (cross-border regions in one package) (M). **Done in 0.9**: `additionalInputs` | P1 | — |
 
 FEAT-D1 to D3 are option A of 6.7 and feed lane `REG`.
 
@@ -1148,7 +1150,7 @@ A sketch to show how releases pull from lanes, not a commitment:
 | 0.6 | Released 2026-11-27: Tranche 1 (first route: parallel CCH topology #98, parallel checks #102, background warm-up #105; FEAT-X1 and X6 #108; FEAT-A1, A2 core, A10; FEAT-P0a and P0d; FEAT-G0 and G4a; the walking pace model #99); package format 3 written by default (#110, from Tranche 3), format 2 still read; `wayfarer-sar` (#111); terrain: `wayfarer-layer` and `wayfarer-terrain` on crates.io (FEAT-X7 to X10, experimental, contracts v1) and the terrain compile path for apps (`wayfarer-terrain-compiler` and `wayfarer terrain compile`, FEAT-X14, #116), no prebuilt terrain file |
 | 0.7 | Released 2026-12-01: terrain portals (FEAT-X11, #122, #123, #124, #128): off-network endpoints priced by a least-cost search over an incident surface behind the engine's `terrain` feature, stretch pricing and truncation in route results; packages, costing and C ABI unchanged |
 | 0.8 | Released 2026-12-13: FEAT-X2a, A3, A8, A5; FEAT-G1 (eleven languages); FEAT-W0's package time zone; FEAT-P1 and P2 (bicycle and truck profiles, grades); API-0b (builders, `apiVersion` and `warnings`, one release tag); stored CCH topology and metric and the paged package (#130 to #132, #139); continent bundles (experimental); time-of-day speeds, hazard scenarios, rasters, network export; the Python package, QGIS plugin and WebAssembly build; format 2 still read |
-| 0.9 | Tranche 2's rest, moved from 0.8: FEAT-X1b; FEAT-G5a; FEAT-W0's request offset and per-leg departure, and W0b (decision D3); FEAT-D2 (clip) and D3 (several extracts); lean leg records |
+| 0.9 | Tranche 2's rest, moved from 0.8: FEAT-X1b (done); FEAT-G5a (done); FEAT-W0's request offset and per-leg departure (W0b, decision D3; done); FEAT-D2 (clip) and D3 (several extracts) (done); lean leg records (done) |
 | 0.8 – 0.9 | Format-3 optional sections as each is ready (FEAT-P1, P2 extras, G4b, W4); QA-2 and QA-3 scheduled; QA-4 |
 | 0.10 – 0.11 | API-1 (modules and names), API-2 (internal crates), FFI-3 (release artifacts), EXP-5b step 2 (real seam) |
 | 0.12 – 0.2x | API-3, API-4, API-5; FEAT-X6 default flip (≈0.13); API-7a time object (≈0.17), with the default isochrone order (cost or fastest time), then FEAT-W1/W2 and API-7b presets; REG-4 with FFI-4 |

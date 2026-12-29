@@ -291,7 +291,7 @@ impl<'a> Correlator<'a> {
             let (record, opposing_edge_id) = request_view.correlation_record(edge, profile)?;
             let (outbound_reach_edge_count, inbound_reach_edge_count) =
                 reach.unwrap_or_else(|| reach_counts(compact_edge));
-            let road_group_key = road_group_key(&record.shared_info);
+            let road_group_key = road_group_key(&record.shared_info, record.osm_way_id);
             let confidence = confidence(snap.distance_m, max_distance_m);
             let score_breakdown = score_candidate_breakdown(
                 snap.distance_m,
@@ -365,12 +365,9 @@ impl<'a> Correlator<'a> {
             for edge in &unscored {
                 let shared = sections.edge_shared_info[edge.edge() as usize];
                 unscored_keys.entry(shared).or_insert_with(|| {
-                    let mut info = SharedEdgeInfo {
-                        osm_way_id: sections.si_way.get(shared as usize),
-                        ..Default::default()
-                    };
+                    let mut info = SharedEdgeInfo::default();
                     request_view.fill_attributes(shared as usize, &mut info)?;
-                    road_group_key(&info)
+                    road_group_key(&info, sections.si_way.get(shared as usize))
                 });
             }
         }
@@ -798,7 +795,7 @@ fn attach_same_road_candidate_counts<'k>(
     }
 }
 
-fn road_group_key(info: &SharedEdgeInfo) -> Option<String> {
+fn road_group_key(info: &SharedEdgeInfo, osm_way_id: i64) -> Option<String> {
     normalized_label(info.ref_name.as_deref())
         .map(|label| format!("ref:{label}"))
         .or_else(|| {
@@ -808,7 +805,7 @@ fn road_group_key(info: &SharedEdgeInfo) -> Option<String> {
                 .map(|label| format!("ref:{label}"))
         })
         .or_else(|| normalized_label(info.name.as_deref()).map(|label| format!("name:{label}")))
-        .or_else(|| Some(format!("way:{}", info.osm_way_id)))
+        .or_else(|| Some(format!("way:{osm_way_id}")))
 }
 
 fn normalized_label(value: Option<&str>) -> Option<String> {

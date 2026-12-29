@@ -139,6 +139,8 @@ pub(crate) struct AnalysisQuery<'c> {
     /// options (see [`request_cost_overrides`]); every other edge keeps its
     /// column cost.
     pub cost_overrides: FxHashMap<u32, f32>,
+    /// `SearchQuery::overrides_below`.
+    pub overrides_below: Option<Option<super::OverridesBelow>>,
     /// Edges the overrides make cheaper than the column: gates of the
     /// potentials (see `gates`).
     pub gates: Vec<DiscountGate>,
@@ -150,6 +152,16 @@ pub(crate) struct AnalysisQuery<'c> {
 }
 
 impl AnalysisQuery<'_> {
+    /// How the CCH potentials bound the query.
+    fn potentials<'g>(&self, graph: SearchGraph<'g>) -> Option<super::PotentialPlan<'g>> {
+        let (column, has_gates) = (&self.column, !self.gates.is_empty());
+        match (&self.request_metric, self.overrides_below) {
+            (Some(metric), _) => super::request_plan(graph, metric),
+            (None, Some(below)) => super::potential_plan_below(graph, column, below, has_gates),
+            (None, None) => super::potential_plan(graph, column, &self.cost_overrides, has_gates),
+        }
+    }
+
     /// The request's cost of `edge`: its override, else the column cost.
     #[inline]
     pub(crate) fn edge_cost(&self, _graph: SearchGraph<'_>, edge: u32) -> f32 {
@@ -394,8 +406,13 @@ impl OverrideBounds {
     /// ([`super::request_metric`]) instead: when the gates have more nodes
     /// on a side than the potentials take exactly
     /// ([`EXACT_GATE_NODES`]) or fell back, the bounds get weak and each
-    /// search floods, so one customization (0.1-0.3 s on a region) pays for
-    /// itself over [`REQUEST_METRIC_MIN_SEARCHES`] searches.
+    /// search floods (400 discounted edges made 400 cells take 20 times as
+    /// long on Malopolskie), so one customization pays for itself over
+    /// [`REQUEST_METRIC_MIN_SEARCHES`] searches.
+    ///
+    /// Asked only where some override is below the potentials' metric
+    /// ([`super::OverridesBelow`]): the others leave the bounds as they are,
+    /// however many gates they make.
     pub(crate) fn wants_request_metric(&self, searches: usize) -> bool {
         if searches < REQUEST_METRIC_MIN_SEARCHES {
             return false;
@@ -456,7 +473,7 @@ pub(crate) fn override_bounds_with_limit(
         let index = edge as usize;
         f64::from(graph.edge_length[index]).max(crate::package::chord_m(
             graph.xyz(graph.edge_source(index)),
-            graph.xyz(graph.edge_target[index]),
+            graph.xyz(graph.edge_target(index)),
         ))
     };
     if let Some(gates) = discount_gates(graph, column, overrides, split_cost, max_gate_nodes) {
@@ -908,7 +925,7 @@ impl Expansion<'_, '_> {
     /// superseded entries.
     fn rekey(&mut self, potential: &TargetPotential<'_>) {
         let g = self.g;
-        self.rekey_at(potential, |edge| g.edge_target[edge as usize]);
+        self.rekey_at(potential, |edge| g.edge_target(edge as usize));
     }
 
     /// [`Self::rekey`] at `node_of(label's edge)`: the end node forwards,
@@ -1056,6 +1073,7 @@ pub(crate) fn matrix_cell(
         origin_edges: &origin_edges,
         destination_edges: &destination_edges,
         cost_overrides: &query.cost_overrides,
+        overrides_below: query.overrides_below,
         max_visited_edge_count: query.max_visited_edge_count,
         cancellation: query.cancellation,
         gates: &query.gates,
@@ -1160,7 +1178,7 @@ impl PathPace {
                 let index = edge as usize;
                 let chord = crate::package::chord_m(
                     graph.xyz(graph.edge_source(index)),
-                    graph.xyz(graph.edge_target[index]),
+                    graph.xyz(graph.edge_target(index)),
                 );
                 if chord <= 0.0 {
                     return (f64::INFINITY, f64::INFINITY);
@@ -1636,15 +1654,7 @@ fn matrix_row_with(
     }
     let mut open_node_count = node_open.len();
     let mut open = searched;
-    let plan = match &query.request_metric {
-        Some(metric) => super::request_plan(graph, metric),
-        None => super::potential_plan(
-            graph,
-            &query.column,
-            &query.cost_overrides,
-            !query.gates.is_empty(),
-        ),
-    };
+    let plan = query.potentials(graph);
     let potential_for = |open: &[bool], open_node_count: usize| match &plan {
         Some(plan) if open_node_count <= cch_max_target_nodes() => {
             let targets = open_target_nodes(open);
@@ -1728,7 +1738,7 @@ fn matrix_row_with(
         }
         let remaining = (1.0 - origin.fraction).clamp(0.0, 1.0);
         let start = cost * remaining + origin.approach;
-        let priority = start + potential.bound(graph.edge_target[origin.edge as usize]);
+        let priority = start + potential.bound(graph.edge_target(origin.edge as usize));
         if !priority.is_finite() {
             continue;
         }
@@ -1748,7 +1758,7 @@ fn matrix_row_with(
             &field,
             duration_s,
             distance_m,
-            graph.edge_target[origin.edge as usize],
+            graph.edge_target(origin.edge as usize),
         );
         if search.push(
             origin.edge,
@@ -1974,7 +1984,7 @@ fn matrix_row_with(
                 &field,
                 label.duration_s,
                 label.distance_m,
-                graph.edge_target[label.edge as usize],
+                graph.edge_target(label.edge as usize),
             )
         {
             limited = true;
@@ -1985,7 +1995,7 @@ fn matrix_row_with(
             break;
         }
         row.counters.settled_edge_count += 1;
-        let node = graph.edge_target[label.edge as usize];
+        let node = graph.edge_target(label.edge as usize);
 
         if let Some(at_node) = candidates_by_node.get(&node) {
             for &index in at_node {
@@ -2136,7 +2146,7 @@ fn matrix_row_with(
             } else {
                 label.duration_s + search.junction_delay(label.edge, next) + search.duration(next)
             };
-            let priority = cost + potential.bound(graph.edge_target[next as usize]);
+            let priority = cost + potential.bound(graph.edge_target(next as usize));
             // The potentials prove no open target is reachable through `next`; the
             // open set only shrinks, so that stays true.
             if !priority.is_finite() {
@@ -2148,7 +2158,7 @@ fn matrix_row_with(
                     &field,
                     duration_s,
                     distance_m,
-                    graph.edge_target[next as usize],
+                    graph.edge_target(next as usize),
                 );
             }
             if search.push(
@@ -2216,7 +2226,7 @@ fn matrix_row_with(
             .chain([stopped])
             .map(|label| {
                 (
-                    graph.xyz(graph.edge_target[label.edge as usize]),
+                    graph.xyz(graph.edge_target(label.edge as usize)),
                     label.duration_s,
                     label.distance_m,
                 )
@@ -2584,7 +2594,7 @@ fn matrix_column_with(
     let mut candidates_by_node = FxHashMap::<u32, Vec<usize>>::default();
     for (index, candidate) in candidates.iter().enumerate() {
         candidates_by_node
-            .entry(graph.edge_target[candidate.point.edge as usize])
+            .entry(graph.edge_target(candidate.point.edge as usize))
             .or_default()
             .push(index);
     }
@@ -2601,7 +2611,7 @@ fn matrix_column_with(
         let cost = f64::from(query.edge_cost(graph, point.edge));
         let offset = cost * (1.0 - point.fraction).clamp(0.0, 1.0) + point.approach;
         (cost.is_finite() && !offset.is_nan())
-            .then_some((graph.edge_target[point.edge as usize], offset))
+            .then_some((graph.edge_target(point.edge as usize), offset))
     };
     let candidates_of =
         |source: usize| candidates[source_start[source]..source_start[source + 1]].iter();
@@ -2629,15 +2639,7 @@ fn matrix_column_with(
     }
     let mut open_node_count = node_open.len();
     let mut open = searched;
-    let plan = match &query.request_metric {
-        Some(metric) => super::request_plan(graph, metric),
-        None => super::potential_plan(
-            graph,
-            &query.column,
-            &query.cost_overrides,
-            !query.gates.is_empty(),
-        ),
-    };
+    let plan = query.potentials(graph);
     let potential_for = |open: &[bool], open_node_count: usize| match &plan {
         Some(plan) if open_node_count <= cch_max_target_nodes() => {
             let nodes = open_source_nodes(open);
@@ -3182,8 +3184,8 @@ fn row_choice(
     (path_at == at + 2
         && other_at == at + 2
         && graph.edge_source(edge) == graph.edge_source(twin)
-        && graph.edge_target[edge] == graph.edge_target[twin])
-        .then_some(edge < twin)
+        && graph.edge_target(edge) == graph.edge_target(twin))
+    .then_some(edge < twin)
 }
 
 /// The cost of a row's label on `edges[upto]` along `edges` (the origin's

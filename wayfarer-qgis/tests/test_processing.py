@@ -86,6 +86,26 @@ def test_compile_package(run, tmp_path, library):
     assert result["OUTPUT"] == out
 
 
+def test_compile_package_clipped_and_joined(run, tmp_path, library, package_path):
+    if not library.has_compiler:
+        pytest.skip("library without compiler")
+    import shutil
+
+    from conftest import MONACO_PBF
+
+    params = {"INPUT": MONACO_PBF, "MAKE_DEFAULT": False, "PACKAGE": None}
+    whole = run("compile_package", {**params, "OUTPUT": str(tmp_path / "whole.mrt")})
+    copy = str(tmp_path / "copy.osm.pbf")
+    shutil.copyfile(MONACO_PBF, copy)
+    joined = run("compile_package", {**params, "MORE_INPUTS": [copy], "OUTPUT": str(tmp_path / "joined.mrt")})
+    nodes = lambda result: json.loads(result["REPORT"])["nodeCount"]  # noqa: E731
+    assert nodes(joined) == nodes(whole)
+
+    area = polygon_layer([[(43.73, 7.42), (43.73, 7.43), (43.74, 7.43), (43.74, 7.42)]])
+    clipped = run("compile_package", {**params, "CLIP": area, "OUTPUT": str(tmp_path / "clipped.mrt")})
+    assert 0 < nodes(clipped) < nodes(whole)
+
+
 def monaco_layer(name):
     from qgis.core import QgsVectorLayer
 

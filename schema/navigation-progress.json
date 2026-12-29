@@ -73,9 +73,28 @@
       "type": "number",
       "format": "double"
     },
+    "durationToNextManeuverSeconds": {
+      "description": "The route's expected travel time to the next maneuver; absent when the\nroute has no durations.",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
     "effectiveOffRouteThresholdMeters": {
       "type": "number",
       "format": "double"
+    },
+    "lastVoicePrompt": {
+      "description": "The last voice prompt given, this sample's included.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RouteLastVoicePrompt"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "lowAccuracy": {
       "type": "boolean"
@@ -154,6 +173,17 @@
         "minimum": 0
       }
     },
+    "voicePrompt": {
+      "description": "The voice prompt to speak with this sample: each is given once on a\nroute followed from progress to progress, none while off the route.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RouteVoicePrompt"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "warnings": {
       "description": "What the request sent that was ignored, misspelled or deprecated.",
       "type": "array",
@@ -215,6 +245,30 @@
         "road_entry",
         "road_to_road_bypass",
         "cross_country"
+      ]
+    },
+    "RouteLastVoicePrompt": {
+      "description": "The last prompt given on a route and where, which each progress takes\nfrom the one before so that no prompt is given twice.",
+      "type": "object",
+      "properties": {
+        "maneuverIndex": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "routeFraction": {
+          "description": "The progress's `routeFraction` when it was given.",
+          "type": "number",
+          "format": "double"
+        },
+        "stage": {
+          "$ref": "#/$defs/RouteVoicePromptStage"
+        }
+      },
+      "required": [
+        "stage",
+        "maneuverIndex",
+        "routeFraction"
       ]
     },
     "RouteNavigationSnapCandidate": {
@@ -509,6 +563,60 @@
           "description": "A costed off-network access stretch (`crate::access`).",
           "type": "string",
           "const": "access_leg"
+        }
+      ]
+    },
+    "RouteVoicePrompt": {
+      "description": "A prompt to speak with this sample.",
+      "type": "object",
+      "properties": {
+        "distanceMeters": {
+          "description": "From the snapped position to the maneuver.",
+          "type": "number",
+          "format": "double"
+        },
+        "maneuverIndex": {
+          "description": "The maneuver to speak of, an index into the input's `maneuvers`.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "stage": {
+          "$ref": "#/$defs/RouteVoicePromptStage"
+        },
+        "thenManeuverIndex": {
+          "description": "The next maneuver, when it follows this one too soon for prompts of\nits own: \"Turn right, then turn left\".",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "stage",
+        "maneuverIndex",
+        "distanceMeters"
+      ]
+    },
+    "RouteVoicePromptStage": {
+      "description": "How far ahead of its maneuver a voice prompt is.",
+      "oneOf": [
+        {
+          "description": "Well ahead: say the distance, then the instruction.",
+          "type": "string",
+          "const": "early"
+        },
+        {
+          "description": "Shortly before: say the distance, then the instruction.",
+          "type": "string",
+          "const": "near"
+        },
+        {
+          "description": "At the maneuver: say the instruction alone.",
+          "type": "string",
+          "const": "now"
         }
       ]
     },

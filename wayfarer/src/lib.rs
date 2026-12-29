@@ -169,10 +169,11 @@ pub use map_matching::{
     RejectedTraceSample,
 };
 pub use navigation::{
-    NavigationPositionSample, PreparedNavigationRoute, RouteNavigationInput,
+    NavigationPositionSample, PreparedNavigationRoute, RouteLastVoicePrompt, RouteNavigationInput,
     RouteNavigationProgress, RouteNavigationProgressOptions, RouteNavigationSnapCandidate,
     RouteNavigationSnapCandidateReason, RouteNavigationSnapCandidateStatus,
-    RouteNavigationSnapDiagnostics, RouteNavigationStatus, evaluate_route_navigation_progress,
+    RouteNavigationSnapDiagnostics, RouteNavigationStatus, RouteVoicePrompt,
+    RouteVoicePromptOptions, RouteVoicePromptStage, evaluate_route_navigation_progress,
 };
 pub use optimize_trip::{
     OptimizeTripRequest, OptimizeTripResult, TripEnd, TripLeg, TripMetric, TripStart,
@@ -197,10 +198,10 @@ pub use traffic::{
 pub use transitions::{GATE_ON_FOOT_S, GATE_VEHICLE_S};
 pub use trip::{
     RouteAlternatives, RouteExplanation, RouteExplanationKind, RouteExplanationSeverity,
-    RouteLegMode, RouteLocation, RouteLocationMatch, RouteOverlay, RouteOverlayPolicy,
-    RouteOverlaySource, RouteOverlayUse, RouteOverlayWindows, RouteRequest, RouteResult,
-    RouteSegment, RouteSegmentShape, RouteSummaryDiagnostics,
-    WAYPOINT_CONTINUITY_HEADING_TOLERANCE_DEG,
+    RouteLegChoice, RouteLegChoiceReason, RouteLegMode, RouteLegTime, RouteLegTotals,
+    RouteLocation, RouteLocationMatch, RouteOverlay, RouteOverlayPolicy, RouteOverlaySource,
+    RouteOverlayUse, RouteOverlayWindows, RouteRequest, RouteResult, RouteSegment,
+    RouteSegmentShape, RouteSummaryDiagnostics, WAYPOINT_CONTINUITY_HEADING_TOLERANCE_DEG,
 };
 pub use types::{
     CompactEdgeHint, CorrelatedLocation, CorrelationMode, CorrelationPolicy,

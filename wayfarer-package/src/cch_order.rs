@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
+use crate::edges::EdgeTargets;
+
 const NO_NODE: u32 = u32::MAX;
 /// Cells of at most this many nodes are ordered by minimum degree (bitsets).
 const LEAF_CELL: usize = 64;
@@ -43,12 +45,13 @@ pub struct NodeGraph {
 impl NodeGraph {
     /// The node graph of a directed CSR graph (`first_out`, `edge_target`):
     /// one undirected arc per node pair an edge joins, loops left out.
-    pub fn new(first_out: &[u32], edge_target: &[u32]) -> Self {
+    pub fn new<'a>(first_out: &[u32], edge_target: impl Into<EdgeTargets<'a>>) -> Self {
+        let edge_target = edge_target.into();
         let n = first_out.len().saturating_sub(1);
         let mut pairs = Vec::with_capacity(edge_target.len());
         for u in 0..n {
             for e in first_out[u]..first_out[u + 1] {
-                let v = edge_target[e as usize];
+                let v = edge_target.get(e as usize);
                 if v as usize != u {
                     let (a, b) = if (u as u32) < v {
                         (u as u32, v)

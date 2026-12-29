@@ -77,9 +77,12 @@ fn main() {
         let Some(edge) = a.edge_record_by_raw_edge_index(raw) else {
             continue;
         };
-        for window in edge.shared_info.geometry.windows(2) {
-            let segment = (window[0], window[1]);
-            for (lat, lng) in [window[0], window[1]] {
+        for window in edge.geometry.windows(2) {
+            let segment = (
+                (window[0].lat, window[0].lng),
+                (window[1].lat, window[1].lng),
+            );
+            for GeoPoint { lat, lng } in [window[0], window[1]] {
                 min_lat = min_lat.min(lat);
                 max_lat = max_lat.max(lat);
                 min_lng = min_lng.min(lng);

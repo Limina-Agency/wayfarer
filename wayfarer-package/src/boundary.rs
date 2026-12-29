@@ -316,16 +316,31 @@ fn distance2(x: f64, y: f64, s: &[f64; 4]) -> f64 {
     px * px + py * py
 }
 
+/// A closed or open ring of `(lat, lng)` positions in degrees.
+type Ring = Vec<(f64, f64)>;
+
 /// The rings of a GeoJSON value as `(lat, lng)` positions.
-fn collect_rings(
+fn collect_rings(value: &serde_json::Value, rings: &mut Vec<Ring>) -> Result<(), String> {
+    rings.extend(geometry_rings(value)?.into_iter().flatten());
+    Ok(())
+}
+
+/// The rings of each polygon or multipolygon geometry in a GeoJSON value.
+pub(crate) fn geometry_rings(value: &serde_json::Value) -> Result<Vec<Vec<Ring>>, String> {
+    let mut geometries = Vec::new();
+    collect_geometries(value, &mut geometries)?;
+    Ok(geometries)
+}
+
+fn collect_geometries(
     value: &serde_json::Value,
-    rings: &mut Vec<Vec<(f64, f64)>>,
+    geometries: &mut Vec<Vec<Ring>>,
 ) -> Result<(), String> {
     let kind = value
         .get("type")
         .and_then(serde_json::Value::as_str)
         .ok_or("a GeoJSON object needs a type")?;
-    let ring = |value: &serde_json::Value| -> Result<Vec<(f64, f64)>, String> {
+    let ring = |value: &serde_json::Value| -> Result<Ring, String> {
         value
             .as_array()
             .ok_or("a ring is an array of positions")?
@@ -342,35 +357,41 @@ fn collect_rings(
             })
             .collect()
     };
-    let polygon =
-        |value: &serde_json::Value, rings: &mut Vec<Vec<(f64, f64)>>| -> Result<(), String> {
-            for r in value.as_array().ok_or("a polygon is an array of rings")? {
-                let r = ring(r)?;
-                if r.len() < 3 {
-                    return Err("a ring needs at least three positions".into());
-                }
-                rings.push(r);
+    let polygon = |value: &serde_json::Value, rings: &mut Vec<Ring>| -> Result<(), String> {
+        for r in value.as_array().ok_or("a polygon is an array of rings")? {
+            let r = ring(r)?;
+            if r.len() < 3 {
+                return Err("a ring needs at least three positions".into());
             }
-            Ok(())
-        };
+            rings.push(r);
+        }
+        Ok(())
+    };
     match kind {
-        "Polygon" => polygon(&value["coordinates"], rings),
+        "Polygon" => {
+            let mut rings = Vec::new();
+            polygon(&value["coordinates"], &mut rings)?;
+            geometries.push(rings);
+            Ok(())
+        }
         "MultiPolygon" => {
+            let mut rings = Vec::new();
             for p in value["coordinates"]
                 .as_array()
                 .ok_or("a multipolygon is an array of polygons")?
             {
-                polygon(p, rings)?;
+                polygon(p, &mut rings)?;
             }
+            geometries.push(rings);
             Ok(())
         }
-        "Feature" => collect_rings(&value["geometry"], rings),
+        "Feature" => collect_geometries(&value["geometry"], geometries),
         "FeatureCollection" => {
             for feature in value["features"]
                 .as_array()
                 .ok_or("a feature collection has features")?
             {
-                collect_rings(feature, rings)?;
+                collect_geometries(feature, geometries)?;
             }
             Ok(())
         }
@@ -379,7 +400,7 @@ fn collect_rings(
                 .as_array()
                 .ok_or("a geometry collection has geometries")?
             {
-                collect_rings(geometry, rings)?;
+                collect_geometries(geometry, geometries)?;
             }
             Ok(())
         }

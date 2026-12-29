@@ -1,12 +1,14 @@
-//! The one time a request is evaluated at: its overlay windows and its
+//! The time a request is evaluated at: its overlay windows and its
 //! `*:conditional` tags both follow it, and the tags are read in the
-//! package's local time. The engine never reads the clock: a request
-//! without a time evaluates no conditional tag, and one with a windowed
-//! overlay is refused (the host passes "now" when it means now).
+//! package's local time, or in the request's own (`utc_offset_s`). One time
+//! holds for a whole request, except a route's with a departure per leg
+//! ([`LegClock`]). The engine never reads the clock: a request without a
+//! time evaluates no conditional tag, and one with a windowed overlay is
+//! refused (the host passes "now" when it means now).
 
 use wayfarer_package::time_zone::PosixTimeZone;
 
-use crate::{RouteOptions, RoutingEngine};
+use crate::{RouteLegTime, RouteOptions, RoutingEngine};
 
 impl RoutingEngine {
     /// The package's time zone, the local time its conditional restrictions
@@ -50,10 +52,56 @@ pub(crate) fn resolve_evaluation_time(
     options.costing.conditional_restriction_eval_at_ms
 }
 
-/// Sets the options' UTC offset for the evaluation time they already hold.
+/// Sets the options' UTC offset for the evaluation time they already hold:
+/// the request's own, else the package's at that time.
 pub(crate) fn set_utc_offset(engine: &RoutingEngine, options: &mut RouteOptions) {
+    let requested = options.utc_offset_s;
     let costing = &mut options.costing;
     costing.conditional_restriction_utc_offset_s = costing
         .conditional_restriction_eval_at_ms
-        .map_or(0, |at| engine.utc_offset_s(at));
+        .map_or(0, |at| requested.unwrap_or_else(|| engine.utc_offset_s(at)));
+}
+
+/// When each leg of a route leaves, for a request with a departure per leg:
+/// at the leg's own time, or when the previous leg arrives if that is later
+/// or the leg has none.
+pub(crate) struct LegClock<'a> {
+    departures: &'a [Option<i64>],
+    leg: usize,
+    /// The arrival of the leg before `leg`; the trip's departure at first.
+    ready_at_ms: i64,
+}
+
+impl<'a> LegClock<'a> {
+    /// The clock of a request leaving at `departure_at_ms`, with each leg's
+    /// own departure; `None` when the first leg has no time to leave at.
+    pub(crate) fn new(departure_at_ms: Option<i64>, departures: &'a [Option<i64>]) -> Option<Self> {
+        let first = departures.first().copied().flatten().or(departure_at_ms)?;
+        Some(Self {
+            departures,
+            leg: 0,
+            ready_at_ms: first,
+        })
+    }
+
+    /// When the current leg leaves.
+    pub(crate) fn departure_at_ms(&self) -> i64 {
+        self.departures
+            .get(self.leg)
+            .copied()
+            .flatten()
+            .map_or(self.ready_at_ms, |at| at.max(self.ready_at_ms))
+    }
+
+    /// Ends the current leg after `duration_s` and returns its times.
+    pub(crate) fn arrive(&mut self, duration_s: f64) -> RouteLegTime {
+        let departure_at_ms = self.departure_at_ms();
+        let arrival_at_ms = departure_at_ms.saturating_add((duration_s * 1000.0).ceil() as i64);
+        self.leg += 1;
+        self.ready_at_ms = arrival_at_ms;
+        RouteLegTime {
+            departure_at_ms,
+            arrival_at_ms,
+        }
+    }
 }

@@ -11,7 +11,10 @@ export type GeometryFormat = "points" | "polyline6" | "geojson";
 export type RouteResultPart = "segments" | "legs" | "edgeAttributions" | "costBreakdown" | "shapeSegments" | "recosts";
 export type RouteDynamicVirtualEdgeKind = "endpoint" | "road_entry" | "road_to_road_bypass" | "cross_country";
 export type RouteDynamicEndpointKind = "origin" | "destination";
-export type RouteLegMode = "routed" | "direct";
+/**
+ * How a leg is travelled.
+ */
+export type RouteLegMode = "routed" | "direct" | "auto";
 export type CorrelationRoadClassPreference =
   "motorway" | "primary" | "secondary" | "tertiary" | "residential" | "track" | "path" | "other";
 export type PreferredRoadSide = "left" | "right" | "either";
@@ -177,6 +180,11 @@ export type RouteExplanationKind =
       dominant_cost_driver: RouteCostDriverKind;
     };
 export type RouteExplanationSeverity = "info" | "cost" | "warning";
+/**
+ * Why an automatic leg is travelled the way it is.
+ */
+export type RouteLegChoiceReason =
+  "cheaper" | "no_route" | "direct_too_long" | "direct_crosses_barrier" | "direct_crosses_no_go" | "direct_not_priced";
 export type CorrelationSide = "left" | "right" | "on_edge" | "unknown";
 /**
  * One SAR relaxation, by its request name.
@@ -245,6 +253,18 @@ export interface RouteWorkflowRequest {
    */
   include?: RouteResultPart[] | null;
   /**
+   * When each leg leaves (UTC ms), one per pair of consecutive
+   * locations: overlay windows, conditional restrictions and traffic
+   * speeds are then evaluated for each leg at its own departure instead
+   * of once for the request. A leg leaves at its time, or when the
+   * previous leg arrives if that is later; `None` (JSON `null`) leaves on
+   * arrival, and for the first leg at `departure_at_ms`. The first leg
+   * needs one of the two, and `conditional_restriction_eval_at_ms` can't
+   * be set too. The result has each leg's times (`leg_times`). Empty:
+   * every leg is evaluated at `departure_at_ms`.
+   */
+  legDeparturesAtMs?: (number | null)[];
+  /**
    * Dynamic overlays (split edges, connectors) for one routed leg only,
    * keyed by leg index, so a leg's connectors are not exposed to the
    * others' endpoints.
@@ -281,7 +301,8 @@ export interface RouteWorkflowRequest {
    * Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
    * road class, area, edge or OSM way, in weekly time bands of the
    * package's local time, evaluated once at the request's evaluation time
-   * (`departure_at_ms`). Absent: the profile's own speeds.
+   * (`departure_at_ms`), or at each leg's with `leg_departures_at_ms`.
+   * Absent: the profile's own speeds.
    */
   trafficSpeeds?: TrafficSpeeds | null;
 }
@@ -501,6 +522,16 @@ export interface RouteOptions {
    * Search-and-rescue relaxations (`crate::sar`); off when absent.
    */
   sar?: RouteSarOptions | null;
+  /**
+   * The local time of the request, as its offset east of UTC in seconds
+   * (7200 for UTC+2, at most a day either way): conditional restrictions
+   * and traffic speeds' time bands are read in it instead of the
+   * package's time zone. A package has one time zone, so a request in
+   * the other zone of an extract that spans two sets its offset here. It
+   * holds for the whole request, daylight saving included. Without a
+   * time to evaluate at it changes nothing.
+   */
+  utcOffsetS?: number | null;
   warningEdgeIds?: number[];
   warningEdgeRanges?: RouteEdgeRange[];
 }
@@ -1469,6 +1500,17 @@ export interface RouteWorkflowResult {
    */
   include?: RouteResultPart[] | null;
   /**
+   * What each automatic leg (`RouteLegMode::Auto`) chose, in leg order.
+   */
+  legChoices?: RouteLegChoice[];
+  /**
+   * When each leg leaves and arrives, for a request with
+   * `leg_departures_at_ms`; empty otherwise. The route's `duration_s` is
+   * travel alone: a wait at a waypoint is the gap between one leg's
+   * arrival and the next one's departure.
+   */
+  legTimes?: RouteLegTime[];
+  /**
    * How each of the request's locations snapped onto the road network,
    * from the leg arriving at it and the leg leaving it.
    */
@@ -1970,6 +2012,57 @@ export interface RouteExplanation {
   value: number | null;
 }
 /**
+ * What one automatic leg ([`RouteLegMode::Auto`]) chose, and what it chose
+ * between.
+ */
+export interface RouteLegChoice {
+  /**
+   * The straight line. Its cost is its time times the off-network cost
+   * factor (and the largest `slow_go` multiplier of the areas it
+   * crosses), which is what the choice compares; a direct leg's own cost
+   * in the result stays its duration.
+   */
+  direct: RouteLegTotals;
+  /**
+   * The leg, as an index into `segments`.
+   */
+  legIndex: number;
+  /**
+   * How the leg is travelled: `routed` or `direct`, never `auto`.
+   */
+  mode: RouteLegMode;
+  reason: RouteLegChoiceReason;
+  /**
+   * The way over the road network, with its off-network stretches. Absent
+   * when there is none.
+   */
+  routed?: RouteLegTotals | null;
+}
+/**
+ * One way to travel an automatic leg.
+ */
+export interface RouteLegTotals {
+  /**
+   * The cost the choice compares.
+   */
+  cost: number;
+  distanceM: number;
+  durationS: number;
+}
+/**
+ * When one leg of a route leaves and arrives (UTC ms).
+ */
+export interface RouteLegTime {
+  arrivalAtMs: number;
+  /**
+   * The leg's own departure, or the previous leg's arrival when that is
+   * later or the leg has none. The leg is evaluated at this time (within
+   * seconds of it after a direct leg, which is timed to the location
+   * itself before the next leg has snapped).
+   */
+  departureAtMs: number;
+}
+/**
  * Correlation evidence for a stop from both adjacent routed legs.
  *
  * Keeping both sides avoids the old direct-to-routed gap where a waypoint was
@@ -2144,17 +2237,19 @@ export interface RouteOverlayUse {
 export interface RouteOverlayWindows {
   endingWithinRoute: string[];
   /**
-   * The time the windows were evaluated at (UTC ms).
+   * The time the windows were evaluated at (UTC ms): with
+   * `leg_departures_at_ms`, the first leg's.
    */
   evaluatedAtMs: number;
   /**
-   * Overlays outside their window, by label: not applied.
+   * Overlays outside their window (on every leg), by label: not applied.
    */
   inactiveOverlayItems: string[];
   /**
    * Applied overlays whose window ends before the estimated arrival
-   * (evaluation time plus the route's duration). The search is static: it
-   * does not see an item expire en route.
+   * (evaluation time plus the route's duration, or the arrival of a leg
+   * they apply to). The search is static: it does not see an item expire
+   * en route.
    */
   overlayWindowEndsWithinRoute: boolean;
 }
