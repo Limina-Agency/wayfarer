@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a pull request stops the run it replaces, so its jobs don't
+# keep waiting for machines. Every commit on main runs to its end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   test:
     # scripts/check.sh: the same checks run locally on Linux or macOS.
@@ -29,15 +35,41 @@ jobs:
   check-macos:
     # scripts/check.sh on Apple silicon (its Darwin branch links the C
     # examples with CoreFoundation): tests, the Monaco package byte for byte,
-    # the C ABI examples and the Kraków centre gate.
+    # the C ABI examples and the Kraków centre gate. Then the C library for
+    # iPhone and the iOS simulator, with every optional call, and the C
+    # examples linked against each build: a symbol the library needs that iOS
+    # lacks fails the link here. The XCFramework and a Monaco route in the
+    # simulator run nightly (mobile.yml).
+    #
+    # One job, not two: GitHub has few macOS machines, and a job that gets
+    # none in time is cancelled before it starts (rerun-unstarted.yml starts
+    # it again).
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install
+      - run: rustup toolchain install && rustup target add aarch64-apple-ios aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos
       - run: scripts/check.sh
+      - name: Build the library for iOS and link the C examples
+        if: ${{ !cancelled() }}
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+            cargo build --locked -p wayfarer-ffi --features compiler,sar --target "$target"
+            case "$target" in
+              *-sim) sdk=iphonesimulator clang_target="arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET-simulator" ;;
+              *) sdk=iphoneos clang_target="arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET" ;;
+            esac
+            for example in route cancel; do
+              xcrun --sdk "$sdk" clang -target "$clang_target" -std=c11 -Wall -Wextra -Werror \
+                "wayfarer-ffi/examples/$example.c" -Iwayfarer-ffi/include \
+                "target/$target/debug/libwayfarer_ffi.a" -framework CoreFoundation \
+                -o "$RUNNER_TEMP/$example-$target"
+            done
+          done
 
   msrv:
     # The oldest Rust the crates claim (`rust-version` in Cargo.toml) must
@@ -127,36 +159,6 @@ jobs:
           '
           "$wayfarer" route "$RUNNER_TEMP/monaco.mrt" --from 43.7397,7.4275 \
             --to 43.7290,7.4160 >/dev/null
-
-  ios:
-    # The C library for iPhone and the iOS simulator, with every optional
-    # call, and the C examples linked against each build: a symbol the
-    # library needs that iOS lacks fails the link here. The XCFramework and
-    # a Monaco route in the simulator run nightly (mobile.yml).
-    runs-on: macos-15
-    env:
-      IPHONEOS_DEPLOYMENT_TARGET: "13.0"
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install && rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ios
-      - name: Build the library and link the C examples
-        run: |
-          for target in aarch64-apple-ios aarch64-apple-ios-sim; do
-            cargo build --locked -p wayfarer-ffi --features compiler,sar --target "$target"
-            case "$target" in
-              *-sim) sdk=iphonesimulator clang_target="arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET-simulator" ;;
-              *) sdk=iphoneos clang_target="arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET" ;;
-            esac
-            for example in route cancel; do
-              xcrun --sdk "$sdk" clang -target "$clang_target" -std=c11 -Wall -Wextra -Werror \
-                "wayfarer-ffi/examples/$example.c" -Iwayfarer-ffi/include \
-                "target/$target/debug/libwayfarer_ffi.a" -framework CoreFoundation \
-                -o "$RUNNER_TEMP/$example-$target"
-            done
-          done
 
   android:
     # The C library for Android's three ABIs (arm64-v8a, armeabi-v7a,
