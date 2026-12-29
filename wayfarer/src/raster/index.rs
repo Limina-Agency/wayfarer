@@ -478,7 +478,9 @@ impl<'g> Exits<'g> {
                         source_index: 0,
                         target_index: 0,
                         raw_edge_index: 0,
-                        shared_info: info,
+                        shared_info: std::sync::Arc::new(info),
+                        osm_way_id: 0,
+                        geometry: Vec::new(),
                         elevation: None,
                     };
                     crate::access::exit_allowed_on(&edge, true)

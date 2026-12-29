@@ -118,29 +118,6 @@ impl PackageGraphView {
         self.request().leg_record(edge)
     }
 
-    pub fn edge_records_for_path(
-        &self,
-        edge_indexes: &[Option<usize>],
-        edge_ids: &[u64],
-    ) -> Vec<Option<GraphViewEdge>> {
-        // Each attribute class is decoded once per path (consecutive edges
-        // usually share a street's class).
-        let request = self.request();
-        let view = self.graph.view();
-        let mut classes = wayfarer_package::request::LegClassCache::default();
-        edge_ids
-            .iter()
-            .enumerate()
-            .map(|(index, edge_id)| {
-                let edge = match edge_indexes.get(index).copied().flatten() {
-                    Some(raw) => u32::try_from(raw).ok()?,
-                    None => view.edge_for_id(*edge_id)?,
-                };
-                request.leg_record_cached(edge, &mut classes)
-            })
-            .collect()
-    }
-
     pub fn outgoing_raw_edge_indexes_from_raw_node_index(
         &self,
         raw_node_index: usize,

@@ -9,7 +9,6 @@ use crate::types::{
     GeoPoint, MobilityProfile, RouteAreaIsochroneRequest, RouteAreaIsochroneResult, RouteError,
     RouteIsochroneDirection, RouteIsochroneRequest,
 };
-use wayfarer_package::directed_geometry;
 
 use super::OriginCandidates;
 
@@ -233,7 +232,7 @@ pub(crate) fn area_candidates(
     records.dedup_by_key(|record| record.edge.edge_id);
     let mut candidates = Vec::new();
     for record in &records {
-        let geometry = directed_geometry(&record.shared_info, record.edge.traversal_direction);
+        let geometry = record.directed_geometry();
         let stretches = inside_stretches(&geometry, ring);
         let (Some(first), Some(last)) = (stretches.first(), stretches.last()) else {
             continue;

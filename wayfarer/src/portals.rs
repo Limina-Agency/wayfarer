@@ -27,7 +27,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use wayfarer_package::{GeoPoint, MobilityProfile, directed_geometry, haversine_m};
+use wayfarer_package::{GeoPoint, MobilityProfile, haversine_m};
 use wayfarer_terrain::lattice::{BlockId, TICKS_PER_DEG, div_round_i64, ticks_of_deg};
 use wayfarer_terrain::search::{Graph, Grid, Search, Toward, path, path_to, route_conf};
 use wayfarer_terrain::surface::Surface;
@@ -281,7 +281,7 @@ impl TerrainPricer {
         at: usize,
         edge: &GraphViewEdge,
     ) -> Option<Portal> {
-        let shape = directed_geometry(&edge.shared_info, edge.edge.traversal_direction);
+        let shape = edge.directed_geometry();
         if shape.len() < 2 {
             return None;
         }

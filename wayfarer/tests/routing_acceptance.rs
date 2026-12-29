@@ -379,7 +379,7 @@ fn graph_view_owned_records_match_indexed_edge_records() {
     assert_eq!(owned.source.id, record.source.id);
     assert_eq!(owned.target.id, record.target.id);
     assert_eq!(
-        owned.shared_info.shared_edge_info_id,
+        owned.edge.shared_edge_info_id,
         record.shared_info.shared_edge_info_id
     );
     assert_eq!(owned.raw_edge_index, record.raw_edge_index);
@@ -903,7 +903,7 @@ fn package_candidate_lookup_finds_long_endpoint_edges() {
             Some(record)
         );
         assert!(
-            record.shared_info.geometry.len() >= 2,
+            record.geometry.len() >= 2,
             "candidate records carry full snap geometry"
         );
     }
@@ -999,9 +999,11 @@ fn package_edge_lookup_and_adjacency_match_indexed_access() {
         let record = view.edge_by_id(edge.edge_id).unwrap();
         let expected = access.edge_by_id(edge.edge_id).unwrap();
         // Packages store no road hierarchy tier (nothing routes on it).
-        let mut expected_info = expected.shared_info.clone();
-        expected_info.hierarchy_tier = None;
-        assert_eq!(record.shared_info, expected_info);
+        let mut expected_edge = expected.to_view_edge();
+        std::sync::Arc::make_mut(&mut expected_edge.shared_info).hierarchy_tier = None;
+        assert_eq!(record.shared_info, expected_edge.shared_info);
+        assert_eq!(record.osm_way_id, expected_edge.osm_way_id);
+        assert_eq!(record.geometry, expected_edge.geometry);
         assert_eq!(
             (record.source.id, record.target.id),
             (expected.source.id, expected.target.id)

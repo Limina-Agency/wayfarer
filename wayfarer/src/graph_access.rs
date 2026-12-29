@@ -57,6 +57,13 @@ impl RTreeObject for IndexedSegment {
 impl EdgeRecord<'_> {
     /// An owned copy, as routing reads records.
     pub fn to_view_edge(&self) -> crate::graph_view::GraphViewEdge {
+        let mut shared_info = self.shared_info.clone();
+        shared_info.shared_edge_info_id = 0;
+        shared_info.osm_way_id = 0;
+        let geometry = std::mem::take(&mut shared_info.geometry)
+            .into_iter()
+            .map(|(lat, lng)| GeoPoint::new(lat, lng))
+            .collect();
         crate::graph_view::GraphViewEdge {
             edge: self.edge.clone(),
             source: self.source.clone(),
@@ -64,7 +71,9 @@ impl EdgeRecord<'_> {
             source_index: self.source_index.index() as u32,
             target_index: self.target_index.index() as u32,
             raw_edge_index: self.raw_edge_index,
-            shared_info: self.shared_info.clone(),
+            shared_info: std::sync::Arc::new(shared_info),
+            osm_way_id: self.shared_info.osm_way_id,
+            geometry,
             // A road graph has no elevation.
             elevation: None,
         }

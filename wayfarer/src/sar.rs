@@ -1120,7 +1120,7 @@ pub(crate) fn qualified_access(
         }
         let mut next_open = Vec::new();
         for (qualifier, legal_tag, conditional) in edge_qualifiers(record, profile) {
-            let osm_way_id = record.shared_info.osm_way_id;
+            let osm_way_id = record.osm_way_id;
             let continued = open.iter().copied().find(|index| {
                 let entry = &entries[*index];
                 entry.qualifier == qualifier
@@ -1222,7 +1222,7 @@ pub(crate) fn route_report(
                         end_fraction: last.end_fraction,
                         length_m: 0.0,
                         added_cost_s: penalty_s,
-                        osm_way_id: Some(last.record.shared_info.osm_way_id),
+                        osm_way_id: Some(last.record.osm_way_id),
                         legal_tag: Some(
                             if violation.complex {
                                 "type=restriction (via way)"
@@ -1251,7 +1251,8 @@ pub(crate) fn route_report(
                 continue;
             };
             if let Some(last) = open.map(|at| &mut uses[at].1).filter(|last| {
-                last.osm_way_id == Some(info.osm_way_id) && last.legal_tag.as_deref() == Some(tag)
+                last.osm_way_id == Some(piece.record.osm_way_id)
+                    && last.legal_tag.as_deref() == Some(tag)
             }) {
                 extend_use(last, piece);
                 continue;
@@ -1265,7 +1266,7 @@ pub(crate) fn route_report(
                     end_fraction: piece.end_fraction,
                     length_m: piece.length_m(),
                     added_cost_s: 0.0,
-                    osm_way_id: Some(info.osm_way_id),
+                    osm_way_id: Some(piece.record.osm_way_id),
                     legal_tag: Some(tag.to_string()),
                     confidence: Vec::new(),
                     geometry: Vec::new(),
@@ -1394,7 +1395,7 @@ fn physical_uses(
                         end_fraction: piece.start_fraction,
                         length_m: 0.0,
                         added_cost_s: cost,
-                        osm_way_id: Some(info.osm_way_id),
+                        osm_way_id: Some(piece.record.osm_way_id),
                         legal_tag: Some(format!("barrier:{}", class.as_str())),
                         confidence: if class == SarBarrierClass::Unknown {
                             vec!["barrier of unknown type".to_string()]
@@ -1472,7 +1473,8 @@ fn physical_uses(
                 continue;
             }
             let continues = open[slot].map(|at| &mut uses[at].1).filter(|last| {
-                last.osm_way_id == Some(info.osm_way_id) && last.legal_tag.as_deref() == Some(&tag)
+                last.osm_way_id == Some(piece.record.osm_way_id)
+                    && last.legal_tag.as_deref() == Some(&tag)
             });
             // An R2 entry starts a new stretch.
             if let Some(last) =
@@ -1491,7 +1493,7 @@ fn physical_uses(
                     end_fraction: piece.end_fraction,
                     length_m: piece.length_m(),
                     added_cost_s: added,
-                    osm_way_id: Some(info.osm_way_id),
+                    osm_way_id: Some(piece.record.osm_way_id),
                     legal_tag: Some(tag),
                     confidence: vehicle_confidence(
                         info,

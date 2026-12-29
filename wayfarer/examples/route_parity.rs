@@ -528,12 +528,10 @@ fn main() {
                 continue;
             };
             if record.edge.is_sar_only() {
-                kept.entry(record.shared_info.osm_way_id)
-                    .or_default()
-                    .push((
-                        record.edge.edge_id,
-                        GeoPoint::new(record.source.lat, record.source.lng),
-                    ));
+                kept.entry(record.osm_way_id).or_default().push((
+                    record.edge.edge_id,
+                    GeoPoint::new(record.source.lat, record.source.lng),
+                ));
             }
         }
         let middles = cases

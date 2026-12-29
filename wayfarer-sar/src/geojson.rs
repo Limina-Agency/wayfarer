@@ -108,10 +108,7 @@ pub fn reach_feature_collection(engine: &RoutingEngine, reach: &ReachResult) -> 
             let Some(record) = engine.route_graph_view().edge_by_id(*edge_id) else {
                 continue;
             };
-            let shape = wayfarer_package::directed_geometry(
-                &record.shared_info,
-                record.edge.traversal_direction,
-            );
+            let shape = record.directed_geometry();
             for point in shape {
                 if points.last() != Some(&point) {
                     points.push(point);
