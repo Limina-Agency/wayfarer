@@ -105,6 +105,12 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 - **Fixed: the network export read conditional restrictions in UTC** when
   its costing set `conditionalRestrictionEvalAtMs`, not in the package's
   local time as routes do.
+- **Fixed: which of two equal routes is given** no longer depends on rounding.
+  A destination at a crossroads snaps to every edge there, at distances that
+  differ in their last bits, and those bits could decide between a route that
+  ends on one edge and the same route with a zero-length step onto the next.
+  The route with fewer edges is given now, whatever bounds the search. Costs
+  are the same.
 - **Added: automatic legs** (FEAT-X1b, `docs/design/off-road.md` section 9). A
   route's `legs` take `"auto"` (`RouteLegMode::Auto`): the engine takes the
   roads or a straight line, whichever costs less, and the straight line where

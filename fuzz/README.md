@@ -23,7 +23,7 @@ cargo +nightly fuzz run package fuzz/corpus/package fuzz/seeds/package
 cargo +nightly fuzz run request fuzz/corpus/request fuzz/seeds/request -- -dict=fuzz/request.dict
 cargo +nightly fuzz run overlay_set fuzz/corpus/overlay_set fuzz/seeds/overlay_set -- -dict=fuzz/overlay_set.dict
 mkdir -p fuzz/corpus/route_parity
-cargo +nightly fuzz run route_parity fuzz/corpus/route_parity
+cargo +nightly fuzz run route_parity fuzz/corpus/route_parity fuzz/seeds/route_parity
 mkdir -p fuzz/corpus/package_table
 cargo +nightly fuzz run package_table fuzz/corpus/package_table
 mkdir -p fuzz/corpus/leg_attrs
@@ -51,7 +51,9 @@ the x86_64 target. Useful libFuzzer options after `--`: `-max_total_time=<s>`,
 `-jobs=<n>` to run several workers.
 
 `seeds/` holds valid starting inputs, each accepted by its target's code
-(the packages are `fixtures/routing/short_road.mrt` in each format); new corpus entries go to
+(the packages are `fixtures/routing/short_road.mrt` in each format; the
+`route_parity` one ends at a node two edges share, where the two routes once
+differed); new corpus entries go to
 `corpus/` and crashes to `artifacts/`, both ignored by git. The dictionaries
 list every property name and enum value of `schema/*.json`; regenerate them
 when the schemas change. A crash reproduces with

@@ -514,11 +514,16 @@ pub(crate) const APPROACH_COST_PER_M: f64 = 3.0 / 1.4;
 /// field (Valhalla starts on the nearest road).
 pub(crate) const APPROACH_WINDOW_M: f64 = 30.0;
 pub(crate) const FAR_APPROACH_FACTOR: f64 = 10.0;
+/// What snap distances are compared to. Edges that meet at a node all snap to
+/// it, but the distance computed along each differs in its last bits; charged
+/// for, those bits would order equal routes before the tie-breaks (see
+/// [`tie_window`]) see them.
+pub(crate) const APPROACH_STEP_M: f64 = 1e-6;
 
 /// The approach cost of a candidate `extra_m` farther than its endpoint's
 /// nearest candidate.
 pub(crate) fn approach_cost_of(extra_m: f64) -> f64 {
-    let extra_m = extra_m.max(0.0);
+    let extra_m = (extra_m.max(0.0) / APPROACH_STEP_M).round() * APPROACH_STEP_M;
     let near = extra_m.min(APPROACH_WINDOW_M);
     (near + (extra_m - near) * FAR_APPROACH_FACTOR) * APPROACH_COST_PER_M
 }

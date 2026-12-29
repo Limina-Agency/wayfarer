@@ -2250,3 +2250,17 @@ fn matrix_budget_bounds_each_search() {
     }
     crate::matrix::test_mode::set(None);
 }
+
+/// Distances to one node, computed along the edges that meet there, differ in
+/// their last bits: the candidates cost the same to approach.
+#[test]
+fn approach_costs_ignore_rounding() {
+    use super::search::approach_cost_of;
+    let nearest = 23.727_118_976_459_74;
+    let (a, b) = (23.899_387_633_634_152, 23.899_387_633_634_156);
+    assert_ne!(a, b);
+    assert_eq!(approach_cost_of(a - nearest), approach_cost_of(b - nearest));
+    assert_eq!(approach_cost_of(b - a), 0.0);
+    assert!(approach_cost_of(0.01) > 0.0);
+    assert!(approach_cost_of(0.02) > approach_cost_of(0.01));
+}
