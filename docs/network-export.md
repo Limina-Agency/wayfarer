@@ -77,7 +77,7 @@ route's edges appear here with the times its `edgeAttributions` give them
 (the first and last edge are partly traversed). Conditional restrictions are
 left out, as routes leave them out unless they set
 `costing.conditionalRestrictionEvalAtMs`; set it in `--request` to see the
-network at that time. Turn costs and junction delays are not edge values and
+network at that time (read in the package's time zone). Turn costs and junction delays are not edge values and
 are not in the layer.
 
 ### `components`

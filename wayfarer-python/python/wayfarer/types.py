@@ -194,6 +194,7 @@ __all__ = [
     "RouteLastVoicePrompt",
     "RouteLeg",
     "RouteLegMode",
+    "RouteLegTime",
     "RouteLocation",
     "RouteLocationMatch",
     "RouteManeuver",
@@ -539,6 +540,7 @@ class RouteOptions(TypedDict, total=False):
     offNetwork: NotRequired[Union["RouteOffNetworkOptions", None]]
     openedEdgeIds: NotRequired[list[int]]
     sar: NotRequired[Union["RouteSarOptions", None]]
+    utcOffsetS: NotRequired[Union[int, None]]
     warningEdgeIds: NotRequired[list[int]]
     warningEdgeRanges: NotRequired[list["RouteEdgeRange"]]
 
@@ -1889,6 +1891,7 @@ class RouteWorkflowRequest(TypedDict, total=False):
     departureAtMs: NotRequired[Union[int, None]]
     geometryFormat: NotRequired["GeometryFormat"]
     include: NotRequired[Union[list["RouteResultPart"], None]]
+    legDeparturesAtMs: NotRequired[list[Union[int, None]]]
     legDynamicOverlays: NotRequired[dict[str, "RouteDynamicOverlay"]]
     legs: NotRequired[list["RouteLegMode"]]
     locations: Required[list["RouteLocation"]]
@@ -2164,6 +2167,12 @@ class RouteLeg(TypedDict, total=False):
     shapeSegments: Required[list["RouteShapeSegment"]]
 
 
+class RouteLegTime(TypedDict, total=False):
+    """When one leg of a route leaves and arrives (UTC ms)."""
+    arrivalAtMs: Required[int]
+    departureAtMs: Required[int]
+
+
 class RouteLocationMatch(TypedDict, total=False):
     """Correlation evidence for a stop from both adjacent routed legs."""
     incoming: Required[Union["CorrelatedLocation", None]]
@@ -2427,6 +2436,7 @@ class RouteWorkflowResult(TypedDict, total=False):
     geojson: NotRequired[Union["GeoJsonLineString", None]]
     geometry: Required[list["GeoPoint"]]
     include: NotRequired[Union[list["RouteResultPart"], None]]
+    legTimes: NotRequired[list["RouteLegTime"]]
     locationMatches: Required[list["RouteLocationMatch"]]
     maneuvers: Required[list["RouteManeuver"]]
     mobilityProvenance: Required[Union["RouteWorkflowMobilityProvenance", None]]

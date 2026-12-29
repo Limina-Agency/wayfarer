@@ -10,22 +10,24 @@
 //! between legs), costs, recosts, the overlays the route crosses and a short
 //! explanation of what shaped it.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::direct_leg::{DirectRouteLeg, direct_route_leg_in};
+use crate::direct_leg::{DirectRouteLeg, direct_leg_duration_s, direct_route_leg_in};
 use crate::geometry::{GeoJsonLineString, GeometryFormat, PolylineError, decode_polyline6};
 use crate::overlay::project_route_overlay_geometry;
 use crate::phrasebook::Phrasebook;
 use crate::sar::{RouteQualifiedAccess, RouteSarReport};
+use crate::time::LegClock;
 use crate::{
     CorrelatedLocation, GeoPoint, LegRequest, LegResult, MobilityProfile, RouteAlternative,
     RouteCostDriverKind, RouteCostSummary, RouteDiagnostics, RouteDynamicOverlay,
     RouteEdgeAttribution, RouteEdgeCostMultiplierRange, RouteEdgeRange, RouteEndpointOptions,
     RouteError, RouteFailure, RouteManeuver, RouteOptions, RouteOverlayDiagnostics,
-    RouteOverlayGeometryKind, RoutePolicySummary, RouteRecostSummary, RouteShapeSegment,
-    RoutingEngine,
+    RouteOverlayGeometryKind, RouteOverlayGeometryProjection, RoutePolicySummary,
+    RouteRecostSummary, RouteShapeSegment, RoutingEngine,
 };
 
 mod assemble;
@@ -445,6 +447,12 @@ pub struct RouteResult {
     /// any overlay has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlay_windows: Option<RouteOverlayWindows>,
+    /// When each leg leaves and arrives, for a request with
+    /// `leg_departures_at_ms`; empty otherwise. The route's `duration_s` is
+    /// travel alone: a wait at a waypoint is the gap between one leg's
+    /// arrival and the next one's departure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leg_times: Vec<RouteLegTime>,
     /// Qualified legal access along every routed leg, in route order (see
     /// `LegResult::qualified_access`).
     pub qualified_access: Vec<RouteQualifiedAccess>,
@@ -485,18 +493,34 @@ pub struct RouteOverlayUse {
     pub route_length_m: f64,
 }
 
+/// When one leg of a route leaves and arrives (UTC ms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct RouteLegTime {
+    /// The leg's own departure, or the previous leg's arrival when that is
+    /// later or the leg has none. The leg is evaluated at this time (within
+    /// seconds of it after a direct leg, which is timed to the location
+    /// itself before the next leg has snapped).
+    pub departure_at_ms: i64,
+    pub arrival_at_ms: i64,
+}
+
 /// What the time windows of a request's overlays did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RouteOverlayWindows {
-    /// The time the windows were evaluated at (UTC ms).
+    /// The time the windows were evaluated at (UTC ms): with
+    /// `leg_departures_at_ms`, the first leg's.
     pub evaluated_at_ms: i64,
-    /// Overlays outside their window, by label: not applied.
+    /// Overlays outside their window (on every leg), by label: not applied.
     pub inactive_overlay_items: Vec<String>,
     /// Applied overlays whose window ends before the estimated arrival
-    /// (evaluation time plus the route's duration). The search is static: it
-    /// does not see an item expire en route.
+    /// (evaluation time plus the route's duration, or the arrival of a leg
+    /// they apply to). The search is static: it does not see an item expire
+    /// en route.
     pub overlay_window_ends_within_route: bool,
     pub ending_within_route: Vec<String>,
 }
@@ -547,10 +571,22 @@ pub struct RouteRequest {
     /// "now".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_at_ms: Option<i64>,
+    /// When each leg leaves (UTC ms), one per pair of consecutive
+    /// locations: overlay windows, conditional restrictions and traffic
+    /// speeds are then evaluated for each leg at its own departure instead
+    /// of once for the request. A leg leaves at its time, or when the
+    /// previous leg arrives if that is later; `None` (JSON `null`) leaves on
+    /// arrival, and for the first leg at `departure_at_ms`. The first leg
+    /// needs one of the two, and `conditional_restriction_eval_at_ms` can't
+    /// be set too. The result has each leg's times (`leg_times`). Empty:
+    /// every leg is evaluated at `departure_at_ms`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leg_departures_at_ms: Vec<Option<i64>>,
     /// Traffic speeds (see [`crate::traffic`]): rules that set edge speeds by
     /// road class, area, edge or OSM way, in weekly time bands of the
     /// package's local time, evaluated once at the request's evaluation time
-    /// (`departure_at_ms`). Absent: the profile's own speeds.
+    /// (`departure_at_ms`), or at each leg's with `leg_departures_at_ms`.
+    /// Absent: the profile's own speeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic_speeds: Option<crate::TrafficSpeedsRef>,
     /// Dynamic overlays (split edges, connectors) for one routed leg only,
@@ -572,6 +608,7 @@ wayfarer_package::with_setters!(RouteRequest {
     with_options(options: RouteOptions),
     with_legs(legs: impl IntoIterator<Item = RouteLegMode>),
     with_departure_at_ms(departure_at_ms: Some(i64)),
+    with_leg_departures_at_ms(leg_departures_at_ms: impl IntoIterator<Item = Option<i64>>),
     with_leg_dynamic_overlays(leg_dynamic_overlays: impl IntoIterator<Item = (usize, RouteDynamicOverlay)>),
     with_geometry_format(geometry_format: GeometryFormat),
     with_overlays(overlays: impl IntoIterator<Item = RouteOverlay>),
@@ -593,6 +630,7 @@ impl RouteRequest {
             legs: Vec::new(),
             overlays: Vec::new(),
             departure_at_ms: None,
+            leg_departures_at_ms: Vec::new(),
             traffic_speeds: None,
             leg_dynamic_overlays: BTreeMap::new(),
             geometry_format: GeometryFormat::Points,
@@ -646,51 +684,88 @@ pub(crate) fn route(
         mut options,
         overlays,
         departure_at_ms,
+        leg_departures_at_ms,
         leg_dynamic_overlays,
         traffic_speeds,
         ..
     } = request;
-    // Overlay windows and conditional tags are evaluated at one time for
-    // the whole request.
-    let evaluation_at_ms =
-        crate::time::resolve_evaluation_time(engine, departure_at_ms, &mut options);
-    let evaluated_at_ms = window_evaluation_time(&overlays, evaluation_at_ms)
-        .map_err(|error| RouteFailure::new(error, RouteDiagnostics::default()))?;
     let alternatives_requested = options.alternatives.requested_alternative_count > 0;
     if legs.len() > 1 || legs.contains(&RouteLegMode::Direct) {
         options.alternatives.requested_alternative_count = 0;
     }
 
-    let mut overlay_diagnostics = RouteOverlayDiagnostics {
-        projection_backend: Some(
-            engine
-                .route_graph_view()
-                .overlay_projection_backend()
-                .to_string(),
-        ),
-        ..RouteOverlayDiagnostics::default()
+    // Overlay windows, conditional tags and traffic speeds are evaluated at
+    // one time for the whole request, or at each leg's own departure.
+    let mut clock = if leg_departures_at_ms.is_empty() {
+        None
+    } else {
+        LegClock::new(departure_at_ms, &leg_departures_at_ms)
     };
-    let applied = apply_overlays(
-        engine,
-        &overlays,
-        profile,
-        evaluated_at_ms,
-        &mut options,
-        &mut overlay_diagnostics,
-    );
-    validate_options(&options)?;
-    // Traffic speeds at the same evaluation time, after the request's own
-    // edge constraints were checked (see `traffic::apply_traffic_speeds`).
-    crate::traffic::apply_traffic_speeds(engine, traffic_speeds.as_ref(), profile, &mut options)
+    let projections = OverlayProjections::new(engine, &overlays, profile);
+    let phrasebook = Phrasebook::for_language(options.language.as_deref());
+    // The overlays applied to every leg, or to each leg in turn.
+    let mut applied = Vec::<Vec<usize>>::new();
+    let mut evaluated_at_ms = None;
+    let mut traffic_speeds = traffic_speeds;
+    if clock.is_none() {
+        let evaluation_at_ms =
+            crate::time::resolve_evaluation_time(engine, departure_at_ms, &mut options);
+        evaluated_at_ms = window_evaluation_time(&overlays, evaluation_at_ms)
+            .map_err(|error| RouteFailure::new(error, RouteDiagnostics::default()))?;
+        applied.push(projections.apply(evaluated_at_ms, &mut options));
+        validate_options(&options)?;
+        // Traffic speeds at the same evaluation time, after the request's own
+        // edge constraints were checked (see `traffic::apply_traffic_speeds`).
+        crate::traffic::apply_traffic_speeds(
+            engine,
+            traffic_speeds.as_ref(),
+            profile,
+            &mut options,
+        )
         .map_err(|error| RouteFailure::new(error, RouteDiagnostics::default()))?;
+    } else if let Some(document) = &traffic_speeds {
+        // Bound once for all legs.
+        let bound = document
+            .bind(engine)
+            .map_err(|error| RouteFailure::new(error, RouteDiagnostics::default()))?;
+        traffic_speeds = Some(bound.into());
+    }
 
     let mut segments = Vec::<Option<RouteSegment>>::with_capacity(legs.len());
     for (segment_index, leg) in legs.iter().copied().enumerate() {
         if leg == RouteLegMode::Direct {
+            if let Some(clock) = &mut clock {
+                // Its ends follow the legs around it, routed later: until
+                // then it runs to the location itself.
+                let origin = segment_index
+                    .checked_sub(1)
+                    .and_then(|previous| segments[previous].as_ref())
+                    .and_then(|segment| segment.geometry().last().copied())
+                    .unwrap_or(locations[segment_index].point);
+                let destination = locations[segment_index + 1].point;
+                clock.arrive(direct_leg_duration_s(origin, destination, profile));
+                applied.push(Vec::new());
+            }
             segments.push(None);
             continue;
         }
         let mut leg_options = options.clone();
+        if let Some(clock) = &clock {
+            let departure_at_ms = clock.departure_at_ms();
+            crate::time::resolve_evaluation_time(engine, Some(departure_at_ms), &mut leg_options);
+            applied.push(projections.apply(Some(departure_at_ms), &mut leg_options));
+            validate_options(&leg_options)
+                .and_then(|()| {
+                    crate::traffic::apply_traffic_speeds(
+                        engine,
+                        traffic_speeds.as_ref(),
+                        profile,
+                        &mut leg_options,
+                    )
+                    .map_err(|error| RouteFailure::new(error, RouteDiagnostics::default()))
+                })
+                .map_err(|failure| on_leg(failure, segment_index))?;
+        }
         if let Some(overlay) = leg_dynamic_overlays.get(&segment_index) {
             merge_dynamic_overlay(&mut leg_options.dynamic_overlay, overlay.clone());
             validate_options(&leg_options)?;
@@ -720,10 +795,10 @@ pub(crate) fn route(
             Some(route) => Ok(route),
             None => engine.route_leg(request),
         }
-        .map_err(|mut failure| {
-            failure.segment_index = Some(segment_index);
-            failure
-        })?;
+        .map_err(|failure| on_leg(failure, segment_index))?;
+        if let Some(clock) = &mut clock {
+            clock.arrive(route.duration_s);
+        }
         segments.push(Some(RouteSegment::Routed(Box::new(route))));
     }
 
@@ -745,40 +820,47 @@ pub(crate) fn route(
             origin,
             destination,
             profile,
-            Phrasebook::for_language(options.language.as_deref()),
+            phrasebook,
         ))));
     }
     let segments = segments.into_iter().flatten().collect::<Vec<_>>();
+    // Each leg's times from the legs as built.
+    let leg_times = LegClock::new(departure_at_ms, &leg_departures_at_ms)
+        .filter(|_| clock.is_some())
+        .map(|mut clock| {
+            segments
+                .iter()
+                .map(|segment| clock.arrive(segment.duration_s()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let mut result = assemble_result(
         segments,
-        overlay_diagnostics,
+        projections.diagnostics(&applied),
         alternatives_requested,
-        Phrasebook::for_language(options.language.as_deref()),
+        phrasebook,
     )?;
-    result.overlay_uses = overlay_uses(&applied, &overlays, &result.edge_attributions);
-    result.overlay_windows = evaluated_at_ms.map(|evaluated_at_ms| {
-        let arrival_ms = evaluated_at_ms.saturating_add((result.duration_s * 1000.0).ceil() as i64);
-        let ending_within_route = applied
-            .iter()
-            .filter(|overlay| {
-                overlays[overlay.index]
-                    .valid_to_ms
-                    .is_some_and(|to| to < arrival_ms)
-            })
-            .map(|overlay| overlays[overlay.index].label(overlay.index))
-            .collect::<Vec<_>>();
-        RouteOverlayWindows {
-            evaluated_at_ms,
-            inactive_overlay_items: overlays
-                .iter()
-                .enumerate()
-                .filter(|(_, overlay)| !overlay.active_at(evaluated_at_ms))
-                .map(|(index, overlay)| overlay.label(index))
-                .collect(),
-            overlay_window_ends_within_route: !ending_within_route.is_empty(),
-            ending_within_route,
+    result.leg_times = leg_times;
+    result.overlay_uses = overlay_uses(&applied, &projections, &result.segments);
+    result.overlay_windows = match (evaluated_at_ms, result.leg_times.as_slice()) {
+        (Some(evaluated_at_ms), _) => {
+            let arrival_ms =
+                evaluated_at_ms.saturating_add((result.duration_s * 1000.0).ceil() as i64);
+            Some(overlay_windows(
+                &overlays,
+                &applied,
+                &[RouteLegTime {
+                    departure_at_ms: evaluated_at_ms,
+                    arrival_at_ms: arrival_ms,
+                }],
+            ))
         }
-    });
+        (None, []) => None,
+        (None, leg_times) => overlays
+            .iter()
+            .any(RouteOverlay::has_window)
+            .then(|| overlay_windows(&overlays, &applied, leg_times)),
+    };
     encode_geometry(&mut result, geometry_format);
     Ok(result)
 }
@@ -824,32 +906,87 @@ fn validate_sar(
     })
 }
 
-/// An overlay the request applied, with the edges it covered.
-struct AppliedOverlay {
-    index: usize,
-    edge_ids: BTreeSet<u64>,
+/// `failure`, of leg `segment_index`.
+fn on_leg(mut failure: RouteFailure, segment_index: usize) -> RouteFailure {
+    failure.segment_index = Some(segment_index);
+    failure
 }
 
-/// Every applied overlay the route crosses, with how much of the route.
-fn overlay_uses(
-    applied: &[AppliedOverlay],
+/// The overlays applied to leg `index`: `applied` has one list for every leg
+/// or one per leg.
+fn applied_on(applied: &[Vec<usize>], index: usize) -> &[usize] {
+    match applied {
+        [all] => all,
+        each => each.get(index).map_or(&[], Vec::as_slice),
+    }
+}
+
+/// What the overlays' windows did, over the stretches they were evaluated
+/// for: the whole route, or each leg (`applied` is as in [`applied_on`]).
+fn overlay_windows(
     overlays: &[RouteOverlay],
-    attributions: &[RouteEdgeAttribution],
+    applied: &[Vec<usize>],
+    stretches: &[RouteLegTime],
+) -> RouteOverlayWindows {
+    let ending_within_route = overlays
+        .iter()
+        .enumerate()
+        .filter(|(index, overlay)| {
+            overlay.valid_to_ms.is_some_and(|to| {
+                stretches.iter().enumerate().any(|(stretch, times)| {
+                    to < times.arrival_at_ms && applied_on(applied, stretch).contains(index)
+                })
+            })
+        })
+        .map(|(index, overlay)| overlay.label(index))
+        .collect::<Vec<_>>();
+    RouteOverlayWindows {
+        evaluated_at_ms: stretches[0].departure_at_ms,
+        inactive_overlay_items: overlays
+            .iter()
+            .enumerate()
+            .filter(|(_, overlay)| {
+                !stretches
+                    .iter()
+                    .any(|times| overlay.active_at(times.departure_at_ms))
+            })
+            .map(|(index, overlay)| overlay.label(index))
+            .collect(),
+        overlay_window_ends_within_route: !ending_within_route.is_empty(),
+        ending_within_route,
+    }
+}
+
+/// Every applied overlay the route crosses on the legs it applies to, with
+/// how much of the route.
+fn overlay_uses(
+    applied: &[Vec<usize>],
+    projections: &OverlayProjections<'_>,
+    segments: &[RouteSegment],
 ) -> Vec<RouteOverlayUse> {
     applied
         .iter()
-        .filter_map(|overlay| {
-            let edges = attributions
+        .flatten()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|index| {
+            let edge_ids = &projections.get(index).edge_ids;
+            let edges = segments
                 .iter()
-                .filter(|edge| overlay.edge_ids.contains(&edge.edge_id))
+                .enumerate()
+                .filter(|(leg, _)| applied_on(applied, *leg).contains(&index))
+                .filter_map(|(_, segment)| segment.as_routed())
+                .flat_map(|route| route.legs.iter().flat_map(|leg| &leg.edges))
+                .filter(|edge| edge_ids.contains(&edge.edge_id))
                 .collect::<Vec<_>>();
             if edges.is_empty() {
                 return None;
             }
-            let definition = &overlays[overlay.index];
+            let definition = &projections.overlays[index];
             Some(RouteOverlayUse {
-                overlay_index: overlay.index,
-                label: definition.label(overlay.index),
+                overlay_index: index,
+                label: definition.label(index),
                 policy: definition.policy,
                 source: definition.source.clone(),
                 route_edge_count: edges.len(),
@@ -876,46 +1013,42 @@ fn continuing_request(request: &LegRequest, arrival: &CorrelatedLocation) -> Leg
     continued
 }
 
-/// Applies the request's overlays to `options` and returns the ones applied
-/// with their edges. An overlay is skipped when its `profiles` leave out
-/// `profile` or (with `evaluated_at_ms`) its window does not hold that time.
-/// Precedence is fixed (see [`RouteOverlayPolicy`]): a block is
-/// dropped on an edge an `open` with a later `valid_from_ms` covers; a block
-/// wins over everything else (the engine's blocks do); discounts multiply
-/// and slow-go factors take the largest; the slowest speed override stands.
-fn apply_overlays(
-    engine: &RoutingEngine,
-    overlays: &[RouteOverlay],
+/// A request's overlays on the package's edges, each projected when it is
+/// first applied and kept, so that the legs of a route share them.
+struct OverlayProjections<'a> {
+    engine: &'a RoutingEngine,
+    overlays: &'a [RouteOverlay],
     profile: MobilityProfile,
-    evaluated_at_ms: Option<i64>,
-    options: &mut RouteOptions,
-    diagnostics: &mut RouteOverlayDiagnostics,
-) -> Vec<AppliedOverlay> {
-    struct Projected {
-        index: usize,
-        edge_ids: BTreeSet<u64>,
-        edge_ranges: Vec<RouteEdgeRange>,
+    projected: Vec<OnceCell<RouteOverlayGeometryProjection>>,
+}
+
+impl<'a> OverlayProjections<'a> {
+    fn new(
+        engine: &'a RoutingEngine,
+        overlays: &'a [RouteOverlay],
+        profile: MobilityProfile,
+    ) -> Self {
+        Self {
+            engine,
+            overlays,
+            profile,
+            projected: vec![OnceCell::new(); overlays.len()],
+        }
     }
-    let mut projected = Vec::new();
-    for (index, overlay) in overlays.iter().enumerate() {
-        if !overlay.profiles.is_empty() && !overlay.profiles.contains(&profile) {
-            diagnostics.ignored_overlay_count += 1;
-            continue;
-        }
-        if evaluated_at_ms.is_some_and(|time| !overlay.active_at(time)) {
-            diagnostics.ignored_overlay_count += 1;
-            continue;
-        }
-        let projection = if overlay.edges.is_empty() {
-            project_route_overlay_geometry(
-                engine.route_graph_view(),
-                overlay.geometry_kind,
-                &overlay.points,
-                overlay.projection_distance_m,
-            )
-        } else {
-            diagnostics.explicit_edge_reference_count += overlay.edges.len();
-            crate::RouteOverlayGeometryProjection {
+
+    /// The edges overlay `index` covers.
+    fn get(&self, index: usize) -> &RouteOverlayGeometryProjection {
+        self.projected[index].get_or_init(|| {
+            let overlay = &self.overlays[index];
+            if overlay.edges.is_empty() {
+                return project_route_overlay_geometry(
+                    self.engine.route_graph_view(),
+                    overlay.geometry_kind,
+                    &overlay.points,
+                    overlay.projection_distance_m,
+                );
+            }
+            RouteOverlayGeometryProjection {
                 edge_ids: overlay.edges.iter().map(|edge| edge.edge_id).collect(),
                 edge_ranges: overlay
                     .edges
@@ -926,33 +1059,96 @@ fn apply_overlays(
                 confidence_basis_points: 10_000,
                 ..Default::default()
             }
-        };
-        if projection.edge_ids.is_empty() {
-            continue;
-        }
-        diagnostics.projected_geometry_count += 1;
-        diagnostics.area_inside_edge_count += projection.inside_edge_count;
-        diagnostics.area_intersecting_edge_count += projection.intersecting_edge_count;
-        diagnostics.area_near_edge_count += projection.near_edge_count;
-        diagnostics.partial_edge_range_count += projection.partial_edge_range_count;
-        diagnostics.projection_confidence_basis_points = Some(
-            diagnostics
-                .projection_confidence_basis_points
-                .map_or(projection.confidence_basis_points, |current| {
-                    current.min(projection.confidence_basis_points)
-                }),
-        );
-        projected.push(Projected {
-            index,
-            edge_ids: projection.edge_ids,
-            edge_ranges: projection.edge_ranges,
-        });
+        })
     }
+
+    /// Applies the overlays to `options` and returns the indexes of the ones
+    /// applied. An overlay is skipped when its `profiles` leave out the
+    /// request's, (with `evaluated_at_ms`) its window does not hold that
+    /// time, or it covers no edge. Precedence is fixed (see
+    /// [`RouteOverlayPolicy`]): a block is dropped on an edge an `open` with a
+    /// later `valid_from_ms` covers; a block wins over everything else (the
+    /// engine's blocks do); discounts multiply and slow-go factors take the
+    /// largest; the slowest speed override stands.
+    fn apply(&self, evaluated_at_ms: Option<i64>, options: &mut RouteOptions) -> Vec<usize> {
+        let applied = self
+            .overlays
+            .iter()
+            .enumerate()
+            .filter(|(_, overlay)| {
+                overlay.profiles.is_empty() || overlay.profiles.contains(&self.profile)
+            })
+            .filter(|(_, overlay)| evaluated_at_ms.is_none_or(|time| overlay.active_at(time)))
+            .filter(|(index, _)| !self.get(*index).edge_ids.is_empty())
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        apply_projected(self, &applied, options);
+        applied
+    }
+
+    /// What the overlays did over the whole request, each counted once
+    /// however many legs it applies to (`applied` is as in [`applied_on`]).
+    fn diagnostics(&self, applied: &[Vec<usize>]) -> RouteOverlayDiagnostics {
+        let applied = applied.iter().flatten().copied().collect::<BTreeSet<_>>();
+        let mut diagnostics = RouteOverlayDiagnostics {
+            projection_backend: Some(
+                self.engine
+                    .route_graph_view()
+                    .overlay_projection_backend()
+                    .to_string(),
+            ),
+            ..RouteOverlayDiagnostics::default()
+        };
+        for (index, overlay) in self.overlays.iter().enumerate() {
+            // Never projected: left out by its profiles or its window.
+            let Some(projection) = self.projected[index].get() else {
+                diagnostics.ignored_overlay_count += 1;
+                continue;
+            };
+            diagnostics.explicit_edge_reference_count += overlay.edges.len();
+            if !applied.contains(&index) {
+                continue;
+            }
+            diagnostics.projected_geometry_count += 1;
+            diagnostics.area_inside_edge_count += projection.inside_edge_count;
+            diagnostics.area_intersecting_edge_count += projection.intersecting_edge_count;
+            diagnostics.area_near_edge_count += projection.near_edge_count;
+            diagnostics.partial_edge_range_count += projection.partial_edge_range_count;
+            diagnostics.projection_confidence_basis_points = Some(
+                diagnostics
+                    .projection_confidence_basis_points
+                    .map_or(projection.confidence_basis_points, |current| {
+                        current.min(projection.confidence_basis_points)
+                    }),
+            );
+            match overlay.policy {
+                RouteOverlayPolicy::NoGo => diagnostics.no_go_overlay_count += 1,
+                RouteOverlayPolicy::SlowGo => diagnostics.slow_go_overlay_count += 1,
+                RouteOverlayPolicy::Warning => diagnostics.hazard_warning_overlay_count += 1,
+                RouteOverlayPolicy::Discount => diagnostics.discount_overlay_count += 1,
+                RouteOverlayPolicy::Open => diagnostics.open_overlay_count += 1,
+            }
+        }
+        diagnostics
+    }
+}
+
+/// Adds the edges of the overlays in `applied` to `options`
+/// ([`OverlayProjections::apply`]).
+fn apply_projected(
+    projections: &OverlayProjections<'_>,
+    applied: &[usize],
+    options: &mut RouteOptions,
+) {
+    let projected = applied
+        .iter()
+        .map(|index| (&projections.overlays[*index], projections.get(*index)))
+        .collect::<Vec<_>>();
     // Each opened edge with its latest opening time (absent: earliest).
     let mut opened = BTreeMap::<u64, Option<i64>>::new();
-    for overlay in &projected {
-        if overlays[overlay.index].policy == RouteOverlayPolicy::Open {
-            let from = overlays[overlay.index].valid_from_ms;
+    for (definition, overlay) in &projected {
+        if definition.policy == RouteOverlayPolicy::Open {
+            let from = definition.valid_from_ms;
             for edge_id in &overlay.edge_ids {
                 let entry = opened.entry(*edge_id).or_insert(from);
                 *entry = (*entry).max(from);
@@ -972,8 +1168,7 @@ fn apply_overlays(
             .and_modify(|current| *current = current.min(speed_kph))
             .or_insert(speed_kph);
     };
-    for overlay in &projected {
-        let definition = &overlays[overlay.index];
+    for (definition, overlay) in &projected {
         let ranged = overlay
             .edge_ranges
             .iter()
@@ -981,7 +1176,6 @@ fn apply_overlays(
             .collect::<BTreeSet<_>>();
         match definition.policy {
             RouteOverlayPolicy::NoGo => {
-                diagnostics.no_go_overlay_count += 1;
                 let from = definition.valid_from_ms;
                 options.blocked_edge_ids.extend(
                     overlay
@@ -999,7 +1193,6 @@ fn apply_overlays(
                 );
             }
             RouteOverlayPolicy::SlowGo => {
-                diagnostics.slow_go_overlay_count += 1;
                 let multiplier = definition.cost_multiplier.unwrap_or(2.0);
                 for edge_id in &overlay.edge_ids {
                     options
@@ -1023,14 +1216,12 @@ fn apply_overlays(
                     );
             }
             RouteOverlayPolicy::Warning => {
-                diagnostics.hazard_warning_overlay_count += 1;
                 options.warning_edge_ids.extend(&overlay.edge_ids);
                 options
                     .warning_edge_ranges
                     .extend(overlay.edge_ranges.iter().copied());
             }
             RouteOverlayPolicy::Discount => {
-                diagnostics.discount_overlay_count += 1;
                 // A projected range covers its stretch only; an edge without
                 // one is covered whole. Discounts are ranges so that
                 // overlapping ones multiply (one per overlay and edge).
@@ -1074,7 +1265,6 @@ fn apply_overlays(
                 }
             }
             RouteOverlayPolicy::Open => {
-                diagnostics.open_overlay_count += 1;
                 // Opening applies to whole edges.
                 options.opened_edge_ids.extend(&overlay.edge_ids);
                 if let Some(speed_kph) = definition.speed_kph {
@@ -1085,13 +1275,6 @@ fn apply_overlays(
             }
         }
     }
-    projected
-        .into_iter()
-        .map(|overlay| AppliedOverlay {
-            index: overlay.index,
-            edge_ids: overlay.edge_ids,
-        })
-        .collect()
 }
 
 impl RouteDynamicOverlay {

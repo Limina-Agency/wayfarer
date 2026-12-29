@@ -402,13 +402,20 @@ impl<'g> NetworkCosting<'g> {
         plain.conditional_restriction_eval_at_ms = None;
         plain.conditional_restriction_utc_offset_s = 0;
         let defaults = plain == RouteCostingOptions::default().normalized();
-        let timed = costing
-            .conditional_restriction_eval_at_ms
-            .is_some()
-            .then(|| RouteOptions {
-                costing: costing.normalized(),
+        let timed = costing.conditional_restriction_eval_at_ms.map(|at| {
+            // Conditional tags are read in the package's local time, as
+            // a route reads them.
+            let offset_s = package
+                .file()
+                .time_zone()
+                .map_or(0, |time_zone| time_zone.utc_offset_s(at));
+            RouteOptions {
+                costing: costing
+                    .normalized()
+                    .with_conditional_restriction_utc_offset_s(offset_s),
                 ..RouteOptions::default()
-            });
+            }
+        });
         let sources = profiles
             .iter()
             .map(|profile| ProfileSource {

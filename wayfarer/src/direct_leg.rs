@@ -97,6 +97,15 @@ pub(crate) fn direct_route_leg_in(
     }
 }
 
+/// How long a direct leg from `origin` to `destination` takes.
+pub(crate) fn direct_leg_duration_s(
+    origin: GeoPoint,
+    destination: GeoPoint,
+    profile: MobilityProfile,
+) -> f64 {
+    haversine_m(origin, destination) / profile_off_road_speed_mps(profile)
+}
+
 /// Samples the great circle from `a` to `b` at no more than `spacing_m` apart,
 /// always including both endpoints exactly as given. Degenerate input (the same
 /// point twice) yields the two endpoints and a zero length.

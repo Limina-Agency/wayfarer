@@ -35,7 +35,7 @@ use crate::gis::results::{
 };
 use crate::gis::track::{TrackArgs, read_tracks};
 use crate::gis::{ColumnArgs, InputGeometry, read_features};
-use crate::traffic::TrafficArgs;
+use crate::traffic::{DepartAt, TrafficArgs, parse_depart_at};
 use crate::{Failure, print_json};
 
 /// `lat,lng` in degrees.
@@ -210,6 +210,13 @@ pub(crate) struct RouteArgs {
     closures: ClosureArgs,
     #[command(flatten)]
     traffic: TrafficArgs,
+    /// When the trip leaves a waypoint, as `--depart-at` takes it, or
+    /// `arrival` to go on at once: one for each `--via` (or stop between the
+    /// first and the last), in order. Each leg is then evaluated at its own
+    /// departure instead of the trip's; a time before the arrival counts as
+    /// `arrival`. Overrides a request's `legDeparturesAtMs`.
+    #[arg(long, value_name = "TIME", value_parser = parse_via_departure)]
+    via_depart_at: Vec<ViaDeparture>,
     /// How the route JSON carries its geometry: points, polyline6 or geojson
     /// (overrides the request's `geometryFormat`).
     #[arg(long, value_name = "FORMAT", value_parser = parse_geometry_format)]
@@ -225,6 +232,20 @@ pub(crate) struct RouteArgs {
     /// a language the engine lacks.
     #[arg(long, value_name = "TAG")]
     language: Option<String>,
+}
+
+/// When a trip leaves a waypoint (`--via-depart-at`).
+#[derive(Debug, Clone, Copy)]
+enum ViaDeparture {
+    Arrival,
+    At(DepartAt),
+}
+
+fn parse_via_departure(text: &str) -> Result<ViaDeparture, String> {
+    if text == "arrival" {
+        return Ok(ViaDeparture::Arrival);
+    }
+    parse_depart_at(text).map(ViaDeparture::At)
 }
 
 /// A geometry format by its JSON name.
@@ -272,10 +293,27 @@ pub(crate) fn route(args: RouteArgs) -> Result<(), Failure> {
     args.closures.extend(&mut request.route.overlays)?;
     let route = &mut request.route;
     args.traffic.resolve(&engine)?.apply(
+        &engine,
         route.profile,
+        &mut route.options,
         &mut route.departure_at_ms,
         &mut route.traffic_speeds,
     );
+    if !args.via_depart_at.is_empty() {
+        let waypoints = route.locations.len().saturating_sub(2);
+        if args.via_depart_at.len() != waypoints {
+            return Err(Failure::new(format!(
+                "{} --via-depart-at for {waypoints} waypoints; give one each (`arrival` to go \
+                 on at once)",
+                args.via_depart_at.len()
+            )));
+        }
+        let departures = args.via_depart_at.iter().map(|departure| match departure {
+            ViaDeparture::Arrival => None,
+            ViaDeparture::At(at) => Some(at.utc_ms(&engine, route.options.utc_offset_s)),
+        });
+        route.leg_departures_at_ms = std::iter::once(None).chain(departures).collect();
+    }
     if let Some(format) = args.geometry_format {
         request.route.geometry_format = format;
     }
@@ -401,7 +439,9 @@ pub(crate) fn matrix(args: MatrixArgs) -> Result<(), Failure> {
     let mut request = request;
     args.closures.extend(&mut request.overlays)?;
     args.traffic.resolve(&engine)?.apply(
+        &engine,
         request.profile,
+        &mut request.options,
         &mut request.departure_at_ms,
         &mut request.traffic_speeds,
     );
@@ -493,7 +533,9 @@ pub(crate) fn nearest(args: NearestArgs) -> Result<(), Failure> {
     if let Some(mut request) = args.common.request::<NearestRequest>()? {
         args.closures.extend(&mut request.overlays)?;
         traffic.apply(
+            &engine,
             request.profile,
+            &mut request.options,
             &mut request.departure_at_ms,
             &mut request.traffic_speeds,
         );
@@ -531,7 +573,9 @@ pub(crate) fn nearest(args: NearestArgs) -> Result<(), Failure> {
             )
         };
         traffic.apply(
+            &engine,
             request.profile,
+            &mut request.options,
             &mut request.departure_at_ms,
             &mut request.traffic_speeds,
         );
@@ -656,7 +700,9 @@ pub(crate) fn trip(args: TripArgs) -> Result<(), Failure> {
     };
     args.closures.extend(&mut request.overlays)?;
     args.traffic.resolve(&engine)?.apply(
+        &engine,
         request.profile,
+        &mut request.options,
         &mut request.departure_at_ms,
         &mut request.traffic_speeds,
     );
@@ -796,7 +842,9 @@ pub(crate) fn isochrone(args: IsochroneArgs) -> Result<(), Failure> {
         let mut request = args.area_request(args.area.clone());
         request.overlays = overlays;
         traffic.apply(
+            &engine,
             request.profile,
+            &mut request.options,
             &mut request.departure_at_ms,
             &mut request.traffic_speeds,
         );
@@ -817,7 +865,9 @@ pub(crate) fn isochrone(args: IsochroneArgs) -> Result<(), Failure> {
                 let mut request = args.area_request(ring);
                 request.overlays = overlays.clone();
                 traffic.apply(
+                    &engine,
                     request.profile,
+                    &mut request.options,
                     &mut request.departure_at_ms,
                     &mut request.traffic_speeds,
                 );
@@ -844,7 +894,9 @@ pub(crate) fn isochrone(args: IsochroneArgs) -> Result<(), Failure> {
                     request.polygons = args.polygons(None);
                     request.overlays = overlays.clone();
                     traffic.apply(
+                        &engine,
                         request.profile,
+                        &mut request.options,
                         &mut request.departure_at_ms,
                         &mut request.traffic_speeds,
                     );
@@ -872,7 +924,9 @@ pub(crate) fn isochrone(args: IsochroneArgs) -> Result<(), Failure> {
         request.polygons = args.polygons(None);
         request.overlays = overlays;
         traffic.apply(
+            &engine,
             request.profile,
+            &mut request.options,
             &mut request.departure_at_ms,
             &mut request.traffic_speeds,
         );
@@ -891,7 +945,9 @@ pub(crate) fn isochrone(args: IsochroneArgs) -> Result<(), Failure> {
     };
     request.overlays.extend(overlays);
     traffic.apply(
+        &engine,
         request.profile,
+        &mut request.options,
         &mut request.departure_at_ms,
         &mut request.traffic_speeds,
     );

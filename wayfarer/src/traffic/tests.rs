@@ -371,6 +371,49 @@ fn a_rush_hour_rule_slows_a_route_only_inside_its_band() {
     );
 }
 
+#[test]
+fn each_leg_meets_the_band_it_leaves_in() {
+    let engine = engine();
+    let bound = Arc::new(engine.bind_traffic_speeds(rush_hour()).unwrap());
+    // Tuesday 09:29 and 11:00 local.
+    let (peak, off_peak) = (clock_ms(8, 8, 29), clock_ms(8, 10, 0));
+    let request = RouteRequest::through([point(0), point(2), point(1)], MobilityProfile::Wheeled);
+    let legs = |request: &RouteRequest| {
+        let route = engine.route(request.clone()).unwrap();
+        route
+            .segments
+            .iter()
+            .map(|segment| segment.duration_s())
+            .collect::<Vec<_>>()
+    };
+    let free = legs(&request);
+    // An inline document is bound once for the request.
+    let request = request.with_traffic_speeds(rush_hour());
+    let slow = legs(&request.clone().with_departure_at_ms(peak));
+    assert!(slow[0] > free[0] && slow[1] > free[1], "{slow:?} {free:?}");
+    let mixed = legs(
+        &request
+            .clone()
+            .with_leg_departures_at_ms([Some(peak), Some(off_peak)]),
+    );
+    assert_eq!(mixed, [slow[0], free[1]]);
+
+    // The bands follow the request's own offset: 10:00 UTC is 08:00 at UTC-2.
+    let mut elsewhere = request.with_departure_at_ms(off_peak);
+    assert_eq!(legs(&elsewhere), free);
+    elsewhere.options.utc_offset_s = Some(-7_200);
+    assert_eq!(legs(&elsewhere), slow);
+    assert_eq!(
+        bound.active_rules_in(Some(off_peak), Some(-7_200), MobilityProfile::Wheeled),
+        [0]
+    );
+    assert!(
+        bound
+            .active_rules_in(Some(off_peak), None, MobilityProfile::Wheeled)
+            .is_empty()
+    );
+}
+
 trait Tap: Sized {
     fn tap(mut self, change: impl FnOnce(&mut Self)) -> Self {
         change(&mut self);
