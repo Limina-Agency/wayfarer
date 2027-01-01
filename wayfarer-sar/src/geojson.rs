@@ -105,11 +105,10 @@ pub fn reach_feature_collection(engine: &RoutingEngine, reach: &ReachResult) -> 
     {
         let mut points: Vec<GeoPoint> = vec![reach.last_known];
         for edge_id in &route.edge_ids {
-            let Some(record) = engine.route_graph_view().edge_by_id(*edge_id) else {
+            let Some(edge) = network.edge(*edge_id) else {
                 continue;
             };
-            let shape = record.directed_geometry();
-            for point in shape {
+            for point in edge.geometry {
                 if points.last() != Some(&point) {
                     points.push(point);
                 }

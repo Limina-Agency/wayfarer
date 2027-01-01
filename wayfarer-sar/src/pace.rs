@@ -191,10 +191,10 @@ pub(crate) fn pace_ratio(
     keys: impl IntoIterator<Item = u64>,
 ) -> Option<f64> {
     let model = CostModel::new(profile, costing);
-    let view = engine.route_graph_view();
+    let mut records = engine.route_graph_view().edges_by_id();
     let (mut pace_s, mut engine_s) = (0.0, 0.0);
     for key in keys {
-        let Some(record) = view.edge_by_id(key) else {
+        let Some(record) = records.record(key) else {
             continue;
         };
         let info = &record.shared_info;

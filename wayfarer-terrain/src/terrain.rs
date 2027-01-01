@@ -42,6 +42,7 @@ use crate::codec::{self, Reader, put_varint, unzigzag, zigzag};
 use crate::lattice::{BLOCK, BLOCK_POSTS, BlockId, Spacing, ceil_div};
 use crate::lines::BASE_BITS;
 use crate::{Error, Result};
+use rayon::prelude::*;
 
 pub const MAGIC: &[u8; 4] = b"WTR0";
 pub const MAJOR: u16 = 1;
@@ -193,6 +194,7 @@ impl Terrain {
 
     fn compute_hash(&self) -> [u8; 32] {
         let hs: Vec<[u8; 32]> = (0..self.blocks.len())
+            .into_par_iter()
             .map(|k| {
                 block_hash(
                     self.blocks[k],
@@ -361,38 +363,54 @@ impl Terrain {
         for _ in 0..n {
             index.push((BlockId::from_key(r.u64()?), r.u32()? as usize));
         }
+        let mut blocks = Vec::with_capacity(n);
+        let mut payloads = Vec::with_capacity(n);
+        for (id, len) in index {
+            blocks.push(id);
+            payloads.push(r.take(len)?);
+        }
+        // Every block into its place, on every thread.
         let posts = n * BLOCK_POSTS;
         let (mut dm, mut steep, mut cover, mut conf, mut lines) = (
-            Vec::with_capacity(posts),
-            Vec::with_capacity(posts),
-            Vec::with_capacity(posts),
-            Vec::with_capacity(posts),
-            Vec::with_capacity(posts),
+            vec![0; posts],
+            vec![0; posts],
+            vec![0; posts],
+            vec![0; posts],
+            vec![0; posts],
         );
-        let mut blocks = Vec::with_capacity(n);
-        for (id, len) in index {
-            let p = r.take(len)?;
-            let bad = || Error::invalid(format!("bad payload in terrain block {id:?}"));
-            let mut pr = Reader::new(p, 0, "terrain block");
-            let mut plane = || -> Result<&[u8]> {
-                let l = pr.len()?;
-                pr.take(l)
-            };
-            dm.extend(dem_decode(plane()?).ok_or_else(bad)?);
-            steep.extend(
-                codec::plane_decode(plane()?, false)
-                    .ok_or_else(bad)?
-                    .into_iter()
-                    .map(|x| x as u8),
-            );
-            for x in codec::plane_decode(plane()?, false).ok_or_else(bad)? {
-                cover.push((x & 15) as u8);
-                conf.push((x >> 4) as u8);
-            }
-            lines.extend(codec::plane_decode(plane()?, true).ok_or_else(bad)?);
-            pr.end()?;
-            blocks.push(id);
-        }
+        let read = (payloads.par_iter().zip(&blocks))
+            .zip(dm.par_chunks_mut(BLOCK_POSTS))
+            .zip(steep.par_chunks_mut(BLOCK_POSTS))
+            .zip(cover.par_chunks_mut(BLOCK_POSTS))
+            .zip(conf.par_chunks_mut(BLOCK_POSTS))
+            .zip(lines.par_chunks_mut(BLOCK_POSTS))
+            .map(|(((((payload, dm), steep), cover), conf), lines)| {
+                let (p, id) = payload;
+                let bad = || Error::invalid(format!("bad payload in terrain block {id:?}"));
+                let mut pr = Reader::new(p, 0, "terrain block");
+                let mut plane = || -> Result<&[u8]> {
+                    let l = pr.len()?;
+                    pr.take(l)
+                };
+                let whole = |v: &Vec<u16>| v.len() == BLOCK_POSTS;
+                let heights = dem_decode(plane()?).ok_or_else(bad)?;
+                let classes = codec::plane_decode(plane()?, false).filter(whole);
+                let covers = codec::plane_decode(plane()?, false).filter(whole);
+                let bits = codec::plane_decode(plane()?, true).filter(whole);
+                pr.end()?;
+                dm.copy_from_slice(&heights);
+                for (to, x) in steep.iter_mut().zip(classes.ok_or_else(bad)?) {
+                    *to = x as u8;
+                }
+                for ((code, sure), x) in cover.iter_mut().zip(conf).zip(covers.ok_or_else(bad)?) {
+                    (*code, *sure) = ((x & 15) as u8, (x >> 4) as u8);
+                }
+                lines.copy_from_slice(&bits.ok_or_else(bad)?);
+                Ok(())
+            })
+            .collect::<Vec<Result<()>>>();
+        // The first block at fault, whatever the threads did first.
+        read.into_iter().collect::<Result<()>>()?;
         let stored = r.h32()?;
         r.end()?;
         let t =
@@ -710,7 +728,6 @@ impl TerrainHeights {
     /// block is still decoded and hashed, so the terrain hash is verified as in
     /// [`Terrain::read`]; only the kept heights stay in memory (16 KiB per block).
     pub fn read(b: &[u8], keep: impl Fn(BlockId) -> bool + Sync) -> Result<TerrainHeights> {
-        use rayon::prelude::*;
         let mut r = Reader::new(b, 0, "terrain file");
         if r.take(4).map_err(|_| Error::Magic("terrain file"))? != MAGIC {
             return Err(Error::Magic("terrain file"));

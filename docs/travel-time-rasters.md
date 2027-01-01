@@ -251,4 +251,8 @@ better guide than wall time.
   straight line by a median of +0.2 minutes, with 90% of cells between
   -1.7 and +1.2 minutes. Both models give the same facility for 99.7% of
   cells.
+- **Since then** the terrain search runs on every core and takes about a
+  thirteenth of the time it took (24 s to 1.9 s on 4 cores, for 14.9 million
+  posts of 1″ terrain), so a terrain run is little slower than a
+  straight-line one.
 - **Output.** The two 3″ straight-line runs gave byte-identical files.

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use wayfarer::access::RouteOffNetworkOptions;
+use wayfarer::internals::EdgesById;
 use wayfarer::{
     GeoPoint, MobilityProfile, ProjectRequest, RouteOptions, RouteOverlay,
     RouteOverlayGeometryKind, RouteOverlayPolicy, RoutingEngine,
@@ -21,27 +22,28 @@ pub(crate) struct NetworkEdge {
 
 pub(crate) struct Network<'a> {
     engine: &'a RoutingEngine,
+    edges: EdgesById<'a>,
 }
 
 impl<'a> Network<'a> {
     pub(crate) fn new(engine: &'a RoutingEngine) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            edges: engine.route_graph_view().edges_by_id(),
+        }
     }
 
     /// The undirected key of a directed edge id.
     pub(crate) fn key(&self, edge_id: u64) -> u64 {
-        self.engine
-            .route_graph_view()
-            .opposing_edge_id(edge_id)
+        self.edges
+            .opposing(edge_id)
             .map_or(edge_id, |opposite| opposite.min(edge_id))
     }
 
     pub(crate) fn edge(&self, key: u64) -> Option<NetworkEdge> {
-        let record = self.engine.route_graph_view().edge_by_id(key)?;
-        let geometry = record.directed_geometry();
         Some(NetworkEdge {
-            length_m: f64::from(record.edge.distance_m).max(0.0),
-            geometry,
+            length_m: f64::from(self.edges.length_m(key)?).max(0.0),
+            geometry: self.edges.shape(key)?,
         })
     }
 

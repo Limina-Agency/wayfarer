@@ -9,7 +9,7 @@
 //! slow it or close it above a depth; an obstruction slows or closes it.
 
 use crate::fuse::{M_BARRIER, M_DEBRIS, M_FALLEN, M_PASSAGE, M_TEAM_BLOCK, M_WASHOUT, S};
-use crate::lattice::div_round;
+use crate::lattice::{div_round, div_round_i64};
 use crate::layer::{NCLASS, NHAZ, NLEV};
 use crate::lines::*;
 use crate::profile::Rules;
@@ -74,6 +74,10 @@ fn closed(why: u8, sub: usize, risk: u8) -> Cell {
 
 /// `1 - (1 - Pb/S) prod (1 - h/255)` over the blocking, non-superseded hazards, in 1/255.
 fn risk_of(pb: u32, haz: &[u8; NHAZ], blocking: &[bool; NHAZ]) -> u8 {
+    // A hazard of 0 leaves the product as it is.
+    if (0..NHAZ).all(|s| !blocking[s] || haz[s] == 0) {
+        return (255 - div_round_i64(255 * (S - pb) as i64, S as i64)) as u8;
+    }
     let (mut num, mut den) = ((S - pb) as u128, S as u128);
     for s in 0..NHAZ {
         if blocking[s] {
@@ -135,7 +139,7 @@ pub fn cell(
         if pb >= x.block_at {
             return closed(WHY_CLASS, 0, risk_of(pb, haz, &blocking));
         }
-        t = div_round(acc as i128, (S - pb) as i128) as u64;
+        t = div_round_i64(acc as i64, (S - pb) as i64) as u64;
         let sr = if steep == STEEP_NONE {
             1000
         } else {
@@ -153,7 +157,7 @@ pub fn cell(
                 rel = rel * pr.barrier_rel[k] as u64 / 1000;
             }
         }
-        t = div_round(t as i128 * 1000, rel.max(1) as i128) as u64;
+        t = div_round_i64(t as i64 * 1000, rel.max(1) as i64) as u64;
     }
     for s in 0..NHAZ {
         if blocking[s] && haz[s] >= x.haz_block_at {

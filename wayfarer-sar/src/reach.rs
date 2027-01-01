@@ -1,6 +1,6 @@
 //! Reach prediction: where the person could be, and which way they went.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use wayfarer::{
@@ -1077,13 +1077,17 @@ fn edge_spans(
     network: &Network,
 ) -> BTreeMap<u64, (f64, f64)> {
     let mut whole = BTreeMap::<u64, (f64, f64)>::new();
+    // A band lists every edge of the bands before it again.
+    let mut listed = HashSet::new();
     let mut previous = 0.0;
     for contour in bands {
         for bucket in Run::bucket(result, *contour) {
             for edge_id in &bucket.edge_ids {
-                whole
-                    .entry(network.key(*edge_id))
-                    .or_insert((previous, *contour));
+                if listed.insert(*edge_id) {
+                    whole
+                        .entry(network.key(*edge_id))
+                        .or_insert((previous, *contour));
+                }
             }
         }
         previous = *contour;

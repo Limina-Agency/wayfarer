@@ -119,7 +119,7 @@ pub mod internals {
     };
     #[cfg(feature = "reference")]
     pub use crate::graph_access::{EdgeRecord, GraphAccess, RouteGraphIndex};
-    pub use crate::graph_view::{GraphViewEdge, PackageGraphView};
+    pub use crate::graph_view::{EdgesById, GraphViewEdge, PackageGraphView};
     pub use crate::map_matching::{match_navigation_trace, match_navigation_trace_cancellable};
     pub use crate::overlay::project_route_overlay_geometry;
     pub use crate::package::columns::DerivedColumnProbe;

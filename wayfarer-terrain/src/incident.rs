@@ -133,7 +133,7 @@ struct Built {
 /// An open incident: see the [module docs](self).
 pub struct Incident {
     id: [u8; 16],
-    terrain: Terrain,
+    terrain: Arc<Terrain>,
     prior: Prior,
     rules: Vec<Rules>,
     settings: Settings,
@@ -170,7 +170,7 @@ impl Incident {
         }
         Ok(Incident {
             id,
-            terrain,
+            terrain: Arc::new(terrain),
             prior: Prior::default(),
             rules,
             settings,
@@ -188,6 +188,12 @@ impl Incident {
     /// The terrain cut to the AOI: what surfaces are built on.
     pub fn terrain(&self) -> &Terrain {
         &self.terrain
+    }
+
+    /// [`Incident::terrain`], shared: for a host that keeps it beside the incident
+    /// (a pricer of portals, say) without a copy.
+    pub fn shared_terrain(&self) -> Arc<Terrain> {
+        self.terrain.clone()
     }
     pub fn id(&self) -> [u8; 16] {
         self.id
@@ -390,13 +396,14 @@ impl Incident {
             feature_min_conf: self.settings.feature_min_conf,
             level_min_w: self.settings.level_min_w,
         };
-        let (mut fused, _) = fuse::fuse(
+        let (mut fused, _) = fuse::fuse_unhashed(
             &self.terrain,
             &self.prior,
             &layers,
             &b.overlay,
             &prm,
             Some(&[id]),
+            |_, _, fb| fb,
         );
         let (_, fb) = fused
             .pop()

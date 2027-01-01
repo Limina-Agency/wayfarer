@@ -1486,6 +1486,68 @@ pub(crate) fn matrix_row(
     row
 }
 
+/// Lower bounds on the cost between `one` point's candidates and each of
+/// `count` points over its candidates in `many`, approach costs left out:
+/// from the CCH potentials alone, without a search. `to_one`: the cost from
+/// each of the many to the one, else from the one to each. Infinite where
+/// there is no way. They bound paths as a stopped row's bounds do
+/// ([`MatrixRow::open_bounds`]). `None` when no potentials bound the query.
+pub(crate) fn point_bounds(
+    graph: SearchGraph<'_>,
+    state: &mut SearchState,
+    query: &AnalysisQuery<'_>,
+    one: &[AnalysisPoint],
+    many: &[MatrixTargetCandidate],
+    count: usize,
+    to_one: bool,
+) -> Option<Vec<f64>> {
+    let plan = query.potentials(graph)?;
+    let cost = |edge: u32| f64::from(query.edge_cost(graph, edge));
+    // Where a point's edge is left (an origin) or entered (a destination),
+    // and the cost of its part of the edge.
+    let end = |point: &AnalysisPoint, origin: bool| {
+        let fraction = point.fraction.clamp(0.0, 1.0);
+        let edge = point.edge as usize;
+        if origin {
+            (graph.edge_target(edge), cost(point.edge) * (1.0 - fraction))
+        } else {
+            (graph.edge_source(edge), cost(point.edge) * fraction)
+        }
+    };
+    let passable = |point: &AnalysisPoint| cost(point.edge).is_finite();
+    let ends = one
+        .iter()
+        .filter(|point| passable(point))
+        .map(|point| end(point, !to_one))
+        .collect::<Vec<_>>();
+    let scratch = std::mem::take(&mut state.cch_scratch).map(std::cell::RefCell::new);
+    let potential =
+        plan.potential_with_offsets(&ends, !to_one, &query.gates, &scratch[0], &scratch[2]);
+    let mut bounds = vec![f64::INFINITY; count];
+    for candidate in many.iter().filter(|candidate| passable(&candidate.point)) {
+        let point = &candidate.point;
+        let (node, part) = end(point, to_one);
+        // Along one edge, with the origin before the destination on it.
+        let direct = one
+            .iter()
+            .filter(|other| other.edge == point.edge)
+            .map(|other| {
+                if to_one {
+                    other.fraction - point.fraction
+                } else {
+                    point.fraction - other.fraction
+                }
+            })
+            .filter(|along| *along >= 0.0)
+            .map(|along| cost(point.edge) * along.min(1.0));
+        let bound = direct.fold(potential.get(node) + part, f64::min);
+        let least = &mut bounds[candidate.target];
+        *least = least.min(bound - tie_window(bound));
+    }
+    state.cch_scratch = scratch.map(std::cell::RefCell::into_inner);
+    Some(bounds)
+}
+
 /// A target's best cost so far in the row's settle queue (least first).
 #[derive(Clone, Copy, PartialEq)]
 struct OpenBest {

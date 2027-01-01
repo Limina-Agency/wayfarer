@@ -9,6 +9,37 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Off-road routes, legs and rasters over terrain are many times faster.**
+  Costs, paths and every cell are the same as before. On the Tatra foothills
+  at 1″ (14.9 million posts), 4 cores:
+  - a 40 km walk across open ground takes 0.3 s instead of 2.8, a 10 km one
+    55 ms instead of 1.1 s, and an end that can't be reached (an island, a
+    fenced area) is found out in 0.2 s instead of 9;
+  - a road route with an off-road end costs 2 ms more for the end instead
+    of 16;
+  - the off-road part of a travel-time raster (60 minutes by car, 3″ cells)
+    takes 1.9 s instead of 24, and uses every core;
+  - opening an incident takes about 0.9 s instead of 1.8: reading the
+    terrain 0.2 instead of 0.55, building the surface 0.56 instead of 0.9 and
+    its search grid 0.08 instead of 0.25;
+  - `TerrainPricer::from_incident` shares the incident's terrain instead of
+    copying it, 164 MB there, and the peak is 200 MB lower.
+  - New in `wayfarer-terrain`: `Search::run_seeds` (a field from many cells,
+    each with its own cost and tag) and `Incident::shared_terrain`.
+    `search::Graph::len` is a slice now, and `search::Grid` has private
+    fields, so build one with `Grid::new`.
+- **Nearest searches only the targets that can be among the nearest.** Every
+  target first gets a lower bound from the potentials stored in the package,
+  then the closest are searched. The 5 nearest of 200 points on Małopolskie
+  take 15 ms from a point instead of 56, and 12 ms towards one instead of
+  174; the 20 nearest 18 ms instead of 349. Answers are the same. `rowCount`
+  and `visitedEdgeCount` are lower, as less is searched. Requests whose
+  costs are far from the stored ones, such as a speed cap, are searched as
+  before.
+- **Search and rescue predictions take about a third of the time.**
+  `predict_reach` for six hours on foot on Małopolskie takes 0.9 s instead
+  of 2.4, `plan_teams` about half of what it took. They set up the package's
+  sections again for every road they looked up. Answers are the same.
 - **Compile several extracts into one package, cut to a polygon** (FEAT-D2,
   FEAT-D3). `wayfarer compile malopolskie.osm.pbf slovakia.osm.pbf --clip
   tatras.geojson -o tatras.mrt` makes one package for an area across a

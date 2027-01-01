@@ -786,7 +786,7 @@ impl Inputs<'_> {
         }
         // Each block is costed as soon as it is fused, so only the blocks in flight hold
         // fusion state: peak memory grows with the surface, not with the fusion state.
-        let (built, rec) = fuse::fuse_with(
+        let (built, rec) = fuse::fuse_unhashed(
             self.terrain,
             self.prior,
             &self.layers,
