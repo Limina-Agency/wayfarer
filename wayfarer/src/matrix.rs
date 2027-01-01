@@ -16,8 +16,8 @@ use crate::package::search::SearchState;
 use crate::package::search::analysis::{
     AnalysisPath, AnalysisPoint, AnalysisQuery, MatrixSourceCandidate, MatrixTargetCandidate,
     PathPace, RowDetail, RowLimit, matrix_cell, matrix_column, matrix_row, overlay_split_costs,
-    override_bounds, request_cost_overrides, request_duration_overrides, resolve_edge_id,
-    resolve_location,
+    override_bounds, point_bounds, request_cost_overrides, request_duration_overrides,
+    resolve_edge_id, resolve_location,
 };
 use crate::package::search::patch::{
     PatchCosts, PatchCounters, PatchGraph, PatchOutcome, PatchPath, PatchQuery, analysis_overlay,
@@ -1035,6 +1035,48 @@ impl RoutingEngine {
             restriction_penalty: crate::sar::restriction_penalty(&request.options),
             request_metric,
         };
+        if let Some(stop) = stop.as_mut().filter(|stop| stop.by_potentials) {
+            debug_assert!(overlay.is_none());
+            stop.by_potentials = false;
+            if !far_from_potentials {
+                let to_one = targets.len() == 1;
+                let (one, many) = if to_one {
+                    (&targets[0], &sources)
+                } else {
+                    debug_assert_eq!(sources.len(), 1);
+                    (&sources[0], &targets)
+                };
+                let candidates = many
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(target, points)| {
+                        points.iter().map(move |point| MatrixTargetCandidate {
+                            target,
+                            point: *point,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut state = graph.take_state();
+                let bounds = point_bounds(
+                    view,
+                    &mut state,
+                    &query,
+                    one,
+                    &candidates,
+                    many.len(),
+                    to_one,
+                );
+                graph.return_state(state);
+                if let Some(bounds) = bounds {
+                    stop.by_potentials = true;
+                    stop.bounds = bounds.into_iter().enumerate().collect();
+                    return Ok((0, 0, 0));
+                }
+            }
+            if sources.len() > 1 {
+                return Ok((0, 0, 0));
+            }
+        }
         let edge_cost = |edge: u32| query.edge_cost(view, edge);
         let costs = PatchCosts {
             column,
@@ -2618,6 +2660,12 @@ struct MatrixRowCells {
 pub(crate) struct RowStop {
     pub(crate) after: usize,
     pub(crate) bounds: Vec<(usize, f64)>,
+    /// Bound every cell of a single row or column with the CCH potentials
+    /// instead of searching (see [`point_bounds`]), where they are close to
+    /// the request's costs: `bounds` then holds every cell's index with its
+    /// bound, infinite where there is no way, and the flag stays set. Else
+    /// it is cleared, and a row searched as without it.
+    pub(crate) by_potentials: bool,
 }
 
 #[derive(Debug, Clone)]

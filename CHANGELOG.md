@@ -9,6 +9,14 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Nearest searches only the targets that can be among the nearest.** Every
+  target first gets a lower bound from the potentials stored in the package,
+  then the closest are searched. The 5 nearest of 200 points on Małopolskie
+  take 15 ms from a point instead of 56, and 12 ms towards one instead of
+  174; the 20 nearest 18 ms instead of 349. Answers are the same. `rowCount`
+  and `visitedEdgeCount` are lower, as less is searched. Requests whose
+  costs are far from the stored ones, such as a speed cap, are searched as
+  before.
 - **Search and rescue predictions take about a third of the time.**
   `predict_reach` for six hours on foot on Małopolskie takes 0.9 s instead
   of 2.4, `plan_teams` about half of what it took. They set up the package's

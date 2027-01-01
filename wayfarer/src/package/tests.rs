@@ -1753,15 +1753,82 @@ fn nearest_targets_keep_the_matrix_destination_only_semantics() {
     targets.push(GeoPoint::new(0.0023, 0.00465));
     for source in [GeoPoint::new(0.0023, 0.0008), GeoPoint::new(0.0027, 0.0051)] {
         for k in [1, 2, 5, 20, 61] {
-            assert_nearest_is_the_cheapest_cells(
-                &compact,
-                source,
-                &targets,
-                k,
-                MobilityProfile::Wheeled,
+            for direction in [
                 crate::NearestDirection::FromSource,
-                |options| options.max_correlation_distance_m = 15,
-            );
+                crate::NearestDirection::ToSource,
+            ] {
+                assert_nearest_is_the_cheapest_cells(
+                    &compact,
+                    source,
+                    &targets,
+                    k,
+                    MobilityProfile::Wheeled,
+                    direction,
+                    |options| options.max_correlation_distance_m = 15,
+                );
+            }
+        }
+    }
+}
+
+/// Discounts, blocked edges and other costing than the stored potentials'
+/// change the bounds targets are ranked by, never the answer.
+#[test]
+fn nearest_targets_under_other_costs_are_the_cheapest_matrix_cells() {
+    let dir = tempdir().unwrap();
+    let graph = grid_graph();
+    let reader = persist(&graph, &dir.path().join("grid.mrt"));
+    let (_, compact) = engines(&reader);
+    let edges = graph
+        .graph
+        .edge_references()
+        .map(|edge| edge.weight().edge_id)
+        .collect::<Vec<_>>();
+    let targets = grid_lattice();
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    for round in 0..6 {
+        let mut changed = crate::RouteOptions::default();
+        for edge in &edges {
+            if next() < [0.05, 0.3][round % 2] {
+                if next() < 0.2 {
+                    changed.blocked_edge_ids.insert(*edge);
+                } else {
+                    let multiplier = 0.05 + 1.5 * next();
+                    changed.edge_cost_multipliers.insert(*edge, multiplier);
+                }
+            }
+        }
+        if round >= 4 {
+            changed.costing.top_speed_kph = Some(20.0);
+        }
+        for source in grid_points().into_iter().take(3) {
+            for k in [1, 4, 25] {
+                for direction in [
+                    crate::NearestDirection::FromSource,
+                    crate::NearestDirection::ToSource,
+                ] {
+                    assert_nearest_is_the_cheapest_cells(
+                        &compact,
+                        source,
+                        &targets,
+                        k,
+                        MobilityProfile::Wheeled,
+                        direction,
+                        |options| {
+                            *options = crate::RouteOptions {
+                                max_correlation_distance_m: options.max_correlation_distance_m,
+                                ..changed.clone()
+                            };
+                        },
+                    );
+                }
+            }
         }
     }
 }

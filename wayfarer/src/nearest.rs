@@ -3,28 +3,36 @@
 //!
 //! The answer is defined by the matrix: the `k` cheapest reachable cells of
 //! the matrix between the source and every target, ties by target index.
-//! Towards the source it is that matrix's column, searched in full. From
-//! the source, with more targets than `k`, a row expansion stops early
-//! instead of flooding to the farthest target:
+//! With more targets than `k`, only the cells that can be among them are
+//! searched:
 //!
-//! 1. A bounding row (destination-only roads open, no approach costs) stops
-//!    once `after` targets (first `2k`) have their path. Without approach
-//!    costs and with the cheapest edge costs, its paths and the lower bounds
-//!    it reports for the targets it left open bound the matrix's cell to
-//!    the same target on every pass (strict, confined to the cell's own
-//!    pockets, or relaxed), whichever candidates that cell then uses.
-//! 2. The settled targets get their matrix cells: a matrix of the source
-//!    and those targets alone, since a cell does not depend on the other
-//!    targets (each is confined to its own two points' destination-only
-//!    pockets).
-//! 3. With `k` cells found, the open targets whose bound does not exceed the
-//!    k-th cost get their cells too, and the `k` cheapest of all are the
-//!    answer: every other target's cell costs more. With fewer, `after`
-//!    doubles and the row runs again.
+//! 1. Every target gets a lower bound on its cell from the CCH potentials,
+//!    without a search: destination-only roads open, no approach costs and
+//!    the cheapest edge costs, so it bounds the matrix's cell on every pass
+//!    (strict, confined to the cell's own pockets, or relaxed), whichever
+//!    candidates that cell then uses.
+//! 2. The `k` targets of the least bounds get their matrix cells: a matrix
+//!    of the source and those targets alone, since a cell does not depend on
+//!    the other targets (each is confined to its own two points'
+//!    destination-only pockets). With fewer than `k` reachable, twice as
+//!    many, and so on.
+//! 3. The targets whose bound does not exceed the k-th cost get their cells
+//!    too, and the `k` cheapest of all are the answer: every other target's
+//!    cell costs more.
+//!
+//! Where no potentials are close to the request's costs (a speed cap, other
+//! costing options), or too many bounds stay below the k-th cost, a column
+//! is searched in full, and from the source a row expansion stops early
+//! instead of flooding to the farthest target: a bounding row stops once
+//! `after` targets (first `2k`) have their path, and its paths and the lower
+//! bounds it reports for the targets it left open take the place of step 1's
+//! bounds. With fewer than `k` cells found, `after` doubles and the row runs
+//! again.
 //!
 //! With a dynamic overlay's split or virtual edges, or a visited-edge
-//! budget (which applies to whole rows), the matrix row is searched in full.
-//! Overlays are applied once, into the options of every search.
+//! budget (which applies to whole rows), the matrix row or column is
+//! searched in full. Overlays are applied once, into the options of every
+//! search.
 
 use crate::correlator::Correlator;
 use crate::limits::MAX_NEAREST_TARGETS;
@@ -78,7 +86,20 @@ impl NearestRequest {
             max_distance_m: None,
         }
     }
+
+    /// The matrix between the source and `points`, some of the targets, in
+    /// the request's direction.
+    fn between(&self, points: Vec<crate::GeoPoint>) -> RouteMatrixRequest {
+        match self.direction {
+            NearestDirection::FromSource => self.matrix(vec![self.source], points),
+            NearestDirection::ToSource => self.matrix(points, vec![self.source]),
+        }
+    }
 }
+
+/// How many cells beyond `k` the k-th cost may leave in question before a
+/// row or column search is the better way to settle them.
+const MOST_MORE_CELLS: usize = 32;
 
 /// What the searches of one request add up to.
 #[derive(Default)]
@@ -159,29 +180,18 @@ impl RoutingEngine {
             .collect::<Vec<_>>();
 
         let mut searched = Searched::default();
-        let hits = match request.direction {
-            NearestDirection::ToSource => {
-                let column =
-                    self.matrix(request.matrix(request.targets.clone(), vec![request.source]));
-                searched.add(&column);
-                request.options.cancellation.check()?;
-                cheapest(
-                    column.cells.iter().map(|cell| (cell.source_index, cell)),
-                    request.k,
-                )
-            }
-            NearestDirection::FromSource if self.searches_rows_in_full(&request) => {
-                let row =
-                    self.matrix(request.matrix(vec![request.source], request.targets.clone()));
-                searched.add(&row);
-                request.options.cancellation.check()?;
-                cheapest(
-                    row.cells.iter().map(|cell| (cell.target_index, cell)),
-                    request.k,
-                )
-            }
-            NearestDirection::FromSource => {
-                self.nearest_from_source(&request, &source, &targets, &mut searched)?
+        let hits = if self.searches_in_full(&request) {
+            self.nearest_in_full(&request, &mut searched)?
+        } else {
+            let mut cells = NearestCells::new(&request);
+            match self.nearest_by_bounds(&mut cells, &source, &targets, &mut searched)? {
+                Some(hits) => hits,
+                None => match request.direction {
+                    NearestDirection::ToSource => self.nearest_in_full(&request, &mut searched)?,
+                    NearestDirection::FromSource => {
+                        self.nearest_from_source(&mut cells, &source, &targets, &mut searched)?
+                    }
+                },
             }
         };
         Ok(NearestResult {
@@ -193,10 +203,9 @@ impl RoutingEngine {
         })
     }
 
-    /// Whether the row from the source is searched in full (not stopped
-    /// early): no more targets than `k`, a visited-edge budget, or a dynamic
+    /// Whether the row or column is searched in full: no more targets than `k`, a visited-edge budget, or a dynamic
     /// overlay patch.
-    fn searches_rows_in_full(&self, request: &NearestRequest) -> bool {
+    fn searches_in_full(&self, request: &NearestRequest) -> bool {
         request.targets.len() <= request.k
             || request.options.max_visited_edge_count.is_some()
             || request
@@ -208,53 +217,104 @@ impl RoutingEngine {
                 })
     }
 
-    /// The early-stopping search of the module docs.
-    fn nearest_from_source(
+    /// Every cell of the matrix row or column.
+    fn nearest_in_full(
         &self,
         request: &NearestRequest,
+        searched: &mut Searched,
+    ) -> Result<Vec<NearestHit>, RouteError> {
+        let all = self.matrix(request.between(request.targets.clone()));
+        searched.add(&all);
+        request.options.cancellation.check()?;
+        let target = |cell: &RouteMatrixCell| match request.direction {
+            NearestDirection::FromSource => cell.target_index,
+            NearestDirection::ToSource => cell.source_index,
+        };
+        Ok(cheapest(
+            all.cells.iter().map(|cell| (target(cell), cell)),
+            request.k,
+        ))
+    }
+
+    /// The search by bounds of the module docs; `None` when no potentials
+    /// are close to the request's costs or too many targets stay in
+    /// question. The cells searched by then are in `cells`.
+    fn nearest_by_bounds(
+        &self,
+        cells: &mut NearestCells<'_>,
+        source: &[CorrelatedLocation],
+        targets: &[Vec<CorrelatedLocation>],
+        searched: &mut Searched,
+    ) -> Result<Option<Vec<NearestHit>>, RouteError> {
+        let request = cells.request;
+        let source = [source];
+        let targets = targets.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let (sources, targets) = match request.direction {
+            NearestDirection::FromSource => (&source[..], &targets[..]),
+            NearestDirection::ToSource => (&targets[..], &source[..]),
+        };
+        let mut stop = RowStop {
+            by_potentials: true,
+            ..Default::default()
+        };
+        self.package().in_matrix_pool(|| {
+            self.matrix_cells(
+                &request.between(request.targets.clone()),
+                sources,
+                targets,
+                &mut matrix_cell_grid(sources.len(), targets.len()),
+                true,
+                None,
+                None,
+                Some(&mut stop),
+            )
+        })?;
+        if !stop.by_potentials {
+            return Ok(None);
+        }
+        let mut order = stop.bounds;
+        order.retain(|(_, bound)| bound.is_finite());
+        order.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        let order_of =
+            |bounds: &[(usize, f64)]| bounds.iter().map(|(target, _)| *target).collect::<Vec<_>>();
+        let mut first = request.k.min(order.len());
+        loop {
+            cells.search(self, &order_of(&order[..first]), searched)?;
+            let found = cells.hits();
+            if found.len() == request.k {
+                let kth = found[request.k - 1].cost;
+                let end = order.partition_point(|(_, bound)| *bound <= kth);
+                if end > first + request.k.max(MOST_MORE_CELLS) {
+                    return Ok(None);
+                }
+                cells.search(self, &order_of(&order[..end]), searched)?;
+                return Ok(Some(cells.hits()));
+            }
+            if first == order.len() {
+                return Ok(Some(found));
+            }
+            first = first.saturating_mul(2).min(order.len());
+        }
+    }
+
+    /// The early-stopping row of the module docs.
+    fn nearest_from_source(
+        &self,
+        cells: &mut NearestCells<'_>,
         source: &[CorrelatedLocation],
         targets: &[Vec<CorrelatedLocation>],
         searched: &mut Searched,
     ) -> Result<Vec<NearestHit>, RouteError> {
-        let matrix_request = request.matrix(vec![request.source], request.targets.clone());
+        let request = cells.request;
+        let matrix_request = request.between(request.targets.clone());
         let source_candidates = [source];
         let target_candidates = targets.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let searchable = targets.iter().filter(|target| !target.is_empty()).count();
-        // The matrix's cells, by target, as they are searched.
-        let mut cells = vec![None::<RouteMatrixCell>; request.targets.len()];
-        let evaluate = |cells: &mut Vec<Option<RouteMatrixCell>>,
-                        wanted: &[usize],
-                        searched: &mut Searched| {
-            let wanted = wanted
-                .iter()
-                .copied()
-                .filter(|target| cells[*target].is_none())
-                .collect::<Vec<_>>();
-            if wanted.is_empty() {
-                return Ok(());
-            }
-            let sub = self.matrix(
-                request.matrix(
-                    vec![request.source],
-                    wanted
-                        .iter()
-                        .map(|target| request.targets[*target])
-                        .collect(),
-                ),
-            );
-            searched.add(&sub);
-            request.options.cancellation.check()?;
-            for cell in sub.cells {
-                let target = wanted[cell.target_index];
-                cells[target] = Some(cell);
-            }
-            Ok::<_, RouteError>(())
-        };
         let mut after = request.k.saturating_mul(2).min(searchable).max(1);
         loop {
             let mut stop = RowStop {
                 after,
-                bounds: Vec::new(),
+                ..Default::default()
             };
             let mut bounding = matrix_cell_grid(1, request.targets.len());
             let (expansions, visited, _) = self.package().in_matrix_pool(|| {
@@ -280,17 +340,8 @@ impl RoutingEngine {
             let settled = (0..request.targets.len())
                 .filter(|target| !open[*target] && !targets[*target].is_empty())
                 .collect::<Vec<_>>();
-            evaluate(&mut cells, &settled, searched)?;
-            let hits = |cells: &[Option<RouteMatrixCell>]| {
-                cheapest(
-                    cells
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(target, cell)| Some((target, cell.as_ref()?))),
-                    request.k,
-                )
-            };
-            let found = hits(&cells);
+            cells.search(self, &settled, searched)?;
+            let found = cells.hits();
             if stop.bounds.is_empty() {
                 return Ok(found);
             }
@@ -306,8 +357,8 @@ impl RoutingEngine {
                     .filter(|(_, bound)| *bound <= kth)
                     .map(|(target, _)| *target)
                     .collect::<Vec<_>>();
-                evaluate(&mut cells, &contenders, searched)?;
-                return Ok(hits(&cells));
+                cells.search(self, &contenders, searched)?;
+                return Ok(cells.hits());
             }
             // Fewer than k reachable among the settled: settle more. A row
             // asked for every target stops only once it has them all.
@@ -316,6 +367,65 @@ impl RoutingEngine {
             }
             after = after.saturating_mul(2).min(searchable);
         }
+    }
+}
+
+/// The cells of a nearest request searched so far, by target.
+struct NearestCells<'r> {
+    request: &'r NearestRequest,
+    cells: Vec<Option<RouteMatrixCell>>,
+}
+
+impl<'r> NearestCells<'r> {
+    fn new(request: &'r NearestRequest) -> Self {
+        Self {
+            request,
+            cells: vec![None; request.targets.len()],
+        }
+    }
+
+    /// Searches the cells of those of `targets` that have none yet.
+    fn search(
+        &mut self,
+        engine: &RoutingEngine,
+        targets: &[usize],
+        searched: &mut Searched,
+    ) -> Result<(), RouteError> {
+        let request = self.request;
+        let wanted = targets
+            .iter()
+            .copied()
+            .filter(|target| self.cells[*target].is_none())
+            .collect::<Vec<_>>();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let points = wanted
+            .iter()
+            .map(|target| request.targets[*target])
+            .collect();
+        let found = engine.matrix(request.between(points));
+        searched.add(&found);
+        request.options.cancellation.check()?;
+        for cell in found.cells {
+            let index = match request.direction {
+                NearestDirection::FromSource => cell.target_index,
+                NearestDirection::ToSource => cell.source_index,
+            };
+            self.cells[wanted[index]] = Some(cell);
+        }
+        Ok(())
+    }
+
+    /// The `k` cheapest of them.
+    fn hits(&self) -> Vec<NearestHit> {
+        cheapest(
+            self.cells
+                .iter()
+                .enumerate()
+                .filter_map(|(target, cell)| Some((target, cell.as_ref()?))),
+            self.request.k,
+        )
     }
 }
 
