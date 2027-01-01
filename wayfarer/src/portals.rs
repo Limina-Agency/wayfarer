@@ -188,11 +188,7 @@ impl TerrainPricer {
             wayfarer_terrain::Error::invalid("no surface yet: call surface_at first")
         })?;
         let grid = incident.grid()?;
-        Ok(TerrainPricer::new(
-            Arc::new(incident.terrain().clone()),
-            surface,
-            grid,
-        ))
+        Ok(TerrainPricer::new(incident.shared_terrain(), surface, grid))
     }
 
     /// Prices `profile` with the surface's profile `index`, or not at all.

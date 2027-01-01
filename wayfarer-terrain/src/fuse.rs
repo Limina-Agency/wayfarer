@@ -788,6 +788,32 @@ pub fn fuse_with<T: Send>(
     only: Option<&[BlockId]>,
     f: impl Fn(usize, &[Applied], FusedBlock) -> T + Sync,
 ) -> (Vec<(BlockId, T)>, Record) {
+    let (done, mut rec) =
+        fuse_unhashed(ter, prior, layers, overlay, prm, only, |k, applied, fb| {
+            let hash = *blake3::hash(&fb.bytes(ter.blocks()[k])).as_bytes();
+            (hash, f(k, applied, fb))
+        });
+    let mut h = blake3::Hasher::new();
+    let mut out = Vec::with_capacity(done.len());
+    for (id, (hash, t)) in done {
+        h.update(&hash);
+        out.push((id, t));
+    }
+    rec.fused = *h.finalize().as_bytes();
+    (out, rec)
+}
+
+/// [`fuse_with`] with `fused` left at zeros in the record, for a caller that does not read it:
+/// hashing the fusion state takes about a quarter of the time of a surface.
+pub(crate) fn fuse_unhashed<T: Send>(
+    ter: &Terrain,
+    prior: &Prior,
+    layers: &[&HashedLayer],
+    overlay: &[OverlayItem],
+    prm: &Params,
+    only: Option<&[BlockId]>,
+    f: impl Fn(usize, &[Applied], FusedBlock) -> T + Sync,
+) -> (Vec<(BlockId, T)>, Record) {
     let spacing = ter.spacing().ticks();
     let overlay = &canonical_overlay(overlay)[..];
     // Which layers apply, in fusion order.
@@ -844,7 +870,7 @@ pub fn fuse_with<T: Send>(
             valid_until: a.2.m.valid_until,
         })
         .collect();
-    let done: Vec<(BlockId, [u8; 32], T)> = pick
+    let done: Vec<(BlockId, T)> = pick
         .par_iter()
         .map(|&k| {
             let id = blocks[k];
@@ -859,17 +885,9 @@ pub fn fuse_with<T: Send>(
                 prm,
                 spacing,
             );
-            let hb = *blake3::hash(&fb.bytes(id)).as_bytes();
-            (id, hb, f(k, &applied, fb))
+            (id, f(k, &applied, fb))
         })
         .collect();
-
-    let mut h = blake3::Hasher::new();
-    let mut out = Vec::with_capacity(done.len());
-    for (id, hb, t) in done {
-        h.update(&hb);
-        out.push((id, t));
-    }
     let rec = Record {
         t: prm.t,
         terrain: ter.hash(),
@@ -877,9 +895,9 @@ pub fn fuse_with<T: Send>(
         applied,
         left_out: ignored,
         overlay: overlay_hash(overlay),
-        fused: *h.finalize().as_bytes(),
+        fused: [0; 32],
     };
-    (out, rec)
+    (done, rec)
 }
 
 fn fuse_block(

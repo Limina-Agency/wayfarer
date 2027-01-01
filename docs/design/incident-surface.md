@@ -364,6 +364,14 @@ The search is E5's and is part of the contract:
 - a route's cost is the optimum and is normative: any correct search (E5's
   A* with its consistent bound, Dijkstra) gives the same number.
 
+`wayfarer-terrain` keeps the open cells in buckets no wider than the cheapest
+move of the profile, steers a route by the straight line to its target at the
+least time per metre, and runs a field with many starts on every thread. At
+the same time it looks outwards from the target, so a target walled in by
+impassable ground is found out early instead of after everything around the
+start. Costs, paths and facility ties are the reference's; tests compare them
+with a plain Dijkstra.
+
 **Canonical path.** Among equal-cost routes the reference path is the one
 found from the target backwards: the predecessor u with `d(u) + c(u, v) =
 d(v)`, smallest cell index first, over exact distances from the source.
