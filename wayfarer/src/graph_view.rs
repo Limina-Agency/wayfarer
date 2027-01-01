@@ -18,6 +18,44 @@ pub struct PackageGraphView {
     nodes_by_id: OnceLock<Vec<u32>>,
 }
 
+/// Edges by id, from [`PackageGraphView::edges_by_id`].
+pub struct EdgesById<'g> {
+    request: wayfarer_package::request::RequestView<'g>,
+    classes: wayfarer_package::request::LegClassCache,
+}
+
+impl EdgesById<'_> {
+    pub fn record(&mut self, edge_id: u64) -> Option<GraphViewEdge> {
+        let edge = self.request.sections().edge_for_id(edge_id)?;
+        self.request.leg_record_cached(edge, &mut self.classes)
+    }
+
+    /// The id of the edge the other way along the same road.
+    pub fn opposing(&self, edge_id: u64) -> Option<u64> {
+        let sections = self.request.sections();
+        let edge = sections.edge_for_id(edge_id)?;
+        self.request
+            .opposing_edge(edge)
+            .map(|opposing| sections.edge_id(opposing as usize))
+    }
+
+    /// The edge's length in metres.
+    pub fn length_m(&self, edge_id: u64) -> Option<f32> {
+        let sections = self.request.sections();
+        let edge = sections.edge_for_id(edge_id)?;
+        Some(sections.edge_length[edge as usize])
+    }
+
+    /// The edge's polyline in its direction of travel.
+    pub fn shape(&self, edge_id: u64) -> Option<Vec<GeoPoint>> {
+        let sections = self.request.sections();
+        let edge = sections.edge_for_id(edge_id)?;
+        let mut points = Vec::new();
+        sections.edge_shape(edge, &mut points);
+        Some(points)
+    }
+}
+
 impl PackageGraphView {
     pub(crate) fn new(graph: Arc<RoutingPackage>) -> Self {
         Self {
@@ -146,16 +184,20 @@ impl PackageGraphView {
     }
 
     pub fn edge_by_id(&self, edge_id: u64) -> Option<GraphViewEdge> {
-        let edge = self.graph.view().edge_for_id(edge_id)?;
-        self.request().leg_record(edge)
+        self.edges_by_id().record(edge_id)
     }
 
     pub fn opposing_edge_id(&self, edge_id: u64) -> Option<u64> {
-        let view = self.graph.view();
-        let edge = view.edge_for_id(edge_id)?;
-        self.request()
-            .opposing_edge(edge)
-            .map(|opposing| view.edge_id(opposing as usize))
+        self.edges_by_id().opposing(edge_id)
+    }
+
+    /// A reader of many edges by id. Each of the lookups above sets up the
+    /// package's sections again, which takes longer than the lookup.
+    pub fn edges_by_id(&self) -> EdgesById<'_> {
+        EdgesById {
+            request: self.request(),
+            classes: Default::default(),
+        }
     }
 
     pub fn outgoing_edges_from_node_id(&self, node_id: i64) -> Option<Vec<GraphViewEdge>> {

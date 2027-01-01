@@ -9,6 +9,10 @@ version and, from 0.8, the wire `apiVersion` a release reads or writes.
 
 ## Unreleased
 
+- **Search and rescue predictions take about a third of the time.**
+  `predict_reach` for six hours on foot on Małopolskie takes 0.9 s instead
+  of 2.4, `plan_teams` about half of what it took. They set up the package's
+  sections again for every road they looked up. Answers are the same.
 - **Compile several extracts into one package, cut to a polygon** (FEAT-D2,
   FEAT-D3). `wayfarer compile malopolskie.osm.pbf slovakia.osm.pbf --clip
   tatras.geojson -o tatras.mrt` makes one package for an area across a

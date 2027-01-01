@@ -1632,6 +1632,11 @@ impl RequestView<'_> {
         self.shared_base + shared as u64 + skipped
     }
 
+    /// The graph sections the view reads.
+    pub fn sections(&self) -> &Sections<'_> {
+        &self.graph
+    }
+
     /// The opposing edge correlation reports (the road graph's pairing).
     pub fn opposing_edge(&self, edge: u32) -> Option<u32> {
         match self.opposing_edge.binary_search(&edge) {
